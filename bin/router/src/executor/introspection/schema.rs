@@ -130,6 +130,15 @@ impl<'s> SchemaMetadata<'s> {
         self.possible_types.map.get(interface_name)
     }
 
+    /// The root type for `operation_kind`, `None` when the schema has none
+    pub fn root_type_name(&self, operation_kind: Option<&OperationKind>) -> Option<&'s str> {
+        match operation_kind {
+            None | Some(OperationKind::Query) => self.query_type_name,
+            Some(OperationKind::Mutation) => self.mutation_type_name,
+            Some(OperationKind::Subscription) => self.subscription_type_name,
+        }
+    }
+
     /// panics if the root type is not found for the given operation kind.
     /// Use only when you are sure the root type is present,
     /// like after the operation was validated to have matching root type.

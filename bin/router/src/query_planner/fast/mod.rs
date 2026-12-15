@@ -568,7 +568,7 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(out.is_empty());
         assert!(!run.is_done());
         assert_eq!(run.unfinished_requests(), [0, 1]);
-        stuck(&mut run, None);
+        stuck(&mut run);
         let (body, errors) = run.finish();
         assert_eq!(errors, 1);
         let body = String::from_utf8(body).unwrap();
@@ -613,6 +613,148 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         assert_eq!(program.requests.len(), 2);
+    }
+
+    // a plugin's end hook that changes an answer gets its custom scalars written back as sent:
+    // the request's answer is read with their paths
+    #[test]
+    fn requests_know_their_custom_scalar_paths() {
+        const SDL: &str = r#"
+schema @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) { query: Query }
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+scalar join__FieldSet
+scalar link__Import
+enum link__Purpose { SECURITY EXECUTION }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+scalar Decimal @join__type(graph: A)
+type Query @join__type(graph: A) { amount: Decimal label: String }
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(SDL).unwrap(),
+        );
+        let program = fast
+            .program(
+                &input(&parse("{ amount label }"), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let paths = program.scalar_paths(0, &state).expect("paths");
+        assert!(paths.child("amount").is_some_and(|p| p.terminal));
+        assert!(paths.child("label").is_none());
+        let body = br#"{"data":{"amount":1.123456789012345678901,"label":"A"}}"#;
+        let read =
+            crate::executor::response::subgraph_response::SubgraphResponse::deserialize_from_bytes(
+                bytes::Bytes::from_static(body),
+                Some(paths),
+            )
+            .unwrap();
+        assert!(read
+            .body()
+            .windows(23)
+            .any(|w| w == b"1.123456789012345678901"));
+    }
+
+    /// The response for `query` when every subgraph answers `answer`
+    fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(
+                &input(&parse(query), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                run.complete(
+                    prepared.ticket,
+                    bytes::Bytes::from_static(answer.as_bytes()),
+                );
+            }
+        }
+        String::from_utf8(run.finish().0).unwrap()
+    }
+
+    const NODES: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { node: Node state: State }
+interface Node @join__type(graph: A) { id: ID! }
+type InternalNode implements Node @join__type(graph: A) @join__implements(graph: A, interface: "Node") @inaccessible { id: ID! }
+type User implements Node @join__type(graph: A) @join__implements(graph: A, interface: "Node") { id: ID! name: String }
+type Doc implements Node @join__type(graph: A) @join__implements(graph: A, interface: "Node") { id: ID! }
+enum State @join__type(graph: A) { ACTIVE OFF }
+"#;
+
+    // an @inaccessible type is never written, also when it's the only one possible
+    #[test]
+    fn a_lone_inaccessible_type_is_null() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { node: Node }
+interface Node @join__type(graph: A) { id: ID! }
+type InternalNode implements Node @join__type(graph: A) @join__implements(graph: A, interface: "Node") @inaccessible { id: ID! }
+"#;
+        let body = respond(
+            sdl,
+            "{ node { __typename id } }",
+            r#"{"data":{"node":{"__typename":"InternalNode","id":"7"}}}"#,
+        );
+        assert!(!body.contains("InternalNode"), "{body}");
+        assert!(body.contains(r#""node":null"#), "{body}");
+    }
+
+    // enum values and type names written with escapes read like plain ones
+    #[test]
+    fn escaped_enum_values_and_type_names() {
+        let plain = respond(
+            NODES,
+            "{ node { ... on User { name } } }",
+            r#"{"data":{"node":{"__typename":"User","name":"Ada"}}}"#,
+        );
+        assert!(plain.contains(r#""name":"Ada""#), "{plain}");
+        let body = respond(
+            NODES,
+            "{ state node { ... on User { name } } }",
+            r#"{"data":{"state":"ACT\u0049VE","node":{"__typename":"Us\u0065r","name":"Ada"}}}"#,
+        );
+        assert!(body.contains(r#""name":"Ada""#), "{body}");
+        assert!(!body.contains(r#""state":null"#), "{body}");
+        assert!(!body.contains("errors"), "{body}");
+    }
+
+    // a list depth past what a field's flags hold refuses the schema instead of losing shape
+    #[test]
+    fn lists_nested_past_15_are_refused() {
+        let sdl = |depth: usize| {
+            format!(
+                r#"
+schema {{ query: Query }}
+enum join__Graph {{ A @join__graph(name: "a", url: "") }}
+type Query @join__type(graph: A) {{ grid: {}Int!{} }}
+"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert!(PlannerSchemas::new(&sdl(15)).is_ok());
+        let err = PlannerSchemas::new(&sdl(16)).err().expect("refused");
+        assert!(
+            err.to_string().contains("nested more than 15 deep"),
+            "{err}"
+        );
     }
 
     // planning gives up at the deadline instead of finishing a plan nobody waits for

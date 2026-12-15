@@ -83,7 +83,7 @@ impl<'a> OperationView<'a> {
                 only
             }
         };
-        Some(Self {
+        let view = Self {
             source: Some(op),
             ctx: Ctx {
                 schema,
@@ -91,7 +91,11 @@ impl<'a> OperationView<'a> {
                 doc: Some(doc),
                 without_introspection,
             },
-        })
+        };
+        // a `mutation` on a schema without one: validation says so, and there's no root type to
+        // walk its fields from
+        schema.root_type_name(Some(&view.operation_type().kind()))?;
+        Some(view)
     }
 
     /// An operation with nothing in it, for when the client's document doesn't have the one the
@@ -676,6 +680,16 @@ mod tests {
         let variables: Option<VariablesMap> = Some(sonic_rs::from_str(variables).unwrap());
         let doc = crate::query_planner::planner::doc::parse(operation).unwrap();
         check(OperationView::parsed(&doc, None, &schema, variables.as_ref(), true).unwrap());
+    }
+
+    // a subscription on a schema without one has no view: walking its fields can't panic
+    #[test]
+    fn no_view_without_the_root_type() {
+        let schema = ConsumerSchema::new(SCHEMA, false)
+            .unwrap()
+            .schema_metadata();
+        let doc = crate::query_planner::planner::doc::parse("subscription { tick }").unwrap();
+        assert!(OperationView::parsed(&doc, None, &schema, None, true).is_none());
     }
 
     #[test]

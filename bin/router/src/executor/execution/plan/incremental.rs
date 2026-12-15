@@ -294,42 +294,6 @@ pub(crate) async fn defer_query_plan(
     })
 }
 
-/// The errors of a part or a subscription event on the operation's span (`total`, the count so
-/// far, goes up by them) and in the error metrics: its own, and those of what it delivers or
-/// completes
-pub(super) fn record_part_errors(
-    span: &GraphQLOperationSpan,
-    recorder: Option<&crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder>,
-    body: &[u8],
-    total: &mut usize,
-) {
-    #[derive(serde::Deserialize, Default)]
-    struct Item {
-        #[serde(default)]
-        errors: Vec<GraphQLError>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Part {
-        #[serde(default)]
-        errors: Vec<GraphQLError>,
-        #[serde(default)]
-        incremental: Vec<Item>,
-        #[serde(default)]
-        completed: Vec<Item>,
-    }
-    if span.is_disabled() && recorder.is_none() {
-        return;
-    }
-    let part: Part = sonic_rs::from_slice(body).unwrap_or_default();
-    let errors: Vec<GraphQLError> = part
-        .errors
-        .into_iter()
-        .chain(part.incremental.into_iter().flat_map(|i| i.errors))
-        .chain(part.completed.into_iter().flat_map(|i| i.errors))
-        .collect();
-    record_found_errors(span, recorder, &errors, total);
-}
-
 /// `errors` on the operation's span (`total`, the count so far, goes up by them) and in the
 /// error metrics
 pub(super) fn record_found_errors(

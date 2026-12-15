@@ -8,13 +8,12 @@ pub(super) fn answer_with_event(
     run: &mut OperationRun,
     ticket: Ticket,
     event: &SubgraphResponse<'_>,
-    masking: Option<&ErrorMaskingRuntime>,
 ) {
     let mut body = b"{\"data\":".to_vec();
     let _ = sonic_rs::to_writer(&mut body, &event.data);
     body.push(b'}');
     for error in event.errors.iter().flatten() {
-        run.error(&error_json(error.clone(), masking));
+        run.error(&error_json(error.clone(), None));
     }
     // no data is fine when there are errors, the request is done either way
     let _ = run.complete(ticket, Bytes::from(body));
@@ -146,6 +145,9 @@ where
             if matches!(event.data, Value::Null) {
                 let mut body = b"{\"data\":null".to_vec();
                 let errors: Vec<GraphQLError> = event.errors.unwrap_or_default();
+                // recorded as the subgraph sent them, masked after
+                record_found_errors(&sub.operation_span, recorder.as_ref(), &sub.errors, &mut recorded);
+                record_found_errors(&sub.operation_span, recorder.as_ref(), &errors, &mut recorded);
                 if !errors.is_empty() || !sub.errors.is_empty() {
                     body.extend_from_slice(b",\"errors\":[");
                     // the request's own errors first, already masked
@@ -164,7 +166,6 @@ where
                     body.push(b']');
                 }
                 body.push(b'}');
-                record_part_errors(&sub.operation_span, recorder.as_ref(), &body, &mut recorded);
                 yield body;
                 continue;
             }
@@ -209,12 +210,18 @@ where
                         let actual = executed.actual_cost(dc, vars, None);
                         dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
                     }
-                    let had_errors = executed.run.buffers.error_count > 0;
-                    let body = (sub.finish)(executed);
-                    if had_errors || !sub.errors.is_empty() {
-                        record_part_errors(&sub.operation_span, recorder.as_ref(), &body, &mut recorded);
+                    // the run's errors are recorded as found, then masked
+                    let span = &sub.operation_span;
+                    record_found_errors(span, recorder.as_ref(), &sub.errors, &mut recorded);
+                    if executed.run.buffers.error_count > 0 {
+                        let mut errors = crate::pipeline::execution::run_errors(&executed.run);
+                        record_found_errors(span, recorder.as_ref(), &errors, &mut recorded);
+                        if let Some(masking) = masking {
+                            errors.iter_mut().for_each(|error| masking.apply(error));
+                            crate::pipeline::execution::set_run_errors(&mut executed.run, &errors);
+                        }
                     }
-                    yield body;
+                    yield (sub.finish)(executed);
                 }
                 Err(err) => {
                     error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription event failed");

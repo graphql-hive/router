@@ -211,19 +211,30 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
     apq_error.or((!errors.is_empty()).then_some(ApqError::Failed))
 }
 
-/// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`
+/// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`. One a
+/// plugin put there goes: the router's hash is the one the subgraph checks.
 fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
     let mut member = PERSISTED_QUERY_STR.to_vec();
     member.extend_from_slice(hash.as_bytes());
     member.extend_from_slice(b"\"}");
-    // the existing object's opening brace, when it's in the body as written
-    let open = sonic_rs::get(&body[..], &["extensions"])
-        .ok()
-        .and_then(|ext| {
-            let raw = ext.as_raw_str();
-            let at = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-            (at < body.len() && raw.starts_with('{')).then_some((at, raw == "{}"))
-        });
+    let mut span = super::common::extensions_span(body);
+    if let Some((start, end)) =
+        span.filter(|&(s, e)| sonic_rs::get(&body[s..e], &["persistedQuery"]).is_ok())
+    {
+        let Ok(mut members) =
+            sonic_rs::from_slice::<super::common::SubgraphRequestExtensions>(&body[start..end])
+        else {
+            return;
+        };
+        members.remove("persistedQuery");
+        let Ok(object) = sonic_rs::to_vec(&members) else {
+            return;
+        };
+        span = Some((start, start + object.len()));
+        body.splice(start..end, object);
+    }
+    // the existing object's opening brace
+    let open = span.map(|(start, end)| (start, end - start == 2));
     match open {
         Some((at, empty)) => {
             if !empty {
@@ -1526,14 +1537,14 @@ fn finish_capture_from_subgraph_result(
         return;
     }
     let error_code = response_result.as_ref().err().map(|err| err.error_code());
-    // a body read later (`unparsed_body`) is looked into for `errors` here
+    // a body read later (`unparsed_body`) is looked into here: malformed or with `errors`
     let ok =
         response_result
             .as_ref()
             .is_ok_and(|response| match (&response.errors, &response.bytes) {
                 (Some(errors), _) => errors.is_empty(),
                 (None, Some(body)) => {
-                    !crate::executor::response::subgraph_response::has_errors(body)
+                    crate::executor::response::subgraph_response::is_ok_body(body)
                 }
                 (None, None) => true,
             });
@@ -2107,6 +2118,15 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&jwt).unwrap();
         assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
         assert_eq!(json["extensions"]["jwt"]["sub"], "1");
+
+        // one a plugin put there is replaced, not doubled
+        let mut plugin = br#"{"query":"{a}","extensions":{"persistedQuery":{"version":1,"sha256Hash":"old"},"t":1}}"#.to_vec();
+        add_persisted_query(&mut plugin, "h");
+        let text = std::str::from_utf8(&plugin).unwrap();
+        assert_eq!(text.matches("persistedQuery").count(), 1, "{text}");
+        let json: serde_json::Value = serde_json::from_slice(&plugin).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+        assert_eq!(json["extensions"]["t"], 1);
     }
 
     #[test]

@@ -395,8 +395,10 @@ pub(crate) fn object_type(
     }
     let schema = run.schema;
     let types = schema.written_types(children.ty);
+    // one possible type: no need to read `__typename`, unless it's @inaccessible
     if types.len() == 1 {
-        return Some((children.layout, types[0]));
+        let t = types[0];
+        return (!schema.types[t as usize].hidden).then_some((children.layout, t));
     }
     let tn = program.classes[class as usize].typename;
     let name = if tn == NO_FIELD {

@@ -253,11 +253,16 @@ fn summarize(
         may_defer: has_defer,
         has_unconditional_defer: defers_surely,
         has_introspection: root.introspection,
+        // the walk only when the document names them somewhere
         introspects: root.introspection
             || doc
                 .fields
                 .iter()
-                .any(|f| matches!(f.name, "__schema" | "__type")),
+                .any(|f| matches!(f.name, "__schema" | "__type"))
+                && {
+                    walk.visited_fragments.clear();
+                    walk.introspects(op.set)
+                },
         extracted_arguments: extracted,
         rewritten_document: planned,
         parsed: parsed.clone(),
@@ -363,6 +368,27 @@ impl<'d> SelectionWalker<'d> {
         })
     }
 
+    /// `__schema` or `__type` anywhere under `set` that may run: a field returning the query
+    /// type has them too
+    fn introspects(&mut self, set: Range) -> bool {
+        self.doc.set(set).iter().any(|&sel| {
+            if !self.may_execute(self.doc.sel_dirs(sel)) {
+                return false;
+            }
+            let inner = match sel {
+                Sel::Field(i) => {
+                    let field = &self.doc.fields[i as usize];
+                    if matches!(field.name, "__schema" | "__type") {
+                        return true;
+                    }
+                    Some(field.set)
+                }
+                _ => self.fragment_selection_set(sel),
+            };
+            inner.is_some_and(|set| self.introspects(set))
+        })
+    }
+
     fn collect_root_field_kinds(&mut self, set: Range, out: &mut RootFields) {
         for &sel in self.doc.set(set) {
             if !self.may_execute(self.doc.sel_dirs(sel)) {
@@ -458,6 +484,37 @@ mod tests {
         // a variable may turn it on
         let (_, root) = walk("query($v: Boolean!) { __typename me @include(if: $v) { id } }");
         assert!(root.subgraph);
+    }
+
+    // only the operation that runs counts, not another one or a field a literal turns off
+    #[test]
+    fn introspection_only_in_what_runs() {
+        let introspects = |text: &str, name: Option<&str>| {
+            let doc = crate::query_planner::planner::doc::parse(text).unwrap();
+            let op = select_operation(&doc, name).unwrap();
+            SelectionWalker {
+                doc: &doc,
+                visited_fragments: Vec::new(),
+                vars: None,
+            }
+            .introspects(op.set)
+        };
+        assert!(!introspects(
+            "query A { me { id } } query B { __schema { queryType { name } } }",
+            Some("A")
+        ));
+        assert!(!introspects(
+            "{ me { id } __schema @skip(if: true) { types { name } } }",
+            None
+        ));
+        assert!(introspects(
+            "{ me { ...F } } fragment F on User { q { __type(name: \"X\") { name } } }",
+            None
+        ));
+        assert!(introspects(
+            "query($v: Boolean!) { __schema @include(if: $v) { types { name } } }",
+            None
+        ));
     }
 
     #[test]

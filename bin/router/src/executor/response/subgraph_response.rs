@@ -553,7 +553,9 @@ impl Parser<'_, '_> {
         let start = self.pos;
         match self.peek()? {
             b'"' => {
-                self.string()?;
+                if self.string()? {
+                    return Some(self.unescaped_name(start));
+                }
                 Some(self.raw_cell(start))
             }
             b'[' => self.list(NO_CLASS),
@@ -725,7 +727,7 @@ impl Parser<'_, '_> {
         let close = match self.peek()? {
             b'{' => b'}',
             b'[' => b']',
-            b'"' => return self.string(),
+            b'"' => return self.string().map(|_| ()),
             b't' => return self.literal(b"true", ()),
             b'f' => return self.literal(b"false", ()),
             b'n' => return self.literal(b"null", ()),
@@ -766,15 +768,44 @@ impl Parser<'_, '_> {
         Some((start, end))
     }
 
-    /// Checks a string and moves past it.
+    /// Checks a string and moves past it. `true` when it has escapes.
     #[inline]
-    fn string(&mut self) -> Option<()> {
+    fn string(&mut self) -> Option<bool> {
         let start = self.pos + 1;
         let (end, escaped) = self.scan_string_end()?;
         if escaped {
             check_escapes(&self.input[start..end])?;
         }
-        Some(())
+        Some(escaped)
+    }
+
+    /// The string at `start` with escapes: one that's a name unescaped (`"Us\u0065r"`) is kept
+    /// as `"User"`, in a body of its own, so type names and enum values compare as bytes
+    /// everywhere. Others stay as written.
+    #[cold]
+    #[inline(never)]
+    fn unescaped_name(&mut self, start: usize) -> Cell {
+        let raw = self.raw_cell(start);
+        let Ok(text) = sonic_rs::from_slice::<String>(&self.input[start..self.pos]) else {
+            return raw;
+        };
+        let mut chars = text.bytes();
+        let name = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !name {
+            return raw;
+        }
+        let body = self.arena.bodies.len() as u32;
+        self.arena
+            .bodies
+            .push(Bytes::from(format!("\"{text}\"").into_bytes()));
+        Cell::Raw(Span {
+            body,
+            start: 0,
+            len: text.len() as u32 + 2,
+        })
     }
 
     /// Finds the end of the string at `pos` and moves past its closing quote. Returns where
@@ -1124,6 +1155,17 @@ pub fn has_errors(body: &[u8]) -> bool {
     found
 }
 
+/// Whether a body read later is a valid response without errors: malformed JSON isn't
+pub fn is_ok_body(body: &[u8]) -> bool {
+    let mut errors = false;
+    let valid = object_entries(body, |key, start, end| {
+        let value = &body[start as usize..end as usize];
+        let empty = value.iter().filter(|b| !b.is_ascii_whitespace()).eq(b"[]");
+        errors |= key == b"errors" && value.first() == Some(&b'[') && !empty;
+    });
+    valid.is_some() && !errors
+}
+
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
 /// quotes, the value's range). `None` when it isn't a valid object.
 pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
@@ -1245,6 +1287,11 @@ mod tests {
         assert!(!has(r#"{"data":{"a":1},"errors":[ ]}"#));
         assert!(!has(r#"{"data":{"errors":["x"]}}"#));
         assert!(!has(r#"{"data":{"a":"\"errors\""}}"#));
+        let ok = |s: &str| super::is_ok_body(s.as_bytes());
+        assert!(ok(r#"{"data":{"a":1}}"#));
+        assert!(!ok(r#"{"data":null,"errors":[{"message":"x"}]}"#));
+        assert!(!ok(r#"{"data":{"a":1"#));
+        assert!(!ok("<html>"));
     }
 
     #[test]

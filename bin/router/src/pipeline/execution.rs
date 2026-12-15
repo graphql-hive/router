@@ -820,7 +820,7 @@ fn finish_with_plugins<'exec>(
 }
 
 /// The errors the run collected (comma-separated JSON objects), parsed
-fn run_errors(run: &OperationRun<'_, '_>) -> Vec<GraphQLError> {
+pub(crate) fn run_errors(run: &OperationRun<'_, '_>) -> Vec<GraphQLError> {
     if run.buffers.errors.is_empty() {
         return Vec::new();
     }
@@ -832,7 +832,7 @@ fn run_errors(run: &OperationRun<'_, '_>) -> Vec<GraphQLError> {
 }
 
 /// The errors the writer writes
-fn set_run_errors(run: &mut OperationRun<'_, '_>, errors: &[GraphQLError]) {
+pub(crate) fn set_run_errors(run: &mut OperationRun<'_, '_>, errors: &[GraphQLError]) {
     let s = &mut run.buffers;
     s.errors.clear();
     for (i, error) in errors.iter().enumerate() {

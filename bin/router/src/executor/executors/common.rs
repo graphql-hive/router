@@ -289,25 +289,28 @@ fn name_body(body: &mut Vec<u8>, name: &str) {
     *body = named;
 }
 
+/// Where the body's top-level `extensions` object is, `start..end`: a key named `extensions`
+/// inside the variables or a forwarded claim isn't it
+pub(crate) fn extensions_span(body: &[u8]) -> Option<(usize, usize)> {
+    let ext = sonic_rs::get(body, &["extensions"]).ok()?;
+    let raw = ext.as_raw_str();
+    let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+    (start < body.len() && raw.starts_with('{')).then_some((start, start + raw.len()))
+}
+
 /// `extensions` added to a JSON object body: merged into the top-level `extensions` it has
-/// (only that object is parsed and written again), else appended before its last brace. The
-/// router writes `extensions` last, so the one that's followed by just the closing brace is it.
+/// (only that object is parsed and written again), else appended before its last brace
 pub(crate) fn add_extensions(body: &mut Vec<u8>, extensions: &SubgraphRequestExtensions) {
-    const KEY: &[u8] = b",\"extensions\":";
     if body.last() != Some(&b'}') {
         return;
     }
-    let last = body.len() - 1;
-    // a key inside the variables isn't followed by just the body's closing brace, so it
-    // doesn't parse as one object up to there
-    let existing = memchr::memmem::rfind(body, KEY).and_then(|at| {
-        let start = at + KEY.len();
-        let has = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..last]).ok()?;
-        Some((start, has))
+    let existing = extensions_span(body).and_then(|(start, end)| {
+        let has = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..end]).ok()?;
+        Some((start, end, has))
     });
-    let (at, mut members) = match existing {
-        Some((start, has)) => (start, has),
-        None => (last, HashMap::new()),
+    let (start, end, mut members) = match existing {
+        Some(found) => found,
+        None => (body.len() - 1, body.len() - 1, HashMap::new()),
     };
     for (key, value) in extensions {
         members.insert(key.clone(), value.clone());
@@ -315,18 +318,18 @@ pub(crate) fn add_extensions(body: &mut Vec<u8>, extensions: &SubgraphRequestExt
     let Ok(object) = sonic_rs::to_vec(&members) else {
         return;
     };
-    let mut tail = Vec::with_capacity(object.len() + KEY.len() + 1);
-    if at == last {
-        // no `extensions` yet: a new member, after the others if there are any
-        if body.len() > 2 {
-            tail.push(b',');
-        }
-        tail.extend_from_slice(&KEY[1..]);
+    if start != end {
+        body.splice(start..end, object);
+        return;
     }
+    // no `extensions` yet: a new member, after the others if there are any
+    let mut tail = Vec::with_capacity(object.len() + 16);
+    if body.len() > 2 {
+        tail.push(b',');
+    }
+    tail.extend_from_slice(b"\"extensions\":");
     tail.extend_from_slice(&object);
-    tail.push(b'}');
-    body.truncate(at);
-    body.extend_from_slice(&tail);
+    body.splice(start..start, tail);
 }
 
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
@@ -442,5 +445,20 @@ mod plugin_fields_tests {
             extended(body, "t", "x"),
             r#"{"query":"{a}","variables":{"input":{"a":1,"extensions":{"k":1}}},"extensions":{"t":"x"}}"#
         );
+    }
+
+    // a forwarded claim named `extensions` isn't the body's: the members merge into the
+    // top-level one, which stays the only one
+    #[test]
+    fn an_extensions_key_inside_a_claim_is_left_alone() {
+        let body = r#"{"query":"{a}","variables":{},"extensions":{"jwt":{"sub":"7","extensions":{"team":"A"}}}}"#;
+        let merged = extended(body, "t", "x");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            value["extensions"]["jwt"]["extensions"]["team"], "A",
+            "{merged}"
+        );
+        assert_eq!(value["extensions"]["t"], "x", "{merged}");
+        assert_eq!(merged.matches("\"extensions\":").count(), 2, "{merged}");
     }
 }

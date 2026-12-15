@@ -15,8 +15,10 @@ use crate::query_planner::planner::cond::{self, Atom};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
 use crate::query_planner::planner::plan::{req_alias, typed_alias, Plan, SelectionKind};
+use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
+use crate::query_planner::state::supergraph_state::SupergraphState;
 
 mod classes;
 mod conditions;
@@ -224,6 +226,9 @@ pub struct RequestTemplate {
     pub dependents: Box<[u32]>,
     /// Size of the last body sent, to size the next one
     pub last_body_size: std::sync::atomic::AtomicU32,
+    /// Where the answer has custom scalars, kept as sent when a plugin's hook reads and
+    /// changes it (`scalar_paths`); worked out the first time a request runs with plugins
+    pub scalar_paths: std::sync::OnceLock<Option<Box<CustomScalarPaths>>>,
     pub when: RunConditions,
     /// The class `data` is read with
     pub class: u32,
@@ -308,6 +313,34 @@ impl CtxReq {
 }
 
 impl ExecutionProgram {
+    /// The custom scalar paths of request `index`'s answer, for a plugin's hook that reads it
+    pub fn scalar_paths(&self, index: u32, s: &SupergraphState) -> Option<&CustomScalarPaths> {
+        let r = &self.requests[index as usize];
+        r.scalar_paths
+            .get_or_init(|| {
+                // the text, out of `{"query":"…","variables":{`
+                #[derive(serde::Deserialize)]
+                struct Head {
+                    query: String,
+                }
+                let mut json = r.body_prefix.to_vec();
+                json.extend_from_slice(b"}}");
+                let head: Head = sonic_rs::from_slice(&json).ok()?;
+                let doc = crate::query_planner::planner::doc::parse(&head.query).ok()?;
+                let root = match r.kind {
+                    RequestKind::Root => Some(&*self.root_type),
+                    RequestKind::Query(_) => Some(s.query_type),
+                    RequestKind::Entities(_) => None,
+                };
+                crate::query_planner::planner::plan_nodes::custom_scalar_paths_for_document(
+                    &doc, root, s,
+                )
+                .filter(|paths| !paths.is_empty())
+                .map(Box::new)
+            })
+            .as_deref()
+    }
+
     /// Request `index` sends the operation's mutation fields: APQ doesn't retry it with the
     /// full text. Its entity calls and root queries merged at a path are queries.
     pub fn sends_mutation(&self, index: u32) -> bool {

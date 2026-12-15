@@ -25,6 +25,7 @@ use futures::{stream::BoxStream, FutureExt};
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{StatusCode, Uri};
 use recloser::AsyncRecloser;
+use sonic_rs::JsonValueTrait;
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
 
@@ -486,6 +487,8 @@ impl SubgraphExecutorMap {
 
         // the fast pipeline reads bodies only, a response a plugin built or saw is written back
         let unparsed = execution_request.unparsed_body;
+        // read with them, the end hooks' changes write custom scalars back as sent
+        let scalar_paths = execution_request.custom_scalar_paths;
         let mut write_back = execution_result
             .as_ref()
             .is_some_and(|result| result.bytes.is_none());
@@ -574,16 +577,17 @@ impl SubgraphExecutorMap {
                 let headers = execution_result.headers.take();
                 let status = execution_result.status;
                 original = Some(bytes.clone());
-                execution_result = match SubgraphResponse::deserialize_from_bytes(bytes, None) {
-                    Ok(parsed) => parsed,
-                    // the error keeps the subgraph's headers, like a body read right away
-                    Err(SubgraphExecutorError::ResponseDeserializationFailure(err, _)) => {
-                        return Err(SubgraphExecutorError::ResponseDeserializationFailure(
-                            err, headers,
-                        ));
-                    }
-                    Err(other) => return Err(other),
-                };
+                execution_result =
+                    match SubgraphResponse::deserialize_from_bytes(bytes, scalar_paths) {
+                        Ok(parsed) => parsed,
+                        // the error keeps the subgraph's headers, like a body read right away
+                        Err(SubgraphExecutorError::ResponseDeserializationFailure(err, _)) => {
+                            return Err(SubgraphExecutorError::ResponseDeserializationFailure(
+                                err, headers,
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    };
                 execution_result.headers = headers;
                 execution_result.status = status;
                 write_back = true;
@@ -616,26 +620,42 @@ impl SubgraphExecutorMap {
             }
         }
 
-        let error_count = execution_result
-            .errors
-            .as_ref()
-            .map(|e| e.len())
-            .unwrap_or(0);
-
-        debug!(target: targets::EXECUTOR,
-          subgraph = subgraph_name,
-          executor = executor.executor_name(),
-          error_count,
-          partial_response = error_count > 0 && !execution_result.data.is_null(),
-          http_status = execution_result.status.map(|s| s.as_u16()).unwrap_or(0),
-          "subgraph execution completed"
-        );
+        if tracing::enabled!(target: targets::EXECUTOR, tracing::Level::DEBUG) {
+            // a body read later has its errors and data still in the bytes
+            let unread = execution_result
+                .bytes
+                .as_deref()
+                .filter(|_| unparsed && execution_result.errors.is_none());
+            let (error_count, has_data) = match unread {
+                Some(body) => (
+                    sonic_rs::get(body, &["errors"])
+                        .ok()
+                        .and_then(|e| {
+                            sonic_rs::from_str::<Vec<serde::de::IgnoredAny>>(e.as_raw_str()).ok()
+                        })
+                        .map(|e| e.len())
+                        .unwrap_or(0),
+                    sonic_rs::get(body, &["data"]).is_ok_and(|d| !d.is_null()),
+                ),
+                None => (
+                    execution_result.errors.as_ref().map_or(0, |e| e.len()),
+                    !execution_result.data.is_null(),
+                ),
+            };
+            debug!(target: targets::EXECUTOR,
+              subgraph = subgraph_name,
+              executor = executor.executor_name(),
+              error_count,
+              partial_response = error_count > 0 && has_data,
+              http_status = execution_result.status.map(|s| s.as_u16()).unwrap_or(0),
+              "subgraph execution completed"
+            );
+        }
 
         // an executor's own answer may have no body either (a custom one built from `data`)
         if unparsed && (write_back || execution_result.bytes.is_none()) {
-            // read without the custom scalars' paths (big numbers as floats): a body the hooks
-            // left as read goes on as it came
-            // ponytail: a hook that changes anything gets the whole body written back, rounded
+            // a body the hooks left as read goes on as it came; one they changed is written
+            // back, its custom scalars as sent (read with their paths)
             let body = execution_result.body();
             execution_result = match original.filter(|_| body == read_as) {
                 Some(original) => execution_result.with_body(original),

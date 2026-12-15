@@ -109,7 +109,6 @@ pub(super) fn subgraph_errors(
     index: u32,
     affected: Option<&str>,
     entity: Option<Ticket>,
-    masking: Option<&ErrorMaskingRuntime>,
     // a path from the root (root or entity request) in a response without `@defer`: cut back
     // to what the operation selects. The `@defer` writer cuts per part.
     cut: bool,
@@ -162,13 +161,13 @@ pub(super) fn subgraph_errors(
             if !from_root || error.path.is_none() {
                 run.request_failed(index);
             }
-            push_subgraph_error(run, error, sg, affected, masking, cut && from_root);
+            push_subgraph_error(run, error, sg, affected, cut && from_root);
             continue;
         };
         for path in paths {
             let mut error = error.clone();
             error.path = Some(path);
-            push_subgraph_error(run, error, sg, affected, masking, cut);
+            push_subgraph_error(run, error, sg, affected, cut);
         }
     }
 }
@@ -178,7 +177,6 @@ pub(super) fn push_subgraph_error(
     mut error: GraphQLError,
     sg: &str,
     affected: Option<&str>,
-    masking: Option<&ErrorMaskingRuntime>,
     cut: bool,
 ) {
     if cut {
@@ -188,7 +186,7 @@ pub(super) fn push_subgraph_error(
     if let Some(path) = affected {
         error = error.add_affected_path(path);
     }
-    run.error(&error_json(error, masking));
+    run.error(&error_json(error, None));
 }
 
 /// `extensions` (a JSON object, empty for none) with `queryPlan` first

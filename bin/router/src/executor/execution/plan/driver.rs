@@ -5,7 +5,7 @@ use super::*;
 /// The run can't go on: requests wait on ones that never finish. A program bug, never a
 /// subgraph's: logged with the requests, and the response says something's missing rather
 /// than passing for whole.
-pub(crate) fn stuck(run: &mut OperationRun, masking: Option<&ErrorMaskingRuntime>) {
+pub(crate) fn stuck(run: &mut OperationRun) {
     let requests = run.unfinished_requests();
     error!(
         target: targets::GRAPHQL_EXECUTION,
@@ -16,7 +16,7 @@ pub(crate) fn stuck(run: &mut OperationRun, masking: Option<&ErrorMaskingRuntime
         "Internal error: some subgraph requests never ran",
         "INTERNAL_SERVER_ERROR",
     );
-    run.error(&error_json(error, masking));
+    run.error(&error_json(error, None));
 }
 
 /// What a run of `run_query_plan` does besides sending the requests, by caller: none of it
@@ -65,14 +65,8 @@ pub(crate) async fn run_query_plan<'p>(
     } = options;
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
-    // a single response's or a part's errors are masked after the telemetry recorded them, and
-    // after the plugins' hooks saw them. An event goes out as the run writes it
-    let masking = supergraph
-        .runtime
-        .error_masking
-        .as_ref()
-        .as_ref()
-        .filter(|_| plugin_req_state.is_none() && event.is_some());
+    // errors are masked after the telemetry recorded them, and after the plugins' hooks saw
+    // them: by the caller, the run keeps them as found
     let mut run = OperationRun::new(program, fast.schema(), variables);
     if let Some(local) = local {
         run.answer_root(local);
@@ -96,7 +90,7 @@ pub(crate) async fn run_query_plan<'p>(
         {
             if program.is_subscription(run.request_of(request)) {
                 if let Some(event) = event.take() {
-                    answer_with_event(&mut run, request, event, masking);
+                    answer_with_event(&mut run, request, event);
                     answered = true;
                     continue;
                 }
@@ -120,7 +114,7 @@ pub(crate) async fn run_query_plan<'p>(
             // a header rule that fails fails this request only, like a subgraph that's down
             if let Err(err) = modified {
                 log_failure(&err);
-                run.fail_with(request, &error_json(GraphQLError::from(&err), masking));
+                run.fail_with(request, &error_json(GraphQLError::from(&err), None));
                 answered = true;
                 continue;
             }
@@ -133,7 +127,13 @@ pub(crate) async fn run_query_plan<'p>(
                 headers,
                 raw_variable_values: None,
                 extensions: None,
-                custom_scalar_paths: None,
+                // only a plugin's hook reads the answer before the run does
+                custom_scalar_paths: plugin_req_state.and_then(|_| {
+                    program.scalar_paths(
+                        run.request_of(request),
+                        &supergraph.snapshot.schemas().supergraph_state,
+                    )
+                }),
                 connection_fingerprint,
                 query_hash: None,
                 is_query,
@@ -174,7 +174,7 @@ pub(crate) async fn run_query_plan<'p>(
         }
         let Some((request, sg, response, span)) = inflight.next().await else {
             // not done, yet nothing in flight and nothing ready: what's left never runs
-            stuck(&mut run, masking);
+            stuck(&mut run);
             break;
         };
         // `request` is a ticket: a request sent in parts has one per part
@@ -197,7 +197,7 @@ pub(crate) async fn run_query_plan<'p>(
             .with_plan_context(context());
             if let Err(err) = applied {
                 log_failure(&err);
-                run.error(&error_json(GraphQLError::from(&err), masking));
+                run.error(&error_json(GraphQLError::from(&err), None));
             }
         };
         let response = match response.with_plan_context(context()) {
@@ -210,7 +210,7 @@ pub(crate) async fn run_query_plan<'p>(
                 let error = GraphQLError::from(&err);
                 span.record_error_count(1);
                 span.record_errors(|| vec![(&error).into()]);
-                run.fail_with(request, &error_json(error, masking));
+                run.fail_with(request, &error_json(error, None));
                 continue;
             }
         };
@@ -255,7 +255,6 @@ pub(crate) async fn run_query_plan<'p>(
                     index as u32,
                     affected,
                     entity.then_some(request),
-                    masking,
                     progress.is_none(),
                     matches!(
                         program.requests[index].kind,
@@ -273,7 +272,7 @@ pub(crate) async fn run_query_plan<'p>(
                 let error = GraphQLError::from(&err);
                 span.record_error_count(1);
                 span.record_errors(|| vec![(&error).into()]);
-                run.error(&error_json(error, masking));
+                run.error(&error_json(error, None));
                 // the usual pipeline stops at the body, the status isn't reported too
                 continue;
             }
@@ -284,7 +283,7 @@ pub(crate) async fn run_query_plan<'p>(
             if let Some(path) = affected {
                 error = error.add_affected_path(path);
             }
-            run.error(&error_json(error, masking));
+            run.error(&error_json(error, None));
         }
     }
     let mut extensions = merged_extensions(extensions_plan, &extensions);

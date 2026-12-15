@@ -176,6 +176,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 root_cells,
                 dependents: Box::new([]),
                 last_body_size: Default::default(),
+                scalar_paths: Default::default(),
                 sg: r.sg,
                 sg_name: self.s.sg_names[r.sg as usize].into(),
                 body_prefix: head.into(),

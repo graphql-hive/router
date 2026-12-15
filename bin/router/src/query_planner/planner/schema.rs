@@ -838,6 +838,10 @@ fn parse_fields<'a>(
             depth = depth.saturating_add(1);
             lx.bump();
         }
+        // the list depth is 4 bits of `flags`, its non-null levels 16 bits of `non_null`
+        if depth > 15 {
+            return Err(format!("{fname} has lists nested more than 15 deep"));
+        }
         let list = depth > 0;
         let ret = lx.name()?;
         written.push_str(ret);
