@@ -15,13 +15,16 @@ mod tests;
 
 /// Directive applications in the original subgraph, before GraphQL defaults are applied.
 /// Each argument object uses the JSON representation accepted by [`Connector::compile`].
+/// Preserve explicit nulls. Reject enum literals where strings are expected rather than
+/// converting enum names to JSON strings.
 #[derive(Debug, Default)]
 pub struct Directives {
     /// All `@source` arguments in declaration order, including duplicate names.
     pub sources: Vec<Value>,
     /// All `@connect` positions and arguments in declaration order.
     pub connectors: Vec<(ConnectorPosition, Value)>,
-    /// Whether the Connect link explicitly imports `@source`, including an aliased import.
+    /// Set this for an explicit `@source` import, including an aliased import, or when the
+    /// Connect link has an `as:` alias. Neither case produces `NO_SOURCE_IMPORT`.
     pub source_imported: bool,
     /// Original federation import names in link order, before aliasing.
     pub federation_imports: Vec<String>,
@@ -65,9 +68,6 @@ impl Diagnostic {
     }
 
     fn at(mut self, location: Location) -> Self {
-        if self.code == "GRAPHQL_ERROR" {
-            self.code = "GRAPH_QL_ERROR";
-        }
         let argument = self.argument.as_deref().unwrap_or_default();
         let suffix = if argument.is_empty() {
             String::new()
@@ -90,7 +90,11 @@ impl Diagnostic {
             Location::ConnectLink => "Connect @link".into(),
             Location::FederationImport(_) => "Federation @link(import:)".into(),
         };
-        self.message = format!("{coordinate}: {}", self.message);
+        let message = self
+            .message
+            .strip_prefix(&format!("{argument}: "))
+            .unwrap_or(&self.message);
+        self.message = format!("{coordinate}: {message}");
         self.location = Some(Box::new(location));
         self
     }
@@ -99,6 +103,12 @@ impl Diagnostic {
 /// Validates the original directives against the local types and operation roots of a subgraph.
 /// Use the declared Connect version and include all user types, field arguments, external flags
 /// and keys. Compiled `schema.sources` and `schema.connectors` are not required or consulted.
+/// The caller reports `UNKNOWN_CONNECTORS_VERSION` for an unrecognized link version.
+/// Include only types declared in the SDL, not federation additions such as `_Entity`.
+/// Resolve operation roots, including implicit `Query`, and mark every field on an
+/// `@external` type as external. Argument paths use dots and zero-based list indices,
+/// including `http.headers[0]` for a single header object. Offsets count bytes within
+/// decoded strings. The caller maps these through escapes and block string indentation.
 pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let mut sources = HashMap::new();
@@ -143,33 +153,27 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 .at(location.clone()),
             );
         }
-        let missing_scheme = args["http"]["baseURL"]
-            .as_str()
-            .is_some_and(|url| !url.contains('{') && !url.contains("://"));
-        match Source::compile(schema.version, args) {
+        let errors = match Source::compile_for_validation(schema.version, args) {
             Ok(source) => {
-                if check_headers(&source.http.headers, &location, &mut diagnostics) {
-                    let mut errors = Vec::new();
-                    mappings::Context {
-                        schema,
-                        connector: None,
-                    }
-                    .source(&source, &mut errors);
-                    diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
+                check_headers(&source.http.headers, &location, &mut diagnostics);
+                let mut errors = Vec::new();
+                if let Err((code, reason)) = source
+                    .http
+                    .base_url
+                    .validate_composition_url(crate::mapping::UrlKind::Source)
+                {
+                    errors.push(Diagnostic::new(code, "http.baseURL", reason));
                 }
+                mappings::Context {
+                    schema,
+                    connector: None,
+                }
+                .source(&source, &mut errors);
+                errors
             }
-            Err(error) if missing_scheme && error.argument.as_deref() == Some("http.baseURL") => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "INVALID_URL_SCHEME",
-                        "http.baseURL",
-                        "expected an absolute HTTP or HTTPS URL",
-                    )
-                    .at(location),
-                );
-            }
-            Err(error) => diagnostics.push(error.at(location)),
-        }
+            Err(errors) => errors,
+        };
+        diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
     }
 
     let source_errors = diagnostics.len();
@@ -217,13 +221,6 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                     continue;
                 }
             };
-        if connector.selection.is_empty() {
-            diagnostics.push(
-                Diagnostic::new("INVALID_SELECTION", "selection", "a mapping is required")
-                    .at(location),
-            );
-            continue;
-        }
         if let Some(http) = &connector.http {
             if !check_headers(&http.headers, &location, &mut diagnostics) {
                 continue;
