@@ -292,13 +292,20 @@ fn validate_selection(
             OutputShape::OneOf(items) => items.as_slice(),
             other => std::slice::from_ref(other),
         };
-        if !alternatives.iter().all(|value| {
-            matches!(
-                value,
-                OutputShape::Text | OutputShape::StringLiteral(_) | OutputShape::Unknown
-            )
-        }) {
-            return Err(format!("selection must map {ty}.__typename to a string"));
+        for value in alternatives {
+            match value {
+                OutputShape::StringLiteral(member) => {
+                    if !types.contains(member)
+                        || state.possible_types_in_subgraph(member, graph_id).is_none()
+                    {
+                        return Err(format!(
+                            "{member} is not a member of {ty} in the event subgraph"
+                        ));
+                    }
+                }
+                OutputShape::Text | OutputShape::Unknown => {}
+                _ => return Err(format!("selection must map {ty}.__typename to a string")),
+            }
         }
     }
     // a passthrough like $ or instrument: $.instrument has no known child fields
@@ -628,6 +635,18 @@ mod tests {
                         .err()
                         .unwrap();
                 assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection must map Asset.__typename to a string");
+            }
+            for value in [
+                "'Stok'",
+                "$.type ?? 'Stok'",
+                "$.kind->match(['stock', 'Stock'], [@, 'Stok'])",
+            ] {
+                let invalid = valid.replace("'Stock'", value);
+                let error =
+                    Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
+                        .err()
+                        .unwrap();
+                assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: Stok is not a member of Asset in the event subgraph");
             }
             let dynamic = valid.replace("'Stock'", "$.type");
             Planner::new_from_supergraph(&parse_schema(&dynamic), Default::default()).unwrap();
