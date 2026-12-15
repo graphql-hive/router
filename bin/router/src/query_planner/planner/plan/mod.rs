@@ -1059,6 +1059,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.join_same_place();
         self.delay_to_batch(entity_reuse);
         self.join_same_place();
+        if deadline && !self.plan.fetches.is_empty() && self.past_deadline() {
+            return self.timed_out();
+        }
         self.plan
     }
 }
