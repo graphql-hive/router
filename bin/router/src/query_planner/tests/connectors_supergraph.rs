@@ -4,7 +4,7 @@ use crate::query_planner::{
         ConnectVersion, ConnectorHttpMethod, HeaderValue,
     },
     graph::PlannerOverrideContext,
-    planner::Planner,
+    planner::{plan_nodes::planning::QueryPlan, Planner},
     tests::testkit::{
         build_defer_display_plan, build_query_plan, build_query_plan_from_sdl,
         build_query_plan_with_defaults, init_logger, read_supergraph,
@@ -18,22 +18,47 @@ use std::{error::Error, sync::Arc};
 
 mod expansion;
 
-const CATALOG: &str = "src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql";
-const LIBRARY: &str = "src/query_planner/tests/fixtures/connectors/library/supergraph.graphql";
+macro_rules! fixtures {
+    ($name:literal) => {
+        [
+            concat!(
+                "src/query_planner/tests/fixtures/connectors/",
+                $name,
+                "/supergraph.graphql"
+            ),
+            concat!(
+                "src/query_planner/tests/fixtures/connectors/",
+                $name,
+                "/supergraph.hive.graphql"
+            ),
+        ]
+    };
+}
+
+const CATALOG: [&str; 2] = fixtures!("catalog");
+const LIBRARY: [&str; 2] = fixtures!("library");
 const REPORTS: &str = "src/query_planner/tests/fixtures/connectors/reports/supergraph.graphql";
 const INVENTORY: &str = "src/query_planner/tests/fixtures/connectors/inventory/supergraph.graphql";
-const NODES: &str = "src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql";
-const BATCH: &str = "src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql";
-const NAMESPACES: &str =
-    "src/query_planner/tests/fixtures/connectors/namespaces/supergraph.graphql";
-const NESTED_KEY: &str =
-    "src/query_planner/tests/fixtures/connectors/nested-key/supergraph.graphql";
+const NODES: [&str; 2] = fixtures!("nodes");
+const BATCH: [&str; 2] = fixtures!("batch");
+const NAMESPACES: [&str; 2] = fixtures!("namespaces");
+const NESTED_KEY: [&str; 2] = fixtures!("nested-key");
+
+fn matching_plan(
+    [rover, hive]: [&str; 2],
+    document: graphql_tools::parser::query::Document<'static, String>,
+) -> Result<QueryPlan, Box<dyn Error>> {
+    let expected = build_query_plan_with_defaults(rover, document.clone())?;
+    let actual = build_query_plan_with_defaults(hive, document)?;
+    assert_eq!(expected.to_string(), actual.to_string(), "{hive}");
+    Ok(expected)
+}
 
 #[test]
 fn plans_interface_entities_and_interface_only_results() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ recent { title } nodes { id ... on Film { director } } }");
-    let query_plan = build_query_plan_with_defaults(NODES, document)?;
+    let query_plan = matching_plan(NODES, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -273,7 +298,7 @@ fn plans_connector_path_local_fields() -> Result<(), Box<dyn Error>> {
 fn plans_connector_field_with_partially_overlapping_key() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ issue { reporter { id displayName } } }");
-    let query_plan = build_query_plan_with_defaults(NESTED_KEY, document)?;
+    let query_plan = matching_plan(NESTED_KEY, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -329,7 +354,12 @@ fn plans_connector_defer() -> Result<(), Box<dyn Error>> {
         }
         "#,
     );
-    let query_plan = build_defer_display_plan(CATALOG, document)?;
+    let [rover, hive] = CATALOG;
+    let query_plan = build_defer_display_plan(rover, document.clone())?;
+    assert_eq!(
+        query_plan.to_string(),
+        build_defer_display_plan(hive, document)?.to_string()
+    );
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -484,7 +514,7 @@ fn plans_connector_multiple_roots_and_aliases() -> Result<(), Box<dyn Error>> {
 fn plans_connector_list_entity_and_nested_batch() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ plants { name description observations { notes } } }");
-    let query_plan = build_query_plan_with_defaults(CATALOG, document)?;
+    let query_plan = matching_plan(CATALOG, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -559,7 +589,7 @@ fn plans_connector_nested_composite_batch() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document =
         parse_operation("{ a: parcels { first: location } b: parcels { second: location } }");
-    let query_plan = build_query_plan_with_defaults(BATCH, document)?;
+    let query_plan = matching_plan(BATCH, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -642,7 +672,7 @@ fn plans_connector_mutation_order() -> Result<(), Box<dyn Error>> {
         }
         "#,
     );
-    let query_plan = build_query_plan_with_defaults(CATALOG, document)?;
+    let query_plan = matching_plan(CATALOG, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -669,7 +699,7 @@ fn plans_connector_mutation_order() -> Result<(), Box<dyn Error>> {
 fn plans_connector_interface_object() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ shelf { id inStock ... on Map { scale } } }");
-    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+    let query_plan = matching_plan(LIBRARY, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -710,7 +740,7 @@ fn plans_connector_interface_object() -> Result<(), Box<dyn Error>> {
 fn plans_connector_interface_object_field() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ shelf { __typename id room: location } }");
-    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+    let query_plan = matching_plan(LIBRARY, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -755,7 +785,7 @@ fn plans_connector_abstract_entity_aliases() -> Result<(), Box<dyn Error>> {
         }
         "#,
     );
-    let query_plan = build_query_plan_with_defaults(NODES, document)?;
+    let query_plan = matching_plan(NODES, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -836,7 +866,7 @@ fn plans_connector_abstract_results() -> Result<(), Box<dyn Error>> {
         }
         "#,
     );
-    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+    let query_plan = matching_plan(LIBRARY, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -878,7 +908,7 @@ fn plans_connector_abstract_results() -> Result<(), Box<dyn Error>> {
 fn plans_connector_virtual_root() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation("{ circulationVersion }");
-    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+    let query_plan = matching_plan(LIBRARY, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -896,7 +926,7 @@ fn plans_connector_virtual_root() -> Result<(), Box<dyn Error>> {
 fn plans_connector_namespaces() -> Result<(), Box<dyn Error>> {
     init_logger();
     let document = parse_operation(r#"{ latestAlert forecast(city: "x") }"#);
-    let query_plan = build_query_plan_with_defaults(NAMESPACES, document)?;
+    let query_plan = matching_plan(NAMESPACES, document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
     QueryPlan {
@@ -921,33 +951,35 @@ fn plans_connector_namespaces() -> Result<(), Box<dyn Error>> {
 fn response_mappings_do_not_contribute_to_entity_keys() {
     use crate::query_planner::connectors::{expand::expand, ConnectorDefinitions, Errors};
 
-    let original = parse_schema(&read_supergraph(CATALOG));
-    let mut definitions = ConnectorDefinitions::from_supergraph(&original)
-        .unwrap()
-        .unwrap();
-    let catalog = definitions.graphs.get_mut("CATALOG").unwrap();
-    let version = catalog.version;
-    let errors = || Errors {
-        message: Some(Selection::parse("$this.description", version).unwrap()),
-        extensions: Some(Selection::parse("extra: $this.name", version).unwrap()),
-    };
-    let is_success = || Some(Selection::parse("$this.name", version).unwrap());
-    let source = Arc::get_mut(catalog.sources.get_mut("catalog").unwrap()).unwrap();
-    source.errors = Some(errors());
-    source.is_success = is_success();
-    let connector = catalog
-        .connectors
-        .iter_mut()
-        .find(|connector| connector.position.field_name.as_deref() == Some("observations"))
-        .unwrap();
-    let connector = Arc::get_mut(connector).unwrap();
-    connector.errors = Some(errors());
-    connector.is_success = is_success();
-    let (_, synthetic) = expand(&original, &definitions).unwrap();
-    assert_eq!(
-        synthetic["catalog_Plant_observations_0"].key.as_deref(),
-        Some("id")
-    );
+    for fixture in CATALOG {
+        let original = parse_schema(&read_supergraph(fixture));
+        let mut definitions = ConnectorDefinitions::from_supergraph(&original)
+            .unwrap()
+            .unwrap();
+        let catalog = definitions.graphs.get_mut("CATALOG").unwrap();
+        let version = catalog.version;
+        let errors = || Errors {
+            message: Some(Selection::parse("$this.description", version).unwrap()),
+            extensions: Some(Selection::parse("extra: $this.name", version).unwrap()),
+        };
+        let is_success = || Some(Selection::parse("$this.name", version).unwrap());
+        let source = Arc::get_mut(catalog.sources.get_mut("catalog").unwrap()).unwrap();
+        source.errors = Some(errors());
+        source.is_success = is_success();
+        let connector = catalog
+            .connectors
+            .iter_mut()
+            .find(|connector| connector.position.field_name.as_deref() == Some("observations"))
+            .unwrap();
+        let connector = Arc::get_mut(connector).unwrap();
+        connector.errors = Some(errors());
+        connector.is_success = is_success();
+        let (_, synthetic) = expand(&original, &definitions).unwrap();
+        assert_eq!(
+            synthetic["catalog_Plant_observations_0"].key.as_deref(),
+            Some("id")
+        );
+    }
 }
 
 #[test]
@@ -985,42 +1017,52 @@ fn opaque_spreads_do_not_make_fields_resolvable() {
 
 #[test]
 fn derives_nested_composite_batch_key() {
-    let planner =
-        Planner::new_from_supergraph(&parse_schema(&read_supergraph(BATCH)), Default::default())
-            .unwrap();
-    let connector = &planner.connectors.as_ref().unwrap().synthetic["parcels_Parcel_0"];
-    assert_eq!(connector.batch_key, [vec!["code"], vec!["depot", "region"]]);
+    for fixture in BATCH {
+        let planner = Planner::new_from_supergraph(
+            &parse_schema(&read_supergraph(fixture)),
+            Default::default(),
+        )
+        .unwrap();
+        let connector = &planner.connectors.as_ref().unwrap().synthetic["parcels_Parcel_0"];
+        assert_eq!(connector.batch_key, [vec!["code"], vec!["depot", "region"]]);
+    }
 }
 
 #[test]
 fn decodes_unimported_connect_directives() {
-    let planner = Planner::new_from_supergraph(
-        &parse_schema(&read_supergraph(NAMESPACES)),
-        Default::default(),
-    )
-    .unwrap();
-    let definitions = planner.connectors.as_ref().unwrap();
-    for (graph, source, field, url) in [
-        ("WEATHER", "weather", "forecast", "/forecast/{$args.city}"),
-        ("ALERTS", "alerts", "latestAlert", "/latest"),
-    ] {
-        let graph = &definitions.graphs[graph];
-        assert_eq!(graph.sources[source].name, source);
-        assert_eq!(graph.connectors.len(), 1);
-        let connector = &graph.connectors[0];
-        assert_eq!(connector.position.field_name.as_deref(), Some(field));
-        assert_eq!(connector.source.as_deref(), Some(source));
-        assert_eq!(
-            connector.http.as_ref().unwrap().url,
-            StringTemplate::parse(url, graph.version).unwrap()
-        );
+    for fixture in NAMESPACES {
+        let planner = Planner::new_from_supergraph(
+            &parse_schema(&read_supergraph(fixture)),
+            Default::default(),
+        )
+        .unwrap();
+        let definitions = planner.connectors.as_ref().unwrap();
+        for (graph, source, field, url) in [
+            ("WEATHER", "weather", "forecast", "/forecast/{$args.city}"),
+            ("ALERTS", "alerts", "latestAlert", "/latest"),
+        ] {
+            let graph = &definitions.graphs[graph];
+            assert_eq!(graph.sources[source].name, source);
+            assert_eq!(graph.connectors.len(), 1);
+            let connector = &graph.connectors[0];
+            assert_eq!(connector.position.field_name.as_deref(), Some(field));
+            assert_eq!(connector.source.as_deref(), Some(source));
+            assert_eq!(
+                connector.http.as_ref().unwrap().url,
+                StringTemplate::parse(url, graph.version).unwrap()
+            );
+        }
     }
 }
 
 #[test]
 fn decodes_composed_connectors_by_graph_and_coordinate() {
+    CATALOG.into_iter().for_each(check_catalog);
+}
+
+fn check_catalog(fixture: &str) {
     let planner =
-        Planner::new_from_supergraph(&parse_schema(&read_supergraph(CATALOG)), Default::default())
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(fixture)), Default::default())
             .unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     let catalog = &connectors.graphs["CATALOG"];
@@ -1144,8 +1186,12 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
 
 #[test]
 fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
+    LIBRARY.into_iter().for_each(check_library);
+}
+
+fn check_library(fixture: &str) {
     let planner =
-        Planner::new_from_supergraph(&parse_schema(&read_supergraph(LIBRARY)), Default::default())
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(fixture)), Default::default())
             .unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     let directory = &connectors.graphs["DIRECTORY"];
@@ -1295,55 +1341,59 @@ fn decodes_report_error_scopes_and_header_overrides() {
 
 #[test]
 fn decodes_every_graph_and_keeps_repeatable_applications() {
-    let catalog = read_supergraph(CATALOG);
-    assert!(catalog.contains(r#"graphs: [STATUS, STOREFRONT], name: "connect""#));
-    let planner =
-        Planner::new_from_supergraph(&parse_schema(&catalog), Default::default()).unwrap();
-    let connectors = planner.connectors.as_ref().unwrap();
-    for graph in ["CATALOG", "STATUS", "STOREFRONT"] {
-        assert_eq!(
-            connectors.graphs[graph]
-                .connectors
-                .iter()
-                .filter(|c| c.position.field_name.as_deref() == Some("catalogStatus"))
-                .count(),
-            1
-        );
+    for catalog in CATALOG.map(read_supergraph) {
+        assert!(catalog.contains("graphs: [STATUS, STOREFRONT]"));
+        let planner =
+            Planner::new_from_supergraph(&parse_schema(&catalog), Default::default()).unwrap();
+        let connectors = planner.connectors.as_ref().unwrap();
+        for graph in ["CATALOG", "STATUS", "STOREFRONT"] {
+            assert_eq!(
+                connectors.graphs[graph]
+                    .connectors
+                    .iter()
+                    .filter(|c| c.position.field_name.as_deref() == Some("catalogStatus"))
+                    .count(),
+                1
+            );
+        }
+        let type_connectors = connectors.graphs["CATALOG"]
+            .connectors
+            .iter()
+            .filter(|c| c.position.type_name == "Observation" && c.position.field_name.is_none())
+            .collect::<Vec<_>>();
+        assert_eq!(type_connectors.len(), 2);
+        assert!(type_connectors.iter().any(|c| c.batch.is_some()));
+        assert!(type_connectors.iter().any(|c| c.http.as_ref().unwrap().url
+            == StringTemplate::parse("/observation/{$this.reference}", ConnectVersion::V0_3)
+                .unwrap()));
     }
-    let type_connectors = connectors.graphs["CATALOG"]
-        .connectors
-        .iter()
-        .filter(|c| c.position.type_name == "Observation" && c.position.field_name.is_none())
-        .collect::<Vec<_>>();
-    assert_eq!(type_connectors.len(), 2);
-    assert!(type_connectors.iter().any(|c| c.batch.is_some()));
-    assert!(type_connectors.iter().any(|c| c.http.as_ref().unwrap().url
-        == StringTemplate::parse("/observation/{$this.reference}", ConnectVersion::V0_3).unwrap()));
 }
 
 #[test]
 fn decodes_single_header_object() {
-    let catalog = read_supergraph(CATALOG);
-    let sdl = catalog.replace(
-        r#"headers: [{name: "x-client-id", from: "x-shop-id"}]"#,
-        r#"headers: {name: "x-client-id", from: "x-shop-id"}"#,
-    );
-    assert_ne!(sdl, catalog);
-    let planner = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
-    let headers = &planner.connectors.as_ref().unwrap().graphs["CATALOG"].sources["catalog"]
-        .http
-        .headers;
-    assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].name, "x-client-id");
-    assert_eq!(
-        headers[0].value,
-        HeaderValue::From(HeaderName::from_static("x-shop-id"))
-    );
+    for catalog in CATALOG.map(read_supergraph) {
+        let sdl = catalog.replace(
+            r#"headers: [{name: "x-client-id", from: "x-shop-id"}]"#,
+            r#"headers: {name: "x-client-id", from: "x-shop-id"}"#,
+        );
+        assert_ne!(sdl, catalog);
+        let planner =
+            Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
+        let headers = &planner.connectors.as_ref().unwrap().graphs["CATALOG"].sources["catalog"]
+            .http
+            .headers;
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "x-client-id");
+        assert_eq!(
+            headers[0].value,
+            HeaderValue::From(HeaderName::from_static("x-shop-id"))
+        );
+    }
 }
 
 #[test]
 fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
-    let catalog = read_supergraph(CATALOG);
+    let catalogs = CATALOG.map(read_supergraph);
     for (original, invalid, coordinate, argument) in [
         (
             "$.items { id: sku name: label }",
@@ -1406,21 +1456,27 @@ fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
             "isSuccess",
         ),
     ] {
-        let sdl = catalog.replace(original, invalid);
-        assert_ne!(sdl, catalog, "{argument}");
-        let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.contains(coordinate), "{error}");
-        assert!(error.contains(argument), "{error}");
-        assert!(error.contains("byte"), "{error}");
+        for catalog in &catalogs {
+            let sdl = catalog.replace(original, invalid);
+            assert_ne!(&sdl, catalog, "{argument}");
+            let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(coordinate), "{error}");
+            assert!(error.contains(argument), "{error}");
+            assert!(error.contains("byte"), "{error}");
+        }
     }
 }
 
 #[test]
 fn validates_connector_urls_at_load() {
-    let catalog = read_supergraph(CATALOG);
+    CATALOG.into_iter().for_each(check_urls);
+}
+
+fn check_urls(fixture: &str) {
+    let catalog = read_supergraph(fixture);
     let base = "https://catalog.example.com/store?region=eu";
     let sdl = |before: &str, after: &str| {
         assert!(catalog.contains(before));
@@ -1494,16 +1550,18 @@ fn validates_connector_urls_at_load() {
 
 #[test]
 fn loads_supergraph_with_unknown_connector_method() {
-    let catalog = read_supergraph(CATALOG);
-    let selection = "$.items { id: sku name: label }";
-    assert!(catalog.contains(selection));
-    let document = parse_schema(&catalog.replace(selection, "$.items { id: sku name: label->id }"));
-    assert!(Planner::new_from_supergraph(&document, Default::default()).is_ok());
+    for catalog in CATALOG.map(read_supergraph) {
+        let selection = "$.items { id: sku name: label }";
+        assert!(catalog.contains(selection));
+        let document =
+            parse_schema(&catalog.replace(selection, "$.items { id: sku name: label->id }"));
+        assert!(Planner::new_from_supergraph(&document, Default::default()).is_ok());
+    }
 }
 
 #[test]
 fn malformed_connector_literals_fail_load_with_coordinates() {
-    let catalog = read_supergraph(CATALOG);
+    let catalogs = CATALOG.map(read_supergraph);
     for (valid, invalid, coordinate, reason) in [
         (
             r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id""#,
@@ -1560,20 +1618,20 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "source and connect must have distinct directive names",
         ),
         (
-            "type Observation\n",
-            "type Observation @join__directive(graphs: [CATALOG], name: \"rest__source\")\n",
+            "type Observation",
+            "type Observation @join__directive(graphs: [CATALOG], name: \"rest__source\")",
             "Observation @rest__source (catalog)",
             "source must be declared on the schema",
         ),
         (
-            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
-            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"http\")",
+            "@link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+            "@link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"http\")",
             "schema @http (catalog)",
             "connect must be declared on a type or field",
         ),
         (
-            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
-            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"rest__source\", args: {name: \"catalog\", http: {baseURL: \"https://duplicate.example.com\"}})",
+            "@link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+            "@link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"rest__source\", args: {name: \"catalog\", http: {baseURL: \"https://duplicate.example.com\"}})",
             "schema @rest__source (catalog)",
             "duplicate source catalog",
         ),
@@ -1651,8 +1709,8 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "duplicate object field",
         ),
         (
-            r#"graphs: [STATUS, STOREFRONT], name: "connect""#,
-            r#"graphs: [STATUS, MISSING], name: "connect""#,
+            "graphs: [STATUS, STOREFRONT]",
+            "graphs: [STATUS, MISSING]",
             "Query.catalogStatus @connect (MISSING)",
             "unknown graph",
         ),
@@ -1663,8 +1721,8 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "unknown source",
         ),
         (
-            r#"graphs: [STATUS], name: "link""#,
-            r#"graphs: [MISSING], name: "link""#,
+            "graphs: [STATUS]",
+            "graphs: [MISSING]",
             "schema @link(connect) (MISSING)",
             "unknown graph",
         ),
@@ -1687,16 +1745,18 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "invalid value, expected i32",
         ),
     ] {
-        assert!(catalog.contains(valid), "missing fixture value {valid}");
-        let document = parse_schema(&catalog.replace(valid, invalid));
-        let error = Planner::new_from_supergraph(&document, Default::default())
-            .err()
-            .expect(invalid)
-            .to_string();
-        assert!(
-            error.contains(coordinate) && error.contains(reason),
-            "{error}"
-        );
-        assert!(!error.contains("private-marker"), "{error}");
+        for catalog in &catalogs {
+            assert!(catalog.contains(valid), "missing fixture value {valid}");
+            let document = parse_schema(&catalog.replacen(valid, invalid, 1));
+            let error = Planner::new_from_supergraph(&document, Default::default())
+                .err()
+                .expect(invalid)
+                .to_string();
+            assert!(
+                error.contains(coordinate) && error.contains(reason),
+                "{error}"
+            );
+            assert!(!error.contains("private-marker"), "{error}");
+        }
     }
 }
