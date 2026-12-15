@@ -182,7 +182,12 @@ impl Service<'_> {
             .into_iter()
             .any(|root| root.as_deref() == Some(parent));
         let output = if let Some(field_name) = &connector.position.field_name {
-            let field = source.lookup_field(parent, field_name)?;
+            let field = source.lookup_field(parent, field_name).map_err(|_| {
+                format!(
+                    "connector subgraph {} does not declare field {parent}.{field_name}",
+                    source.name
+                )
+            })?;
             self.add_type(parent);
             for arg in field.arguments.values() {
                 self.add_type(split_type_ref(&arg.ty).0);
