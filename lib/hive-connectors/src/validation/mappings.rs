@@ -341,7 +341,7 @@ impl Context<'_> {
 
 fn compatible(argument: &str, shape: &OutputShape) -> bool {
     match shape {
-        Unknown => true,
+        Unknown => argument != "segment",
         OneOf(options) => options.iter().all(|item| compatible(argument, item)),
         _ => match argument {
             "http.body" => true,
