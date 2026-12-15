@@ -8,24 +8,11 @@ type RegExp = String;
 
 /// Standard hop-by-hop headers that are never forwarded to subgraphs and are
 /// filtered from client responses, regardless of rules.
-pub const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "proxy-connection",
-    "host",
-    "content-length",
-    // The router decompresses client request bodies before subgraph fetches (and, symmetrically,
-    // would decompress subgraph responses before returning them to the client). Forwarding the
-    // original `content-encoding` would describe a body that no longer matches it, causing the
-    // receiving side to fail decompressing already-plaintext bytes.
-    "content-encoding",
-];
+pub const HOP_BY_HOP_HEADERS: &[&str] = hive_connectors::HOP_BY_HOP_HEADERS;
+// The router decompresses client request bodies before subgraph fetches (and, symmetrically,
+// would decompress subgraph responses before returning them to the client). Forwarding the
+// original `content-encoding` would describe a body that no longer matches it, causing the
+// receiving side to fail decompressing already-plaintext bytes.
 
 /// Headers that must never be comma-joined. If multiple values exist, they
 /// are emitted as separate header fields (e.g. multiple `Set-Cookie` lines).

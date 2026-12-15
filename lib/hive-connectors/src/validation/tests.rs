@@ -782,6 +782,63 @@ fn independent_argument_errors_do_not_mask_each_other() {
 }
 
 #[test]
+fn runtime_checks_the_same_declarations_as_the_router() {
+    let schema = schema();
+    for (args, code) in [
+        (
+            json!({"source":"unknown", "selection":"1"}),
+            "SOURCE_NAME_MISMATCH",
+        ),
+        (
+            json!({"http":{"GET":"https://a/../b"}, "selection":"$"}),
+            "INVALID_URL",
+        ),
+        (
+            json!({"http":{"GET":"https://a", "headers":{"name":"proxy-connection", "value":"close"}}, "selection":"$"}),
+            "INVALID_HEADER",
+        ),
+        (
+            json!({"selection":"1", "batch":{"maxSize":0}}),
+            "INVALID_BATCH",
+        ),
+        (
+            json!({"selection":"1", "batch":{"maxSize":-1}}),
+            "INVALID_BATCH",
+        ),
+    ] {
+        let input = directives(args);
+        assert!(codes(&schema, input.clone()).is_empty());
+        let errors = check_runtime(&schema, &input);
+        assert_eq!(errors[0].code, code);
+        assert!(matches!(
+            errors[0].location.as_deref(),
+            Some(Location::Connector(0, _))
+        ));
+    }
+    for url in ["users:batch", "HTTP://a", "ftp://a"] {
+        let mut input = directives(json!({"source":"s", "http":{"GET":url}, "selection":"$"}));
+        input
+            .sources
+            .push(json!({"name":"s", "http":{"baseURL":"api/{$config.version}"}}));
+        assert!(codes(&schema, input.clone()).is_empty());
+        let errors = check_runtime(&schema, &input);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].location.as_deref(), Some(&Location::Source(0)));
+        assert_eq!(errors[0].argument.as_deref(), Some("http.baseURL"));
+        assert_eq!(errors[1].code, "ABSOLUTE_CONNECT_URL_WITH_SOURCE");
+    }
+    let mut input = directives(json!({"source":"s", "http":{"GET":"/x"}, "selection":"$"}));
+    input
+        .sources
+        .push(json!({"name":"s", "http":{"baseURL":"https://a"}}));
+    assert!(check_runtime(&schema, &input).is_empty());
+    for name in ["proxy-connection", "accept-encoding"] {
+        input.sources[0]["http"]["headers"] = json!({"name":name,"value":"x"});
+        assert_eq!(check_runtime(&schema, &input)[0].code, "INVALID_HEADER");
+    }
+}
+
+#[test]
 fn composition_urls_are_not_runtime_urls() {
     for url in ["https://e.com/a/../b", "https://e.com/a/%2e%2e/b"] {
         assert!(codes(

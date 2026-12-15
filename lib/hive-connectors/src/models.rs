@@ -13,14 +13,33 @@ use crate::{
 /// Subgraph validation also supplies the affected declaration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
+#[non_exhaustive]
 pub struct Diagnostic {
     /// An Apollo Connectors validation code, with `GRAPHQL_ERROR` for malformed arguments
     /// and the runtime-only Hive extension `INVALID_BATCH` for a nonpositive `batch.maxSize`.
     /// Hive uses `GRAPHQL_ERROR` for the code Rover prints as `GRAPH_QL_ERROR`.
+    ///
+    /// The following codes are grouped by the part of the declaration they describe:
+    ///
+    /// - Sources and links: `EMPTY_SOURCE_NAME`, `INVALID_SOURCE_NAME`, `DUPLICATE_SOURCE_NAME`,
+    ///   `NO_SOURCES_DEFINED`, `SOURCE_NAME_MISMATCH`, `NO_SOURCE_IMPORT` (warning).
+    /// - Requests: `HTTP_OMITTED_REQUIRES_V0_4`, `MISSING_HTTP_METHOD`, `MULTIPLE_HTTP_METHODS`,
+    ///   `ABSOLUTE_CONNECT_URL_WITH_SOURCE`, `RELATIVE_CONNECT_URL_WITHOUT_SOURCE`, `INVALID_URL`,
+    ///   `INVALID_URL_SCHEME`, `INVALID_URL_PROPERTY`, `INVALID_HEADER`, `HTTP_HEADER_NAME_COLLISION`,
+    ///   `INVALID_BODY`, `REQUESTLESS_SELECTION_USES_REQUEST_DATA`.
+    /// - Mappings: `INVALID_SELECTION`, `INVALID_ERRORS_MESSAGE`, `INVALID_IS_SUCCESS`,
+    ///   `UNDEFINED_ARGUMENT`, `UNDEFINED_FIELD`, `UNSUPPORTED_VARIABLE_TYPE`, `CIRCULAR_REFERENCE`,
+    ///   `SELECTED_FIELD_NOT_FOUND`, `GROUP_SELECTION_IS_NOT_OBJECT`, `GROUP_SELECTION_REQUIRED_FOR_OBJECT`.
+    /// - Entities: `CONNECT_BATCH_AND_THIS`, `CONNECT_ON_TYPE_MUST_BE_ENTITY`, `ENTITY_NOT_ON_ROOT_QUERY`,
+    ///   `ENTITY_RESOLVER_ARGUMENT_MISMATCH`, `ENTITY_TYPE_INVALID`, `MISSING_ENTITY_CONNECTOR`,
+    ///   `CONNECTORS_CANNOT_RESOLVE_KEY`, `CONNECTORS_BATCH_KEY_NOT_IN_SELECTION`, `CONNECTORS_NON_ROOT_BATCH_KEY`.
+    /// - Schema: `CONNECT_ON_ROOT`, `INVALID_CONNECTOR_ID_NAME`, `DUPLICATE_ID_NAME`, `MISSING_SCHEMA_TYPE`,
+    ///   `SUBSCRIPTION_IN_CONNECTORS`, `CONNECTORS_UNRESOLVED_FIELD`, `CONNECTORS_FIELD_WITH_ARGUMENTS`,
+    ///   `CONNECTORS_UNSUPPORTED_ABSTRACT_TYPE`, `CONNECTORS_UNSUPPORTED_FEDERATION_DIRECTIVE`.
     pub code: &'static str,
     /// The directive argument path, such as `http.headers[0].value`, when known.
     pub argument: Option<String>,
-    /// A human-readable explanation, including the affected argument when known.
+    /// A human-readable explanation. Use `argument` and `location` for structured context.
     pub message: String,
     /// The zero-based byte offset in the decoded argument string, when known.
     pub offset: Option<usize>,
@@ -89,20 +108,19 @@ impl Connector {
         position: ConnectorPosition,
         arguments: Value,
     ) -> Result<Self, Diagnostic> {
-        Self::compile_with(version, position, arguments, |_| false, |_| true)
+        Self::compile_with(version, position, arguments, |_| true)
     }
 
-    /// Applies additional header restrictions and resolves source names before parsing mappings.
-    #[doc(hidden)]
+    /// Compiles a connector with Hive Router's runtime restrictions. The callback must return
+    /// true for names declared by `@source` in this subgraph, including for requestless connectors.
     pub fn compile_with(
         version: ConnectVersion,
         position: ConnectorPosition,
         arguments: Value,
-        denied: fn(&HeaderName) -> bool,
         source_exists: impl FnOnce(&str) -> bool,
     ) -> Result<Self, Diagnostic> {
         let args: ConnectArguments = decode_args(arguments)?;
-        let http = args.http.map(|http| http.validate(denied)).transpose()?;
+        let http = args.http.map(ConnectHttpArguments::validate).transpose()?;
         if http.is_none() && version != ConnectVersion::V0_4 {
             return Err(Diagnostic::new(
                 "HTTP_OMITTED_REQUIRES_V0_4",
@@ -191,7 +209,7 @@ impl Connector {
             );
             let headers = collect_error(
                 &mut diagnostics,
-                validate_headers(std::mem::take(&mut raw.headers), |_| false)
+                validate_headers(std::mem::take(&mut raw.headers), false)
                     .and_then(|h| compile_headers(version, h)),
             );
             let request = if multiple_methods {
@@ -207,7 +225,7 @@ impl Connector {
                     "expected a URL string",
                 ))
             } else {
-                raw.validate(|_| false)
+                raw.validate()
                     .and_then(|request| request.compile(version, args.source.is_some(), true))
             };
             http = collect_error(&mut diagnostics, request);
@@ -394,19 +412,28 @@ impl From<ConnectorHttpMethod> for http::Method {
 
 /// An HTTP request declared by `@connect`.
 #[derive(Debug)]
-pub struct ConnectHttp<S = Selection, T = StringTemplate> {
+pub struct ConnectHttp {
     /// The method selected by the URL argument.
     pub method: ConnectorHttpMethod,
     /// The relative or absolute request URL.
-    pub url: T,
+    pub url: StringTemplate,
     /// Computes additional path segments.
-    pub path: Option<S>,
+    pub path: Option<Selection>,
     /// Computes additional query parameters.
-    pub query_params: Option<S>,
+    pub query_params: Option<Selection>,
     /// Computes the request body.
-    pub body: Option<S>,
+    pub body: Option<Selection>,
     /// Request headers in declaration order.
-    pub headers: Vec<Header<T>>,
+    pub headers: Vec<Header>,
+}
+
+struct RawConnectHttp {
+    method: ConnectorHttpMethod,
+    url: String,
+    path: Option<String>,
+    query_params: Option<String>,
+    body: Option<String>,
+    headers: Vec<RawHeader>,
 }
 
 #[derive(Deserialize)]
@@ -431,20 +458,30 @@ struct ConnectHttpArguments {
 
 /// A request header declared by a connector or source.
 #[derive(Clone, Debug)]
-pub struct Header<T = StringTemplate> {
+pub struct Header {
     /// The outbound header name.
     pub name: HeaderName,
     /// How the header value is obtained.
-    pub value: HeaderValue<T>,
+    pub value: HeaderValue,
 }
 
 /// The two mutually exclusive ways to supply a connector header.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeaderValue<T = StringTemplate> {
+pub enum HeaderValue {
     /// Copies the named incoming header.
     From(HeaderName),
     /// Renders a value template.
-    Value(T),
+    Value(StringTemplate),
+}
+
+struct RawHeader {
+    name: HeaderName,
+    value: RawHeaderValue,
+}
+
+enum RawHeaderValue {
+    From(HeaderName),
+    Value(String),
 }
 
 #[derive(Deserialize)]
@@ -455,23 +492,28 @@ struct HeaderArguments {
     value: Option<String>,
 }
 
+/// Headers excluded from forwarding by Hive Router, including HTTP hop-by-hop headers.
+pub const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+    "host",
+    "content-length",
+    "content-encoding",
+];
+
 /// Returns true for headers that the HTTP client manages itself, so connector declarations
 /// may not set them.
 pub fn is_transport_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-            | "content-encoding"
-            | "accept-encoding"
-    )
+    // connectors may still override host
+    *name == http::header::ACCEPT_ENCODING
+        || (*name != http::header::HOST && HOP_BY_HOP_HEADERS.contains(&name.as_str()))
 }
 
 /// Returns whether a connector must supply `value` instead of forwarding a header with `from`.
@@ -634,8 +676,7 @@ impl Source {
         );
         let headers = collect_error(
             &mut diagnostics,
-            validate_headers(args.http.headers, |_| false)
-                .and_then(|h| compile_headers(version, h)),
+            validate_headers(args.http.headers, false).and_then(|h| compile_headers(version, h)),
         );
         let errors = collect_error(&mut diagnostics, compile_errors(version, args.errors));
         let is_success = collect_error(
@@ -660,18 +701,8 @@ impl Source {
 
     /// Compiles the JSON object of `@source` arguments for a subgraph's Connect version.
     pub fn compile(version: ConnectVersion, arguments: Value) -> Result<Self, Diagnostic> {
-        Self::compile_with(version, arguments, |_| false)
-    }
-
-    /// Applies additional header restrictions before parsing source templates.
-    #[doc(hidden)]
-    pub fn compile_with(
-        version: ConnectVersion,
-        arguments: Value,
-        denied: fn(&HeaderName) -> bool,
-    ) -> Result<Self, Diagnostic> {
         let args: SourceArguments = decode_args(arguments)?;
-        let headers = validate_headers(args.http.headers, denied)?;
+        let headers = validate_headers(args.http.headers, true)?;
         Ok(Source {
             name: args.name,
             http: SourceHttp {
@@ -696,11 +727,9 @@ impl Source {
 }
 
 impl ConnectHttpArguments {
-    fn validate(
-        self,
-        denied: fn(&HeaderName) -> bool,
-    ) -> Result<ConnectHttp<String, String>, Diagnostic> {
+    fn validate(self) -> Result<RawConnectHttp, Diagnostic> {
         use ConnectorHttpMethod::*;
+        let headers = validate_headers(self.headers, true)?;
         let mut methods = [
             (Get, self.get),
             (Post, self.post),
@@ -717,18 +746,18 @@ impl ConnectHttpArguments {
         if methods.next().is_some() {
             return Err(Diagnostic::new("MULTIPLE_HTTP_METHODS", "http", reason));
         }
-        Ok(ConnectHttp {
+        Ok(RawConnectHttp {
             method,
             url,
             path: self.path,
             query_params: self.query_params,
             body: self.body,
-            headers: validate_headers(self.headers, denied)?,
+            headers,
         })
     }
 }
 
-impl ConnectHttp<String, String> {
+impl RawConnectHttp {
     fn compile(
         self,
         version: ConnectVersion,
@@ -780,8 +809,8 @@ fn compile_errors(
 
 fn validate_headers(
     headers: Vec<HeaderArguments>,
-    denied: fn(&HeaderName) -> bool,
-) -> Result<Vec<Header<String>>, Diagnostic> {
+    runtime: bool,
+) -> Result<Vec<RawHeader>, Diagnostic> {
     headers
         .into_iter()
         .enumerate()
@@ -795,7 +824,7 @@ fn validate_headers(
             };
             let name = HeaderName::try_from(header.name)
                 .map_err(|_| invalid(".name", "invalid header name"))?;
-            if is_transport_header(&name) || denied(&name) {
+            if is_transport_header(&name) && (runtime || name != "proxy-connection") {
                 return Err(invalid(
                     ".name",
                     "header is reserved for the HTTP transport",
@@ -806,30 +835,30 @@ fn validate_headers(
                     if is_static_header(&name) {
                         return Err(invalid(".from", "header does not support from"));
                     }
-                    HeaderValue::From(
+                    RawHeaderValue::From(
                         HeaderName::try_from(from)
                             .map_err(|_| invalid(".from", "invalid from header name"))?,
                     )
                 }
-                (None, Some(value)) => HeaderValue::Value(value),
+                (None, Some(value)) => RawHeaderValue::Value(value),
                 _ => return Err(invalid("", "header requires exactly one of from or value")),
             };
-            Ok(Header { name, value })
+            Ok(RawHeader { name, value })
         })
         .collect()
 }
 
 fn compile_headers(
     version: ConnectVersion,
-    headers: Vec<Header<String>>,
+    headers: Vec<RawHeader>,
 ) -> Result<Vec<Header>, Diagnostic> {
     headers
         .into_iter()
         .enumerate()
         .map(|(index, header)| {
             let value = match header.value {
-                HeaderValue::From(name) => HeaderValue::From(name),
-                HeaderValue::Value(value) => {
+                RawHeaderValue::From(name) => HeaderValue::From(name),
+                RawHeaderValue::Value(value) => {
                     HeaderValue::Value(StringTemplate::parse(&value, version).map_err(|error| {
                         Diagnostic::parse(
                             "INVALID_HEADER",
@@ -883,9 +912,8 @@ fn parse_url(
 ) -> Result<StringTemplate, Diagnostic> {
     let url = StringTemplate::parse(value, version)
         .map_err(|error| Diagnostic::parse("INVALID_URL", argument, error))?;
-    url.validate_url(kind).map_err(|(code, reason)| {
-        Diagnostic::new(code, argument, format!("{argument}: {reason}"))
-    })?;
+    url.validate_url(kind)
+        .map_err(|error| Diagnostic::new(error.code, argument, format!("{argument}: {error}")))?;
     Ok(url)
 }
 
@@ -957,6 +985,11 @@ mod tests {
         for (mut args, code, argument) in [
             (json!({}), "HTTP_OMITTED_REQUIRES_V0_4", "http"),
             (json!({"http": {}}), "MISSING_HTTP_METHOD", "http"),
+            (
+                json!({"http": {"headers":{"name":"connection","value":"close"}}}),
+                "INVALID_HEADER",
+                "http.headers[0].name",
+            ),
             (
                 json!({"http": {"GET": "/", "POST": "/"}}),
                 "MULTIPLE_HTTP_METHODS",
@@ -1046,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn source_headers_follow_connector_rules_without_router_policy() {
+    fn source_headers_follow_router_transport_rules() {
         let compile = |header| {
             Source::compile(
                 ConnectVersion::V0_4,
@@ -1061,6 +1094,6 @@ mod tests {
         ] {
             assert_eq!(compile(header).unwrap_err().code, "INVALID_HEADER");
         }
-        assert!(compile(json!({"name": "proxy-connection", "value": "close"})).is_ok());
+        assert!(compile(json!({"name": "proxy-connection", "value": "close"})).is_err());
     }
 }

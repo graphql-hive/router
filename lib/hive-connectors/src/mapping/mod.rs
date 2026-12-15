@@ -12,16 +12,14 @@ use serde_json::Value;
 
 use super::ConnectVersion;
 pub use eval::Variables;
-#[doc(hidden)]
 pub use methods::scalar_string;
 pub use parser::ParseError;
 pub(crate) use parser::MAX_DEPTH;
 pub use shape::{OutputShape, VariablePath};
-#[doc(hidden)]
 pub use template::{
-    has_dot_segments, validate_http_origin, RenderError, TemplateMode, URL_COMPONENT,
+    has_dot_segments, validate_http_origin, RenderError, StringTemplate, TemplateMode, UrlKind,
+    URL_COMPONENT,
 };
-pub use template::{StringTemplate, UrlKind};
 
 /// A connector mapping parsed for its declared Connect specification version.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -17,7 +17,7 @@ mod tests;
 /// Each argument object uses the JSON representation accepted by [`Connector::compile`].
 /// Preserve explicit nulls. Reject enum literals where strings are expected rather than
 /// converting enum names to JSON strings.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Directives {
     /// All `@source` arguments in declaration order, including duplicate names.
     pub sources: Vec<Value>,
@@ -36,6 +36,7 @@ pub struct Directives {
 
 /// The declaration to which a diagnostic applies. All indices are zero-based.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Location {
     /// An index in [`Directives::sources`].
     Source(usize),
@@ -55,6 +56,7 @@ pub enum Location {
 
 /// Whether a diagnostic prevents composition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Severity {
     /// The subgraph cannot be composed.
     Error,
@@ -116,9 +118,38 @@ pub struct ValidationResult {
     pub connectors: Vec<Connector>,
 }
 
+/// Checks Hive Router's runtime restrictions after [`validate`] succeeds. Returns the first
+/// load error for each invalid declaration, in source and connector declaration order.
+///
+/// Hive Router checks URL structure and dot segments, reserved transport headers, positive
+/// batch sizes and source references, including those on requestless connectors. Origins
+/// supplied by environment or configuration values also require a check after rendering.
+pub fn check_runtime(schema: &SubgraphSchema, directives: &Directives) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut names = HashSet::new();
+    for (index, args) in directives.sources.iter().enumerate() {
+        if let Some(name) = args["name"].as_str() {
+            names.insert(name);
+        }
+        if let Err(error) = Source::compile(schema.version, args.clone()) {
+            diagnostics.push(error.at(Location::Source(index)));
+        }
+    }
+    for (index, (position, args)) in directives.connectors.iter().enumerate() {
+        if let Err(error) =
+            Connector::compile_with(schema.version, position.clone(), args.clone(), |name| {
+                names.contains(name)
+            })
+        {
+            diagnostics.push(error.at(Location::Connector(index, position.clone())));
+        }
+    }
+    diagnostics
+}
+
 /// Validates the original directives against the local types and operation roots of a subgraph.
 /// On success, use the returned declarations to populate the schema for [`crate::Expansion`].
-/// Do not recompile them with the router's stricter URL and batch size checks.
+/// For Hive Router compatibility, also run [`check_runtime`] before expansion.
 ///
 /// Use the declared Connect version and include all user types, field arguments, external flags
 /// and keys. Compiled `schema.sources` and `schema.connectors` are not required or consulted.
