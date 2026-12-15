@@ -1973,7 +1973,7 @@ dependencies = [
  "jiff 0.2.28",
  "log",
  "octseq",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "smallvec",
  "tokio",
@@ -2593,7 +2593,7 @@ name = "graphql-differential"
 version = "0.0.0"
 dependencies = [
  "graphql-tools",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.12.28",
  "serde_json",
  "tokio",
@@ -2799,7 +2799,7 @@ dependencies = [
  "md5",
  "mockito",
  "moka",
- "rand 0.10.4",
+ "rand 0.10.5",
  "recloser",
  "regex-automata",
  "regress",
@@ -2911,7 +2911,7 @@ dependencies = [
  "percent-encoding",
  "petgraph 0.8.3",
  "prometheus",
- "rand 0.10.4",
+ "rand 0.10.5",
  "recloser",
  "regex-automata",
  "reqwest 0.12.28",
@@ -5287,7 +5287,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.4",
  "ring",
  "rustls-pki-types",
@@ -6265,7 +6265,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.2",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash 2.1.3",
@@ -6351,9 +6351,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.0",
  "getrandom 0.4.2",
@@ -6718,7 +6718,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc05fbf560421a0357a750cbe78c7ca19d4923918490daabba313d5dbc871e47"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -7875,7 +7875,7 @@ dependencies = [
  "hive-router",
  "http",
  "lazy_static",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -8671,7 +8671,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "947dde63b6d514cc5e044edad4e0ca7261afd1099d16c83d942cb2b2f348689c"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "web-time",
 ]
 
@@ -8805,7 +8805,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
- "rand 0.10.4",
+ "rand 0.10.5",
  "wasm-bindgen",
 ]
 
