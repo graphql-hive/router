@@ -182,7 +182,7 @@ where
 }
 
 pub(super) fn buffered_results<T: Send + 'static, E: Send + 'static>(
-    source: impl Stream<Item = Result<T, E>> + Unpin + 'static,
+    source: impl Stream<Item = Result<T, E>> + 'static,
     buffer_size: usize,
     telemetry_context: std::sync::Arc<TelemetryContext>,
     transport: &'static str,
@@ -197,7 +197,7 @@ pub(super) fn buffered_results<T: Send + 'static, E: Send + 'static>(
     let request_scope = RequestTaskScope::capture();
     drop(rt::spawn(request_scope.scope(async move {
         drain_results(
-            source,
+            std::pin::pin!(source),
             tx,
             &telemetry_context,
             transport,

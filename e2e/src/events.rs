@@ -19,7 +19,7 @@ supergraph:
   path: ../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
 subscriptions:
   enabled: true
-  subgraph_buffer_capacity: 1
+  subgraph_buffer_capacity: 3
 websocket:
   enabled: true
 event_providers:
