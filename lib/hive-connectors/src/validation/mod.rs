@@ -8,6 +8,7 @@ use crate::{Connector, ConnectorPosition, Diagnostic, Header, Source, SubgraphSc
 
 mod entity;
 mod mappings;
+mod schema;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -152,6 +153,8 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
         }
     }
 
+    let source_errors = diagnostics.len();
+    let mut connectors = Vec::new();
     let mut ids = HashMap::new();
     let mut seen = Vec::new();
     for (index, (position, args)) in directives.connectors.into_iter().enumerate() {
@@ -250,6 +253,15 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
             .and_then(|()| schema.selection(&connector, &mut seen));
         errors.extend(result.err());
         diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
+        connectors.push(connector);
+    }
+    if diagnostics.len() == source_errors {
+        diagnostics.extend(schema::check(
+            schema,
+            &directives.federation_imports,
+            &connectors,
+            seen,
+        ));
     }
     if !directives.source_imported && diagnostics.iter().any(|d| d.code == "NO_SOURCES_DEFINED") {
         diagnostics.push(

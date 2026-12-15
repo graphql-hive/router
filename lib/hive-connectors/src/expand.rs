@@ -235,23 +235,12 @@ impl Service<'_> {
                     .map(|path| path.path.clone())
                     .collect();
             }
-            let mut fields = FieldSet::default();
-            let required = paths
-                .into_iter()
-                .filter(|path| match path.variable.as_str() {
-                    "args" => connector.entity,
-                    "this" | "batch" => !connector.entity,
-                    _ => false,
-                });
-            for path in required {
-                if path.path.is_empty() {
-                    return Err(format!(
-                        "cannot derive an entity key from the whole ${} variable",
-                        path.variable
-                    ));
-                }
-                fields.insert(&path.path);
-            }
+            let required = paths.iter().filter(|path| match path.variable.as_str() {
+                "args" => connector.entity,
+                "this" | "batch" => !connector.entity,
+                _ => false,
+            });
+            let mut fields = FieldSet::from_paths(required)?;
             if !connector.entity {
                 if let Some(field) = &connector.position.field_name {
                     if let Some(requires) = &source.lookup_field(parent, field)?.requires {
@@ -511,7 +500,7 @@ fn input_paths(graph: &SubgraphSchema, connector: &Connector) -> BTreeSet<Variab
         .collect()
 }
 
-fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a OutputShape>) {
+pub(crate) fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a OutputShape>) {
     match shape {
         OutputShape::Array(item) => output_items(item, items),
         OutputShape::OneOf(alternatives) => {
@@ -569,10 +558,30 @@ impl TypeDefinition {
 }
 
 #[derive(Default)]
-struct FieldSet(BTreeMap<String, FieldSet>);
+pub(crate) struct FieldSet(pub(crate) BTreeMap<String, FieldSet>);
 
 impl FieldSet {
-    fn extend_selection(&mut self, input: &mut &str, depth: usize) -> Result<(), String> {
+    pub(crate) fn from_paths<'a>(
+        paths: impl Iterator<Item = &'a VariablePath>,
+    ) -> Result<Self, String> {
+        let mut fields = Self::default();
+        for path in paths {
+            if path.path.is_empty() {
+                return Err(format!(
+                    "cannot derive an entity key from the whole ${} variable",
+                    path.variable
+                ));
+            }
+            fields.insert(&path.path);
+        }
+        Ok(fields)
+    }
+
+    pub(crate) fn extend_selection(
+        &mut self,
+        input: &mut &str,
+        depth: usize,
+    ) -> Result<(), String> {
         fn skip_ignored(mut text: &str) -> &str {
             loop {
                 text = text.trim_start_matches([' ', '\t', '\r', '\n', ',', '\u{feff}']);
