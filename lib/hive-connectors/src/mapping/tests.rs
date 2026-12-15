@@ -259,6 +259,8 @@ fn public_method_examples() {
             json!(2),
         ),
         ("$.count->match([1, 'one'], [@, 'other'])", json!("other")),
+        ("'1'->jsonParse()", json!(1)),
+        ("1->jsonStringify()", json!("1")),
         ("'Éclair'->first", json!("É")),
         ("'bread'->last", json!("d")),
         ("[1, 2, 3]->slice(1, 2)", json!([2])),
