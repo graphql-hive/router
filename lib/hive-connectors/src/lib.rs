@@ -1,6 +1,9 @@
 //! Apollo Connectors declarations and JSONSelection mappings for GraphQL federation.
 
 pub mod mapping;
+mod models;
+
+pub use models::*;
 
 /// The Connect specification version linked by a subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

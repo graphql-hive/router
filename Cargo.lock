@@ -2789,6 +2789,7 @@ dependencies = [
  "heck 0.5.0",
  "http",
  "percent-encoding",
+ "serde",
  "serde_json",
  "strum 0.28.0",
  "thiserror 2.0.21",

@@ -1,9 +1,6 @@
-use http::{header, HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::{
-    config::headers as config, query_planner::connectors::is_transport_header,
-    vrl::expressions::ExecutableProgram,
-};
+use crate::{config::headers as config, vrl::expressions::ExecutableProgram};
 
 use super::{
     compile::{
@@ -138,8 +135,12 @@ impl ConnectorHeaderRule {
     }
 }
 
+fn is_transport_header(name: &HeaderName) -> bool {
+    hive_connectors::is_transport_header(name) || super::sanitizer::is_denied_header(name)
+}
+
 fn is_reserved_for_propagation(name: &HeaderName) -> bool {
-    is_transport_header(name) || *name == header::CONTENT_TYPE || *name == header::ACCEPT
+    is_transport_header(name) || hive_connectors::is_static_header(name)
 }
 
 #[cfg(test)]

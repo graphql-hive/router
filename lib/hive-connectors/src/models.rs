@@ -1,0 +1,662 @@
+use std::collections::HashSet;
+
+use http::HeaderName;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::Value;
+
+use crate::{
+    mapping::{ParseError, Selection, StringTemplate, UrlKind},
+    ConnectVersion,
+};
+
+/// A problem compiling a connector directive, independent of its location in a schema.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct Diagnostic {
+    /// A stable identifier such as `INVALID_SELECTION` or `INVALID_URL`.
+    pub code: &'static str,
+    /// A human-readable explanation, including the affected argument when known.
+    pub message: String,
+    /// The zero-based byte offset in the decoded argument string, when known.
+    pub offset: Option<usize>,
+}
+
+impl Diagnostic {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            offset: None,
+        }
+    }
+
+    fn parse(code: &'static str, argument: &str, error: ParseError) -> Self {
+        Self {
+            code,
+            message: format!("{argument}: {error}"),
+            offset: Some(error.offset),
+        }
+    }
+}
+
+/// The type or field on which a subgraph declares `@connect`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConnectorPosition {
+    /// The declaring type or the parent type of the declaring field.
+    pub type_name: String,
+    /// The field name, or `None` for a type-level connector.
+    pub field_name: Option<String>,
+}
+
+/// A compiled `@connect` directive.
+#[derive(Debug)]
+pub struct Connector {
+    /// Where the directive was applied.
+    pub position: ConnectorPosition,
+    /// The explicit connector identifier, if supplied.
+    pub id: Option<String>,
+    /// The name of the referenced `@source`, if any.
+    pub source: Option<String>,
+    /// Maps a successful response to the GraphQL result.
+    pub selection: Selection,
+    /// Whether the connector is explicitly marked as an entity resolver.
+    pub entity: bool,
+    /// The outbound request, absent for requestless connectors.
+    pub http: Option<ConnectHttp>,
+    /// Options for combining multiple inputs into a request.
+    pub batch: Option<Batch>,
+    /// Mappings for unsuccessful responses.
+    pub errors: Option<Errors>,
+    /// Determines whether a response is successful.
+    pub is_success: Option<Selection>,
+}
+
+impl Connector {
+    /// Compiles the JSON object of `@connect` arguments without resolving schema references.
+    pub fn compile(
+        version: ConnectVersion,
+        position: ConnectorPosition,
+        arguments: Value,
+    ) -> Result<Self, Diagnostic> {
+        let args: ConnectArguments = decode_args(arguments)?;
+        if args.http.is_none() && version != ConnectVersion::V0_4 {
+            return Err(Diagnostic::new(
+                "HTTP_OMITTED_REQUIRES_V0_4",
+                "http is required before connect v0.4",
+            ));
+        }
+        if args
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.max_size)
+            .is_some_and(|size| size <= 0)
+        {
+            return Err(Diagnostic::new(
+                "INVALID_BATCH",
+                "batch.maxSize must be positive",
+            ));
+        }
+        let has_source = args.source.is_some();
+        Ok(Self {
+            position,
+            id: args.id,
+            source: args.source,
+            selection: parse_selection(version, "selection", &args.selection)?,
+            entity: args.entity.unwrap_or_default(),
+            http: args
+                .http
+                .map(|http| http.compile(version, has_source))
+                .transpose()?,
+            batch: args.batch,
+            errors: compile_errors(version, args.errors)?,
+            is_success: parse_optional_selection(version, "isSuccess", args.is_success)?,
+        })
+    }
+
+    /// Yields the last declaration of each header, preferring connector headers over source headers.
+    pub fn effective_headers<'a>(
+        &'a self,
+        source: Option<&'a SourceHttp>,
+    ) -> impl Iterator<Item = &'a Header> {
+        let mut seen = HashSet::new();
+        self.http
+            .iter()
+            .flat_map(move |http| {
+                http.headers.iter().rev().chain(
+                    source
+                        .into_iter()
+                        .flat_map(|source| source.headers.iter().rev()),
+                )
+            })
+            .filter(move |header| seen.insert(&header.name))
+    }
+
+    /// Iterates over the mappings this connector evaluates to build its request and to map a
+    /// successful response: the selection, the URL, path, query, body and header templates, and
+    /// the same parts of the given source. The response checks (`isSuccess` and `errors`) are not
+    /// included, because entity keys must not depend on them.
+    pub fn request_selections<'a>(
+        &'a self,
+        source: Option<&'a SourceHttp>,
+        base_url: bool,
+    ) -> impl Iterator<Item = &'a Selection> {
+        let connect = self.http.iter().flat_map(|http| {
+            http.url
+                .expressions()
+                .chain(&http.path)
+                .chain(&http.query_params)
+                .chain(&http.body)
+        });
+        let source_parts = source.into_iter().flat_map(move |source| {
+            source.path.iter().chain(&source.query_params).chain(
+                base_url
+                    .then(|| source.base_url.expressions())
+                    .into_iter()
+                    .flatten(),
+            )
+        });
+        let headers = self
+            .effective_headers(source)
+            .filter_map(|header| match &header.value {
+                HeaderValue::Value(template) => Some(template.expressions()),
+                HeaderValue::From(_) => None,
+            })
+            .flatten();
+        std::iter::once(&self.selection)
+            .chain(connect)
+            .chain(source_parts)
+            .chain(headers)
+    }
+
+    /// Returns the request and response namespaces whose headers are read without naming a header.
+    pub fn unnamed_header_namespaces(
+        &self,
+        source: Option<&Source>,
+        base_url: bool,
+    ) -> HashSet<&'static str> {
+        let source = source.filter(|_| self.http.is_some());
+        let errors = source
+            .and_then(|source| source.errors.as_ref())
+            .into_iter()
+            .chain(self.errors.as_ref())
+            .flat_map(|errors| errors.message.iter().chain(&errors.extensions));
+        self.request_selections(source.map(|source| &source.http), base_url)
+            .chain(
+                self.is_success
+                    .as_ref()
+                    .or_else(|| source?.is_success.as_ref()),
+            )
+            .chain(errors)
+            .flat_map(Selection::variable_paths)
+            .filter_map(|path| path.unnamed_header_namespace())
+            .collect()
+    }
+}
+
+/// A compiled `@source` directive shared by connectors in one subgraph.
+#[derive(Debug)]
+pub struct Source {
+    /// The name used by `@connect(source:)`.
+    pub name: String,
+    /// Request settings shared by connectors using this source.
+    pub http: SourceHttp,
+    /// Default mappings for unsuccessful responses.
+    pub errors: Option<Errors>,
+    /// The default condition for treating a response as successful.
+    pub is_success: Option<Selection>,
+}
+
+/// HTTP request defaults from `@source`.
+#[derive(Debug)]
+pub struct SourceHttp {
+    /// The base URL against which connector URLs are resolved.
+    pub base_url: StringTemplate,
+    /// Computes additional path segments.
+    pub path: Option<Selection>,
+    /// Computes additional query parameters.
+    pub query_params: Option<Selection>,
+    /// Default request headers in declaration order.
+    pub headers: Vec<Header>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceArguments {
+    name: String,
+    #[serde(deserialize_with = "deserialize_object")]
+    http: SourceHttpArguments,
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    errors: Option<ErrorsArguments>,
+    is_success: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceHttpArguments {
+    #[serde(rename = "baseURL")]
+    base_url: String,
+    path: Option<String>,
+    query_params: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_headers")]
+    headers: Vec<HeaderArguments>,
+}
+
+/// The HTTP methods supported by `@connect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorHttpMethod {
+    /// HTTP GET.
+    Get,
+    /// HTTP POST.
+    Post,
+    /// HTTP PUT.
+    Put,
+    /// HTTP PATCH.
+    Patch,
+    /// HTTP DELETE.
+    Delete,
+}
+
+impl From<ConnectorHttpMethod> for http::Method {
+    fn from(method: ConnectorHttpMethod) -> Self {
+        match method {
+            ConnectorHttpMethod::Get => Self::GET,
+            ConnectorHttpMethod::Post => Self::POST,
+            ConnectorHttpMethod::Put => Self::PUT,
+            ConnectorHttpMethod::Patch => Self::PATCH,
+            ConnectorHttpMethod::Delete => Self::DELETE,
+        }
+    }
+}
+
+/// An HTTP request declared by `@connect`.
+#[derive(Debug)]
+pub struct ConnectHttp {
+    /// The method selected by the URL argument.
+    pub method: ConnectorHttpMethod,
+    /// The relative or absolute request URL.
+    pub url: StringTemplate,
+    /// Computes additional path segments.
+    pub path: Option<Selection>,
+    /// Computes additional query parameters.
+    pub query_params: Option<Selection>,
+    /// Computes the request body.
+    pub body: Option<Selection>,
+    /// Request headers in declaration order.
+    pub headers: Vec<Header>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectHttpArguments {
+    #[serde(rename = "GET")]
+    get: Option<String>,
+    #[serde(rename = "POST")]
+    post: Option<String>,
+    #[serde(rename = "PUT")]
+    put: Option<String>,
+    #[serde(rename = "PATCH")]
+    patch: Option<String>,
+    #[serde(rename = "DELETE")]
+    delete: Option<String>,
+    path: Option<String>,
+    query_params: Option<String>,
+    body: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_headers")]
+    headers: Vec<HeaderArguments>,
+}
+
+/// A request header declared by a connector or source.
+#[derive(Clone, Debug)]
+pub struct Header {
+    /// The outbound header name.
+    pub name: HeaderName,
+    /// How the header value is obtained.
+    pub value: HeaderValue,
+}
+
+/// The two mutually exclusive ways to supply a connector header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderValue {
+    /// Copies the named incoming header.
+    From(HeaderName),
+    /// Renders a value template.
+    Value(StringTemplate),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderArguments {
+    name: String,
+    from: Option<String>,
+    value: Option<String>,
+}
+
+/// Returns true for headers that the connector HTTP client manages itself, so neither connector
+/// declarations nor router header rules may set or propagate them.
+pub fn is_transport_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "content-encoding"
+            | "accept-encoding"
+    )
+}
+
+/// Returns whether a connector must supply `value` instead of forwarding a header with `from`.
+pub fn is_static_header(name: &HeaderName) -> bool {
+    matches!(name.as_str(), "content-type" | "accept" | "host")
+}
+
+fn deserialize_headers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<HeaderArguments>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    match value {
+        Value::Array(headers) => headers.into_iter().map(decode_object).collect(),
+        value => decode_object(value).map(|header| vec![header]),
+    }
+}
+
+fn decode_object<T: DeserializeOwned, E: serde::de::Error>(value: Value) -> Result<T, E> {
+    if !value.is_object() {
+        return Err(E::custom("expected an object"));
+    }
+    serde_json::from_value(value).map_err(E::custom)
+}
+
+fn deserialize_object<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    decode_object(Value::deserialize(deserializer)?)
+}
+
+fn deserialize_optional_object<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<Value>::deserialize(deserializer)?
+        .map(decode_object)
+        .transpose()
+}
+
+/// Batching options for a connector request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Batch {
+    /// The maximum number of inputs per request, if specified.
+    pub max_size: Option<i32>,
+}
+
+/// Mappings from an unsuccessful response to a GraphQL error.
+#[derive(Debug)]
+pub struct Errors {
+    /// Computes the error message.
+    pub message: Option<Selection>,
+    /// Computes the error extensions object.
+    pub extensions: Option<Selection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorsArguments {
+    message: Option<String>,
+    extensions: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectArguments {
+    // accepted and type-checked, unused at runtime
+    id: Option<String>,
+    source: Option<String>,
+    selection: String,
+    entity: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    http: Option<ConnectHttpArguments>,
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    batch: Option<Batch>,
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    errors: Option<ErrorsArguments>,
+    is_success: Option<String>,
+}
+
+impl Source {
+    /// Compiles the JSON object of `@source` arguments for a subgraph's Connect version.
+    pub fn compile(version: ConnectVersion, arguments: Value) -> Result<Self, Diagnostic> {
+        let args: SourceArguments = decode_args(arguments)?;
+        Ok(Source {
+            name: args.name,
+            http: SourceHttp {
+                base_url: parse_url(
+                    version,
+                    "http.baseURL",
+                    &args.http.base_url,
+                    UrlKind::Source,
+                )?,
+                path: parse_optional_selection(version, "http.path", args.http.path)?,
+                query_params: parse_optional_selection(
+                    version,
+                    "http.queryParams",
+                    args.http.query_params,
+                )?,
+                headers: compile_headers(version, args.http.headers)?,
+            },
+            errors: compile_errors(version, args.errors)?,
+            is_success: parse_optional_selection(version, "isSuccess", args.is_success)?,
+        })
+    }
+}
+
+impl ConnectHttpArguments {
+    fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, Diagnostic> {
+        use ConnectorHttpMethod::*;
+        let mut methods = [
+            (Get, self.get),
+            (Post, self.post),
+            (Put, self.put),
+            (Patch, self.patch),
+            (Delete, self.delete),
+        ]
+        .into_iter()
+        .filter_map(|(method, url)| Some((method, url?)));
+        let reason = "http requires exactly one HTTP method";
+        let (method, url) = methods
+            .next()
+            .ok_or_else(|| Diagnostic::new("MISSING_HTTP_METHOD", reason))?;
+        if methods.next().is_some() {
+            return Err(Diagnostic::new("MULTIPLE_HTTP_METHODS", reason));
+        }
+        let argument = format!("http.{}", http::Method::from(method));
+        let kind = if has_source {
+            UrlKind::SourcedConnect
+        } else {
+            UrlKind::SourcelessConnect
+        };
+        let url = parse_url(version, &argument, &url, kind)?;
+        Ok(ConnectHttp {
+            method,
+            url,
+            path: parse_optional_selection(version, "http.path", self.path)?,
+            query_params: parse_optional_selection(version, "http.queryParams", self.query_params)?,
+            body: parse_optional_selection(version, "http.body", self.body)?,
+            headers: compile_headers(version, self.headers)?,
+        })
+    }
+}
+
+fn compile_errors(
+    version: ConnectVersion,
+    errors: Option<ErrorsArguments>,
+) -> Result<Option<Errors>, Diagnostic> {
+    errors
+        .map(|errors| {
+            Ok(Errors {
+                message: parse_optional_selection(version, "errors.message", errors.message)?,
+                extensions: parse_optional_selection(
+                    version,
+                    "errors.extensions",
+                    errors.extensions,
+                )?,
+            })
+        })
+        .transpose()
+}
+
+fn compile_headers(
+    version: ConnectVersion,
+    headers: Vec<HeaderArguments>,
+) -> Result<Vec<Header>, Diagnostic> {
+    let invalid = |reason| Diagnostic::new("INVALID_HEADER", reason);
+    headers
+        .into_iter()
+        .enumerate()
+        .map(|(index, header)| {
+            let name =
+                HeaderName::try_from(header.name).map_err(|_| invalid("invalid header name"))?;
+            if is_transport_header(&name) {
+                return Err(invalid("header is reserved for the HTTP transport"));
+            }
+            let value = match (header.from, header.value) {
+                (Some(from), None) => {
+                    if is_static_header(&name) {
+                        return Err(invalid("header does not support from"));
+                    }
+                    HeaderValue::From(
+                        HeaderName::try_from(from)
+                            .map_err(|_| invalid("invalid from header name"))?,
+                    )
+                }
+                (None, Some(value)) => {
+                    HeaderValue::Value(StringTemplate::parse(&value, version).map_err(|error| {
+                        Diagnostic::parse(
+                            "INVALID_HEADER",
+                            &format!("http.headers[{index}].value"),
+                            error,
+                        )
+                    })?)
+                }
+                _ => return Err(invalid("header requires exactly one of from or value")),
+            };
+            Ok(Header { name, value })
+        })
+        .collect()
+}
+
+fn parse_selection(
+    version: ConnectVersion,
+    argument: &str,
+    value: &str,
+) -> Result<Selection, Diagnostic> {
+    Selection::parse(value, version).map_err(|error| {
+        let code = match argument {
+            "http.body" => "INVALID_BODY",
+            "errors.message" => "INVALID_ERRORS_MESSAGE",
+            "isSuccess" => "INVALID_IS_SUCCESS",
+            _ => "INVALID_SELECTION",
+        };
+        Diagnostic::parse(code, argument, error)
+    })
+}
+
+fn parse_optional_selection(
+    version: ConnectVersion,
+    argument: &str,
+    value: Option<String>,
+) -> Result<Option<Selection>, Diagnostic> {
+    value
+        .as_deref()
+        .map(|value| parse_selection(version, argument, value))
+        .transpose()
+}
+
+fn parse_url(
+    version: ConnectVersion,
+    argument: &str,
+    value: &str,
+    kind: UrlKind,
+) -> Result<StringTemplate, Diagnostic> {
+    let url = StringTemplate::parse(value, version)
+        .map_err(|error| Diagnostic::parse("INVALID_URL", argument, error))?;
+    url.validate_url(kind)
+        .map_err(|reason| Diagnostic::new("INVALID_URL", format!("{argument}: {reason}")))?;
+    Ok(url)
+}
+
+fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
+    if !args.is_object() {
+        return Err(Diagnostic::new("GRAPHQL_ERROR", "args must be an object"));
+    }
+    serde_json::from_value(args).map_err(|error| {
+        let error = error.to_string();
+        // type, value and variant errors quote the offending value, keep only what was expected
+        let message = match error.rsplit_once(", expected ") {
+            Some((found, expected)) if !found.starts_with("unknown field") => {
+                format!("invalid value, expected {expected}")
+            }
+            _ => error,
+        };
+        Diagnostic::new("GRAPHQL_ERROR", message)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compiles_connector_arguments_and_reports_mapping_offsets() {
+        let compile = |args| {
+            Connector::compile(
+                ConnectVersion::V0_4,
+                ConnectorPosition {
+                    type_name: "Query".into(),
+                    field_name: Some("item".into()),
+                },
+                args,
+            )
+        };
+        let connector = compile(json!({"id": "itemById", "selection": "$"})).unwrap();
+        assert_eq!(connector.id.as_deref(), Some("itemById"));
+
+        let error = compile(json!({"selection": "{"})).unwrap_err();
+        assert_eq!(error.code, "INVALID_SELECTION");
+        assert!(error.offset.is_some());
+        let error = compile(json!({"selection": "$", "http": {"GET": "/é/{"}})).unwrap_err();
+        assert_eq!(error.code, "INVALID_URL");
+        assert_eq!(error.offset, Some("/é/".len()));
+        assert_eq!(
+            error.message,
+            "http.GET: unterminated template expression at byte 4"
+        );
+    }
+
+    #[test]
+    fn source_headers_follow_connector_rules_without_router_policy() {
+        let compile = |header| {
+            Source::compile(
+                ConnectVersion::V0_4,
+                json!({
+                    "name": "api", "http": {"baseURL": "https://example.com", "headers": header}
+                }),
+            )
+        };
+        for header in [
+            json!({"name": "Accept-Encoding", "value": "gzip"}),
+            json!({"name": "host", "from": "x-host"}),
+        ] {
+            assert_eq!(compile(header).unwrap_err().code, "INVALID_HEADER");
+        }
+        assert!(compile(json!({"name": "proxy-connection", "value": "close"})).is_ok());
+    }
+}

@@ -304,6 +304,7 @@ mod tests {
             }],
         };
         let connector = Connector {
+            id: None,
             position: ConnectorPosition {
                 type_name: "Query".into(),
                 field_name: Some("item".into()),

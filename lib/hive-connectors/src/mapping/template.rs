@@ -128,7 +128,7 @@ impl StringTemplate {
     }
 
     /// Iterates over the embedded selections in order of appearance.
-    pub fn expressions(&self) -> impl Iterator<Item = &Selection> {
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Selection> {
         self.parts.iter().filter_map(|part| match part {
             Part::Expression { selection, .. } => Some(selection),
             Part::Text(_) => None,
