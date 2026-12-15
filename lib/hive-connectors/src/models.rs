@@ -9,7 +9,8 @@ use crate::{
     ConnectVersion,
 };
 
-/// A problem compiling a connector directive or validating a connector subgraph.
+/// A problem compiling a connector directive, independent of its location in a schema.
+/// Subgraph validation also supplies the affected declaration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct Diagnostic {
@@ -99,8 +100,12 @@ impl Connector {
         denied: fn(&HeaderName) -> bool,
         source_exists: impl FnOnce(&str) -> bool,
     ) -> Result<Self, Diagnostic> {
-        let args: ConnectArguments = decode_args(arguments)?;
-        let http = args.http.map(|http| http.validate(denied)).transpose()?;
+        let mut args: ConnectArguments = decode_args(arguments)?;
+        let http = args
+            .http
+            .take()
+            .map(|http| http.validate(denied))
+            .transpose()?;
         if http.is_none() && version != ConnectVersion::V0_4 {
             return Err(Diagnostic::new(
                 "HTTP_OMITTED_REQUIRES_V0_4",
@@ -129,20 +134,76 @@ impl Connector {
                 "batch.maxSize must be positive",
             ));
         }
-        let has_source = args.source.is_some();
-        Ok(Self {
-            position,
-            id: args.id,
-            source: args.source,
-            selection: parse_selection(version, "selection", &args.selection)?,
-            entity: args.entity.unwrap_or_default(),
-            http: http
-                .map(|http| http.compile(version, has_source))
-                .transpose()?,
-            batch: args.batch,
-            errors: compile_errors(version, args.errors)?,
-            is_success: parse_optional_selection(version, "isSuccess", args.is_success)?,
-        })
+        Self::compile_mappings(version, position, args, Ok(http))
+            .map_err(|mut errors| errors.remove(0))
+    }
+
+    pub(crate) fn compile_for_validation(
+        version: ConnectVersion,
+        position: ConnectorPosition,
+        arguments: Value,
+        source_error: Option<Diagnostic>,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        if arguments.get("http").is_none() && version != ConnectVersion::V0_4 {
+            return Err(vec![Diagnostic::new(
+                "HTTP_OMITTED_REQUIRES_V0_4",
+                "http",
+                "http is required before connect v0.4",
+            )]);
+        }
+        for argument in ["http", "errors", "isSuccess"] {
+            if arguments.get(argument).is_some_and(Value::is_null) {
+                return Err(vec![Diagnostic::new(
+                    "GRAPH_QL_ERROR",
+                    argument,
+                    "expected a non-null argument",
+                )]);
+            }
+        }
+        let mut args: ConnectArguments = decode_args(arguments).map_err(|err| vec![err])?;
+        let http = match source_error {
+            Some(error) => Err(error),
+            None => args
+                .http
+                .take()
+                .map(|http| http.validate(|_| false))
+                .transpose(),
+        };
+        Self::compile_mappings(version, position, args, http)
+    }
+
+    fn compile_mappings(
+        version: ConnectVersion,
+        position: ConnectorPosition,
+        args: ConnectArguments,
+        http: Result<Option<ConnectHttp<String, String>>, Diagnostic>,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let selection = parse_selection(version, "selection", &args.selection);
+        let http = http.and_then(|http| {
+            http.map(|h| h.compile(version, args.source.is_some()))
+                .transpose()
+        });
+        let errors = compile_errors(version, args.errors);
+        let success = parse_optional_selection(version, "isSuccess", args.is_success);
+        match (selection, http, errors, success) {
+            (Ok(selection), Ok(http), Ok(errors), Ok(is_success)) => Ok(Self {
+                position,
+                id: args.id,
+                source: args.source,
+                selection,
+                entity: args.entity.unwrap_or_default(),
+                http,
+                batch: args.batch,
+                errors,
+                is_success,
+            }),
+            (selection, http, errors, success) => {
+                Err([selection.err(), http.err(), errors.err(), success.err()]
+                    .into_iter()
+                    .flatten()
+                    .collect())
+            }
+        }
     }
 
     /// Yields the last declaration of each header, preferring connector headers over source headers.
