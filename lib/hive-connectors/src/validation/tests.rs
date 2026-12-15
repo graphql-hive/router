@@ -272,6 +272,45 @@ fn items() -> SubgraphSchema {
 }
 
 #[test]
+fn request_mappings_cannot_mix_batch_and_this() {
+    for http in [
+        json!({"GET":"https://a/{$this.id}", "queryParams":"id: $batch.id"}),
+        json!({"GET":"https://a/{$this.id}", "path":"$batch.id"}),
+        json!({"GET":"https://a", "headers":{"name":"x", "value":"{$this.id}"}, "body":"$batch.id"}),
+    ] {
+        let mut input = directives(json!({"http":{"GET":"https://a"},"selection":"id"}));
+        input.connectors.push(connect(
+            "Item",
+            None,
+            json!({"http":http, "selection":"id name"}),
+        ));
+        assert!(codes(&items(), input).contains(&"CONNECT_BATCH_AND_THIS"));
+    }
+}
+
+#[test]
+fn path_allows_unknown_but_not_nullable_segments() {
+    let mut schema = schema();
+    schema
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .arguments
+        .get_mut("id")
+        .unwrap()
+        .ty = "[ID]!".into();
+    let input =
+        |path| directives(json!({"http":{"GET":"https://a", "path":path}, "selection":"$"}));
+    assert!(codes(&schema, input("$([$config.a])")).is_empty());
+    for path in ["$args.id", "$([null])"] {
+        assert_eq!(codes(&schema, input(path)), ["INVALID_URL_PROPERTY"]);
+    }
+}
+
+#[test]
 fn method_inputs_and_selection_references() {
     let mut schema = schema();
     let args = &mut schema

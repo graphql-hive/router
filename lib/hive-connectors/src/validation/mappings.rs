@@ -23,25 +23,21 @@ impl Context<'_> {
     pub fn connect(
         &self,
         connector: &Connector,
+        source: Option<&Source>,
         errors: &mut Vec<Diagnostic>,
     ) -> Result<(), Diagnostic> {
         let paths = connector.selection.selection_inputs();
-        let mut variables = BTreeSet::new();
-        for path in paths.iter() {
-            variables.insert(path.variable.clone());
-        }
         let http = connector.http.as_ref();
         let error_mappings = connector
             .errors
             .iter()
             .flat_map(|e| e.message.iter().chain(&e.extensions));
-        for selection in http
-            .into_iter()
-            .flat_map(|h| h.url.expressions().chain(&h.body))
+        let variables: BTreeSet<_> = connector
+            .request_selections(source.map(|s| &s.http), true)
             .chain(error_mappings)
-        {
-            variables.extend(selection.variable_paths().into_iter().map(|p| p.variable));
-        }
+            .flat_map(Selection::variable_paths)
+            .map(|p| p.variable)
+            .collect();
         if variables.contains("batch") && variables.contains("this") {
             errors.push(Diagnostic::new(
                 "CONNECT_BATCH_AND_THIS",
@@ -335,7 +331,7 @@ impl Context<'_> {
 
 fn compatible(argument: &str, shape: &OutputShape) -> bool {
     match shape {
-        Unknown => argument != "segment",
+        Unknown => true,
         OneOf(options) => options.iter().all(|item| compatible(argument, item)),
         _ => match argument {
             "http.body" => true,
