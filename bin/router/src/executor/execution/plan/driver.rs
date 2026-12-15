@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// The run can't go on: requests wait on ones that never finish. A program bug, never a
+/// subgraph's: logged with the requests, and the response says something's missing rather
+/// than passing for whole.
+pub(crate) fn stuck(run: &mut OperationRun, masking: Option<&ErrorMaskingRuntime>) {
+    let requests = run.unfinished_requests();
+    error!(
+        target: targets::GRAPHQL_EXECUTION,
+        ?requests,
+        "subgraph requests left that never become ready"
+    );
+    let error = GraphQLError::from_message_and_code(
+        "Internal error: some subgraph requests never ran",
+        "INTERNAL_SERVER_ERROR",
+    );
+    run.error(&error_json(error, masking));
+}
+
 /// Runs the plan: sends the subgraph requests and merges what they answer
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_query_plan<'p>(
@@ -140,6 +157,8 @@ pub(crate) async fn run_query_plan<'p>(
             continue;
         }
         let Some((request, sg, response, span)) = inflight.next().await else {
+            // not done, yet nothing in flight and nothing ready: what's left never runs
+            stuck(&mut run, masking);
             break;
         };
         // `request` is a ticket: a request sent in parts has one per part

@@ -3,6 +3,14 @@
 use super::*;
 
 impl<'p, 's> OperationRun<'p, 's> {
+    /// The requests not finished yet. With nothing in flight and nothing ready they never
+    /// will be: a program whose dependencies don't add up (a cycle, a count that's off)
+    pub(crate) fn unfinished_requests(&self) -> Vec<u32> {
+        (0..self.buffers.state.len() as u32)
+            .filter(|&i| !self.is_request_finished(i))
+            .collect()
+    }
+
     /// Request `i` is done: answered, failed or skipped
     pub(crate) fn is_request_finished(&self, i: u32) -> bool {
         matches!(

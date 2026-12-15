@@ -454,6 +454,56 @@ mod tests {
         );
     }
 
+    // a program whose requests wait on each other: nothing ever goes, and the run says so
+    #[test]
+    fn stuck_requests_are_an_error() {
+        use crate::executor::execution::plan::driver::stuck;
+        use crate::fast_exec::OperationRun;
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let mut program = fast
+            .program(
+                "{ me { name } }",
+                None,
+                None,
+                false,
+                0,
+                |_| usize::MAX,
+                &[],
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(program.requests.len(), 2);
+        // the root request now waits for the entity one, which waits for it
+        let program = std::sync::Arc::get_mut(&mut program).unwrap();
+        program.requests[0].deps = Box::new([1]);
+        let program = &*program;
+        let mut run = OperationRun::new(program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        run.prepare_ready_requests(&mut out);
+        assert!(out.is_empty());
+        assert!(!run.is_done());
+        assert_eq!(run.unfinished_requests(), [0, 1]);
+        stuck(&mut run, None);
+        let (body, errors) = run.finish();
+        assert_eq!(errors, 1);
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("some subgraph requests never ran"), "{body}");
+        assert!(body.contains("INTERNAL_SERVER_ERROR"), "{body}");
+    }
+
     // a @fromContext request with copies per value still carries the forwarded name
     #[test]
     fn forwarded_name_goes_on_requests_with_copies() {

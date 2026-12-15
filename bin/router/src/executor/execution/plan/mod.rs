@@ -61,7 +61,7 @@ use crate::telemetry::traces::spans::graphql::{
     GraphQLOperationSpan, GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
 };
 
-mod driver;
+pub(crate) mod driver;
 mod incremental;
 mod merge;
 mod parts;
