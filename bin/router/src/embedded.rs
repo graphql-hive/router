@@ -2,12 +2,13 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, PoisonError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use http::{header::RETRY_AFTER, HeaderValue, Method, StatusCode};
@@ -69,6 +70,11 @@ use crate::{
 ///
 /// `Router` is cheap to clone. Call [`Router::shutdown`] to stop it gracefully. Dropping the
 /// last clone stops it too, without waiting.
+///
+/// The router also stops when that Tokio runtime does, as when `main` returns, and then
+/// without the graceful part: its telemetry isn't flushed and the plugins' `on_shutdown`
+/// doesn't run. The runtime's shutdown waits for the router's thread to stop, for
+/// `http.shutdown_timeout` at most. So call [`Router::shutdown`] before the runtime stops.
 #[derive(Clone)]
 pub struct Router {
     inner: Arc<RouterInner>,
@@ -235,26 +241,52 @@ impl RouterBuilder {
 
         let (started_tx, started_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<oneshot::Sender<()>>();
+        let (runtime_alive_tx, runtime_stopping_rx) = oneshot::channel::<Infallible>();
+        let (router_thread_alive_tx, router_thread_alive_rx) =
+            std::sync::mpsc::channel::<Infallible>();
         let in_flight = Arc::new(RwLock::new(()));
         let router_in_flight = in_flight.clone();
 
         std::thread::Builder::new()
             .name("hive-router".into())
             .spawn(move || {
+                // Declared first, so it's dropped last: by then this thread polls nothing
+                // anymore, also when it unwinds. `RuntimeWatch` waits for that.
+                let _polling = router_thread_alive_tx;
                 // ntex runs on the Tokio runtime it finds entered on its thread
                 let _tokio = tokio_handle.enter();
                 ntex::rt::System::build()
                     .name("hive-router")
                     .build(ntex::rt::DefaultRuntime)
-                    .block_on(run_router(
-                        router_config,
-                        plugins,
-                        started_tx,
-                        shutdown_rx,
-                        router_in_flight,
-                    ));
+                    .block_on(async move {
+                        tokio::select! {
+                            // the runtime is checked first, each time this thread wakes
+                            biased;
+                            // `Err`, as nothing is ever sent: `RuntimeWatch` dropped the sender
+                            _ = runtime_stopping_rx => warn!(
+                                target: targets::CORE,
+                                "the Tokio runtime of the embedded router stopped before the router did: its telemetry isn't flushed and the plugins' `on_shutdown` doesn't run. Call `Router::shutdown` before the runtime stops"
+                            ),
+                            () = run_router(
+                                router_config,
+                                plugins,
+                                started_tx,
+                                shutdown_rx,
+                                router_in_flight,
+                            ) => {}
+                        }
+                    });
             })
             .map_err(RouterBuildError::ThreadSpawn)?;
+
+        tokio::spawn(
+            RuntimeWatch {
+                runtime_alive: Some(runtime_alive_tx),
+                router_thread_alive: router_thread_alive_rx,
+                wait: router_config.http.shutdown_timeout,
+            }
+            .until_the_router_thread_ends(),
+        );
 
         let (shared_state, schema_state) = started_rx
             .await
@@ -277,6 +309,54 @@ impl RouterBuilder {
                 shutdown: Mutex::new(Some(shutdown_tx)),
             }),
         })
+    }
+}
+
+/// Stops the router thread when the application's Tokio runtime stops under it, as when `main`
+/// returns without a call to [`Router::shutdown`].
+///
+/// The router thread polls its tasks on that runtime, and a timer panics when it's polled
+/// after its runtime's timers are gone. A runtime drops its tasks before it stops its timers,
+/// so a task holds this, and its drop holds the runtime there until the router thread polls
+/// nothing anymore. A check on the router thread alone can't do that: the thread may be in
+/// the middle of a turn, with timers still to poll in it.
+struct RuntimeWatch {
+    /// Dropped to tell the router thread that the runtime is stopping. `None` once the router
+    /// thread has ended by itself.
+    runtime_alive: Option<oneshot::Sender<Infallible>>,
+    /// Disconnects when the router thread polls nothing anymore.
+    router_thread_alive: std::sync::mpsc::Receiver<Infallible>,
+    /// How long the runtime is held for a router thread that's busy: `http.shutdown_timeout`.
+    wait: Duration,
+}
+
+impl RuntimeWatch {
+    async fn until_the_router_thread_ends(mut self) {
+        if let Some(runtime_alive) = &mut self.runtime_alive {
+            runtime_alive.closed().await;
+        }
+        self.runtime_alive = None;
+    }
+}
+
+impl Drop for RuntimeWatch {
+    fn drop(&mut self) {
+        // `None`: the router thread ended first, there's nothing to hold the runtime for.
+        // Otherwise the runtime is stopping, and the sender dropped here tells the router thread.
+        if self.runtime_alive.take().is_none() {
+            return;
+        }
+        // Holds the runtime until the router thread is done. `Disconnected` is the answer: the
+        // router thread never sends.
+        if self.router_thread_alive.recv_timeout(self.wait)
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            warn!(
+                target: targets::CORE,
+                timeout = ?self.wait,
+                "the embedded router's thread is still busy after `http.shutdown_timeout`, its Tokio runtime stops without waiting for it"
+            );
+        }
     }
 }
 
