@@ -9,7 +9,7 @@ use crate::{
     ConnectVersion,
 };
 
-/// A problem compiling a connector directive, independent of its location in a schema.
+/// A problem compiling a connector directive or validating a connector subgraph.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct Diagnostic {
@@ -22,13 +22,16 @@ pub struct Diagnostic {
     pub message: String,
     /// The zero-based byte offset in the decoded argument string, when known.
     pub offset: Option<usize>,
+    /// The affected declaration, available during subgraph validation.
+    pub location: Option<Box<crate::validation::Location>>,
 }
 
 impl Diagnostic {
-    fn new(code: &'static str, argument: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, argument: &str, message: impl Into<String>) -> Self {
         Self {
             code,
-            argument: Some(argument.to_owned()),
+            location: None,
+            argument: (!argument.is_empty()).then(|| argument.to_owned()),
             message: message.into(),
             offset: None,
         }
@@ -40,12 +43,13 @@ impl Diagnostic {
             argument: Some(argument.to_owned()),
             message: format!("{argument}: {error}"),
             offset: Some(error.offset),
+            location: None,
         }
     }
 }
 
 /// The type or field on which a subgraph declares `@connect`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorPosition {
     /// The declaring type or the parent type of the declaring field.
     pub type_name: String,
@@ -682,6 +686,7 @@ fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
         return Err(Diagnostic {
             code: "GRAPHQL_ERROR",
             argument: None,
+            location: None,
             message: "args must be an object".into(),
             offset: None,
         });
@@ -699,6 +704,7 @@ fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
             code: "GRAPHQL_ERROR",
             argument: None,
             message,
+            location: None,
             offset: None,
         }
     })

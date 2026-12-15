@@ -1,0 +1,240 @@
+//! Composition checks for a single connector subgraph.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::{Connector, ConnectorPosition, Diagnostic, Header, Source, SubgraphSchema};
+
+#[cfg(test)]
+mod tests;
+
+/// Directive applications in the original subgraph, before GraphQL defaults are applied.
+/// Each argument object uses the JSON representation accepted by [`Connector::compile`].
+#[derive(Debug, Default)]
+pub struct Directives {
+    /// All `@source` arguments in declaration order, including duplicate names.
+    pub sources: Vec<Value>,
+    /// All `@connect` positions and arguments in declaration order.
+    pub connectors: Vec<(ConnectorPosition, Value)>,
+    /// Whether the Connect link explicitly imports `@source`, including an aliased import.
+    pub source_imported: bool,
+    /// Original federation import names in link order, before aliasing.
+    pub federation_imports: Vec<String>,
+}
+
+/// The declaration to which a diagnostic applies. All indices are zero-based.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    /// An index in [`Directives::sources`].
+    Source(usize),
+    /// An index in [`Directives::connectors`] and its schema coordinate.
+    Connector(usize, ConnectorPosition),
+    /// The Connect `@link` directive.
+    ConnectLink,
+    /// An index in [`Directives::federation_imports`].
+    FederationImport(usize),
+    /// A named GraphQL type.
+    Type(String),
+    /// A parent type and field name.
+    Field(String, String),
+    /// A type name and index in its list of `@key` directives.
+    Key(String, usize),
+}
+
+/// Whether a diagnostic prevents composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    /// The subgraph cannot be composed.
+    Error,
+    /// The diagnostic is advisory.
+    Warning,
+}
+
+impl Diagnostic {
+    /// Returns the severity of this diagnostic.
+    pub fn severity(&self) -> Severity {
+        match self.code {
+            "NO_SOURCE_IMPORT" => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+
+    fn at(mut self, location: Location) -> Self {
+        let argument = self.argument.as_deref().unwrap_or_default();
+        let suffix = if argument.is_empty() {
+            String::new()
+        } else {
+            format!("({argument}:)")
+        };
+        let coordinate = match &location {
+            Location::Connector(_, position) => {
+                let mut name = position.type_name.clone();
+                if let Some(field) = &position.field_name {
+                    name.push('.');
+                    name.push_str(field);
+                }
+                format!("{name} @connect{suffix}")
+            }
+            Location::Source(index) => format!("@source[{index}]{suffix}"),
+            Location::Type(name) => name.clone(),
+            Location::Field(name, field) => format!("{name}.{field}"),
+            Location::Key(name, _) => format!("{name} @key{suffix}"),
+            Location::ConnectLink => "Connect @link".into(),
+            Location::FederationImport(_) => "Federation @link(import:)".into(),
+        };
+        self.message = format!("{coordinate}: {}", self.message);
+        self.location = Some(Box::new(location));
+        self
+    }
+}
+
+/// Validates the original directives against the local types and operation roots of a subgraph.
+/// Use the declared Connect version and include all user types, field arguments, external flags
+/// and keys. Compiled `schema.sources` and `schema.connectors` are not required or consulted.
+pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut sources = HashMap::new();
+    for (index, args) in directives.sources.into_iter().enumerate() {
+        let location = Location::Source(index);
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            let code = if args.get("name").is_some() {
+                "INVALID_SOURCE_NAME"
+            } else {
+                "GRAPHQL_ERROR"
+            };
+            diagnostics.push(
+                Diagnostic::new(code, "name", "a source name string is required").at(location),
+            );
+            continue;
+        };
+        if name.is_empty() {
+            diagnostics.push(
+                Diagnostic::new("EMPTY_SOURCE_NAME", "name", "source names cannot be empty")
+                    .at(location.clone()),
+            );
+        } else if name.len() > 64
+            || !name.as_bytes()[0].is_ascii_alphabetic()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            diagnostics.push(Diagnostic::new("INVALID_SOURCE_NAME", "name", "use an ASCII letter followed by up to 63 letters, digits, underscores or hyphens").at(location.clone()));
+        }
+        let count = sources.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 2 {
+            diagnostics.push(
+                Diagnostic::new(
+                    "DUPLICATE_SOURCE_NAME",
+                    "name",
+                    format!("source {name:?} is declared more than once"),
+                )
+                .at(location.clone()),
+            );
+        }
+        match Source::compile(schema.version, args) {
+            Ok(source) => {
+                check_headers(&source.http.headers, &location, &mut diagnostics);
+            }
+            Err(error) => diagnostics.push(error.at(location)),
+        }
+    }
+
+    let mut ids = HashMap::new();
+    for (index, (position, args)) in directives.connectors.into_iter().enumerate() {
+        let location = Location::Connector(index, position.clone());
+        if args.get("http").is_some() {
+            if let Some(name) = args.get("source").and_then(Value::as_str) {
+                if !sources.contains_key(name) {
+                    let code = if sources.is_empty() {
+                        "NO_SOURCES_DEFINED"
+                    } else {
+                        "SOURCE_NAME_MISMATCH"
+                    };
+                    diagnostics.push(
+                        Diagnostic::new(
+                            code,
+                            "source",
+                            format!("no @source named {name:?} is defined"),
+                        )
+                        .at(location),
+                    );
+                    continue;
+                }
+            }
+        }
+        let connector = match Connector::compile(schema.version, position, args) {
+            Ok(connector) => connector,
+            Err(error) => {
+                diagnostics.push(error.at(location));
+                continue;
+            }
+        };
+        if let Some(http) = &connector.http {
+            if !check_headers(&http.headers, &location, &mut diagnostics) {
+                continue;
+            }
+        }
+        if let Some(id) = &connector.id {
+            if id.is_empty()
+                || id.as_bytes()[0].is_ascii_digit()
+                || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                diagnostics.push(
+                    Diagnostic::new(
+                        "INVALID_CONNECTOR_ID_NAME",
+                        "id",
+                        format!("{id:?} is not a GraphQL name"),
+                    )
+                    .at(location.clone()),
+                );
+            } else {
+                let count = ids.entry(id.clone()).or_insert(0);
+                *count += 1;
+                if *count == 2 {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            "DUPLICATE_ID_NAME",
+                            "id",
+                            format!("connector id {id:?} is declared more than once"),
+                        )
+                        .at(location.clone()),
+                    );
+                }
+            }
+        }
+    }
+    if !directives.source_imported && diagnostics.iter().any(|d| d.code == "NO_SOURCES_DEFINED") {
+        diagnostics.push(
+            Diagnostic::new(
+                "NO_SOURCE_IMPORT",
+                "import",
+                "import @source to declare a named source",
+            )
+            .at(Location::ConnectLink),
+        );
+    }
+    diagnostics
+}
+
+fn check_headers(
+    headers: &[Header],
+    location: &Location,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut names = HashSet::new();
+    for (index, header) in headers.iter().enumerate() {
+        if !names.insert(&header.name) {
+            diagnostics.push(
+                Diagnostic::new(
+                    "HTTP_HEADER_NAME_COLLISION",
+                    &format!("http.headers[{index}].name"),
+                    format!("duplicate header {}", header.name),
+                )
+                .at(location.clone()),
+            );
+        }
+    }
+    headers.len() == names.len()
+}
