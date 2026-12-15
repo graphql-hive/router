@@ -130,8 +130,13 @@ impl StringTemplate {
 
     /// Iterates over the embedded selections in order of appearance.
     pub(crate) fn expressions(&self) -> impl Iterator<Item = &Selection> {
+        self.expressions_with_offsets()
+            .map(|(_, selection)| selection)
+    }
+
+    pub(crate) fn expressions_with_offsets(&self) -> impl Iterator<Item = (usize, &Selection)> {
         self.parts.iter().filter_map(|part| match part {
-            Part::Expression { selection, .. } => Some(selection),
+            Part::Expression { start, selection } => Some((*start, selection)),
             Part::Text(_) => None,
         })
     }
