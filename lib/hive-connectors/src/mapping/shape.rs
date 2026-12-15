@@ -99,6 +99,7 @@ impl Selection {
         let mut state = Shapes {
             bindings: variables,
             remaining: 10_000,
+            selection_depth: 0,
         };
         let result = shape(&self.0, &Unknown, &Unknown, &mut state);
         if state.remaining == 0 {
@@ -222,6 +223,7 @@ const EXTERNAL_VARIABLES: &[&str] = &[
 struct Shapes {
     bindings: Vec<(String, OutputShape)>,
     remaining: usize,
+    selection_depth: usize,
 }
 
 impl OutputShape {
@@ -383,17 +385,21 @@ fn shape(expr: &Expr, at: &OutputShape, dollar: &OutputShape, locals: &mut Shape
 }
 
 fn selection_shape(fields: &[Member], at: &OutputShape, locals: &mut Shapes) -> OutputShape {
-    if locals.remaining == 0 {
+    if locals.remaining == 0 || locals.selection_depth >= super::MAX_DEPTH {
+        locals.remaining = 0;
         return Unknown;
     }
-    match at {
+    locals.selection_depth += 1;
+    let output = match at {
         Array(item) => Array(Box::new(selection_shape(fields, item, locals))),
         OneOf(shapes) => {
             OutputShape::alternatives(shapes.iter().map(|at| selection_shape(fields, at, locals)))
         }
         Missing => Missing,
         _ => object_shape(fields, at, at, locals),
-    }
+    };
+    locals.selection_depth -= 1;
+    output
 }
 
 fn object_shape(

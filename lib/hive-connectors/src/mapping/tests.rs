@@ -118,11 +118,23 @@ fn repeated_local_copies_are_bounded() {
 #[test]
 fn flat_paths_and_derived_shapes_are_bounded() {
     for step in [".x", "->map(@)"] {
-        assert!(Selection::parse(&format!("$ {}", step.repeat(5000)), V0_4).is_err());
+        assert!(Selection::parse(&format!("${}", step.repeat(5000)), V0_4).is_err());
     }
     let text = format!("${}", "->echo([@])".repeat(40));
     let nested = Selection::parse(&format!("$({text}){}", "->echo([@])".repeat(40)), V0_4).unwrap();
     assert_eq!(nested.output_shape(), OutputShape::Unknown);
+
+    let array = format!("{}1{}", "[".repeat(20), "]".repeat(20));
+    let text = format!(
+        "$->as($a, {array}) {{ {} x: 1 {} }}",
+        "x: $a { ".repeat(20),
+        "}".repeat(20)
+    );
+    let selection = Selection::parse(&text, V0_4).unwrap();
+    assert_eq!(selection.output_shape(), OutputShape::Unknown);
+    assert!(selection
+        .apply(&Value::Null, &Variables::default(), &mut 0)
+        .is_none());
 }
 
 #[test]
