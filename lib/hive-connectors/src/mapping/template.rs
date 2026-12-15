@@ -208,6 +208,39 @@ impl StringTemplate {
                 "source baseURL expressions may only read $config and $env",
             ));
         }
+        let path = self.url_sample(kind)?;
+        if has_dot_segments(path.path()) {
+            return Err(("INVALID_URL", "URL path cannot contain dot segments"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_composition_url(
+        &self,
+        kind: UrlKind,
+    ) -> Result<(), (&'static str, &'static str)> {
+        match kind {
+            UrlKind::SourcedConnect => {
+                if matches!(self.parts.first(), Some(Part::Text(prefix)) if prefix.starts_with("http://") || prefix.starts_with("https://"))
+                {
+                    Err((
+                        "ABSOLUTE_CONNECT_URL_WITH_SOURCE",
+                        "connect URL must be relative when a source is set",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            UrlKind::Source if self.has_expressions() => Ok(()),
+            UrlKind::Source if !self.has_static_url_origin() => Err((
+                "INVALID_URL_SCHEME",
+                "expected an absolute HTTP or HTTPS URL",
+            )),
+            _ => self.url_sample(kind).map(|_| ()),
+        }
+    }
+
+    fn url_sample(&self, kind: UrlKind) -> Result<PathAndQuery, (&'static str, &'static str)> {
         let mut sample = String::new();
         for part in &self.parts {
             match part {
@@ -265,10 +298,7 @@ impl StringTemplate {
                     .unwrap_or_else(|| PathAndQuery::from_static("/"))
             }
         };
-        if has_dot_segments(path_and_query.path()) {
-            return Err(("INVALID_URL", "URL path cannot contain dot segments"));
-        }
-        Ok(())
+        Ok(path_and_query)
     }
 
     /// Renders the template using only the supplied variables. Null and missing values become

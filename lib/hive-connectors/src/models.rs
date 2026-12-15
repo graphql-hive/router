@@ -15,7 +15,8 @@ use crate::{
 #[error("{message}")]
 pub struct Diagnostic {
     /// An Apollo Connectors validation code, with `GRAPHQL_ERROR` for malformed arguments
-    /// and the Hive extension `INVALID_BATCH` for a nonpositive `batch.maxSize`.
+    /// and the runtime-only Hive extension `INVALID_BATCH` for a nonpositive `batch.maxSize`.
+    /// Hive uses `GRAPHQL_ERROR` for the code Rover prints as `GRAPH_QL_ERROR`.
     pub code: &'static str,
     /// The directive argument path, such as `http.headers[0].value`, when known.
     pub argument: Option<String>,
@@ -100,12 +101,8 @@ impl Connector {
         denied: fn(&HeaderName) -> bool,
         source_exists: impl FnOnce(&str) -> bool,
     ) -> Result<Self, Diagnostic> {
-        let mut args: ConnectArguments = decode_args(arguments)?;
-        let http = args
-            .http
-            .take()
-            .map(|http| http.validate(denied))
-            .transpose()?;
+        let args: ConnectArguments = decode_args(arguments)?;
+        let http = args.http.map(|http| http.validate(denied)).transpose()?;
         if http.is_none() && version != ConnectVersion::V0_4 {
             return Err(Diagnostic::new(
                 "HTTP_OMITTED_REQUIRES_V0_4",
@@ -134,8 +131,20 @@ impl Connector {
                 "batch.maxSize must be positive",
             ));
         }
-        Self::compile_mappings(version, position, args, Ok(http))
-            .map_err(|mut errors| errors.remove(0))
+        let has_source = args.source.is_some();
+        Ok(Self {
+            position,
+            id: args.id,
+            source: args.source,
+            selection: parse_selection(version, "selection", &args.selection)?,
+            entity: args.entity.unwrap_or_default(),
+            http: http
+                .map(|http| http.compile(version, has_source, false))
+                .transpose()?,
+            batch: args.batch,
+            errors: compile_errors(version, args.errors)?,
+            is_success: parse_optional_selection(version, "isSuccess", args.is_success)?,
+        })
     }
 
     pub(crate) fn compile_for_validation(
@@ -151,59 +160,81 @@ impl Connector {
                 "http is required before connect v0.4",
             )]);
         }
-        for argument in ["http", "errors", "isSuccess"] {
-            if arguments.get(argument).is_some_and(Value::is_null) {
-                return Err(vec![Diagnostic::new(
-                    "GRAPH_QL_ERROR",
-                    argument,
-                    "expected a non-null argument",
-                )]);
-            }
-        }
-        let mut args: ConnectArguments = decode_args(arguments).map_err(|err| vec![err])?;
-        let http = match source_error {
-            Some(error) => Err(error),
-            None => args
-                .http
-                .take()
-                .map(|http| http.validate(|_| false))
-                .transpose(),
-        };
-        Self::compile_mappings(version, position, args, http)
-    }
-
-    fn compile_mappings(
-        version: ConnectVersion,
-        position: ConnectorPosition,
-        args: ConnectArguments,
-        http: Result<Option<ConnectHttp<String, String>>, Diagnostic>,
-    ) -> Result<Self, Vec<Diagnostic>> {
-        let selection = parse_selection(version, "selection", &args.selection);
-        let http = http.and_then(|http| {
-            http.map(|h| h.compile(version, args.source.is_some()))
-                .transpose()
-        });
-        let errors = compile_errors(version, args.errors);
-        let success = parse_optional_selection(version, "isSuccess", args.is_success);
-        match (selection, http, errors, success) {
-            (Ok(selection), Ok(http), Ok(errors), Ok(is_success)) => Ok(Self {
-                position,
-                id: args.id,
-                source: args.source,
-                selection,
-                entity: args.entity.unwrap_or_default(),
-                http,
-                batch: args.batch,
-                errors,
-                is_success,
+        let mut diagnostics = explicit_nulls(&arguments);
+        let mut methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+            .into_iter()
+            .filter_map(|name| arguments["http"].get(name));
+        let null_method = methods.next().is_some_and(Value::is_null);
+        let multiple_methods = methods.next().is_some();
+        let args: ConnectArguments = decode_args(arguments).map_err(|err| vec![err])?;
+        let selection = collect_error(
+            &mut diagnostics,
+            parse_selection(version, "selection", &args.selection).and_then(|s| {
+                if s.is_empty() {
+                    Err(Diagnostic::new(
+                        "INVALID_SELECTION",
+                        "selection",
+                        "a mapping is required",
+                    ))
+                } else {
+                    Ok(s)
+                }
             }),
-            (selection, http, errors, success) => {
-                Err([selection.err(), http.err(), errors.err(), success.err()]
-                    .into_iter()
-                    .flatten()
-                    .collect())
+        );
+        let mut http = None;
+        if let Some(error) = source_error {
+            diagnostics.push(error);
+        } else if let Some(mut raw) = args.http {
+            let body = collect_error(
+                &mut diagnostics,
+                parse_optional_selection(version, "http.body", raw.body.take()),
+            );
+            let headers = collect_error(
+                &mut diagnostics,
+                validate_headers(std::mem::take(&mut raw.headers), |_| false)
+                    .and_then(|h| compile_headers(version, h)),
+            );
+            let request = if multiple_methods {
+                Err(Diagnostic::new(
+                    "MULTIPLE_HTTP_METHODS",
+                    "http",
+                    "expected exactly one HTTP method",
+                ))
+            } else if null_method {
+                Err(Diagnostic::new(
+                    "GRAPHQL_ERROR",
+                    "http",
+                    "expected a URL string",
+                ))
+            } else {
+                raw.validate(|_| false)
+                    .and_then(|request| request.compile(version, args.source.is_some(), true))
+            };
+            http = collect_error(&mut diagnostics, request);
+            if let Some(request) = &mut http {
+                request.body = body.flatten();
+                request.headers = headers.unwrap_or_default();
             }
         }
+        let errors = collect_error(&mut diagnostics, compile_errors(version, args.errors));
+        let is_success = collect_error(
+            &mut diagnostics,
+            parse_optional_selection(version, "isSuccess", args.is_success),
+        );
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        Ok(Self {
+            position,
+            id: args.id,
+            source: args.source,
+            selection: selection.unwrap(),
+            entity: args.entity.unwrap_or_default(),
+            http,
+            batch: args.batch,
+            errors: errors.flatten(),
+            is_success: is_success.flatten(),
+        })
     }
 
     /// Yields the last declaration of each header, preferring connector headers over source headers.
@@ -523,7 +554,110 @@ struct ConnectArguments {
     is_success: Option<String>,
 }
 
+fn collect_error<T>(diagnostics: &mut Vec<Diagnostic>, result: Result<T, Diagnostic>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            diagnostics.push(error);
+            None
+        }
+    }
+}
+
+// optional fields lose the distinction between null and omitted during deserialization
+fn explicit_nulls(args: &Value) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (parent, prefix, keys) in [
+        (args, "", &["http", "errors", "isSuccess"][..]),
+        (&args["http"], "http.", &["body", "path", "queryParams"]),
+        (&args["errors"], "errors.", &["message", "extensions"]),
+    ] {
+        for key in keys {
+            if parent.get(*key).is_some_and(Value::is_null) {
+                diagnostics.push(Diagnostic::new(
+                    "GRAPHQL_ERROR",
+                    &format!("{prefix}{key}"),
+                    "expected a non-null argument",
+                ));
+            }
+        }
+    }
+    if let Some(headers) = args["http"].get("headers") {
+        if headers.is_null() {
+            diagnostics.push(Diagnostic::new(
+                "INVALID_HEADER",
+                "http.headers",
+                "expected header declarations",
+            ));
+        } else {
+            for (index, header) in headers
+                .as_array()
+                .map_or(std::slice::from_ref(headers), Vec::as_slice)
+                .iter()
+                .enumerate()
+            {
+                if header.get("from").is_some()
+                    && header.get("value").is_some()
+                    && (header["from"].is_null() || header["value"].is_null())
+                {
+                    diagnostics.push(Diagnostic::new(
+                        "INVALID_HEADER",
+                        &format!("http.headers[{index}]"),
+                        "specify only one of from or value",
+                    ));
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
 impl Source {
+    pub(crate) fn compile_for_validation(
+        version: ConnectVersion,
+        arguments: Value,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let mut diagnostics = explicit_nulls(&arguments);
+        let args: SourceArguments = decode_args(arguments).map_err(|err| vec![err])?;
+        let base_url = collect_error(
+            &mut diagnostics,
+            StringTemplate::parse(&args.http.base_url, version)
+                .map_err(|err| Diagnostic::parse("INVALID_URL", "http.baseURL", err)),
+        );
+        let path = collect_error(
+            &mut diagnostics,
+            parse_optional_selection(version, "http.path", args.http.path),
+        );
+        let query_params = collect_error(
+            &mut diagnostics,
+            parse_optional_selection(version, "http.queryParams", args.http.query_params),
+        );
+        let headers = collect_error(
+            &mut diagnostics,
+            validate_headers(args.http.headers, |_| false)
+                .and_then(|h| compile_headers(version, h)),
+        );
+        let errors = collect_error(&mut diagnostics, compile_errors(version, args.errors));
+        let is_success = collect_error(
+            &mut diagnostics,
+            parse_optional_selection(version, "isSuccess", args.is_success),
+        );
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        Ok(Self {
+            name: args.name,
+            http: SourceHttp {
+                base_url: base_url.unwrap(),
+                path: path.flatten(),
+                query_params: query_params.flatten(),
+                headers: headers.unwrap(),
+            },
+            errors: errors.flatten(),
+            is_success: is_success.flatten(),
+        })
+    }
+
     /// Compiles the JSON object of `@source` arguments for a subgraph's Connect version.
     pub fn compile(version: ConnectVersion, arguments: Value) -> Result<Self, Diagnostic> {
         Self::compile_with(version, arguments, |_| false)
@@ -595,7 +729,12 @@ impl ConnectHttpArguments {
 }
 
 impl ConnectHttp<String, String> {
-    fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, Diagnostic> {
+    fn compile(
+        self,
+        version: ConnectVersion,
+        has_source: bool,
+        composition: bool,
+    ) -> Result<ConnectHttp, Diagnostic> {
         let argument = format!("http.{}", http::Method::from(self.method));
         let kind = if has_source {
             UrlKind::SourcedConnect
@@ -604,7 +743,15 @@ impl ConnectHttp<String, String> {
         };
         Ok(ConnectHttp {
             method: self.method,
-            url: parse_url(version, &argument, &self.url, kind)?,
+            url: if composition {
+                let url = StringTemplate::parse(&self.url, version)
+                    .map_err(|error| Diagnostic::parse("INVALID_URL", &argument, error))?;
+                url.validate_composition_url(kind)
+                    .map_err(|(code, reason)| Diagnostic::new(code, &argument, reason))?;
+                url
+            } else {
+                parse_url(version, &argument, &self.url, kind)?
+            },
             path: parse_optional_selection(version, "http.path", self.path)?,
             query_params: parse_optional_selection(version, "http.queryParams", self.query_params)?,
             body: parse_optional_selection(version, "http.body", self.body)?,
