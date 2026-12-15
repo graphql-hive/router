@@ -107,6 +107,30 @@ pub fn defers_when(value: Option<bool>) -> bool {
     value != Some(false)
 }
 
+impl ExecutionProgram {
+    /// What doesn't fit the program's u16 ids and lengths (cells, key positions, key
+    /// lengths, variables, layout entries), `None` when everything does. Built with `as u16`,
+    /// so a program this returns `Some` for has wrapped around and can't run.
+    pub fn too_large(&self) -> Option<&'static str> {
+        // `NO_FIELD` (u16::MAX) is taken: one less than that
+        let max = NO_FIELD as usize - 1;
+        if self.classes.iter().any(|c| c.keys.len() > max) {
+            return Some("more than 65534 fields on one object");
+        }
+        let long = |k: &Key| k.quoted_key.len() > u16::MAX as usize;
+        if self.classes.iter().any(|c| c.keys.iter().any(long)) {
+            return Some("a field or alias longer than 65533 characters");
+        }
+        if self.vars.len() > max {
+            return Some("more than 65534 variables");
+        }
+        if self.layouts.iter().any(|l| l.entries.len() > max) {
+            return Some("more than 65534 fields on one object");
+        }
+        None
+    }
+}
+
 pub struct Var {
     pub name: Box<str>,
     /// `$name` with quotes, as a JSON key: `"name":`

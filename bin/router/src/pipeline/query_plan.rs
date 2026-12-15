@@ -164,6 +164,15 @@ pub async fn plan_operation_with_cache(
                         },
                     ])))
                 }
+                &ProgramError::TooLarge(what) => {
+                    PipelineError::from(ClientPipelineError::ValidationErrors(Arc::new(vec![
+                        ValidationError {
+                            locations: Vec::new(),
+                            message: format!("Operation too large: {what}."),
+                            error_code: "OPERATION_TOO_LARGE",
+                        },
+                    ])))
+                }
                 &ProgramError::Unplannable(why) => {
                     PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why))
                 }

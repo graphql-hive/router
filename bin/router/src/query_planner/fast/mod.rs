@@ -198,6 +198,9 @@ impl<'s> PlannerSchemas<'s> {
             describe_reuse: false,
         };
         let mut program = crate::fast_exec::build_for(s, &p, &requests, opts);
+        if let Some(what) = program.too_large() {
+            return Err(ProgramError::TooLarge(what));
+        }
         let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
             .filter(|(_, &out)| out)
             .map(|(f, _)| f.name_span.0)
@@ -300,10 +303,16 @@ impl<'s> PlannerSchemas<'s> {
         self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
             if !entity_reuse {
                 let mut program = crate::fast_exec::build_for(s, p, requests, Default::default());
+                if let Some(what) = program.too_large() {
+                    return Err(format!("Operation too large: {what}"));
+                }
                 cap_waves(&mut program, max_aliases);
                 return Ok((plan, program));
             }
             let (mut program, described) = crate::fast_exec::build_described(s, p, requests);
+            if let Some(what) = program.too_large() {
+                return Err(format!("Operation too large: {what}"));
+            }
             cap_waves(&mut program, max_aliases);
             let mut node = plan.into_node();
             if let Some(node) = node.as_mut() {
@@ -451,6 +460,52 @@ mod tests {
         assert_eq!(
             &*program.masked,
             &[query.find("dimensions").unwrap() as u32]
+        );
+    }
+
+    // what the program keeps in u16 can't hold the operation: a client error, not a program
+    // that wraps around
+    #[test]
+    fn operations_past_the_u16_limits_are_rejected() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A) { id: ID! }
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let build = |query: &str| {
+            fast.program(
+                query,
+                None,
+                None,
+                false,
+                0,
+                |_| usize::MAX,
+                &[],
+                false,
+                None,
+            )
+        };
+        let aliases = |n: usize| {
+            let mut q = String::from("{ me {");
+            for i in 0..n {
+                q.push_str(&format!(" a{i}: id"));
+            }
+            q.push_str(" } }");
+            q
+        };
+        assert!(build(&aliases(1000)).is_ok());
+        let too_many = build(&aliases(70_000)).err().expect("too many keys");
+        assert!(
+            matches!(too_many, super::ProgramError::TooLarge(_)),
+            "{too_many:?}"
+        );
+        let long = format!("{{ me {{ {}: id }} }}", "a".repeat(70_000));
+        let too_long = build(&long).err().expect("a key too long");
+        assert!(
+            matches!(too_long, super::ProgramError::TooLarge(_)),
+            "{too_long:?}"
         );
     }
 
@@ -858,4 +913,6 @@ pub enum ProgramError {
     Invalid(op::OpError),
     /// The planner can't plan the operation: what it ran into
     Unplannable(&'static str),
+    /// The operation doesn't fit the program's u16 ids: what's too large
+    TooLarge(&'static str),
 }
