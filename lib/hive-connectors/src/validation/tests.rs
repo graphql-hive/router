@@ -53,9 +53,40 @@ fn directives(args: Value) -> Directives {
 
 fn codes(schema: &SubgraphSchema, directives: Directives) -> Vec<&'static str> {
     validate(schema, directives)
+        .diagnostics
         .into_iter()
         .map(|d| d.code)
         .collect()
+}
+
+#[test]
+fn composition_models_expand_without_runtime_compilation() {
+    use std::sync::Arc;
+
+    let mut schema = schema();
+    let mut input = directives(json!({
+        "source":"api", "http":{"GET":"/a/../item"}, "batch":{"maxSize":0}, "selection":"$"
+    }));
+    input
+        .sources
+        .push(json!({"name":"api", "http":{"baseURL":"https://a"}}));
+    let result = validate(&schema, input);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.sources[0].name, "api");
+    assert_eq!(
+        result.connectors[0].batch.as_ref().unwrap().max_size,
+        Some(0)
+    );
+    for source in result.sources {
+        schema.sources.insert(source.name.clone(), Arc::new(source));
+    }
+    schema.connectors = result.connectors.into_iter().map(Arc::new).collect();
+    let mut expansion = crate::Expansion::new(
+        HashSet::from([schema.graph.clone()]),
+        HashSet::from([schema.name.clone()]),
+    );
+    let expanded = expansion.expand(&schema).unwrap();
+    assert_eq!(expanded[0].0.coordinate, "store:Query.item[0]");
 }
 
 #[test]
@@ -80,7 +111,7 @@ fn source_names_and_references() {
         ["DUPLICATE_SOURCE_NAME", "SOURCE_NAME_MISMATCH"]
     );
     let input = directives(json!({"source":"other","http":{},"selection":"$"}));
-    let errors = validate(&schema(), input);
+    let errors = validate(&schema(), input).diagnostics;
     assert_eq!(errors[0].code, "NO_SOURCES_DEFINED");
     assert_eq!(errors[0].severity(), Severity::Error);
     assert_eq!(errors[1].code, "NO_SOURCE_IMPORT");
@@ -100,7 +131,12 @@ fn declarations_are_located_in_original_order() {
         .connectors
         .push(connect("Query", Some("item"), json!({"selection":"{"})));
     let location = Location::Connector(3, input.connectors[3].0.clone());
-    let errors = validate(&schema(), input);
+    input
+        .sources
+        .push(json!({"name":"api", "http":{"baseURL":"https://a"}}));
+    let result = validate(&schema(), input);
+    assert!(result.sources.is_empty() && result.connectors.is_empty());
+    let errors = result.diagnostics;
     assert_eq!(errors[0].code, "DUPLICATE_ID_NAME");
     assert_eq!(errors[1].code, "INVALID_CONNECTOR_ID_NAME");
     assert_eq!(errors[2].code, "INVALID_SELECTION");
@@ -775,7 +811,7 @@ fn independent_http_and_source_diagnostics() {
     input
         .sources
         .push(json!({"name":"s", "http":{"baseURL":"{"}}));
-    let error = validate(&schema(), input).pop().unwrap();
+    let error = validate(&schema(), input).diagnostics.pop().unwrap();
     assert_eq!(error.message.matches("http.baseURL").count(), 1);
 }
 

@@ -104,7 +104,22 @@ impl Diagnostic {
     }
 }
 
+/// Composition diagnostics and the declarations compiled during validation.
+/// Both declaration lists are empty if any diagnostic has [`Severity::Error`].
+#[derive(Debug)]
+pub struct ValidationResult {
+    /// All errors and warnings for this subgraph.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Sources in declaration order, identified by [`Source::name`].
+    pub sources: Vec<Source>,
+    /// Connectors in declaration order, including each [`Connector::position`].
+    pub connectors: Vec<Connector>,
+}
+
 /// Validates the original directives against the local types and operation roots of a subgraph.
+/// On success, use the returned declarations to populate the schema for [`crate::Expansion`].
+/// Do not recompile them with the router's stricter URL and batch size checks.
+///
 /// Use the declared Connect version and include all user types, field arguments, external flags
 /// and keys. Compiled `schema.sources` and `schema.connectors` are not required or consulted.
 /// The caller reports `UNKNOWN_CONNECTORS_VERSION` for an unrecognized link version.
@@ -115,9 +130,10 @@ impl Diagnostic {
 /// Argument paths use dots and zero-based list indices,
 /// including `http.headers[0]` for a single header object. Offsets count bytes within
 /// decoded strings. The caller maps these through escapes and block string indentation.
-pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnostic> {
+pub fn validate(schema: &SubgraphSchema, directives: Directives) -> ValidationResult {
     let mut diagnostics = Vec::new();
-    let mut sources = HashMap::new();
+    let mut sources = Vec::new();
+    let mut source_counts = HashMap::new();
     for (index, args) in directives.sources.into_iter().enumerate() {
         let location = Location::Source(index);
         let Some(name) = args.get("name").and_then(Value::as_str) else {
@@ -147,7 +163,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
             diagnostics
                 .push(Diagnostic::new("INVALID_SOURCE_NAME", "name", reason).at(location.clone()));
         }
-        let count = sources.entry(name.to_owned()).or_insert(0);
+        let count = source_counts.entry(name.to_owned()).or_insert(0);
         *count += 1;
         if *count == 2 {
             diagnostics.push(
@@ -175,6 +191,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                     connector: None,
                 }
                 .source(&source, &mut errors);
+                sources.push(source);
                 errors
             }
             Err(errors) => errors,
@@ -206,9 +223,9 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
         let explicit_false = args.get("entity") == Some(&Value::Bool(false));
         let source_error = args["source"]
             .as_str()
-            .filter(|name| args.get("http").is_some() && !sources.contains_key(*name))
+            .filter(|name| args.get("http").is_some() && !source_counts.contains_key(*name))
             .map(|name| {
-                let code = if sources.is_empty() {
+                let code = if source_counts.is_empty() {
                     "NO_SOURCES_DEFINED"
                 } else {
                     "SOURCE_NAME_MISMATCH"
@@ -292,7 +309,15 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
             .at(Location::ConnectLink),
         );
     }
-    diagnostics
+    if diagnostics.iter().any(|d| d.severity() == Severity::Error) {
+        sources.clear();
+        connectors.clear();
+    }
+    ValidationResult {
+        diagnostics,
+        sources,
+        connectors,
+    }
 }
 
 fn check_headers(
