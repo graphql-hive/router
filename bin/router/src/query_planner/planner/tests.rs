@@ -1072,3 +1072,51 @@ fn a_client_variable_keeps_its_name_from_the_routers_own() {
         out.ops
     );
 }
+
+/// The plan and program of `query` on `USERS`, `@defer` on
+fn program(query: &'static str) -> (Vec<String>, crate::fast_exec::program::ExecutionProgram) {
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse(query, &s).unwrap();
+    let p = plan::plan_with(&s, &o, false);
+    let reqs = print::requests(&p);
+    let errors = check::run(&p, &reqs);
+    assert!(errors.is_empty(), "{errors:?}");
+    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    (reqs.iter().map(|r| r.text.clone()).collect(), program)
+}
+
+#[test]
+fn client_representations_variable_keeps_its_name() {
+    // the router's representations go by another name, the client's goes along as is
+    let (texts, program) = program(
+        "query Q($representations: Boolean!) { me { name reviews { body @include(if: $representations) } } }",
+    );
+    assert_eq!(
+        texts[1],
+        "query($__batch_reps_0:[_Any!]!,$representations:Boolean!){_entities(representations:$__batch_reps_0){...on User{reviews{body @include(if:$representations)}}}}"
+    );
+    let crate::fast_exec::program::RequestKind::Entities(aliases) = &program.requests[1].kind
+    else {
+        panic!("an entity request");
+    };
+    assert_eq!(&*aliases[0].var_key, b"\"__batch_reps_0\":");
+}
+
+#[test]
+fn defer_with_a_space_after_the_at_is_deferred() {
+    let (_, plain) = program("{ me { id ... @defer { reviews { body } } } }");
+    let (_, spaced) = program("{ me { id ... @ defer { reviews { body } } } }");
+    assert_eq!(plain.blocks.len(), 1);
+    assert_eq!(spaced.blocks.len(), 1);
+}
+
+#[test]
+fn has_defer_reads_tokens() {
+    assert!(print::has_defer("@defer"));
+    assert!(print::has_defer("@ defer(label: \"x\")"));
+    assert!(print::has_defer("@tag @defer"));
+    assert!(!print::has_defer("@deferred"));
+    assert!(!print::has_defer("@tag(name: \"@defer\")"));
+    assert_eq!(print::no_defer("@ tag @ defer @x"), " @ tag @x");
+}

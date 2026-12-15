@@ -929,7 +929,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             named: sc.named,
             chain: sc.chain,
             key_stack: sc.key_stack,
-            has_defer: op.src.contains("@defer"),
+            has_defer: crate::query_planner::planner::print::has_defer(op.src),
             blocks: Vec::new(),
             block_ids: FxMap::default(),
             anchors: Vec::new(),

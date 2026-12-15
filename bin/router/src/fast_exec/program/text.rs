@@ -63,9 +63,9 @@ pub(super) fn ctx_template(
 
 /// `text`, an entity request, without the `... on T` parts for the types of `all` other
 /// than `name` (quoted) and without definitions of the variables that leaves unused.
-pub(super) fn only_types(text: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
-    const CALL: &str = "_entities(representations:$representations){";
-    let at = text.find(CALL)? + CALL.len();
+pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
+    let call = format!("_entities(representations:${reps}){{");
+    let at = text.find(&call)? + call.len();
     let close = at + matching(&text[at..], b'{', b'}')?;
     let quoted = |t: &str| format!("\"{t}\"");
     // `...on T{…}` has a space at the top: put the pieces back together

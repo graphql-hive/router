@@ -105,7 +105,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     var_key.clear();
                     if single {
                         name.push_str("_entities");
-                        var_key.extend_from_slice(b"\"representations\":");
+                        json_string(&mut var_key, &p.reps_name());
+                        var_key.push(b':');
                     } else {
                         name.push_str("_e");
                         name.push_str(&a.to_string());
@@ -244,7 +245,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if one_per_wave && aliases.len() == 1 && all.len() > 1 {
             let alias = &aliases[0];
             for &ty in &all {
-                let Some(text) = only_types(text, ty, &all) else {
+                let Some(text) = only_types(text, &self.p.reps_name(), ty, &all) else {
                     by_type.clear();
                     break;
                 };

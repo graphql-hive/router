@@ -166,8 +166,16 @@ pub(super) fn plan_nodes(
         let node = if !r.entity {
             let parsed = doc::parse(&r.text).map_err(|_| UNREADABLE)?;
             let root = supergraph.expect_root_type_name(Some(&kind(&parsed)));
-            let mut fetch = fetch_node(id(i), service_name, &r.text, root, depends_on, supergraph)
-                .ok_or(UNREADABLE)?;
+            let mut fetch = fetch_node(
+                id(i),
+                service_name,
+                &r.text,
+                root,
+                &[],
+                depends_on,
+                supergraph,
+            )
+            .ok_or(UNREADABLE)?;
             fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
             if at_root && p.op.subscription {
                 // first in the plan: the executor runs what follows it on each event
@@ -182,8 +190,17 @@ pub(super) fn plan_nodes(
                 })
             }
         } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
-            let mut fetch = fetch_node(id(i), service_name, &r.text, "", depends_on, supergraph)
-                .ok_or(UNREADABLE)?;
+            let own = [p.reps_name().into_owned()];
+            let mut fetch = fetch_node(
+                id(i),
+                service_name,
+                &r.text,
+                "",
+                &own,
+                depends_on,
+                supergraph,
+            )
+            .ok_or(UNREADABLE)?;
             fetch.requires = Some(requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?);
             fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
             fetch.input_rewrites = input_rewrites(p, &r.aliases[0].fetches);
@@ -196,17 +213,19 @@ pub(super) fn plan_nodes(
             // one alias at several paths is written as a single `_entities` call
             let text = if r.aliases.len() == 1 {
                 let reps = p.batch_reps_name(0);
+                let own = p.reps_name();
                 r.text
-                    .replacen("$representations:", &format!("${reps}:"), 1)
+                    .replacen(&format!("${own}:"), &format!("${reps}:"), 1)
                     .replacen(
-                        "_entities(representations:$representations)",
+                        &format!("_entities(representations:${own})"),
                         &format!("_e0:_entities(representations:${reps})"),
                         1,
                     )
             } else {
                 r.text.clone()
             };
-            let fetch = fetch_node(id(i), service_name, &text, "", depends_on, supergraph)
+            let own: Vec<String> = (0..r.aliases.len()).map(|a| p.batch_reps_name(a)).collect();
+            let fetch = fetch_node(id(i), service_name, &text, "", &own, depends_on, supergraph)
                 .ok_or(UNREADABLE)?;
             let mut aliases = Vec::with_capacity(r.aliases.len());
             for (a, alias) in r.aliases.iter().enumerate() {
@@ -409,7 +428,10 @@ pub(super) fn push_args(out: &mut String, args: &str) {
 /// The directives as written, `@defer` left out: the plan says it already
 pub(super) fn write_dirs(op: &op::Op, dirs: op::Span, out: &mut String) {
     let text = op.text(dirs).trim();
-    if text.is_empty() || text.starts_with("@defer") {
+    if crate::query_planner::planner::print::has_defer(text) {
+        return out.push_str(&crate::query_planner::planner::print::no_defer(text));
+    }
+    if text.is_empty() {
         return;
     }
     out.push(' ');
@@ -559,11 +581,13 @@ pub(super) fn kind(document: &doc::Doc) -> OperationKind {
 }
 
 /// A fetch that sends `text`. `root` is the type it starts at, empty for an entity call.
+/// `own` are the router's variables (representations), left out of the variable usages.
 pub(super) fn fetch_node(
     id: FetchId,
     service_name: String,
     text: &str,
     root: &str,
+    own: &[String],
     depends_on: FetchIdList,
     supergraph: &SupergraphState,
 ) -> Option<FetchNode<Planning>> {
@@ -573,7 +597,7 @@ pub(super) fn fetch_node(
         .vars(op.vars)
         .iter()
         .map(|v| v.name)
-        .filter(|name| *name != "representations" && !name.starts_with("__batch_reps_"))
+        .filter(|name| !own.iter().any(|o| o == name))
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>();
     let root = (!root.is_empty()).then_some(root);

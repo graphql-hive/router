@@ -188,7 +188,9 @@ fn print_request(
                 body.push(' ');
             }
             if single {
-                body.push_str("_entities(representations:$representations)");
+                body.push_str("_entities(representations:$");
+                body.push_str(&p.reps_name());
+                body.push(')');
             } else if !taken {
                 body.push_str(&format!(
                     "_e{i}:_entities(representations:$__batch_reps_{i})"
@@ -226,7 +228,7 @@ fn print_request(
     }
     let mut vars: Vec<String> = Vec::new();
     if r.entity && r.aliases.len() == 1 {
-        vars.push("$representations:[_Any!]!".into());
+        vars.push(format!("${}:[_Any!]!", p.reps_name()));
     } else if r.entity {
         if p.batch_reps_taken() {
             vars.extend(
@@ -281,7 +283,24 @@ fn print_request(
 /// Directives without `@defer(...)`: deferring is the gateway's business,
 /// subgraphs get the fragment plain (with a leading space when any are left).
 #[cold]
-fn no_defer(text: &str) -> String {
+/// Whether `text` has a `@defer`, read token by token: `@ defer` counts, a string holding
+/// "@defer" doesn't
+pub(crate) fn has_defer(text: &str) -> bool {
+    if !text.contains("defer") {
+        return false;
+    }
+    let mut lx = Lex::new(text);
+    while lx.tk != Tk::Eof {
+        let at = lx.tk == Tk::P(b'@');
+        lx.bump();
+        if at && lx.is("defer") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn no_defer(text: &str) -> String {
     let mut out = String::new();
     let mut lx = Lex::new(text);
     while lx.tk == Tk::P(b'@') {
@@ -289,7 +308,8 @@ fn no_defer(text: &str) -> String {
         lx.bump();
         let name = lx.text();
         lx.bump();
-        let mut end = start + 1 + name.len();
+        // `@ name` is legal: the name ends where its token does
+        let mut end = lx.prev_end();
         if lx.tk == Tk::P(b'(') {
             end = lx.group_span().1 as usize;
         }
@@ -1106,7 +1126,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             return;
         }
         let text = self.p.op.text(d);
-        if text.contains("@defer") {
+        if has_defer(text) {
             return self.out.push_str(&no_defer(text));
         }
         self.out.push(' ');

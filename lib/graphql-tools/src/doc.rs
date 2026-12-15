@@ -730,13 +730,7 @@ fn check_dec(v: &str) -> bool {
 }
 
 fn check_exp(v: &str) -> bool {
-    let Some(first) = v.bytes().next() else {
-        return false;
-    };
-    if first != b'-' && first != b'+' && (first <= b'0' || first >= b'9') {
-        return false;
-    }
-    v[1..].bytes().all(|x| x.is_ascii_digit())
+    check_dec(v.strip_prefix(['-', '+']).unwrap_or(v))
 }
 
 fn check_float(v: &str, exp: Option<usize>, real: Option<usize>) -> bool {
@@ -916,6 +910,25 @@ mod tests {
         assert_eq!(at("{\n\t\tme"), (2, 17));
         assert_eq!(at("\u{feff}{ me"), (1, 3));
         assert_eq!(at("{\r\nme"), (2, 1));
+    }
+
+    /// Every exponent digit, signed or not; an exponent needs one
+    #[test]
+    fn float_exponents() {
+        for d in 0..=9 {
+            for e in [
+                format!("1e{d}"),
+                format!("1.0E{d}"),
+                format!("1e+{d}"),
+                format!("1e-{d}"),
+                format!("1e0{d}"),
+            ] {
+                assert!(parse(&format!("{{f(x:{e})}}")).is_ok(), "{e}");
+            }
+        }
+        for bad in ["1e", "1e+", "1e-", "1.0e", "1ex", "1e1x"] {
+            assert!(parse(&format!("{{f(x:{bad})}}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

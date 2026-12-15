@@ -1290,6 +1290,20 @@ impl<'s, 'o> Plan<'s, 'o> {
             .any(|v| self.op.text(v.0).starts_with("__batch_reps_"))
     }
 
+    /// The representations variable of a one-alias entity request: `representations`, or a
+    /// batch name when the operation declares `$representations` itself
+    pub fn reps_name(&self) -> std::borrow::Cow<'static, str> {
+        if self
+            .op
+            .vars
+            .iter()
+            .any(|v| self.op.text(v.0) == "representations")
+        {
+            return self.batch_reps_name(0).into();
+        }
+        "representations".into()
+    }
+
     /// Name of the representations variable of alias `i` in a batched entity request:
     /// `__batch_reps_<n>`, the `i`-th such name the operation doesn't declare itself.
     pub fn batch_reps_name(&self, i: usize) -> String {
