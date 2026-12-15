@@ -331,14 +331,14 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     pub(super) fn root_owner(&mut self, fid: u32, fd: u32, pref: SubgraphId) -> SubgraphId {
         let owners = self.s.owners(fd);
-        if owners.len() == 1
-            || self.op.fields[fid as usize].set == NONE
-            || self.root_cost(fid, fd, pref) == 0
-        {
+        if owners.len() == 1 || self.op.fields[fid as usize].set == NONE {
             return pref;
         }
         let mut best = (self.root_cost(fid, fd, pref), pref);
         for &g in owners {
+            if g == pref {
+                continue;
+            }
             let cost = self.root_cost(fid, fd, g);
             if cost < best.0 {
                 best = (cost, g);
@@ -777,30 +777,27 @@ impl<'s, 'o> Plan<'s, 'o> {
                 break;
             };
             let theirs = s.owners(fd);
-            let shared: Vec<SubgraphId> = cand
-                .iter()
-                .copied()
-                .filter(|g| theirs.contains(g))
-                .collect();
-            if shared.is_empty() {
+            if !cand.iter().any(|g| theirs.contains(g)) {
                 break;
             }
             if op.fields[next as usize].set == NONE {
-                cand = shared;
+                cand.retain(|g| theirs.contains(g));
                 continue;
             }
             // the cheapest of all its owners, when one we share is that cheap
-            let cost: Vec<usize> = theirs
-                .iter()
-                .map(|&g| self.root_cost(next, fd, g))
-                .collect();
-            let best = *cost.iter().min()?;
-            return theirs
-                .iter()
-                .zip(&cost)
-                .find(|(g, &c)| c == best && shared.contains(g))
-                .map(|(&g, _)| g)
-                .or(Some(cand[0]));
+            let mut best = usize::MAX;
+            let mut pick = None;
+            for &g in theirs {
+                let cost = self.root_cost(next, fd, g);
+                if cost < best {
+                    best = cost;
+                    pick = None;
+                }
+                if cost == best && pick.is_none() && cand.contains(&g) {
+                    pick = Some(g);
+                }
+            }
+            return pick.or(Some(cand[0]));
         }
         (cand.len() < owners.len()).then(|| cand[0])
     }

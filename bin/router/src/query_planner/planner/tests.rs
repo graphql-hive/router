@@ -355,6 +355,28 @@ fn requires_from_a_third_subgraph() {
     );
 }
 
+const PARENT_REQUIRES: &str = r#"
+type Query @join__type(graph: A) @join__type(graph: B) {
+  t: T @join__field(graph: A) @join__field(graph: B)
+}
+type T @join__type(graph: A, key: "id") @join__type(graph: B) {
+  id: ID
+  n: Int! @join__field(graph: A, external: true) @join__field(graph: B)
+  name: String! @join__field(graph: A, requires: "parent { n }")
+  parent: T! @join__field(graph: A, external: true) @join__field(graph: B)
+}
+"#;
+
+#[test]
+fn root_owner_that_has_the_requires_input() {
+    // `name` in A needs `parent { n }`, only B has it: the root field goes to B, then A
+    let out = run(PARENT_REQUIRES, "{ t { name } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    let got: Vec<(&str, u32)> = out.ops.iter().map(|(s, w, _)| (s.as_str(), *w)).collect();
+    assert_eq!(got, vec![("b", 0), ("a", 1)]);
+}
+
 #[test]
 fn requires_from_the_parent() {
     let sdl = SHIPPING.replace(
