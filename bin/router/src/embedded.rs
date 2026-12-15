@@ -191,6 +191,10 @@ impl RouterBuilder {
     /// The spans go to the application's `tracing` subscriber, with the target `hive-router`,
     /// under the span that's current when [`Router::execute`] is called. This setting is this
     /// router's alone: it doesn't change what other routers in the process do.
+    ///
+    /// The `graphql.operation` span is an `internal` one (its `otel.kind`), not the `server`
+    /// span it is in the router's HTTP server: the application owns the span of the request
+    /// it serves.
     pub fn spans(mut self, enabled: bool) -> Self {
         self.spans = enabled;
         self
@@ -696,7 +700,7 @@ async fn prepare_and_execute<'a>(
     };
     let supergraph = selected.insert(supergraph);
 
-    let operation_span = GraphQLOperationSpan::new();
+    let operation_span = GraphQLOperationSpan::in_process();
     operation_span.record_supergraph_name(&supergraph.snapshot.name);
     operation_span.record_hive_target(supergraph.snapshot.options.hive_target.as_deref());
 

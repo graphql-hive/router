@@ -1329,6 +1329,21 @@ mod embedded_router_e2e_tests {
     struct RecordedSpan {
         name: &'static str,
         parent: Option<&'static str>,
+        /// its `otel.kind` field, which an OpenTelemetry layer turns into the span's kind
+        kind: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct OtelKind(Option<String>);
+
+    impl tracing::field::Visit for OtelKind {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "otel.kind" {
+                self.0 = Some(value.to_string());
+            }
+        }
+
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
     }
 
     /// Records the spans the router creates, as an application's subscriber sees them.
@@ -1348,6 +1363,11 @@ mod embedded_router_e2e_tests {
         fn parent_of(&self, name: &str) -> Option<&'static str> {
             let spans = self.0.lock().unwrap();
             spans.iter().find(|span| span.name == name)?.parent
+        }
+
+        fn kind_of(&self, name: &str) -> Option<String> {
+            let spans = self.0.lock().unwrap();
+            spans.iter().find(|span| span.name == name)?.kind.clone()
         }
     }
 
@@ -1369,9 +1389,12 @@ mod embedded_router_e2e_tests {
             } else {
                 attrs.parent().and_then(|id| ctx.span(id))
             };
+            let mut kind = OtelKind::default();
+            attrs.record(&mut kind);
             self.0.lock().unwrap().push(RecordedSpan {
                 name: attrs.metadata().name(),
                 parent: parent.map(|parent| parent.name()),
+                kind: kind.0,
             });
         }
     }
@@ -1470,6 +1493,16 @@ mod embedded_router_e2e_tests {
             Some("application request")
         );
         assert_eq!(spans.parent_of("graphql.plan"), Some("graphql.operation"));
+        // the application owns the server span of the request, when there is one: the
+        // operation runs inside it, and the subgraph request is still an outgoing call
+        assert_eq!(
+            spans.kind_of("graphql.operation").as_deref(),
+            Some("Internal")
+        );
+        assert_eq!(
+            spans.kind_of("graphql.subgraph.operation").as_deref(),
+            Some("Client")
+        );
         for expected in [
             "graphql.parse",
             "graphql.validate",
