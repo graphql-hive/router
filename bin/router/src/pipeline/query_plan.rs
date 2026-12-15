@@ -1,5 +1,4 @@
 use crate::pipeline::demand_control::formula::DemandControlFormulaPlan;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
@@ -14,11 +13,10 @@ use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, Pipelin
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::pipeline::validation::ValidationError;
-use crate::query_planner::fast::ProgramError;
+use crate::query_planner::fast::{PlanningInput, ProgramError};
 use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
-use crate::utils::Blake3Hasher;
 use tracing::Instrument;
 
 /// What running the operation needs: the requests to send and how to write the response, see
@@ -42,15 +40,12 @@ pub async fn plan_operation_with_cache(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
     normalized_operation: &GraphQLNormalizationPayload,
-    operation_name: Option<&str>,
+    // what the plan is made from; its override labels are set here, after the plugins'
+    // `on_query_plan`, which can turn more on
+    input: &mut PlanningInput<'_>,
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
-    // written fields authorization or the plugins' filters took out: left out of the plan
-    rejected_fields: &[u32],
-    // the parse stage's parse of the client's text: plans keep argument values, so they're
-    // made and cached by the text
-    parsed: &crate::query_planner::planner::doc::Parsed,
     // what the plugins' `on_query_plan` reads, when there are plugins
     operation: Option<crate::executor::operation_view::OperationView<'_>>,
 ) -> Result<QueryPlanResult, PipelineError> {
@@ -85,22 +80,16 @@ pub async fn plan_operation_with_cache(
 
         let options = &supergraph.snapshot.options.query_planner;
         let fast = &supergraph.snapshot.schemas().fast_planner;
-        let query = parsed.text();
-        let labels = if fast.has_labels() {
+        input.labels = if fast.has_labels() {
             fast.active_label_mask(request_override_context)
         } else {
             0
         };
+        let input = &*input;
 
         let metrics = &schema_state.telemetry_context.metrics;
         let plan_cache_capture = metrics.cache.plan.capture_request();
-        let plan_cache_key = calculate_cache_key(
-            query,
-            operation_name,
-            options.entity_reuse,
-            labels,
-            rejected_fields,
-        );
+        let plan_cache_key = input.cache_key();
 
         // the name is part of the request text
         let forwarded = normalized_operation
@@ -116,17 +105,8 @@ pub async fn plan_operation_with_cache(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program = fast.program(
-                    query,
-                    operation_name,
-                    forwarded,
-                    options.entity_reuse,
-                    labels,
-                    |sg| options.max_aliases_per_request(sg),
-                    rejected_fields,
-                    normalized_operation.may_defer,
-                    Some(parsed),
-                )?;
+                let program =
+                    fast.program(input, forwarded, |sg| options.max_aliases_per_request(sg))?;
                 // `query_planner.timeout`: a plan that took longer fails and isn't cached.
                 // ponytail: checked once planning is done, the planner isn't stopped midway;
                 // check the token inside its loops if plans ever take seconds
@@ -142,8 +122,8 @@ pub async fn plan_operation_with_cache(
                         .map(|runtime| {
                             Arc::new(runtime.compile_program(
                                 &program,
-                                parsed.doc(),
-                                operation_name,
+                                input.parsed.doc(),
+                                input.name,
                                 &normalized_operation.root_type_name,
                                 &supergraph.snapshot.schemas().supergraph_state,
                             ))
@@ -212,28 +192,4 @@ pub async fn plan_operation_with_cache(
     }
     .instrument(plan_span.clone())
     .await
-}
-
-/// The plan cache key: the client's text, the operation picked from it, and what changes the
-/// plan for that text.
-#[inline]
-pub fn calculate_cache_key(
-    query: &str,
-    operation_name: Option<&str>,
-    entity_reuse: bool,
-    labels: u64,
-    // `OperationFilterOutput::rejected_fields`: exactly what the planner masks, empty when
-    // neither authorization nor a plugin filter took anything out
-    rejected_fields: &[u32],
-) -> u128 {
-    let mut hasher = Blake3Hasher::default();
-    query.hash(&mut hasher);
-    operation_name.hash(&mut hasher);
-    entity_reuse.hash(&mut hasher);
-    labels.hash(&mut hasher);
-    // an empty list hashes to nothing: the key stays what it was without plugins
-    if !rejected_fields.is_empty() {
-        rejected_fields.hash(&mut hasher);
-    }
-    hasher.finish_u128()
 }

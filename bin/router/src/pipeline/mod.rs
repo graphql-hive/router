@@ -5,7 +5,8 @@ use crate::pipeline::authorization::{
 };
 use crate::pipeline::request_decompression::negotiate_request_encoding;
 use crate::query_planner::{
-    state::supergraph_state::OperationKind, utils::cancellation::CancellationToken,
+    fast::PlanningInput, state::supergraph_state::OperationKind,
+    utils::cancellation::CancellationToken,
 };
 use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
@@ -797,16 +798,25 @@ pub async fn execute_pipeline<'exec>(
         }
     };
 
+    let planner_rejected = normalize_payload.remap_rejected_fields(&rejected_fields);
+    // what the plan is made from, for the cached program and the plan shown to the client
+    let mut planning = PlanningInput {
+        parsed: normalize_payload.planner_document(),
+        name: graphql_params.operation_name.as_deref(),
+        // set once the plugins' `on_query_plan` ran
+        labels: 0,
+        rejected: &planner_rejected,
+        reuse: supergraph.snapshot.options.query_planner.entity_reuse,
+        defer: normalize_payload.may_defer,
+    };
     let prepared_query_plan = plan_operation_with_cache(
         supergraph,
         schema_state,
         normalize_payload,
-        graphql_params.operation_name.as_deref(),
+        &mut planning,
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
-        &normalize_payload.remap_rejected_fields(&rejected_fields),
-        normalize_payload.planner_document(),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
                 &supergraph.snapshot.schemas().metadata,
@@ -839,25 +849,13 @@ pub async fn execute_pipeline<'exec>(
         ExposeQueryPlanMode::No => None,
         mode => {
             let fast = &supergraph.snapshot.schemas().fast_planner;
-            let labels = fast.active_label_mask(&progressive_override_ctx);
-            let flat = !supergraph.snapshot.options.query_planner.defer;
-            // planned like the request's program, from the same text
-            let planned = normalize_payload.planner_document();
             let options = &supergraph.snapshot.options.query_planner;
             // under `query_planner.timeout` like the request's own plan (it isn't cached)
             let timeout =
                 CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
+            // planned from what the request's program was
             let plan = fast
-                .exposed_plan(
-                    planned.text(),
-                    graphql_params.operation_name.as_deref(),
-                    labels,
-                    flat,
-                    &normalize_payload.remap_rejected_fields(&rejected_fields),
-                    Some(planned),
-                    options.entity_reuse,
-                    &|sg| options.max_aliases_per_request(sg),
-                )
+                .exposed_plan(&planning, &|sg| options.max_aliases_per_request(sg))
                 .map_err(|why| {
                     // the request's program planned fine, so this is the router's own bug
                     tracing::error!(why, "can't show the operation's plan");

@@ -138,51 +138,34 @@ impl<'s> PlannerSchemas<'s> {
         ))
     }
 
-    /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by
-    /// the plan cache, see `plan_operation_with_cache`.
+    /// The fast pipeline's program for `input`, or the reason it can't run it yet. Cached by
+    /// the plan cache under `input.cache_key()`, see `plan_operation_with_cache`.
     ///
     /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
-    /// request text, so it's baked in here.
-    #[allow(clippy::too_many_arguments)]
+    /// request text, so it's baked in here. It and `max_aliases` (the most `_entities` aliases
+    /// one request to the subgraph carries) follow from the text and the router's options.
     pub fn program(
         &self,
-        query: &str,
-        // which operation of the document, when it has several
-        operation_name: Option<&str>,
+        input: &PlanningInput<'_>,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
-        reuse: bool,
-        labels: u64,
-        // the most `_entities` aliases one request to the subgraph carries
         max_aliases: impl Fn(&str) -> usize,
-        // written fields authorization or the plugins' filters took out, as indexes into the
-        // parse's field table (`OperationFilterOutput::rejected_fields`)
-        rejected: &[u32],
-        // `@defer` makes parts (it's on)
-        defer: bool,
-        // the parse stage's parse of `query`, when this request made it
-        parsed: Option<&super::planner::doc::Parsed>,
     ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
         let held;
-        let s = if labels == 0 {
+        let s = if input.labels == 0 {
             &self.schema
         } else {
             held = self
-                .schema_for_mask(labels)
+                .schema_for_mask(input.labels)
                 .ok_or(ProgramError::Unplannable(
                     "the supergraph can't load with these override labels",
                 ))?;
             &*held
         };
-        let held_doc;
-        let doc = match parsed.filter(|p| p.text() == query) {
-            Some(parsed) => parsed.doc(),
-            None => {
-                held_doc = super::planner::doc::parse(query)
-                    .map_err(|_| ProgramError::Unplannable("the operation doesn't parse"))?;
-                &held_doc
-            }
-        };
-        let mut op = op::from_doc(doc, s, operation_name).map_err(ProgramError::Invalid)?;
+        let doc = input.parsed.doc();
+        let rejected = input.rejected;
+        let reuse = input.reuse;
+        let defer = input.defer;
+        let mut op = op::from_doc(doc, s, input.name).map_err(ProgramError::Invalid)?;
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
@@ -233,30 +216,28 @@ impl<'s> PlannerSchemas<'s> {
         labels: u64,
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
-        let args = (query, None, labels, flat_defer, &[][..], None, false);
-        self.with_plan(supergraph, args, &|_| usize::MAX, |_, _, _, plan| plan)
+        let parsed = super::planner::doc::Parsed::new(query.into()).ok()?;
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels,
+            rejected: &[],
+            reuse: false,
+            defer: !flat_defer,
+        };
+        self.with_plan(supergraph, &input, &|_| usize::MAX, |_, _, _, plan| plan)
             .ok()
     }
 
-    /// `plan_with` for a request: the operation called `name`, without what authorization or
-    /// the plugins' filters took out (`rejected`, see `program`), so it shows what the request
-    /// runs
-    #[allow(clippy::too_many_arguments)]
+    /// The plan `program` runs for `input`, to show the client: what authorization or the
+    /// plugins' filters took out left out, `@defer`red parts as `program` makes them
     pub fn exposed_plan(
         &self,
-        query: &str,
-        name: Option<&str>,
-        labels: u64,
-        flat_defer: bool,
-        rejected: &[u32],
-        parsed: Option<&super::planner::doc::Parsed>,
-        // like `program`'s, so it shows the requests that run
-        reuse: bool,
+        input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
     ) -> Result<display::FetchPlan, String> {
-        let args = (query, name, labels, flat_defer, rejected, parsed, reuse);
-        self.with_requests(args, max_aliases, |_, p, reqs| {
-            if flat_defer {
+        self.with_requests(input, max_aliases, |_, p, reqs| {
+            if !input.defer {
                 return Ok(display::fetch_plan(p, reqs, None));
             }
             let selections = defer_layout(p).display.parts;
@@ -291,16 +272,15 @@ impl<'s> PlannerSchemas<'s> {
         max_aliases: &dyn Fn(&str) -> usize,
         entity_reuse: bool,
     ) -> Result<(QueryPlan<Planning>, crate::fast_exec::ExecutionProgram), String> {
-        let args = (
-            parsed.text(),
+        let input = PlanningInput {
+            parsed,
             name,
             labels,
-            true,
-            &[][..],
-            Some(parsed),
-            entity_reuse,
-        );
-        self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
+            rejected: &[],
+            reuse: entity_reuse,
+            defer: false,
+        };
+        self.with_plan(supergraph, &input, max_aliases, |s, p, requests, plan| {
             if !entity_reuse {
                 let mut program = crate::fast_exec::build_for(s, p, requests, Default::default());
                 if let Some(what) = program.too_large() {
@@ -322,52 +302,45 @@ impl<'s> PlannerSchemas<'s> {
             Ok((plan, program))
         })?
     }
-    /// The plan nodes for `exposed_plan`'s arguments, handed to `then` with the planner's plan
-    /// and requests they came from
+    /// The plan nodes for `input`, handed to `then` with the planner's plan and requests they
+    /// came from
     fn with_plan<R>(
         &self,
         supergraph: &SupergraphState,
-        args: PlanArgs<'_>,
+        input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
     ) -> Result<R, String> {
-        let flat_defer = args.3;
-        self.with_requests(args, max_aliases, |s, p, requests| {
+        let flat_defer = !input.defer;
+        self.with_requests(input, max_aliases, |s, p, requests| {
             let plan = plan_nodes(s, p, requests, flat_defer, supergraph)?;
             Ok(then(s, p, requests, plan))
         })
     }
 
-    /// The planner's plan and requests for `exposed_plan`'s arguments, handed to `then`
+    /// The planner's plan and requests for `input`, handed to `then`
     fn with_requests<R>(
         &self,
-        (query, name, labels, _, rejected, parsed, reuse): PlanArgs<'_>,
+        input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
     ) -> Result<R, String> {
         let no = |why: &str| Err(why.to_string());
         let held;
-        let s = if labels == 0 {
+        let s = if input.labels == 0 {
             &self.schema
         } else {
             held = self
-                .schema_for_mask(labels)
+                .schema_for_mask(input.labels)
                 .ok_or("the supergraph can't load with these override labels")?;
             &*held
         };
-        let held_doc;
-        let doc = match parsed.filter(|p| p.text() == query) {
-            Some(parsed) => parsed.doc(),
-            None => {
-                held_doc = super::planner::doc::parse(query).map_err(|e| e.to_string())?;
-                &held_doc
-            }
-        };
-        let mut op = op::from_doc(doc, s, name)?;
-        if !rejected.is_empty() {
-            op::mask_written(&mut op, doc, rejected);
+        let doc = input.parsed.doc();
+        let mut op = op::from_doc(doc, s, input.name)?;
+        if !input.rejected.is_empty() {
+            op::mask_written(&mut op, doc, input.rejected);
         }
-        let p = plan::plan_with(s, &op, reuse);
+        let p = plan::plan_with(s, &op, input.reuse);
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
         }
@@ -381,8 +354,6 @@ impl<'s> PlannerSchemas<'s> {
 const UNREADABLE: &str = "the router can't read its own subgraph operation back";
 const REQUIRES: &str = "a fetch's requires can't be written as a selection";
 
-/// `exposed_plan`'s arguments: query, operation name, labels, flat `@defer`, denied, rejected,
-/// the parse
 /// How many @fromContext waves one request of each entity call carries: every wave repeats
 /// all of the request's aliases, so the subgraph's alias limit divided by them
 fn cap_waves(
@@ -401,20 +372,64 @@ fn cap_waves(
     }
 }
 
-type PlanArgs<'a> = (
-    &'a str,
-    Option<&'a str>,
-    u64,
-    bool,
-    &'a [u32],
-    Option<&'a super::planner::doc::Parsed>,
-    // planned for entity reuse
-    bool,
-);
+/// What a plan is made from, gathered once per request: the plan cache key, the program and
+/// the plan shown to the client all read it, so they can't disagree on what changes a plan.
+pub struct PlanningInput<'a> {
+    /// The text the planner reads, parsed
+    pub parsed: &'a super::planner::doc::Parsed,
+    /// Which operation of the document, when it has several
+    pub name: Option<&'a str>,
+    /// The override labels on (`PlannerSchemas::active_label_mask`), 0 for none
+    pub labels: u64,
+    /// Written fields authorization or the plugins' filters took out, as indexes into the
+    /// parse's field table (`OperationFilterOutput::rejected_fields`): left out of the plan
+    pub rejected: &'a [u32],
+    /// Planned for entity reuse (`traffic_shaping.entity_reuse`)
+    pub reuse: bool,
+    /// `@defer` makes parts: it's on and the operation has one the variables can turn on.
+    /// Otherwise a deferred part is planned with the rest.
+    pub defer: bool,
+}
+
+impl PlanningInput<'_> {
+    /// The plan cache key: everything that changes the plan for one supergraph. `defer` isn't
+    /// in: it follows from the text and the supergraph's options, like the forwarded name and
+    /// the alias limits.
+    pub fn cache_key(&self) -> u128 {
+        use std::hash::Hash;
+        let mut hasher = crate::utils::Blake3Hasher::default();
+        self.parsed.text().hash(&mut hasher);
+        self.name.hash(&mut hasher);
+        self.reuse.hash(&mut hasher);
+        self.labels.hash(&mut hasher);
+        // an empty list hashes to nothing: the key stays what it was without plugins
+        if !self.rejected.is_empty() {
+            self.rejected.hash(&mut hasher);
+        }
+        hasher.finish_u128()
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::PlannerSchemas;
+    use super::{PlannerSchemas, PlanningInput};
+    use crate::query_planner::planner::doc::Parsed;
+
+    fn parse(query: &str) -> Parsed {
+        Parsed::new(query.into()).unwrap()
+    }
+
+    /// `query` planned with no name, override labels or entity reuse
+    fn input<'a>(parsed: &'a Parsed, rejected: &'a [u32], defer: bool) -> PlanningInput<'a> {
+        PlanningInput {
+            parsed,
+            name: None,
+            labels: 0,
+            rejected,
+            reuse: false,
+            defer,
+        }
+    }
     use crate::query_planner::tests::testkit::read_supergraph_state;
 
     /// The operations plan fully against `supergraph`, and the plans are ones the executor takes.
@@ -445,17 +460,9 @@ mod tests {
             .filter(|&i| doc.fields[i as usize].name == "dimensions")
             .collect();
         let program = fast
-            .program(
-                query,
-                None,
-                None,
-                false,
-                0,
-                |_| usize::MAX,
-                &rejected,
-                false,
-                None,
-            )
+            .program(&input(&parse(query), &rejected, false), None, |_| {
+                usize::MAX
+            })
             .unwrap();
         assert_eq!(
             &*program.masked,
@@ -474,19 +481,8 @@ type Query @join__type(graph: A) { me: User @join__field(graph: A) }
 type User @join__type(graph: A) { id: ID! }
 "#;
         let fast = PlannerSchemas::new(SDL).unwrap();
-        let build = |query: &str| {
-            fast.program(
-                query,
-                None,
-                None,
-                false,
-                0,
-                |_| usize::MAX,
-                &[],
-                false,
-                None,
-            )
-        };
+        let build =
+            |query: &str| fast.program(&input(&parse(query), &[], false), None, |_| usize::MAX);
         let aliases = |n: usize| {
             let mut q = String::from("{ me {");
             for i in 0..n {
@@ -528,17 +524,9 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 "#;
         let fast = PlannerSchemas::new(SDL).unwrap();
         let mut program = fast
-            .program(
-                "{ me { name } }",
-                None,
-                None,
-                false,
-                0,
-                |_| usize::MAX,
-                &[],
-                false,
-                None,
-            )
+            .program(&input(&parse("{ me { name } }"), &[], false), None, |_| {
+                usize::MAX
+            })
             .unwrap();
         assert_eq!(program.requests.len(), 2);
         // the root request now waits for the entity one, which waits for it
@@ -586,15 +574,9 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let config = OperationNameForwardConfig::all();
         let program = fast
             .program(
-                query,
-                None,
+                &input(&parse(query), &[], false),
                 Some(("Shop", &config)),
-                false,
-                0,
                 |_| usize::MAX,
-                &[],
-                false,
-                None,
             )
             .unwrap();
         let mut run = OperationRun::new(&program, fast.schema(), b"{}");
@@ -745,7 +727,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let fast = PlannerSchemas::new(&sdl).unwrap();
         let show = |query| {
             let plan = fast
-                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
+                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
@@ -790,7 +772,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             let sdl = std::fs::read_to_string(path).unwrap();
             let fast = PlannerSchemas::new(&sdl).unwrap();
             let plan = fast
-                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
+                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
