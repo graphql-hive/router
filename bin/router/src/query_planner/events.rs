@@ -244,8 +244,13 @@ impl EventDefinitions {
 
 fn matches_list_depth(shape: &OutputShape, depth: usize) -> bool {
     match shape {
-        OutputShape::Unknown | OutputShape::Null | OutputShape::Missing => true,
+        // subselections map over arrays of any depth when the input shape is unknown
+        OutputShape::Unknown
+        | OutputShape::Null
+        | OutputShape::Missing
+        | OutputShape::Object(_) => true,
         OutputShape::OneOf(items) => items.iter().all(|item| matches_list_depth(item, depth)),
+        OutputShape::Array(item) if matches!(item.as_ref(), OutputShape::Object(_)) => depth == 1,
         OutputShape::Array(item) => depth > 0 && matches_list_depth(item, depth - 1),
         _ => depth == 0,
     }
@@ -558,7 +563,7 @@ mod tests {
         };
         for (ty, mapping, field) in [
             ("Quote", "[{ id price }]", "quote"),
-            ("[Quote!]!", "id price", "quote"),
+            ("[Quote!]!", "1", "quote"),
             ("[[Quote]]", "[{ id price }]", "quote"),
             ("Quote", "id price: [1]", "price"),
         ] {
@@ -570,9 +575,20 @@ mod tests {
                 "{error}"
             );
         }
+        load("[Quote!]!", "id price").unwrap();
+        load("[Quote!]!", "$.payload { id price }").unwrap();
         load("[[Quote!]!]!", "[[{ id price }]]").unwrap();
         load("[Quote]", "$").unwrap();
         load("[Quote]", "$.payload").unwrap();
+
+        let nested = base
+            .replace(
+                "price: String",
+                "price: String bids: [Level!] @join__field(graph: EVENTS)",
+            )
+            .replace("id price", "id price bids { price size }")
+            + "\ntype Level @join__type(graph: EVENTS) { price: String size: Int }";
+        Planner::new_from_supergraph(&parse_schema(&nested), Default::default()).unwrap();
     }
 
     #[test]
