@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::{Connector, ConnectorPosition, Diagnostic, Header, Source, SubgraphSchema};
 
+mod entity;
 mod mappings;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -151,8 +153,25 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
     }
 
     let mut ids = HashMap::new();
+    let mut seen = Vec::new();
     for (index, (position, args)) in directives.connectors.into_iter().enumerate() {
         let location = Location::Connector(index, position.clone());
+        if position.field_name.is_none()
+            && [&schema.query, &schema.mutation, &schema.subscription]
+                .into_iter()
+                .any(|root| root.as_ref() == Some(&position.type_name))
+        {
+            diagnostics.push(
+                Diagnostic::new(
+                    "CONNECT_ON_ROOT",
+                    "",
+                    "apply the connector to a field, not an operation root",
+                )
+                .at(location),
+            );
+            continue;
+        }
+        let explicit_false = args.get("entity") == Some(&Value::Bool(false));
         if args.get("http").is_some() {
             if let Some(name) = args.get("source").and_then(Value::as_str) {
                 if !sources.contains_key(name) {
@@ -221,11 +240,15 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
             }
         }
         let mut errors = Vec::new();
-        mappings::Context {
+        errors.extend(schema.entity(&connector, explicit_false).err());
+        let context = mappings::Context {
             schema,
             connector: Some(&connector),
-        }
-        .connect(&connector, &mut errors);
+        };
+        let result = context
+            .connect(&connector, &mut errors)
+            .and_then(|()| schema.selection(&connector, &mut seen));
+        errors.extend(result.err());
         diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
     }
     if !directives.source_imported && diagnostics.iter().any(|d| d.code == "NO_SOURCES_DEFINED") {
