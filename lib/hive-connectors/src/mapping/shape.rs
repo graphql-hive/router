@@ -66,18 +66,32 @@ impl Selection {
 
     /// Collects the paths that this selection may read from its external variables.
     pub fn variable_paths(&self) -> BTreeSet<VariablePath> {
-        self.reads(false).paths
+        self.reads(ReadMode::Dependencies).paths
     }
 
-    pub(crate) fn validation_inputs(&self) -> (BTreeSet<VariablePath>, Option<String>) {
-        let reads = self.reads(true);
+    pub(crate) fn selection_inputs(&self) -> BTreeSet<VariablePath> {
+        self.reads(ReadMode::Selection).paths
+    }
+
+    pub(crate) fn expression_inputs(
+        &self,
+        early: bool,
+    ) -> (BTreeSet<VariablePath>, Option<String>) {
+        let reads = self.reads(ReadMode::Expression { early });
         (reads.paths, reads.invalid_method)
     }
 
     pub(crate) fn shape_with_variables(
         &self,
         mut variables: Vec<(String, OutputShape)>,
+        early: bool,
     ) -> OutputShape {
+        // v0.1 and v0.2 do not infer method results
+        if early
+            && matches!(&self.0, Expr::Path(_, steps, None) if steps.iter().any(|s| matches!(s, Step::Method(..))))
+        {
+            return Unknown;
+        }
         shape(&self.0, &Unknown, &Unknown, &mut variables)
     }
 
@@ -139,13 +153,13 @@ impl Selection {
         matches!(&self.0, Expr::Fields(fields) if fields.is_empty())
     }
 
-    fn reads(&self, validate: bool) -> Reads {
+    fn reads(&self, mode: ReadMode) -> Reads {
         let mut reads = Reads {
-            validate,
+            mode,
             ..Reads::default()
         };
         // the implicit response body has no variable name
-        let root = validate.then(|| VariablePath {
+        let root = (mode != ReadMode::Dependencies).then(|| VariablePath {
             variable: String::new(),
             path: Vec::new(),
         });
@@ -492,9 +506,19 @@ impl Method {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReadMode {
+    #[default]
+    Dependencies,
+    Selection,
+    Expression {
+        early: bool,
+    },
+}
+
 #[derive(Default)]
 struct Reads {
-    validate: bool,
+    mode: ReadMode,
     invalid_method: Option<String>,
     paths: BTreeSet<VariablePath>,
     observed: BTreeSet<VariablePath>,
@@ -544,12 +568,12 @@ impl Reads {
                         .find(|(var, _)| var == name)
                         .map(|(_, path)| path.clone())
                         .unwrap_or_else(|| {
-                            (self.validate || EXTERNAL_VARIABLES.contains(&name.as_str())).then(
-                                || VariablePath {
-                                    variable: name.clone(),
-                                    path: Vec::new(),
-                                },
-                            )
+                            (self.mode != ReadMode::Dependencies
+                                || EXTERNAL_VARIABLES.contains(&name.as_str()))
+                            .then(|| VariablePath {
+                                variable: name.clone(),
+                                path: Vec::new(),
+                            })
                         }),
                     Head::Key(key) => dollar.clone().map(|mut path| {
                         path.path.push(key.clone());
@@ -567,7 +591,7 @@ impl Reads {
                         }
                         Step::Optional => {}
                         Step::Method(method, args) => {
-                            if self.validate
+                            if matches!(self.mode, ReadMode::Expression { early: false })
                                 && self.invalid_method.is_none()
                                 && !method.accepts(args.as_deref())
                             {
@@ -583,7 +607,9 @@ impl Reads {
                             );
                         }
                         Step::UnknownMethod(name, args) => {
-                            if self.validate && self.invalid_method.is_none() {
+                            if matches!(self.mode, ReadMode::Expression { .. })
+                                && self.invalid_method.is_none()
+                            {
                                 self.invalid_method = Some(format!("unknown method ->{name}"));
                             }
                             path = self.method(
@@ -617,6 +643,42 @@ impl Reads {
         dollar: &Option<VariablePath>,
     ) -> Option<VariablePath> {
         use Method::*;
+        if let ReadMode::Expression { early } = self.mode {
+            // fixed method results retain namespace restrictions but not the receiver shape
+            if early
+                || !matches!(
+                    method,
+                    Some(
+                        As | Get
+                            | First
+                            | Last
+                            | Slice
+                            | Filter
+                            | Find
+                            | Map
+                            | WithError
+                            | WithWarning
+                    )
+                )
+            {
+                if let Some(receiver) = &path {
+                    if EXTERNAL_VARIABLES.contains(&receiver.variable.as_str()) {
+                        self.paths.insert(VariablePath {
+                            variable: receiver.variable.clone(),
+                            path: Vec::new(),
+                        });
+                    }
+                }
+                if !early && method == Some(Echo) {
+                    return args.first().and_then(|arg| self.expr(arg, &path, dollar));
+                }
+                for arg in args {
+                    let dependency = self.expr(arg, &path, dollar);
+                    self.record(dependency);
+                }
+                return None;
+            }
+        }
         match (method, args) {
             (Some(As), [Expr::Path(Head::Variable(name), steps, None), tail @ ..])
                 if steps.is_empty() =>

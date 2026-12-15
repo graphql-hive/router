@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     mapping::{OutputShape, Selection, StringTemplate, VariablePath},
     schema::{split_type_ref, TypeKind, TypeWrapper},
-    Connector, Diagnostic, Errors, Header, HeaderValue, Source, SubgraphSchema,
+    ConnectVersion, Connector, Diagnostic, Errors, Header, HeaderValue, Source, SubgraphSchema,
 };
 use OutputShape::*;
 
@@ -25,7 +25,7 @@ impl Context<'_> {
         connector: &Connector,
         errors: &mut Vec<Diagnostic>,
     ) -> Result<(), Diagnostic> {
-        let (paths, _) = connector.selection.validation_inputs();
+        let paths = connector.selection.selection_inputs();
         let mut variables = BTreeSet::new();
         for path in paths.iter() {
             variables.insert(path.variable.clone());
@@ -145,7 +145,11 @@ impl Context<'_> {
             _ if argument.starts_with("http.headers") => ("INVALID_HEADER", "a scalar"),
             _ => ("INVALID_URL", "a scalar"),
         };
-        let (paths, invalid_method) = selection.validation_inputs();
+        let early = matches!(
+            self.schema.version,
+            ConnectVersion::V0_1 | ConnectVersion::V0_2
+        );
+        let (paths, invalid_method) = selection.expression_inputs(early);
         let mut inputs = BTreeMap::new();
         for path in paths {
             self.variable(&path, argument, code, &mut inputs)?;
@@ -156,7 +160,7 @@ impl Context<'_> {
         if selection.is_empty()
             || !compatible(
                 argument,
-                &selection.shape_with_variables(inputs.into_iter().collect()),
+                &selection.shape_with_variables(inputs.into_iter().collect(), early),
             )
         {
             return Err(Diagnostic::new(
@@ -312,7 +316,7 @@ impl Context<'_> {
 
 fn compatible(argument: &str, shape: &OutputShape) -> bool {
     match shape {
-        Unknown => true,
+        Unknown => argument != "segment",
         OneOf(options) => options.iter().all(|item| compatible(argument, item)),
         _ => match argument {
             "http.body" => true,
