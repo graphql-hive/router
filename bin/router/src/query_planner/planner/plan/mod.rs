@@ -783,6 +783,70 @@ impl SelectionContext {
     }
 }
 
+/// Two fields that can't merge (same response key, different field or arguments) met in one
+/// entity selection: the paths where that happened, and what entity fetches are keyed by there
+#[derive(Default)]
+struct Clashes {
+    /// plain paths whose entity fetches keep their type conditions (second
+    /// pass), and all their prefixes
+    typed: FxSet<u32>,
+    /// plain paths where two fields that can't merge met in one entity
+    /// selection, and all their prefixes
+    clashed: FxSet<u32>,
+    /// plain paths that clashed (no prefixes): entity
+    /// fetches there are keyed by their full typed path
+    typed_exact: FxSet<u32>,
+    clashed_exact: FxSet<u32>,
+    /// path -> the path entity fetches and replays are keyed by (see `fpath`)
+    canon: Vec<u32>,
+    /// path -> entity fetch key path, once `typed_exact` is set
+    fetch_canon: Vec<u32>,
+    memo: FxMap<(u32, u32), bool>,
+}
+
+/// The @requires fetch being planned (`requires_fetch`)
+struct ReqSite {
+    /// parent's node at its position: required leaves already selected there need no provider
+    at: u32,
+    /// and what the parent's @provides gives there: provided required
+    /// fields are selected in the parent instead (`select_sel`)
+    prov: u32,
+    /// `@include`/`@skip` over the field it's for: what's fetched only for
+    /// it (its providers) goes under them too, so nothing's fetched when it's off
+    conds: u32,
+    /// the directives of that field itself
+    dirs: Span,
+}
+
+/// Fragment replay's bookkeeping
+struct Replays {
+    /// nested escape lists already replayed (see `ReplayKey`)
+    done: FxSet<ReplayKey>,
+    /// first pass: nested replays skipped as already done, so `again` can redo the part under
+    /// clashed paths without walking everything again
+    skipped: Vec<(SelectionContext, Escape, u32, u32)>,
+    /// replay filters, as a stack (see `replay`)
+    filters: Vec<(TypeId, TypeId)>,
+    /// first pass: every escape placed into an entity fetch (see `skipped`)
+    placed: Vec<(u32, SelectionContext, Escape)>,
+}
+
+/// The `@defer` walk
+struct DeferWalk {
+    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
+    off: u32,
+    ifs: bool,
+    /// (inline fragment, plain path) -> block
+    ids: FxMap<(u32, u32), u32>,
+    /// (block, subgraph, path) -> fetch
+    memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
+    /// block the entity fetches made right now go to (see `defer_fetch`)
+    cur: u32,
+    /// The first root fetch of a root-level `... @defer` block, per subgraph
+    roots: FxMap<(SubgraphId, u32), u32>,
+    later: Vec<DeferredRoot>,
+}
+
 #[allow(clippy::type_complexity)] // memo keys
 pub struct Plan<'s, 'o> {
     pub s: &'s Schema<'s>,
@@ -817,7 +881,6 @@ pub struct Plan<'s, 'o> {
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
-    replayed: FxSet<ReplayKey>,
     unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
     /// (node, unit) of an escaped field on an abstract entity type: the object types it was
     /// asked for there, empty for all of them. Entities of other types don't need its
@@ -828,17 +891,6 @@ pub struct Plan<'s, 'o> {
     chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
     /// spots of units planned only to compare owners (see `unkeyed`)
     stashed: FxMap<u32, Vec<PlanningIssue>>,
-    /// parent's node at a requires fetch's position (`requires_fetch`):
-    /// required leaves already selected there need no provider
-    req_at: u32,
-    /// and what the parent's @provides gives there: provided required
-    /// fields are selected in the parent instead (`select_sel`)
-    req_prov: u32,
-    /// `@include`/`@skip` over the field a requires fetch is for: what's fetched only for
-    /// it (its providers) goes under them too, so nothing's fetched when it's off
-    req_conds: u32,
-    /// the directives of that field itself
-    req_dirs: Span,
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     deep: DeepPass,
@@ -856,9 +908,6 @@ pub struct Plan<'s, 'o> {
     root_memo: FxMap<SubgraphId, u32>,
     /// Subgraphs a root field can only come from: a root field with a choice goes to one
     root_need: Vec<SubgraphId>,
-    /// The first root fetch of a root-level `... @defer` block, per subgraph
-    defer_roots: FxMap<(SubgraphId, u32), u32>,
-    root_later: Vec<DeferredRoot>,
     possible: FxMap<(TypeId, SubgraphId), (u32, u32)>,
     possible_pool: Vec<TypeId>,
     pending: Vec<PendingKeySelection>,
@@ -868,26 +917,8 @@ pub struct Plan<'s, 'o> {
     tmp: Vec<TypeId>,
     pub max_wave: u32,
     mut_keys: Vec<MutationKey>,
-    /// plain paths whose entity fetches keep their type conditions (second
-    /// pass), and all their prefixes
-    typed: FxSet<u32>,
-    /// path -> the path entity fetches and replays are keyed by (see `fpath`)
-    canon: Vec<u32>,
-    /// plain paths where two fields that can't merge met in one entity
-    /// selection, and all their prefixes
-    pub clashed: FxSet<u32>,
     /// (selection node, response key) -> unit planned there
     unit_keys: FxMap<(u32, u32), u32>,
-    /// plain paths that clashed (no prefixes): entity
-    /// fetches there are keyed by their full typed path
-    typed_exact: FxSet<u32>,
-    clashed_exact: FxSet<u32>,
-    /// path -> entity fetch key path, once `typed_exact` is set
-    fetch_canon: Vec<u32>,
-    /// first pass: every escape placed into an entity fetch, and every
-    /// nested replay skipped as already done, so `again` can redo the part
-    /// under clashed paths without walking everything again
-    placed: Vec<(u32, SelectionContext, Escape)>,
     /// plain escapes into entity fetches: what `split_branches` rebuilds a fetch from
     unit_at: Vec<UnitAt>,
     /// entity fetches with more than units in them: never split
@@ -896,10 +927,6 @@ pub struct Plan<'s, 'o> {
     /// fetch placed from one: a split moves the fetch under the branch holding the unit
     cur_unit: u32,
     from_unit: Vec<(u32, u32, u32)>,
-    skipped: Vec<(SelectionContext, Escape, u32, u32)>,
-    /// replay filters, as a stack (see `replay`)
-    filters: Vec<(TypeId, TypeId)>,
-    clash_memo: FxMap<(u32, u32), bool>,
     /// (context, selection) of the @fromContext arguments the operation may
     /// use: selected wherever a type sets that context
     ctx_sels: Vec<(u32, &'s KeySel)>,
@@ -918,18 +945,19 @@ pub struct Plan<'s, 'o> {
     apart_owner: u32,
     /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
     cur_set: u32,
-    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
-    defer_off: u32,
-    defer_ifs: bool,
     pub defers: Vec<Defer>,
-    /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
-    defer_ids: FxMap<(u32, u32), u32>,
-    defer_memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
-    /// block the entity fetches made right now go to (see `defer_fetch`)
-    cur_defer: u32,
     /// selecting only, keys for hops below included (a context selection:
     /// no `below_parent` comes after it, see `ctx_select`)
     sel_keys: bool,
+    /// two fields that can't merge in one entity selection, and what entity fetches are keyed
+    /// by because of it
+    clash: Clashes,
+    /// the @requires fetch being planned
+    req: ReqSite,
+    /// what fragment replay did, for the second pass
+    replays: Replays,
+    /// the `@defer` block being walked
+    defer_walk: DeferWalk,
 }
 
 /// Entity fetches are merged by response path alone, type conditions left
@@ -946,16 +974,8 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
     let mut p = Plan {
-        typed: FxSet::default(),
-        canon: Vec::new(),
-        clashed: FxSet::default(),
         unit_keys: map_for(op.fields.len() * 6),
-        filters: Vec::new(),
-        clash_memo: FxMap::default(),
         defers: Vec::new(),
-        defer_ids: FxMap::default(),
-        defer_memo: FxMap::default(),
-        cur_defer: NONE,
         sel_keys: false,
         ctx_sels: if s.ctx_args.is_empty() {
             Vec::new()
@@ -963,15 +983,10 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
             ctx_sels(s, op)
         },
         ctx_sets: Vec::new(),
-        typed_exact: FxSet::default(),
-        clashed_exact: FxSet::default(),
-        fetch_canon: Vec::new(),
-        placed: Vec::new(),
         unit_at: Vec::new(),
         unsplit: FxSet::default(),
         cur_unit: NONE,
         from_unit: Vec::new(),
-        skipped: Vec::new(),
         s,
         op,
         nodes: Vec::with_capacity(op.fields.len() * 16),
@@ -999,16 +1014,11 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         prov_ids: FxMap::default(),
         // sized from the operation: these grow with every replay
         same_field: map_for(op.fields.len() * 12),
-        replayed: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
         unit_memo: FxMap::default(),
         unit_objs: FxMap::default(),
         chains: Vec::new(),
         chain_memo: FxMap::default(),
         stashed: FxMap::default(),
-        req_at: NONE,
-        req_prov: NONE,
-        req_conds: NONE,
-        req_dirs: (0, 0),
         keyless: 0,
         deep: DeepPass::Greedy,
         piece_memo: FxMap::default(),
@@ -1017,8 +1027,6 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         query_memo: FxMap::default(),
         root_memo: FxMap::default(),
         root_need: Vec::new(),
-        defer_roots: FxMap::default(),
-        root_later: Vec::new(),
         possible: FxMap::default(),
         possible_pool: Vec::new(),
         pending: Vec::new(),
@@ -1034,14 +1042,35 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         apart_at: Vec::new(),
         apart_owner: NONE,
         cur_set: NONE,
-        defer_off: NONE,
-        defer_ifs: false,
+
+        clash: Clashes::default(),
+        req: ReqSite {
+            at: NONE,
+            prov: NONE,
+            conds: NONE,
+            dirs: (0, 0),
+        },
+        replays: Replays {
+            done: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
+            skipped: Vec::new(),
+            filters: Vec::new(),
+            placed: Vec::new(),
+        },
+        defer_walk: DeferWalk {
+            off: NONE,
+            ifs: false,
+            ids: FxMap::default(),
+            memo: FxMap::default(),
+            cur: NONE,
+            roots: FxMap::default(),
+            later: Vec::new(),
+        },
     };
     if !p.ctx_sels.is_empty() {
         p.mark_ctx_sets();
     }
     p.plan_root();
-    if !p.clashed.is_empty() {
+    if !p.clash.clashed.is_empty() {
         p.again();
     }
     p.split_branches();
@@ -1354,7 +1383,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Was a `... @defer(if: $v)` walked both ways (`defer_if`)?
     pub fn has_defer_if(&self) -> bool {
-        self.defer_ifs
+        self.defer_walk.ifs
     }
 
     /// Type at a response path, from the operation's fields.

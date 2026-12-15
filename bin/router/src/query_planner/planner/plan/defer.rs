@@ -64,17 +64,17 @@ impl<'s, 'o> Plan<'s, 'o> {
         let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
             return c;
         };
-        self.defer_ifs = true;
+        self.defer_walk.ifs = true;
         let atom = |want| cond::Atom { var: v, want };
         let (off, on) = (
             self.none_of(vec![atom(true)]),
             self.none_of(vec![atom(false)]),
         );
-        let prev = std::mem::replace(&mut self.defer_off, id);
+        let prev = std::mem::replace(&mut self.defer_walk.off, id);
         let node = self.get_or_append_child(c.node, SelectionKind::NoneOf(off));
         let conds = self.push_cond((NONE, off), c.conds);
         walk(self, SelectionContext { node, conds, ..c });
-        self.defer_off = prev;
+        self.defer_walk.off = prev;
         let conds = self.push_cond((NONE, on), c.conds);
         SelectionContext { conds, ..c }
     }
@@ -94,12 +94,12 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     pub(super) fn root_block(&mut self, id: u32) -> u32 {
         let next = self.defers.len() as u32;
-        let b = *self.defer_ids.entry((id, 0)).or_insert(next);
+        let b = *self.defer_walk.ids.entry((id, 0)).or_insert(next);
         if b == next {
             self.defers.push(Defer {
                 inline: id,
                 path: 0,
-                parent: self.cur_defer,
+                parent: self.defer_walk.cur,
             });
         }
         b
@@ -111,7 +111,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
-        let b = self.cur_defer;
+        let b = self.defer_walk.cur;
         if let Some(f) = self.primary_with(fid) {
             return (f, true);
         }
@@ -119,15 +119,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         let pref = owners
             .iter()
             .copied()
-            .find(|&g| self.defer_roots.contains_key(&(g, b)))
+            .find(|&g| self.defer_walk.roots.contains_key(&(g, b)))
             .unwrap_or(owners[0]);
         let g = self.root_owner(fid, fd, pref);
-        if let Some(&f) = self.defer_roots.get(&(g, b)) {
+        if let Some(&f) = self.defer_walk.roots.get(&(g, b)) {
             return (f, false);
         }
         let f = self.new_fetch(g, NONE, 0, false);
         self.fetches[f as usize].defer = b;
-        self.defer_roots.insert((g, b), f);
+        self.defer_walk.roots.insert((g, b), f);
         (f, false)
     }
 
@@ -270,7 +270,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         // ponytail: one block per fragment, the same fragment at two paths
         // shares it; key by (fragment, path of the `... @defer`) if that matters
         let b = *self
-            .defer_ids
+            .defer_walk
+            .ids
             .entry((e.defer, 0))
             .or_insert(self.defers.len() as u32);
         if b as usize == self.defers.len() {
@@ -281,7 +282,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             });
         }
         // fetches made for it (providers of required fields too) go to the block
-        let prev = std::mem::replace(&mut self.cur_defer, b);
+        let prev = std::mem::replace(&mut self.defer_walk.cur, b);
         let f = if e.req {
             self.requires_fetch(c, e)
         } else if e.hop {
@@ -289,7 +290,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         } else {
             self.entity_fetch(e.sg, e.rel, c.fetch, false)
         };
-        self.cur_defer = prev;
+        self.defer_walk.cur = prev;
         f
     }
 
@@ -332,13 +333,13 @@ impl<'s, 'o> Plan<'s, 'o> {
         v: u32,
     ) -> u32 {
         let path = self.fetch_path(path);
-        let key = (self.cur_defer, sg, path, v << 1 | req as u32);
-        if let Some(&f) = self.defer_memo.get(&key) {
+        let key = (self.defer_walk.cur, sg, path, v << 1 | req as u32);
+        if let Some(&f) = self.defer_walk.memo.get(&key) {
             return f;
         }
         let f = self.new_fetch(sg, parent, path, req);
-        self.fetches[f as usize].defer = self.cur_defer;
-        self.defer_memo.insert(key, f);
+        self.fetches[f as usize].defer = self.defer_walk.cur;
+        self.defer_walk.memo.insert(key, f);
         f
     }
 }

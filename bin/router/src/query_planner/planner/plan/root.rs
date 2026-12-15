@@ -13,19 +13,19 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
         // root-level `... @defer` once the primary root fetches are known, to reuse them
         let mut i = 0;
-        while i < self.root_later.len() {
+        while i < self.defer_walk.later.len() {
             let DeferredRoot {
                 id,
                 set,
                 mut wraps,
                 conds,
                 parent,
-            } = self.root_later[i].clone();
-            self.cur_defer = parent;
+            } = self.defer_walk.later[i].clone();
+            self.defer_walk.cur = parent;
             let b = self.root_block(id);
-            self.cur_defer = b;
+            self.defer_walk.cur = b;
             self.root_set(set, root_ty, &mut wraps, conds, &mut last_root);
-            self.cur_defer = NONE;
+            self.defer_walk.cur = NONE;
             i += 1;
         }
         // owners of multi-owner fields once every root field made its
@@ -106,12 +106,12 @@ impl<'s, 'o> Plan<'s, 'o> {
                     wraps.push(dirs);
                     self.push_cond(dirs, conds)
                 };
-                self.root_later.push(DeferredRoot {
+                self.defer_walk.later.push(DeferredRoot {
                     id,
                     set: inner,
                     wraps,
                     conds,
-                    parent: self.cur_defer,
+                    parent: self.defer_walk.cur,
                 });
                 continue;
             }
@@ -193,10 +193,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                 *last_root = self.new_fetch(g, NONE, 0, false);
             }
             *last_root
-        } else if self.cur_defer != NONE {
+        } else if self.defer_walk.cur != NONE {
             let (f, reused) = self.defer_root(fid, fd);
             if reused {
-                defer = self.defers[self.cur_defer as usize].inline;
+                defer = self.defers[self.defer_walk.cur as usize].inline;
             }
             f
         } else {

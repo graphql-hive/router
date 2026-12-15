@@ -279,26 +279,26 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut seen = vec![(fd, e.sg)];
         if e.pend != NONE && !e.multi {
             let p = self.pends[e.pend as usize];
-            self.req_at = if p.node_ty == p.o {
+            self.req.at = if p.node_ty == p.o {
                 p.node
             } else {
                 self.get_or_append_child(p.node, SelectionKind::On(p.o))
             };
-            self.req_prov = p.prov;
+            self.req.prov = p.prov;
         }
         let outer = self.apart_owner;
         if e.pend != NONE && !e.multi {
             self.apart_owner = self.pends[e.pend as usize].node;
         }
-        self.req_conds = e.conds;
-        self.req_dirs = self.op.fields[e.field.field_id() as usize].dirs;
+        self.req.conds = e.conds;
+        self.req.dirs = self.op.fields[e.field.field_id() as usize].dirs;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
-        self.req_at = NONE;
-        self.req_prov = NONE;
+        self.req.at = NONE;
+        self.req.prov = NONE;
         self.below_parent(c, e, &s.requires[&(fd, e.sg)], &mut deps);
         self.apart_owner = outer;
-        self.req_conds = NONE;
-        self.req_dirs = (0, 0);
+        self.req.conds = NONE;
+        self.req.dirs = (0, 0);
         if e.hop {
             // keyed by a hop key: its fields from their providers too
             let sel = &s.ty(e.ty).keys[e.key as usize].sel;
@@ -484,13 +484,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             let Ok(Some((h, k))) = self.provider_in(ty, *n, sub, c.sg, &mut hopping) else {
                 continue;
             };
-            if self.req_at != NONE
+            if self.req.at != NONE
                 && sel.fargs[i].is_empty()
                 && (sub.fields.is_empty()
                     && sub.on.is_empty()
-                    && self.selected_plain(self.req_at, *n)
+                    && self.selected_plain(self.req.at, *n)
                     || self
-                        .provided(self.req_prov, ty, *n)
+                        .provided(self.req.prov, ty, *n)
                         .is_some_and(|k| covers(k, sub)))
             {
                 continue; // the parent has it (through @provides)
@@ -526,8 +526,8 @@ impl<'s, 'o> Plan<'s, 'o> {
                 let mut more = self.providers_of(c, ty, rel, ksel, seen);
                 seen.pop();
                 // and what's below the parent's key fields, hopped from there
-                if self.req_at != NONE {
-                    let at = self.req_at;
+                if self.req.at != NONE {
+                    let at = self.req.at;
                     self.below_parent_at(c, ty, NONE, rel, Some(at), ksel, &mut more);
                 }
                 self.add_deps(hf, more);
@@ -891,9 +891,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         if p.req == NONE {
             return;
         }
-        self.req_prov = p.prov;
+        self.req.prov = p.prov;
         self.select_required(target, p.o, p.req, p.target, p.from, 0);
-        self.req_prov = NONE;
+        self.req.prov = NONE;
     }
 
     /// Required fields: select them here, or the key of whoever provides them
@@ -927,7 +927,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // every depth here is on `o`, where the parent's @provides applies too (a hop key)
             if sel.fargs[i].is_empty()
                 && self
-                    .provided(self.req_prov, o, *n)
+                    .provided(self.req.prov, o, *n)
                     .is_some_and(|k| covers(k, sub))
             {
                 self.ensure(target, *n, sub);

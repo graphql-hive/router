@@ -798,7 +798,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.entity_fetch(e.sg, e.rel, c.fetch, false)
         };
         if !self.stats.second_pass {
-            self.placed.push((ef, c, e));
+            self.replays.placed.push((ef, c, e));
         }
         if self.cur_unit != NONE && ef != c.fetch {
             self.from_unit.push((ef, c.fetch, self.cur_unit));
@@ -870,7 +870,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         } {
             Some(other) if other != unit && self.units_clash(other, unit) => {
                 let plain = self.paths.plain[self.fetches[ef as usize].path as usize];
-                if self.typed_exact.contains(&plain) {
+                if self.clash.typed_exact.contains(&plain) {
                     // same type conditions, still can't merge: would need aliases
                     self.record_issue(
                         IssueKind::UnmergeableFields,
@@ -878,10 +878,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                         self.op.fields[e.field.field_id() as usize].name,
                     );
                 }
-                self.clashed_exact.insert(plain);
+                self.clash.clashed_exact.insert(plain);
                 // the path and every prefix
                 let mut p = plain;
-                while p != 0 && self.clashed.insert(p) {
+                while p != 0 && self.clash.clashed.insert(p) {
                     p = self.paths.nodes[p as usize].0;
                 }
             }
@@ -1328,11 +1328,11 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn units_clash(&mut self, a: u32, b: u32) -> bool {
         let k = (a.min(b), a.max(b));
-        if let Some(&r) = self.clash_memo.get(&k) {
+        if let Some(&r) = self.clash.memo.get(&k) {
             return r;
         }
         let r = self.clashes(a, b);
-        self.clash_memo.insert(k, r);
+        self.clash.memo.insert(k, r);
         r
     }
 

@@ -216,8 +216,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// fetches are keyed, so they're all reused; only the fetch walk reruns.
     pub(super) fn again(&mut self) {
         self.stats.second_pass = true;
-        self.typed = std::mem::take(&mut self.clashed);
-        self.typed_exact = std::mem::take(&mut self.clashed_exact);
+        self.clash.typed = std::mem::take(&mut self.clash.clashed);
+        self.clash.typed_exact = std::mem::take(&mut self.clash.clashed_exact);
         // drop the fetches at clashed paths and everything below them
         let n = self.fetches.len();
         let mut dead: Vec<bool> = self
@@ -226,6 +226,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             .map(|x| {
                 x.is_entity()
                     && self
+                        .clash
                         .typed_exact
                         .contains(&self.paths.plain[x.path as usize])
             })
@@ -251,7 +252,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.fetch_memo.retain(|_, f| !dead[*f as usize]);
         self.unit_keys.clear();
         // place again what went into them, now keyed by typed paths
-        let placed = std::mem::take(&mut self.placed);
+        let placed = std::mem::take(&mut self.replays.placed);
         for &(ef, c, e) in &placed {
             if dead[ef as usize] && !dead[c.fetch as usize] {
                 self.escape_at(c, e);
@@ -259,9 +260,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         // and the replays skipped as done, that lead to a clashed path: done
         // for one branch only, which may now be a different fetch
-        let skipped = std::mem::take(&mut self.skipped);
+        let skipped = std::mem::take(&mut self.replays.skipped);
         for &(c, e, path, econds) in &skipped {
-            if !dead[c.fetch as usize] && self.typed.contains(&self.paths.plain[path as usize]) {
+            if !dead[c.fetch as usize]
+                && self.clash.typed.contains(&self.paths.plain[path as usize])
+            {
                 let fp = self.fpath(path);
                 if self.first_replay(&e, fp, c.fetch, econds) {
                     self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
@@ -312,7 +315,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         self.fetch_memo.clear();
-        self.defer_memo.clear();
+        self.defer_walk.memo.clear();
     }
 
     pub(super) fn new_fetch(&mut self, sg: SubgraphId, parent: u32, path: u32, req: bool) -> u32 {
@@ -341,10 +344,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// The path entity fetches (and replays) are keyed by: type conditions
     /// left out, except on the way to a path that needs them.
     pub(super) fn fpath(&mut self, path: u32) -> u32 {
-        if self.typed.is_empty() {
+        if self.clash.typed.is_empty() {
             return self.paths.plain[path as usize];
         }
-        if let Some(&c) = self.canon.get(path as usize).filter(|&&c| c != NONE) {
+        if let Some(&c) = self.clash.canon.get(path as usize).filter(|&&c| c != NONE) {
             return c;
         }
         let (parent, key, list, on) = self.paths.nodes[path as usize];
@@ -352,14 +355,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             0
         } else {
             let cp = self.fpath(parent);
-            let keep = on != NONE && self.typed.contains(&self.paths.plain[path as usize]);
+            let keep = on != NONE && self.clash.typed.contains(&self.paths.plain[path as usize]);
             self.paths
                 .child(cp, key, list, if keep { on } else { NONE })
         };
-        if self.canon.len() <= path as usize {
-            self.canon.resize(path as usize + 1, NONE);
+        if self.clash.canon.len() <= path as usize {
+            self.clash.canon.resize(path as usize + 1, NONE);
         }
-        self.canon[path as usize] = c;
+        self.clash.canon[path as usize] = c;
         c
     }
 
@@ -367,21 +370,26 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// path that clashed.
     pub(super) fn fetch_path(&mut self, path: u32) -> u32 {
         let plain = self.paths.plain[path as usize];
-        if self.typed_exact.is_empty() {
+        if self.clash.typed_exact.is_empty() {
             return plain;
         }
-        if let Some(&c) = self.fetch_canon.get(path as usize).filter(|&&c| c != NONE) {
+        if let Some(&c) = self
+            .clash
+            .fetch_canon
+            .get(path as usize)
+            .filter(|&&c| c != NONE)
+        {
             return c;
         }
-        let c = if self.typed_exact.contains(&plain) {
+        let c = if self.clash.typed_exact.contains(&plain) {
             path
         } else {
             plain
         };
-        if self.fetch_canon.len() <= path as usize {
-            self.fetch_canon.resize(path as usize + 1, NONE);
+        if self.clash.fetch_canon.len() <= path as usize {
+            self.clash.fetch_canon.resize(path as usize + 1, NONE);
         }
-        self.fetch_canon[path as usize] = c;
+        self.clash.fetch_canon[path as usize] = c;
         c
     }
 
@@ -404,7 +412,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         req: bool,
         v: u32,
     ) -> u32 {
-        if self.cur_defer != NONE && self.fetches[parent as usize].defer != self.cur_defer {
+        if self.defer_walk.cur != NONE && self.fetches[parent as usize].defer != self.defer_walk.cur
+        {
             return self.block_fetch(sg, path, parent, req, v);
         }
         let typed = path;

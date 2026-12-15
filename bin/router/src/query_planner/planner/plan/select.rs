@@ -221,11 +221,11 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `node`, under the conditions of the field required fields are fetched for
     pub(super) fn under_req_conds(&mut self, mut node: u32) -> u32 {
-        for span in self.cond_list(self.req_conds) {
+        for span in self.cond_list(self.req.conds) {
             node = self.find_cond(node, span);
         }
-        if self.req_dirs.0 != self.req_dirs.1 {
-            for span in cond_dirs(self.op, self.req_dirs) {
+        if self.req.dirs.0 != self.req.dirs.1 {
+            for span in cond_dirs(self.op, self.req.dirs) {
                 node = self.find_cond(node, span);
             }
         }

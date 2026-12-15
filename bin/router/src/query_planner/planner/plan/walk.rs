@@ -90,7 +90,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     pub(super) fn walk_inline(&mut self, c: SelectionContext, iid: u32) {
         let inl = &self.op.inlines[iid as usize];
         let deferred =
-            inl.dirs.0 != inl.dirs.1 && self.defer_off != iid && self.deferrable(c, inl.dirs);
+            inl.dirs.0 != inl.dirs.1 && self.defer_walk.off != iid && self.deferrable(c, inl.dirs);
         let c = if deferred {
             let c = self.defer_if(c, iid, inl.dirs, |p, c| p.walk_inline(c, iid));
             SelectionContext { defer: iid, ..c }
@@ -193,8 +193,8 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Can object type `o` show up where every filter allows?
     fn passes(&mut self, from: usize, sg: SubgraphId, o: TypeId) -> bool {
-        for i in from..self.filters.len() {
-            let (t, outer) = self.filters[i];
+        for i in from..self.replays.filters.len() {
+            let (t, outer) = self.replays.filters[i];
             if !self.can_be(t, sg, o) || !self.can_be(outer, sg, o) {
                 return false;
             }
@@ -212,10 +212,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         filter: (TypeId, TypeId),
         on: TypeId,
     ) {
-        let mark = self.filters.len();
-        self.filters.push(filter);
+        let mark = self.replays.filters.len();
+        self.replays.filters.push(filter);
         self.replay(c, range, base, conds, mark, on);
-        self.filters.truncate(mark);
+        self.replays.filters.truncate(mark);
     }
 
     fn inline_node(&mut self, parent: u32, iid: u32) -> u32 {
@@ -247,8 +247,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         if t != c.ty && s.is_iobj(c.ty, c.sg) {
             return self.fetch_real(c, Item::spread(sid));
         }
-        let deferred =
-            sp.dirs.0 != sp.dirs.1 && self.defer_off != sid | SPREAD && self.deferrable(c, sp.dirs);
+        let deferred = sp.dirs.0 != sp.dirs.1
+            && self.defer_walk.off != sid | SPREAD
+            && self.deferrable(c, sp.dirs);
         let c = if deferred {
             let c = self.defer_if(c, sid | SPREAD, sp.dirs, |p, c| p.walk_spread(c, sid));
             SelectionContext {
@@ -454,7 +455,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Notes `e`'s list replayed here: false when it was already.
     pub(super) fn first_replay(&mut self, e: &Escape, path: u32, fetch: u32, conds: u32) -> bool {
-        self.replayed.insert(ReplayKey {
+        self.replays.done.insert(ReplayKey {
             list: e.range.0,
             path,
             fetch,
@@ -521,13 +522,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                 !self.first_replay(&e, fp, c.fetch, econds)
             } {
                 if !self.stats.second_pass {
-                    self.skipped.push((c, e, path, econds));
+                    self.replays.skipped.push((c, e, path, econds));
                 }
                 return;
             }
             if at_root {
-                let mark = self.filters.len();
-                self.filters.push((e.ty, e.outer));
+                let mark = self.replays.filters.len();
+                self.replays.filters.push((e.ty, e.outer));
                 self.replay(
                     c,
                     e.range,
@@ -536,7 +537,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     from,
                     if e.on != NONE { e.on } else { on },
                 );
-                self.filters.truncate(mark);
+                self.replays.filters.truncate(mark);
             } else {
                 self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
             }
