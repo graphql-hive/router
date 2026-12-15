@@ -255,11 +255,18 @@ impl Telemetry {
     /// Used only for tests because of the global static MAX_LEVEL in tracing, which makes it
     /// impossible to have concurrent telemetry-enabled and telemetry-disabled tests without
     /// affecting each other.
-    ///
+    #[cfg(feature = "testing")]
+    pub fn init_testing_subscriber(
+        config: &HiveRouterConfig,
+    ) -> Result<(Self, impl tracing::Subscriber), TelemetryInitError> {
+        Self::init_testing_subscriber_with_writer(config, std::io::sink)
+    }
+
+    /// Initializes a test subscriber with a second log destination.
     /// Logs go to stdout like in production and are also copied to `log_writer`
     /// synchronously, so a test can read the logs of exactly this router.
     #[cfg(feature = "testing")]
-    pub fn init_testing_subscriber<W>(
+    pub fn init_testing_subscriber_with_writer<W>(
         config: &HiveRouterConfig,
         log_writer: W,
     ) -> Result<(Self, impl tracing::Subscriber), TelemetryInitError>
