@@ -65,6 +65,9 @@ impl Diagnostic {
     }
 
     fn at(mut self, location: Location) -> Self {
+        if self.code == "GRAPHQL_ERROR" {
+            self.code = "GRAPH_QL_ERROR";
+        }
         let argument = self.argument.as_deref().unwrap_or_default();
         let suffix = if argument.is_empty() {
             String::new()
@@ -140,6 +143,9 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 .at(location.clone()),
             );
         }
+        let missing_scheme = args["http"]["baseURL"]
+            .as_str()
+            .is_some_and(|url| !url.contains('{') && !url.contains("://"));
         match Source::compile(schema.version, args) {
             Ok(source) => {
                 if check_headers(&source.http.headers, &location, &mut diagnostics) {
@@ -151,6 +157,16 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                     .source(&source, &mut errors);
                     diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
                 }
+            }
+            Err(error) if missing_scheme && error.argument.as_deref() == Some("http.baseURL") => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        "INVALID_URL_SCHEME",
+                        "http.baseURL",
+                        "expected an absolute HTTP or HTTPS URL",
+                    )
+                    .at(location),
+                );
             }
             Err(error) => diagnostics.push(error.at(location)),
         }
@@ -178,33 +194,29 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
             continue;
         }
         let explicit_false = args.get("entity") == Some(&Value::Bool(false));
-        if args.get("http").is_some() {
-            if let Some(name) = args.get("source").and_then(Value::as_str) {
-                if !sources.contains_key(name) {
-                    let code = if sources.is_empty() {
-                        "NO_SOURCES_DEFINED"
-                    } else {
-                        "SOURCE_NAME_MISMATCH"
-                    };
-                    diagnostics.push(
-                        Diagnostic::new(
-                            code,
-                            "source",
-                            format!("no @source named {name:?} is defined"),
-                        )
-                        .at(location),
-                    );
+        let source_error = args["source"]
+            .as_str()
+            .filter(|name| args.get("http").is_some() && !sources.contains_key(*name))
+            .map(|name| {
+                let code = if sources.is_empty() {
+                    "NO_SOURCES_DEFINED"
+                } else {
+                    "SOURCE_NAME_MISMATCH"
+                };
+                Diagnostic::new(
+                    code,
+                    "source",
+                    format!("no @source named {name:?} is defined"),
+                )
+            });
+        let connector =
+            match Connector::compile_for_validation(schema.version, position, args, source_error) {
+                Ok(connector) => connector,
+                Err(errors) => {
+                    diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
                     continue;
                 }
-            }
-        }
-        let connector = match Connector::compile(schema.version, position, args) {
-            Ok(connector) => connector,
-            Err(error) => {
-                diagnostics.push(error.at(location));
-                continue;
-            }
-        };
+            };
         if connector.selection.is_empty() {
             diagnostics.push(
                 Diagnostic::new("INVALID_SELECTION", "selection", "a mapping is required")
