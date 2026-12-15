@@ -290,6 +290,11 @@ impl<'a> SchemaCoordinatesVisitor<'a> {
             return;
         };
 
+        if entries.is_empty() {
+            coordinates.insert(input_type.name.to_string());
+            return;
+        }
+
         for (key, field_value) in entries.iter() {
             let Some(field) = input_type.fields.iter().find(|field| field.name == key) else {
                 continue;
@@ -573,6 +578,10 @@ impl<'a> OperationVisitor<'a, SchemaCoordinatesContext<'a>> for SchemaCoordinate
             return;
         }
         if let Some(TypeDefinition::InputObject(input_object_def)) = info.current_input_type() {
+            if object_value.is_empty() {
+                ctx.schema_coordinates
+                    .insert(input_object_def.name.to_string());
+            }
             object_value.iter().for_each(|(name, value)| {
                 if let Some(field) = input_object_def
                     .fields
