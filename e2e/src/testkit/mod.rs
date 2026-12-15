@@ -924,10 +924,11 @@ impl TestRouter<Built> {
         let config = self.config.take().unwrap();
         let logs = self.capture_logs.then(LogSink::default);
         let log_writer = logs.clone();
-        let (telemetry, subscriber) = Telemetry::init_testing_subscriber(config, move || {
-            tracing_subscriber::fmt::writer::OptionalWriter::from(log_writer.clone())
-        })
-        .expect("failed to initialize telemetry subscriber");
+        let (telemetry, subscriber) =
+            Telemetry::init_testing_subscriber_with_writer(config, move || {
+                tracing_subscriber::fmt::writer::OptionalWriter::from(log_writer.clone())
+            })
+            .expect("failed to initialize telemetry subscriber");
         let subscription_guard = tracing::subscriber::set_default(subscriber);
         let prometheus = telemetry
             .prometheus
