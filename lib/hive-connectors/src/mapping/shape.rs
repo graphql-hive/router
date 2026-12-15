@@ -514,7 +514,7 @@ fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
 }
 
 impl Method {
-    fn accepts(self, args: Option<&[Expr]>) -> bool {
+    pub(super) fn accepts(self, args: Option<&[Expr]>) -> bool {
         use Method::*;
         let n = args.map_or(0, <[Expr]>::len);
         match self {

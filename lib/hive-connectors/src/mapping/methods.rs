@@ -19,6 +19,9 @@ impl Eval<'_> {
             eval.problems += 1;
             None
         };
+        if matches!(method, JsonParse | JsonStringify) && !method.accepts(args) {
+            return fail(self);
+        }
         let has_args = args.is_some();
         let args = args.unwrap_or_default();
         let arg = |eval: &mut Self| match args.first() {
@@ -33,8 +36,6 @@ impl Eval<'_> {
                     | Size
                     | Entries
                     | Not
-                    | JsonParse
-                    | JsonStringify
                     | KeysToCamelCase
                     | KeysToCamelCaseDeep
                     | Trim
