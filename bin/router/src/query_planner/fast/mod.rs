@@ -157,7 +157,7 @@ impl<'s> PlannerSchemas<'s> {
             held = self
                 .schema_for_mask(input.labels)
                 .ok_or(ProgramError::Unplannable(
-                    "the supergraph can't load with these override labels",
+                    "the supergraph can't load with these override labels".into(),
                 ))?;
             &*held
         };
@@ -172,7 +172,19 @@ impl<'s> PlannerSchemas<'s> {
         let p = plan::plan_with(s, &op, reuse);
         // nothing can fetch what the operation asks for there
         if let Some(spot) = p.spots.first() {
-            return Err(ProgramError::Unplannable(spot.kind.as_str()));
+            let t = if spot.ty == schema::NONE {
+                "?"
+            } else {
+                s.type_name(spot.ty)
+            };
+            let f = if spot.field == schema::NONE {
+                ""
+            } else {
+                s.names.name(spot.field)
+            };
+            return Err(ProgramError::Unplannable(
+                format!("{} at {t}.{f}", spot.kind.as_str()).into(),
+            ));
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         let opts = crate::fast_exec::program::CompileOptions {
@@ -547,6 +559,45 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(body.contains("INTERNAL_SERVER_ERROR"), "{body}");
     }
 
+    // finding where @fromContext values come from walks each repeated fragment spread once:
+    // fragments that spread the next one twice made it 2^depth
+    #[test]
+    fn context_walk_with_fragments_spread_twice_is_linear() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let mut q = String::from("{ ps { ...F0 } }");
+        for i in 0..24 {
+            q.push_str(&format!(
+                " fragment F{i} on P {{ ...F{n} ...F{n} }}",
+                n = i + 1
+            ));
+        }
+        q.push_str(" fragment F24 on P { items { price } }");
+        let start = std::time::Instant::now();
+        let program = fast
+            .program(&input(&parse(&q), &[], false), None, |_| usize::MAX)
+            .unwrap();
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert_eq!(program.requests.len(), 2);
+    }
+
     // a @fromContext request with copies per value still carries the forwarded name
     #[test]
     fn forwarded_name_goes_on_requests_with_copies() {
@@ -893,8 +944,8 @@ fn named_head(head: &[u8], full: &str) -> Option<Vec<u8>> {
 pub enum ProgramError {
     /// The document has no operation to plan: validation catches it, unless a plugin skipped it
     Invalid(op::OpError),
-    /// The planner can't plan the operation: what it ran into
-    Unplannable(&'static str),
+    /// The planner can't plan the operation: what it ran into, and where
+    Unplannable(std::borrow::Cow<'static, str>),
     /// The operation doesn't fit the program's u16 ids: what's too large
     TooLarge(&'static str),
 }

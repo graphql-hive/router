@@ -10,7 +10,7 @@ use crate::executor::execution::plan::OperationRun;
 use crate::executor::execution::plan::{
     defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
-    SubscriptionRun,
+    RunOptions, SubscriptionRun,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
@@ -357,22 +357,23 @@ pub async fn execute_plan<'exec>(
                 supergraph,
                 app_state,
                 &planned_request.client_request_details,
-                planned_request.connection_fingerprint,
-                query_plan,
-                request_extensions.as_deref(),
-                planned_request.plugin_req_state.as_ref(),
-                planned_request
-                    .demand_control
-                    .as_deref()
-                    .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
-                None,
-                None,
-                plugins
-                    .as_ref()
-                    .map_or(!planned_request.program.mutation, |(start, _)| {
-                        start.dedupe_subgraph_requests
-                    }),
-                planned_request.introspection_data.clone(),
+                RunOptions {
+                    connection_fingerprint: planned_request.connection_fingerprint,
+                    query_plan,
+                    request_extensions: request_extensions.as_deref(),
+                    plugin_req_state: planned_request.plugin_req_state.as_ref(),
+                    demand_control: planned_request
+                        .demand_control
+                        .as_deref()
+                        .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
+                    dedupe: plugins
+                        .as_ref()
+                        .map_or(!planned_request.program.mutation, |(start, _)| {
+                            start.dedupe_subgraph_requests
+                        }),
+                    local: planned_request.introspection_data.clone(),
+                    ..Default::default()
+                },
             )
             .await?;
             let mut executed = executed;

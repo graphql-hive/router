@@ -859,13 +859,15 @@ pub async fn execute_pipeline<'exec>(
                 .map_err(|why| {
                     // the request's program planned fine, so this is the router's own bug
                     tracing::error!(why, "can't show the operation's plan");
-                    InternalPipelineError::QueryPlanBuildFailed("can't show the operation's plan")
+                    InternalPipelineError::QueryPlanBuildFailed(
+                        "can't show the operation's plan".into(),
+                    )
                 })?;
             // one with nothing to plan isn't timed, as for the request's own
             let nothing = prepared_query_plan.program.requests.is_empty();
             if !nothing && timeout.bail_if_cancelled().is_err() {
                 return Err(InternalPipelineError::QueryPlanBuildFailed(
-                    "query planning timed out",
+                    "query planning timed out".into(),
                 )
                 .into());
             }

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Fragment spreads `mark_ctx_in` walked: (set, position, its type, read as, contexts above)
+type Walked = FxMap<(u32, u32, TypeId, TypeId, Box<[u32]>), ()>;
+
 impl<'s, 'o> Planner<'s, 'o> {
     /// Does field `fd` read @fromContext arguments in `sg`? A planner-added one is then fetched
     /// apart, through an entity fetch that gets the context value (`req_field`)
@@ -22,11 +25,23 @@ impl<'s, 'o> Planner<'s, 'o> {
         cxs.dedup();
         let ty = self.plan.root_ty();
         let above = vec![NONE; cxs.len()];
-        self.mark_ctx_in(self.op.root, self.op.root, ty, ty, &cxs, &above);
+        let mut walked = FxMap::default();
+        self.mark_ctx_in(
+            self.op.root,
+            self.op.root,
+            ty,
+            ty,
+            &cxs,
+            &above,
+            &mut walked,
+        );
     }
 
     /// `set` is (part of) position `pos` of type `pos_ty`, read as `ty`; `above` has, per
-    /// context, the nearest position strictly above `pos` that sets it.
+    /// context, the nearest position strictly above `pos` that sets it. A fragment spread
+    /// again with all of that the same marks nothing new (marks only turn on), so `walked`
+    /// has the ones done: fragments that spread the next one twice stay linear.
+    #[allow(clippy::too_many_arguments)]
     fn mark_ctx_in(
         &mut self,
         set: u32,
@@ -35,8 +50,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         ty: TypeId,
         cxs: &[u32],
         above: &[u32],
+        walked: &mut Walked,
     ) {
-        // ponytail: walks the operation as written, fragments expanded at every spread
         let s = self.s;
         let op = self.op;
         // what children of `pos` see above them
@@ -76,7 +91,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     }
                     if f.set != NONE {
                         let ret = s.fields[fd as usize].ret;
-                        self.mark_ctx_in(f.set, f.set, ret, ret, cxs, &here);
+                        self.mark_ctx_in(f.set, f.set, ret, ret, cxs, &here, walked);
                     }
                 }
                 Sel::Inline(iid) => {
@@ -85,12 +100,15 @@ impl<'s, 'o> Planner<'s, 'o> {
                         .cond
                         .and_then(|c| s.type_by_name(op.text(c)))
                         .unwrap_or(ty);
-                    self.mark_ctx_in(inl.set, pos, pos_ty, t, cxs, above);
+                    self.mark_ctx_in(inl.set, pos, pos_ty, t, cxs, above, walked);
                 }
                 Sel::Spread(sid) => {
                     let fr = &op.frags[op.spreads[sid as usize].frag as usize];
                     let t = s.type_by_name(op.text(fr.cond)).unwrap_or(ty);
-                    self.mark_ctx_in(fr.set, pos, pos_ty, t, cxs, above);
+                    let key = (fr.set, pos, pos_ty, t, Box::from(above));
+                    if walked.insert(key, ()).is_none() {
+                        self.mark_ctx_in(fr.set, pos, pos_ty, t, cxs, above, walked);
+                    }
                 }
             }
         }

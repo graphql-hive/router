@@ -193,17 +193,19 @@ pub(crate) async fn defer_query_plan(
             &d.supergraph,
             &d.shared_state,
             &client_request,
-            d.connection_fingerprint,
-            None,
-            d.request_extensions.as_deref(),
-            plugin_state.as_ref(),
-            d.demand_control
-                .as_deref()
-                .map(|dc| (dc, &d.variable_payload.variables_map)),
-            None,
-            Some(&mut progress),
-            dedupe,
-            d.local.clone(),
+            RunOptions {
+                connection_fingerprint: d.connection_fingerprint,
+                request_extensions: d.request_extensions.as_deref(),
+                plugin_req_state: plugin_state.as_ref(),
+                demand_control: d
+                    .demand_control
+                    .as_deref()
+                    .map(|dc| (dc, &d.variable_payload.variables_map)),
+                progress: Some(&mut progress),
+                dedupe,
+                local: d.local.clone(),
+                ..Default::default()
+            },
         );
         let executed = match d.deadline {
             Some(deadline) => {

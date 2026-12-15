@@ -2,12 +2,6 @@
 
 use super::*;
 
-pub(super) fn is_subscription(program: &ExecutionProgram, index: u32) -> bool {
-    program.requests[index as usize]
-        .body_prefix
-        .starts_with(b"{\"query\":\"subscription")
-}
-
 /// A subscription event as the answer of request `ticket`. Its errors go to the client as the
 /// subgraph sent them.
 pub(super) fn answer_with_event(
@@ -38,7 +32,7 @@ pub(crate) fn subscription_request(
     run.prepare_ready_requests(&mut outgoing);
     let index = outgoing
         .iter()
-        .position(|o| is_subscription(program, run.request_of(o.ticket)))?;
+        .position(|o| program.is_subscription(run.request_of(o.ticket)))?;
     Some(outgoing.swap_remove(index).body)
 }
 
@@ -73,12 +67,9 @@ where
     if let Some(members) = &sub.request_extensions {
         with_extensions(&mut body, members);
     }
-    let sg: Box<str> = sub
-        .program
-        .requests
-        .iter()
-        .find(|r| r.body_prefix.starts_with(b"{\"query\":\"subscription"))
-        .map(|r| r.sg_name.clone())
+    let sg: Box<str> = (0..sub.program.requests.len() as u32)
+        .find(|&i| sub.program.is_subscription(i))
+        .map(|i| sub.program.requests[i as usize].sg_name.clone())
         .unwrap_or_default();
     let context = || LazyPlanContext {
         subgraph_name: || Some(sg.to_string()),
@@ -196,17 +187,16 @@ where
                 &sub.supergraph,
                 &sub.shared_state,
                 &client_request,
-                sub.connection_fingerprint,
-                None,
-                sub.request_extensions.as_deref(),
-                None,
-                sub.demand_control
-                    .as_deref()
-                    .map(|dc| (dc, &sub.variable_payload.variables_map)),
-                Some(&event),
-                None,
-                false,
-                None,
+                RunOptions {
+                    connection_fingerprint: sub.connection_fingerprint,
+                    request_extensions: sub.request_extensions.as_deref(),
+                    demand_control: sub
+                        .demand_control
+                        .as_deref()
+                        .map(|dc| (dc, &sub.variable_payload.variables_map)),
+                    event: Some(&event),
+                    ..Default::default()
+                },
             )
             .await;
             match executed {

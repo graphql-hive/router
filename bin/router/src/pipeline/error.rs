@@ -200,7 +200,7 @@ pub enum ClientPipelineError {
 pub enum InternalPipelineError {
     #[error("Failed to produce a plan: {0}")]
     #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]
-    QueryPlanBuildFailed(&'static str),
+    QueryPlanBuildFailed(std::borrow::Cow<'static, str>),
 
     #[error("No supergraph available yet, unable to process request")]
     #[strum(serialize = "NO_SUPERGRAPH_AVAILABLE")]

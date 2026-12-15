@@ -19,8 +19,30 @@ pub(crate) fn stuck(run: &mut OperationRun, masking: Option<&ErrorMaskingRuntime
     run.error(&error_json(error, masking));
 }
 
+/// What a run of `run_query_plan` does besides sending the requests, by caller: none of it
+/// is needed, so callers name only what they use
+#[derive(Default)]
+pub(crate) struct RunOptions<'a, 'g, 'p> {
+    pub connection_fingerprint: Option<ConnectionFingerprint>,
+    /// The plan for `extensions.queryPlan`, as JSON
+    pub query_plan: Option<&'a [u8]>,
+    /// Members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
+    pub request_extensions: Option<&'a [u8]>,
+    pub plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    /// With the coerced variables, to price input objects
+    pub demand_control: Option<(&'a DemandControlExecutionContext, &'a Option<VariablesMap>)>,
+    /// A subscription's event: the answer of its own request, which isn't sent
+    pub event: Option<&'a SubgraphResponse<'a>>,
+    /// `@defer`: called as requests finish, with the one that just did. True stops the run,
+    /// every part is out.
+    pub progress: Option<&'a mut Progress<'g, 'p>>,
+    /// Merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
+    pub dedupe: bool,
+    /// The root fields the router answers itself, see `OperationRun::answer_root`
+    pub local: Option<Bytes>,
+}
+
 /// Runs the plan: sends the subgraph requests and merges what they answer
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_query_plan<'p>(
     program: &'p ExecutionProgram,
     fast: &'p PlannerSchemas<'_>,
@@ -28,24 +50,19 @@ pub(crate) async fn run_query_plan<'p>(
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,
     client_request: &ClientRequestDetails<'_>,
-    connection_fingerprint: Option<ConnectionFingerprint>,
-    // the plan for `extensions.queryPlan`, as JSON
-    query_plan: Option<&[u8]>,
-    // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
-    request_extensions: Option<&[u8]>,
-    plugin_req_state: Option<&PluginRequestState<'_>>,
-    // with the coerced variables, to price input objects
-    demand_control: Option<(&DemandControlExecutionContext, &Option<VariablesMap>)>,
-    // a subscription's event: the answer of its own request, which isn't sent
-    mut event: Option<&SubgraphResponse<'_>>,
-    // `@defer`: called as requests finish, with the one that just did. True stops the run,
-    // every part is out.
-    mut progress: Option<&mut Progress<'_, 'p>>,
-    // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
-    dedupe: bool,
-    // the root fields the router answers itself, see `OperationRun::answer_root`
-    local: Option<Bytes>,
+    options: RunOptions<'_, '_, 'p>,
 ) -> Result<Executed<'p, 'p>, PipelineError> {
+    let RunOptions {
+        connection_fingerprint,
+        query_plan,
+        request_extensions,
+        plugin_req_state,
+        demand_control,
+        mut event,
+        mut progress,
+        dedupe,
+        local,
+    } = options;
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     // a single response's or a part's errors are masked after the telemetry recorded them, and
@@ -77,7 +94,7 @@ pub(crate) async fn run_query_plan<'p>(
             mut body,
         } in outgoing.drain(..)
         {
-            if is_subscription(program, run.request_of(request)) {
+            if program.is_subscription(run.request_of(request)) {
                 if let Some(event) = event.take() {
                     answer_with_event(&mut run, request, event, masking);
                     answered = true;
@@ -89,8 +106,7 @@ pub(crate) async fn run_query_plan<'p>(
             }
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let span = subgraph_span(sg, &body);
-            // a mutation's entity calls are queries: APQ retries them with the full text
-            let is_query = !body.starts_with(b"{\"query\":\"mutation");
+            let is_query = !program.sends_mutation(run.request_of(request));
             let mut headers = HeaderMap::new();
             let affected = program.requests[run.request_of(request) as usize]
                 .affected_path

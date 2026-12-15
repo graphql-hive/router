@@ -51,6 +51,7 @@ pub struct ExecutionProgram {
     /// Enum values, by `FieldLayout::child` of an enum leaf
     pub enums: Vec<Box<[Box<[u8]>]>>,
     pub mutation: bool,
+    pub subscription: bool,
     pub root_type: Box<str>,
     /// Type names a step keeps (an abstract type's objects, or one object type)
     pub type_sets: Vec<Box<[Box<[u8]>]>>,
@@ -306,6 +307,19 @@ impl CtxReq {
     }
 }
 
+impl ExecutionProgram {
+    /// Request `index` sends the operation's mutation fields: APQ doesn't retry it with the
+    /// full text. Its entity calls and root queries merged at a path are queries.
+    pub fn sends_mutation(&self, index: u32) -> bool {
+        self.mutation && matches!(self.requests[index as usize].kind, RequestKind::Root)
+    }
+
+    /// Request `index` is the subscription itself, the others fetch for its events
+    pub fn is_subscription(&self, index: u32) -> bool {
+        self.subscription && matches!(self.requests[index as usize].kind, RequestKind::Root)
+    }
+}
+
 pub enum RequestKind {
     /// Its `data` merges into the root object
     Root,
@@ -555,6 +569,7 @@ fn build_inner(
         conds: b.conds,
         enums: b.enums,
         mutation: p.op.mutation,
+        subscription: p.op.subscription,
         root_type: s.type_name(root_type).into(),
         type_sets: std::mem::take(&mut b.type_sets),
         guards: std::mem::take(&mut b.guards),
@@ -1007,6 +1022,17 @@ type DeferArgs<'a> = (Option<Box<str>>, Option<&'a str>, bool);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uses_var_skips_strings() {
+        use super::text::uses_var;
+        assert!(uses_var("{f(a:$x)}", "x"));
+        assert!(!uses_var("{f(a:$xy)}", "x"));
+        assert!(!uses_var(r#"{f(a:"$x")}"#, "x"));
+        assert!(!uses_var(r#"{f(a:"\"$x")}"#, "x"));
+        assert!(!uses_var(r#"{f(a:"""$x""")}"#, "x"));
+        assert!(uses_var(r#"{f(a:"$y",b:$x)}"#, "x"));
+    }
+
     #[test]
     fn json_string_escapes() {
         let mut out = Vec::new();

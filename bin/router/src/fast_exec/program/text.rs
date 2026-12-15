@@ -113,12 +113,26 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
     })
 }
 
-/// Whether `text` has `$name` (the whole name)
+/// Whether `text` has `$name` (the whole name); a `$` inside a string (`"$s"`) isn't one
 pub(super) fn uses_var(text: &str, name: &str) -> bool {
-    let pat = format!("${name}");
-    text.match_indices(&pat).any(|(i, _)| {
-        !text[i + pat.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-    })
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = skip_string(b, i),
+            b'$' => {
+                let rest = &text[i + 1..];
+                if rest.strip_prefix(name).is_some_and(|after| {
+                    !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                }) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Where the bracket opened before `s` closes (strings skipped)

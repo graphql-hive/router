@@ -112,7 +112,7 @@ pub async fn plan_operation_with_cache(
                 // check the token inside its loops if plans ever take seconds
                 // One without subgraph requests (introspection) had nothing to plan.
                 if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
-                    return Err(ProgramError::Unplannable("query planning timed out"));
+                    return Err(ProgramError::Unplannable("query planning timed out".into()));
                 }
                 let demand_control =
                     supergraph
@@ -153,8 +153,8 @@ pub async fn plan_operation_with_cache(
                         },
                     ])))
                 }
-                &ProgramError::Unplannable(why) => {
-                    PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why))
+                ProgramError::Unplannable(why) => {
+                    PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why.clone()))
                 }
             })
             .into_result_with_hit_miss(|hit_miss| match hit_miss {
