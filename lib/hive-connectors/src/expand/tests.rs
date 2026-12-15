@@ -1,0 +1,180 @@
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::*;
+use crate::ConnectorPosition;
+
+fn object(fields: &[(&str, &str)]) -> TypeDefinition {
+    let mut ty = TypeDefinition::new(TypeKind::Object);
+    for &(name, reference) in fields {
+        ty.fields.insert(
+            name.into(),
+            Field {
+                ty: reference.into(),
+                ..Field::default()
+            },
+        );
+    }
+    ty
+}
+
+fn schema(parent: &str, field: Option<&str>, args: serde_json::Value) -> SubgraphSchema {
+    let mut schema = SubgraphSchema::new("STORE".into(), "store".into(), ConnectVersion::V0_4);
+    schema.query = Some("Query".into());
+    schema.types.insert(
+        "Query".into(),
+        object(&[("items", "[Item!]!"), ("item", "Item")]),
+    );
+    schema.types.insert(
+        "Item".into(),
+        object(&[("id", "ID!"), ("name", "String"), ("price", "Int")]),
+    );
+    schema.connectors.push(Arc::new(
+        Connector::compile(
+            schema.version,
+            ConnectorPosition {
+                type_name: parent.into(),
+                field_name: field.map(str::to_owned),
+            },
+            args,
+        )
+        .unwrap(),
+    ));
+    schema
+}
+
+#[test]
+fn field_connectors_only_contribute_selected_fields() {
+    let mut source = schema("Query", Some("items"), json!({"selection": "id name"}));
+    source.connectors.push(source.connectors[0].clone());
+    let mut expansion = Expansion::new(HashSet::from(["CONNECTOR_0".into()]), HashSet::new());
+    let services = expansion.expand(&source).unwrap();
+    let (metadata, schema) = &services[0];
+    assert_eq!(schema.graph, "CONNECTOR_1");
+    assert_eq!(schema.name, "store_Query_items_0");
+    assert_eq!(services[1].0.coordinate, "store:Query.items[1]");
+    assert_eq!(metadata.key, None);
+    assert_eq!(schema.query.as_deref(), Some("Query"));
+    assert_eq!(schema.types["Query"].fields.len(), 1);
+    assert_eq!(schema.types["Query"].fields["items"].ty, "[Item!]!");
+    let item = &schema.types["Item"];
+    assert!(!item.fields["name"].external);
+    assert!(!item.fields.contains_key("price"));
+}
+
+#[test]
+fn repeated_outputs_only_provide_extra_fields_on_their_own_path() {
+    let mut source = schema(
+        "Query",
+        Some("item"),
+        json!({"selection": "id name related { id }"}),
+    );
+    source.types.insert(
+        "Item".into(),
+        object(&[("id", "ID!"), ("name", "String"), ("related", "Item")]),
+    );
+    let (_, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let item = &schema.types["Item"];
+    assert!(!item.fields["id"].external);
+    assert!(item.fields["name"].external);
+    assert!(item.fields["related"].external);
+    assert_eq!(
+        schema.types["Query"].fields["item"].provides.as_deref(),
+        Some("name related { __typename }")
+    );
+}
+
+#[test]
+fn entity_connector_derives_key_from_arguments() {
+    let source = schema(
+        "Query",
+        Some("item"),
+        json!({
+            "http": {"GET": "https://example.com/{$args.id}"}, "selection": "name", "entity": true
+        }),
+    );
+    let (metadata, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    assert_eq!(metadata.key.as_deref(), Some("id"));
+    let item = &schema.types["Item"];
+    assert_eq!(
+        item.keys,
+        [Key {
+            fields: "id".into(),
+            resolvable: true
+        }]
+    );
+    assert!(item.fields["id"].external);
+    assert!(!item.fields["name"].external);
+}
+
+#[test]
+fn batch_connector_preserves_nested_match_paths() {
+    let mut source = schema(
+        "Item",
+        None,
+        json!({
+            "http": {"POST": "https://example.com/", "body": "keys: $batch { id depot { region } }"},
+            "selection": "id depot { region } price", "batch": {"maxSize": 25}
+        }),
+    );
+    source.types.insert(
+        "Item".into(),
+        object(&[("id", "ID!"), ("depot", "Depot"), ("price", "Int")]),
+    );
+    source
+        .types
+        .insert("Depot".into(), object(&[("region", "String!")]));
+    let (metadata, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    assert_eq!(metadata.batch_key, [vec!["depot", "region"], vec!["id"]]);
+    assert_eq!(metadata.key.as_deref(), Some("depot { region } id"));
+    assert!(!schema.types["Item"].fields["id"].external);
+    assert_eq!(schema.query, None);
+}
+
+#[test]
+fn abstract_output_carries_interface_keys_to_implementers() {
+    let mut source = schema(
+        "Query",
+        Some("item"),
+        json!({
+            "http": {"GET": "https://example.com/{$args.id}"}, "selection": "id name", "entity": true
+        }),
+    );
+    source.types.get_mut("Item").unwrap().kind = TypeKind::Interface;
+    let mut book = object(&[("id", "ID!"), ("name", "String"), ("author", "String")]);
+    book.implements.push("Item".into());
+    source.types.insert("Book".into(), book);
+    let (_, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let book = &schema.types["Book"];
+    assert_eq!(book.implements, ["Item"]);
+    assert_eq!(book.keys, schema.types["Item"].keys);
+    assert!(!book.fields["name"].external);
+    assert!(!book.fields.contains_key("author"));
+}
+
+#[test]
+fn requirements_merge_nested_fields_and_reject_non_fields() {
+    let mut fields = FieldSet::default();
+    fields
+        .extend_selection(&mut "id, depot { region } # more\n depot { code }", 0)
+        .unwrap();
+    assert_eq!(fields.render(), "depot { code region } id");
+    for mut invalid in [
+        "",
+        "name: id",
+        "id @skip",
+        "id(arg: 1)",
+        "...Other",
+        "depot {}",
+        "depot { region",
+        "id } { name",
+    ] {
+        assert!(
+            FieldSet::default()
+                .extend_selection(&mut invalid, 0)
+                .is_err(),
+            "{invalid}"
+        );
+    }
+}

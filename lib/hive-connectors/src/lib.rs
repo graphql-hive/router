@@ -2,10 +2,12 @@
 
 #![warn(missing_docs)]
 
+mod expand;
 pub mod mapping;
 mod models;
 mod schema;
 
+pub use expand::{Expansion, ExpansionError, SyntheticSubgraph};
 pub use models::*;
 pub use schema::*;
 
