@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::{Connector, ConnectorPosition, Diagnostic, Header, Source, SubgraphSchema};
 
+mod mappings;
 #[cfg(test)]
 mod tests;
 
@@ -135,7 +136,15 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
         }
         match Source::compile(schema.version, args) {
             Ok(source) => {
-                check_headers(&source.http.headers, &location, &mut diagnostics);
+                if check_headers(&source.http.headers, &location, &mut diagnostics) {
+                    let mut errors = Vec::new();
+                    mappings::Context {
+                        schema,
+                        connector: None,
+                    }
+                    .source(&source, &mut errors);
+                    diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
+                }
             }
             Err(error) => diagnostics.push(error.at(location)),
         }
@@ -171,6 +180,13 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 continue;
             }
         };
+        if connector.selection.is_empty() {
+            diagnostics.push(
+                Diagnostic::new("INVALID_SELECTION", "selection", "a mapping is required")
+                    .at(location),
+            );
+            continue;
+        }
         if let Some(http) = &connector.http {
             if !check_headers(&http.headers, &location, &mut diagnostics) {
                 continue;
@@ -204,6 +220,13 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 }
             }
         }
+        let mut errors = Vec::new();
+        mappings::Context {
+            schema,
+            connector: Some(&connector),
+        }
+        .connect(&connector, &mut errors);
+        diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
     }
     if !directives.source_imported && diagnostics.iter().any(|d| d.code == "NO_SOURCES_DEFINED") {
         diagnostics.push(
