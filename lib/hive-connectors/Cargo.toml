@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.87"
 description = "Apollo Connectors declarations and JSONSelection mappings for GraphQL federation"
 license = "MIT"
+readme = "README.md"
 publish = true
 repository = "https://github.com/graphql-hive/router"
 homepage = "https://github.com/graphql-hive/router"
