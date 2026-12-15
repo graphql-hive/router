@@ -153,6 +153,30 @@ fn mappings_have_phase_specific_inputs_and_results() {
 }
 
 #[test]
+fn method_results_depend_on_the_spec_version() {
+    let mut schema = schema();
+    let input = || {
+        directives(
+            json!({"http":{"GET":"https://a/{$args.id->split(',')}", "body":"$args.id->first()"}, "selection":"$", "isSuccess":"$status->toString"}),
+        )
+    };
+    for version in [V0_1, V0_2] {
+        schema.version = version;
+        assert!(codes(&schema, input()).is_empty());
+    }
+    for version in [V0_3, V0_4] {
+        schema.version = version;
+        assert_eq!(
+            codes(&schema, input()),
+            ["INVALID_BODY", "INVALID_URL", "INVALID_IS_SUCCESS"]
+        );
+    }
+    let input =
+        directives(json!({"http":{"GET":"https://a/{$args.missing->toString}"}, "selection":"$"}));
+    assert!(codes(&schema, input).is_empty());
+}
+
+#[test]
 fn requestless_and_selection_variables() {
     for (selection, code) in [
         ("$args.missing", "UNDEFINED_ARGUMENT"),

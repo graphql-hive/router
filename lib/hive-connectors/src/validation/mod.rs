@@ -123,7 +123,10 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         {
-            diagnostics.push(Diagnostic::new("INVALID_SOURCE_NAME", "name", "use an ASCII letter followed by up to 63 letters, digits, underscores or hyphens").at(location.clone()));
+            let reason =
+                "use an ASCII letter followed by up to 63 letters, digits, underscores or hyphens";
+            diagnostics
+                .push(Diagnostic::new("INVALID_SOURCE_NAME", "name", reason).at(location.clone()));
         }
         let count = sources.entry(name.to_owned()).or_insert(0);
         *count += 1;
