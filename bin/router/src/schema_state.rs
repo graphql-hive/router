@@ -79,6 +79,8 @@ pub enum RouterSupergraphRuntimeError {
     #[error(transparent)]
     ExecutorInitError(#[from] SubgraphExecutorError),
     #[error(transparent)]
+    ConnectorInitError(Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
     AuthorizationMetadataError(#[from] AuthorizationMetadataError),
     #[error(transparent)]
     HeaderRuleCompileError(#[from] HeaderRuleCompileError),
@@ -418,27 +420,36 @@ impl RouterSupergraphRuntime {
             );
         }
 
-        // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
-        let connector_schema = connectors.map(|_| {
-            Arc::new(ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata())
-        });
-        let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            &snapshot.planner.supergraph().subgraph_endpoint_map,
-            connectors
-                .zip(connector_schema.as_ref())
-                .map(|(definitions, schema)| ConnectorBuildContext {
-                    definitions,
-                    schema,
-                    document: &snapshot.supergraph_schema,
-                    options: &snapshot.options,
-                }),
+        let endpoints = snapshot
+            .planner
+            .supergraph()
+            .subgraph_endpoint_map
+            .iter()
+            .filter(|(name, _)| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name)));
+        let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoints(
+            endpoints,
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
             context.callback.clone(),
             context.telemetry.clone(),
             context.callback_subscriptions.clone(),
-        )?);
+        )?;
+        if let Some(definitions) = connectors.filter(|defs| !defs.synthetic.is_empty()) {
+            // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
+            let schema = Arc::new(
+                ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata(),
+            );
+            subgraph_executor_map
+                .register_connectors(ConnectorBuildContext {
+                    definitions,
+                    schema: &schema,
+                    document: &snapshot.supergraph_schema,
+                    options: &snapshot.options,
+                })
+                .map_err(|err| RouterSupergraphRuntimeError::ConnectorInitError(Box::new(err)))?;
+        }
+        let subgraph_executor_map = Arc::new(subgraph_executor_map);
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
             snapshot.planner.supergraph().known_subgraphs.values(),

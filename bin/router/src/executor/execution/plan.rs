@@ -3075,7 +3075,6 @@ mod tests {
 
         let executors = SubgraphExecutorMap::from_http_endpoint_map(
             &subgraph_endpoint_map,
-            None,
             Default::default(),
             Default::default(),
             Default::default(),
@@ -3279,7 +3278,6 @@ mod tests {
             schema_metadata: &SchemaMetadata::default(),
             executors: &SubgraphExecutorMap::from_http_endpoint_map(
                 &subgraph_endpoint_map,
-                None,
                 Default::default(),
                 Default::default(),
                 Default::default(),
