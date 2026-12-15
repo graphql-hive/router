@@ -43,7 +43,7 @@ use crate::executor::{
             connector_input_objects, parse_operation, BudgetKey, ConnectorBuildCache,
             ConnectorExecutor,
         },
-        error::SubgraphExecutorError,
+        error::{ConnectorBuildError, SubgraphExecutorError},
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
         },
@@ -75,7 +75,7 @@ type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
 
 #[derive(Clone, Copy)]
-pub struct ConnectorBuildContext<'a> {
+pub(crate) struct ConnectorBuildContext<'a> {
     pub definitions: &'a crate::query_planner::connectors::ConnectorDefinitions,
     pub schema: &'a Arc<SchemaMetadata>,
     pub document: &'a graphql_tools::static_graphql::schema::Document,
@@ -329,10 +329,28 @@ impl SubgraphExecutorMap {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
-        connectors: Option<ConnectorBuildContext<'_>>,
+        traffic_shaping: SupergraphTrafficShapingConfig,
+        override_subgraph_urls: OverrideSubgraphUrlsConfig,
+        subscriptions: SupergraphSubscriptionsConfig,
+        callback: Option<HttpCallbackRuntimeConfig>,
+        telemetry_context: Arc<TelemetryContext>,
+        active_callback_subscriptions: CallbackSubscriptionsMap,
+    ) -> Result<Self, SubgraphExecutorError> {
+        Self::from_http_endpoints(
+            subgraph_endpoint_map.iter(),
+            traffic_shaping,
+            override_subgraph_urls,
+            subscriptions,
+            callback,
+            telemetry_context,
+            active_callback_subscriptions,
+        )
+    }
+
+    pub(crate) fn from_http_endpoints<'a>(
+        endpoints: impl Iterator<Item = (&'a SubgraphName, &'a String)>,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
@@ -363,70 +381,7 @@ impl SubgraphExecutorMap {
         let mut global_url_override =
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
-        let connector_runtime = connectors
-            .filter(|context| !context.definitions.synthetic.is_empty())
-            .map(|context| {
-                HttpClientProvider::new(
-                    &config.traffic_shaping,
-                    None,
-                    config.traffic_shaping.all.pool_idle_timeout,
-                    false,
-                )
-                .map(|client| {
-                    (
-                        context,
-                        Arc::new(client),
-                        Arc::new(connector_input_objects(context.document)),
-                    )
-                })
-            })
-            .transpose()?;
-        let mut connector_build_cache = ConnectorBuildCache::default();
-        for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
-            if let Some((
-                ConnectorBuildContext {
-                    definitions,
-                    schema,
-                    document,
-                    options,
-                },
-                client,
-                input_objects,
-            )) = &connector_runtime
-            {
-                if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
-                    let graph =
-                        definitions
-                            .graphs
-                            .get(&synthetic.origin_graph)
-                            .ok_or_else(|| {
-                                SubgraphExecutorError::ConnectorBuildFailure(
-                                    subgraph_name.clone(),
-                                    "missing connector graph".into(),
-                                )
-                            })?;
-                    let connector = ConnectorExecutor::new(
-                        subgraph_name.clone(),
-                        synthetic,
-                        graph,
-                        Arc::clone(schema),
-                        document,
-                        client.clone(),
-                        input_objects.clone(),
-                        subgraph_executor_map.max_connections_per_host,
-                        subgraph_executor_map.semaphores_by_origin.clone(),
-                        subgraph_executor_map.telemetry_context.clone(),
-                        subgraph_executor_map
-                            .build_circuit_breaker(&synthetic.origin_name, false)?,
-                        options,
-                        &mut connector_build_cache,
-                    )?;
-                    subgraph_executor_map
-                        .connectors
-                        .insert(subgraph_name.clone(), connector);
-                    continue;
-                }
-            }
+        for (subgraph_name, original_endpoint_str) in endpoints {
             let endpoint_config = config
                 .override_subgraph_urls
                 .get_subgraph_url(subgraph_name);
@@ -454,6 +409,47 @@ impl SubgraphExecutorMap {
         subgraph_executor_map.all_endpoint_expression = global_url_override;
 
         Ok(subgraph_executor_map)
+    }
+
+    pub(crate) fn register_connectors(
+        &mut self,
+        context: ConnectorBuildContext<'_>,
+    ) -> Result<(), ConnectorBuildError> {
+        let traffic = &self.config.traffic_shaping;
+        let client = Arc::new(HttpClientProvider::new(
+            traffic,
+            None,
+            traffic.all.pool_idle_timeout,
+            false,
+        )?);
+        let input_objects = Arc::new(connector_input_objects(context.document));
+        let mut cache = ConnectorBuildCache::default();
+        for (name, synthetic) in &context.definitions.synthetic {
+            let graph = context
+                .definitions
+                .graphs
+                .get(&synthetic.origin_graph)
+                .ok_or_else(|| {
+                    ConnectorBuildError::Build(name.clone(), "missing connector graph".into())
+                })?;
+            let connector = ConnectorExecutor::new(
+                name.clone(),
+                synthetic,
+                graph,
+                Arc::clone(context.schema),
+                context.document,
+                client.clone(),
+                input_objects.clone(),
+                self.max_connections_per_host,
+                self.semaphores_by_origin.clone(),
+                self.telemetry_context.clone(),
+                self.build_circuit_breaker(&synthetic.origin_name, false)?,
+                context.options,
+                &mut cache,
+            )?;
+            self.connectors.insert(name.clone(), connector);
+        }
+        Ok(())
     }
 
     fn is_connector(&self, service: &str) -> bool {
