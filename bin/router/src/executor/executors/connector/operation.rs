@@ -151,14 +151,6 @@ impl<'doc> Operation<'doc> {
             let value = sonic_rs::from_slice(&json).map_err(|_| ConnectorFailure::Request)?;
             variables.insert(name, Json::Doc(keep(documents, value)));
         }
-        Ok(variables)
-    }
-
-    pub(in crate::executor::executors) fn new(
-        document: &'doc gql::Document,
-        inputs: Option<HashMap<&'doc str, &'doc sonic_rs::Value>>,
-        variables: HashMap<&'doc str, Value>,
-    ) -> Result<Self, ConnectorFailure> {
         let mut operation = Self {
             document,
             variables,
