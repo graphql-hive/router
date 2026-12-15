@@ -65,7 +65,7 @@ use crate::{
 use super::{
     common::SubgraphExecutionRequest,
     dedupe::hash_request,
-    error::SubgraphExecutorError,
+    error::{ConnectorBuildError, SubgraphExecutorError},
     http::{
         accept_encoding_header, acquire_slot, deduplicate, endpoint_host_port, HttpClientProvider,
     },
@@ -387,16 +387,11 @@ impl ConnectorExecutor {
         circuit_breaker: Option<SubgraphCircuitBreaker>,
         options: &SupergraphOptions,
         cache: &mut ConnectorBuildCache,
-    ) -> Result<Self, SubgraphExecutorError> {
+    ) -> Result<Self, ConnectorBuildError> {
         let connector = graph
             .connectors
             .get(synthetic.connector_index)
-            .ok_or_else(|| {
-                SubgraphExecutorError::ConnectorBuildFailure(
-                    name.clone(),
-                    "missing connector".into(),
-                )
-            })?
+            .ok_or_else(|| ConnectorBuildError::Build(name.clone(), "missing connector".into()))?
             .clone();
         let source = connector
             .source
@@ -446,7 +441,7 @@ impl ConnectorExecutor {
                     .iter()
                     .map(|rule| {
                         ConnectorHeaderRule::compile(rule).map_err(|err| {
-                            SubgraphExecutorError::ConnectorBuildFailure(
+                            ConnectorBuildError::Build(
                                 synthetic.coordinate.clone(),
                                 err.to_string(),
                             )
@@ -523,7 +518,7 @@ impl ConnectorExecutor {
                     |url| url.scheme_str() == Some("https"),
                 );
                 if !static_https_origin {
-                    return Err(SubgraphExecutorError::ConnectorBuildFailure(
+                    return Err(ConnectorBuildError::Build(
                         key.clone(),
                         "client authentication requires a static HTTPS origin".into(),
                     ));
@@ -542,7 +537,7 @@ impl ConnectorExecutor {
                         false,
                     )
                     .map_err(|err| {
-                        SubgraphExecutorError::ConnectorBuildFailure(
+                        ConnectorBuildError::Build(
                             key.clone(),
                             format!("could not build TLS client: {err}"),
                         )

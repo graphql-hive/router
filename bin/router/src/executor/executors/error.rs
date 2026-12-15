@@ -142,9 +142,6 @@ pub enum SubgraphExecutorError {
     )]
     #[strum(serialize = "SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive,
-    #[error("Failed to build Apollo Connectors for '{0}': {1}")]
-    #[strum(serialize = "CONNECTOR_BUILD_FAILURE")]
-    ConnectorBuildFailure(String, String),
     #[error("Invalid Apollo Connectors operation: {0}")]
     #[strum(serialize = "CONNECTOR_INVALID_OPERATION")]
     ConnectorInvalidOperation(&'static str),
@@ -154,6 +151,14 @@ pub enum SubgraphExecutorError {
     #[error("Apollo Connectors do not support subscriptions")]
     #[strum(serialize = "CONNECTOR_SUBSCRIPTION_UNSUPPORTED")]
     ConnectorSubscriptionUnsupported,
+}
+
+#[derive(thiserror::Error, Debug)]
+pub(crate) enum ConnectorBuildError {
+    #[error(transparent)]
+    Executor(#[from] SubgraphExecutorError),
+    #[error("Failed to build Apollo Connectors for '{0}': {1}")]
+    Build(String, String),
 }
 
 impl SubgraphExecutorError {
@@ -238,7 +243,6 @@ impl SubgraphExecutorError {
             | Self::HttpCallbackNotConfigured
             | Self::CostEstimatedTooExpensive
             // reconnecting can't fix the connector definition or its execution context
-            | Self::ConnectorBuildFailure(..)
             | Self::ConnectorInvalidOperation(_)
             | Self::ConnectorRequestContextUnavailable(_)
             | Self::ConnectorSubscriptionUnsupported => None,
