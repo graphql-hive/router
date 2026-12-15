@@ -28,6 +28,10 @@ pub struct Directives {
     pub source_imported: bool,
     /// Original federation import names in link order, before aliasing.
     pub federation_imports: Vec<String>,
+    /// The directive name as written on each key, in `TypeDefinition::keys` order by type.
+    /// Omit a type if all its keys are spelled `@key`. Only that spelling participates in
+    /// connector coverage checks. Keep aliased and namespaced keys in the schema for expansion.
+    pub key_names: HashMap<String, Vec<String>>,
 }
 
 /// The declaration to which a diagnostic applies. All indices are zero-based.
@@ -106,7 +110,9 @@ impl Diagnostic {
 /// The caller reports `UNKNOWN_CONNECTORS_VERSION` for an unrecognized link version.
 /// Include only types declared in the SDL, not federation additions such as `_Entity`.
 /// Resolve operation roots, including implicit `Query`, and mark every field on an
-/// `@external` type as external. Argument paths use dots and zero-based list indices,
+/// `@external` type as external. Supply parsed, normalized key field sets without outer
+/// braces or comments. Preserve inline fragments, which cannot match a connector key.
+/// Argument paths use dots and zero-based list indices,
 /// including `http.headers[0]` for a single header object. Offsets count bytes within
 /// decoded strings. The caller maps these through escapes and block string indentation.
 pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnostic> {
@@ -271,6 +277,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
         diagnostics.extend(schema::check(
             schema,
             &directives.federation_imports,
+            &directives.key_names,
             &connectors,
             seen,
         ));
