@@ -403,6 +403,10 @@ fn method_problems_do_not_replace_successful_results() {
 
 #[test]
 fn public_method_failures() {
+    for method in ["jsonParse", "jsonStringify"] {
+        let selection = Selection::parse(&format!("$->{method}(true)"), V0_4).unwrap();
+        assert_eq!(selection.output_shape(), OutputShape::Missing);
+    }
     for (text, expected, count) in [
         ("1->as(@)", Some(json!(1)), 1),
         ("1->echo()", None, 1),

@@ -37,7 +37,8 @@ impl<const N: usize> From<[(String, Value); N]> for Variables<'_> {
 
 impl Selection {
     /// Evaluates this selection. Missing output is `None`, distinct from JSON null. Adds the
-    /// number of mapping problems hit along the way to `problems`.
+    /// number of mapping problems hit along the way to `problems`. Exhausting the evaluation
+    /// budget for materialized JSON values counts as a problem and returns `None`.
     pub fn apply(
         &self,
         input: &Value,
