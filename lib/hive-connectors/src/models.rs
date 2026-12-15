@@ -111,8 +111,8 @@ impl Connector {
         Self::compile_with(version, position, arguments, |_| true)
     }
 
-    /// Compiles a connector with Hive Router's runtime restrictions. The callback must return
-    /// true for names declared by `@source` in this subgraph, including for requestless connectors.
+    /// Applies Hive Router's additional header restrictions and resolves source names before parsing mappings.
+    /// The callback must return true for names declared by `@source` in this subgraph, including for requestless connectors.
     pub fn compile_with(
         version: ConnectVersion,
         position: ConnectorPosition,
@@ -700,6 +700,7 @@ impl Source {
     }
 
     /// Compiles the JSON object of `@source` arguments for a subgraph's Connect version.
+    /// Applies Hive Router's additional header restrictions before parsing source templates.
     pub fn compile(version: ConnectVersion, arguments: Value) -> Result<Self, Diagnostic> {
         let args: SourceArguments = decode_args(arguments)?;
         let headers = validate_headers(args.http.headers, true)?;
