@@ -2,12 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
-    pub fn has_req(&self, fd: u32, sg: SubgraphId) -> bool {
-        self.s.fields[fd as usize].flags & F_REQUIRES != 0
-            && self.s.requires.contains_key(&(fd, sg))
-    }
-
+impl<'s, 'o> Planner<'s, 'o> {
     /// Who provides required field `n` of `o` to a fetch whose parent is in
     /// `from`: Ok(None) when `from` has it, else (owner, key).
     /// `sub`: what's required below the field; when `from` has the field but
@@ -40,7 +35,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // with its own @requires here it's fetched like any other provider:
         // through an entity call with those fields first
         let here = s.owns(f, from)
-            && !self.has_req(f, from)
+            && !self.plan.has_req(f, from)
             && !self.reads_ctx(f, from)
             && self.objects_have(o, n, from);
         if here
@@ -56,7 +51,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // owned here but external on some objects: those hop from the parent
         // by their own keys (`req_split`)
         if s.owns(f, from)
-            && !self.has_req(f, from)
+            && !self.plan.has_req(f, from)
             && !here
             && self.split_ok(o, n, from)
             && (sub.fields.is_empty() && sub.on.is_empty() || self.reachable(ret, sub, from))
@@ -94,7 +89,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return Err(());
         }
         for &h in s.owners(f) {
-            if seen.contains(&h) || self.has_req(f, h) {
+            if seen.contains(&h) || self.plan.has_req(f, h) {
                 continue;
             }
             seen.push(h);
@@ -138,7 +133,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             .iter()
             .filter(|&&h| {
                 h != p.0
-                    && !self.has_req(f, h)
+                    && !self.plan.has_req(f, h)
                     && self.fetch_memo.contains_key(&(h, path, c.fetch))
                     && below(h)
             })
@@ -169,7 +164,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             .filter(|&&(_, g)| g == sg)
             .all(|&(x, _)| {
                 s.field(x, n)
-                    .is_some_and(|f| s.owns(f, sg) && !self.has_req(f, sg))
+                    .is_some_and(|f| s.owns(f, sg) && !self.plan.has_req(f, sg))
             })
     }
 
@@ -184,10 +179,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                 .filter(|&&(_, g)| g == sg)
                 .all(|&(x, _)| {
                     s.field(x, n).is_some_and(|f| {
-                        (s.owns(f, sg) && !self.has_req(f, sg))
-                            || s.owners(f)
-                                .iter()
-                                .any(|&g| !self.has_req(f, g) && self.key_for(x, g, sg).is_some())
+                        (s.owns(f, sg) && !self.plan.has_req(f, sg))
+                            || s.owners(f).iter().any(|&g| {
+                                !self.plan.has_req(f, g) && self.key_for(x, g, sg).is_some()
+                            })
                     })
                 })
     }
@@ -211,9 +206,9 @@ impl<'s, 'o> Plan<'s, 'o> {
                             return false;
                         };
                         s.owns(f, sg)
-                            || s.owners(f)
-                                .iter()
-                                .any(|&h| !self.has_req(f, h) && self.key_for(t, h, sg).is_some())
+                            || s.owners(f).iter().any(|&h| {
+                                !self.plan.has_req(f, h) && self.key_for(t, h, sg).is_some()
+                            })
                     })
             })?;
             Some((g, i as u32))
@@ -322,7 +317,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Would `fd`'s required fields need another value under the same name
     /// than what `f`'s representation of `ty` already carries?
     fn rep_clash(&self, f: u32, ty: TypeId, fd: u32) -> bool {
-        let x = &self.fetches[f as usize];
+        let x = &self.plan.fetches[f as usize];
         let Some(r) = x.reps.iter().find(|r| r.ty == ty) else {
             return false;
         };
@@ -367,8 +362,12 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     pub(super) fn add_deps(&mut self, f: u32, deps: Vec<u32>) {
         for d in deps {
-            if d != f && !self.fetches[f as usize].extra_dependencies.contains(&d) {
-                self.fetches[f as usize].extra_dependencies.push(d);
+            if d != f
+                && !self.plan.fetches[f as usize]
+                    .extra_dependencies
+                    .contains(&d)
+            {
+                self.plan.fetches[f as usize].extra_dependencies.push(d);
             }
         }
     }
@@ -499,7 +498,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // through an interface object: sent for this object only
             let obj = if s.is_object(ty) { ty } else { NONE };
             let (ty, nfd) = self.prov_ty(ty, *n);
-            let chained = self.has_req(nfd, h);
+            let chained = self.plan.has_req(nfd, h);
             if chained && seen.contains(&(nfd, h)) {
                 self.record_issue(IssueKind::RequiresLoop, ty, *n);
                 continue;
@@ -538,8 +537,8 @@ impl<'s, 'o> Plan<'s, 'o> {
             } else {
                 self.add_rep(hf, ty, k, NONE, obj);
             }
-            let on =
-                self.get_or_append_child(self.fetches[hf as usize].root, SelectionKind::On(ty));
+            let on = self
+                .get_or_append_child(self.plan.fetches[hf as usize].root, SelectionKind::On(ty));
             let on = self.under_req_conds(on);
             // the provider fetch resolves it (its own requirements come in the representation)
             if !self.req_split(hf, h, on, rel, ty, *n, &sel.fargs[i], sub, &mut deps) {
@@ -586,7 +585,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         // owned with its own @requires or @fromContext arguments: fetched like it's not here
-        if !s.owns(fd, sg) || self.has_req(fd, sg) || self.reads_ctx(fd, sg) {
+        if !s.owns(fd, sg) || self.plan.has_req(fd, sg) || self.reads_ctx(fd, sg) {
             if f == NONE && !self.sel_keys {
                 return; // selecting only, the hops come later
             }
@@ -623,12 +622,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             if f == NONE {
                 // selecting only, the hops come later; what the owner requires goes in the
                 // representation too, so it's selected here with the key
-                if self.has_req(fd, g) {
+                if self.plan.has_req(fd, g) {
                     self.select_required(node, t, fd, g, sg, 1);
                 }
                 return;
             }
-            let chained = self.has_req(fd, g);
+            let chained = self.plan.has_req(fd, g);
             let ef = self.entity_fetch(g, path, f, chained);
             if chained {
                 // its own required fields first, into the representation
@@ -638,7 +637,8 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.add_deps(ef, more);
             }
             self.add_rep(ef, t, k, if chained { fd } else { NONE }, obj);
-            let on = self.get_or_append_child(self.fetches[ef as usize].root, SelectionKind::On(t));
+            let on =
+                self.get_or_append_child(self.plan.fetches[ef as usize].root, SelectionKind::On(t));
             let on = self.under_req_conds(on);
             self.req_here(ef, g, on, path, fd, n, args, sub, deps);
             if self.reads_ctx(fd, g) {
@@ -682,7 +682,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         let ef = self.entity_fetch(g, path, f, true);
         self.add_deps(ef, kdeps.clone());
         self.add_rep(ef, t, k, NONE, NONE);
-        let on = self.get_or_append_child(self.fetches[ef as usize].root, SelectionKind::On(t));
+        let on =
+            self.get_or_append_child(self.plan.fetches[ef as usize].root, SelectionKind::On(t));
         let on = self.under_req_conds(on);
         self.req_here(ef, g, on, path, fd, n, args, sub, deps);
         deps.extend(kdeps);
@@ -712,7 +713,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let (a, b) = self.possible_in(t, sg);
         let all = self.possible_pool[a as usize..b as usize].iter().all(|&o| {
             s.field(o, n)
-                .is_some_and(|of| s.owns(of, sg) && !self.has_req(of, sg))
+                .is_some_and(|of| s.owns(of, sg) && !self.plan.has_req(of, sg))
         });
         if all {
             return false;
@@ -752,7 +753,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             NONE
         } else {
             let key = self.key_id(n, args);
-            self.paths.child(path, key, list, NONE)
+            self.plan.paths.child(path, key, list, NONE)
         };
         self.req_sel(f, sg, c, cp, ret, sub, deps);
     }
@@ -957,7 +958,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                         // a hop key: what's here, and keys of whoever has the rest
                         self.select_sel(target, o, ksel, from, depth + 1);
                     }
-                    if self.has_req(nfd, h) {
+                    if self.plan.has_req(nfd, h) {
                         self.select_required(target, o, nfd, h, from, depth + 1);
                     }
                 }
@@ -984,9 +985,9 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// arguments or directives?
     fn selected_plain(&self, node: u32, name: u32) -> bool {
         let op = self.op;
-        let mut c = self.nodes[node as usize].first_child;
+        let mut c = self.plan.nodes[node as usize].first_child;
         while c != NONE {
-            match self.nodes[c as usize].kind {
+            match self.plan.nodes[c as usize].kind {
                 SelectionKind::Added(n) if n == name => return true,
                 SelectionKind::Field(fid) => {
                     let f = &op.fields[fid as usize];
@@ -1000,8 +1001,15 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
                 _ => {}
             }
-            c = self.nodes[c as usize].next_sibling;
+            c = self.plan.nodes[c as usize].next_sibling;
         }
         false
+    }
+}
+
+impl<'s, 'o> Plan<'s, 'o> {
+    pub fn has_req(&self, fd: u32, sg: SubgraphId) -> bool {
+        self.s.fields[fd as usize].flags & F_REQUIRES != 0
+            && self.s.requires.contains_key(&(fd, sg))
     }
 }

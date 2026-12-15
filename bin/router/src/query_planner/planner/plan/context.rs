@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     /// Does field `fd` read @fromContext arguments in `sg`? A planner-added one is then fetched
     /// apart, through an entity fetch that gets the context value (`req_field`)
     #[inline]
@@ -20,7 +20,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut cxs: Vec<u32> = self.ctx_sels.iter().map(|x| x.0).collect();
         cxs.sort_unstable();
         cxs.dedup();
-        let ty = self.root_ty();
+        let ty = self.plan.root_ty();
         let above = vec![NONE; cxs.len()];
         self.mark_ctx_in(self.op.root, self.op.root, ty, ty, &cxs, &above);
     }
@@ -186,7 +186,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     pub(super) fn ctx_here(&mut self, c: SelectionContext, e: &Escape) -> u32 {
         let s = self.s;
-        let x = &self.fetches[c.fetch as usize];
+        let x = &self.plan.fetches[c.fetch as usize];
         if e.sg != c.sg
             || !x.is_entity()
             || e.field.written().is_none()
@@ -203,20 +203,20 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !s.requires[&(fd, e.sg)].fields.is_empty() {
             return NONE;
         }
-        let fp = self.paths.plain[x.path as usize];
+        let fp = self.plan.paths.plain[x.path as usize];
         for a in args {
             let (anc, t) = self.ctx_anc(e.rel, a.ctx);
             if anc == NONE {
                 return NONE;
             }
-            let pa = self.paths.plain[anc as usize];
+            let pa = self.plan.paths.plain[anc as usize];
             if pa != fp && !self.above(pa, fp) {
                 return NONE;
             }
             // the ancestor is this fetch's base and its value would come from here
             // the ancestor is this fetch's base: what its parent can't give
             // would be fetched by this very fetch
-            let psg = self.fetches[x.parent as usize].sg;
+            let psg = self.plan.fetches[x.parent as usize].sg;
             if pa == fp
                 && self
                     .ctx_objs(t, a.ctx)
@@ -257,8 +257,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         if rel == c.path {
             return c.node;
         }
-        let segs = self.paths.segments(rel);
-        let skip = self.paths.segments(c.path).len();
+        let segs = self.plan.paths.segments(rel);
+        let skip = self.plan.paths.segments(c.path).len();
         let (mut find, mut node) = (c.node, c.node);
         let mut seen = Vec::new();
         for &(k, _, on) in &segs[skip..] {
@@ -270,7 +270,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let Some(&(_, n)) = seen.iter().find(|x| x.0 == k) else {
                 return NONE;
             };
-            node = self.get_or_append_child(node, self.nodes[n as usize].kind);
+            node = self.get_or_append_child(node, self.plan.nodes[n as usize].kind);
             find = n;
         }
         node
@@ -281,7 +281,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if rel == c.path {
             return c.ty == ty;
         }
-        self.path_type(rel) == ty
+        self.plan.path_type(rel) == ty
     }
 
     /// The types that set context `cx` at a `t` position: `t` itself, or
@@ -302,8 +302,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn ctx_anc(&self, rel: u32, cx: u32) -> (u32, TypeId) {
         let mut p = rel;
         while p != 0 {
-            p = self.paths.nodes[p as usize].0;
-            let t = self.path_type(p);
+            p = self.plan.paths.nodes[p as usize].0;
+            let t = self.plan.path_type(p);
             if t != NONE && !self.ctx_objs(t, cx).is_empty() {
                 return (p, t);
             }
@@ -338,24 +338,27 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.record_issue(IssueKind::NoContextAncestor, ty, s.fields[fd as usize].name);
                 continue;
             }
-            if !self.fetches[rf as usize]
+            if !self.plan.fetches[rf as usize]
                 .ctx
                 .iter()
                 .any(|x| x.0 == fd && x.1 == j as u32)
             {
-                self.fetches[rf as usize].ctx.push((fd, j as u32, anc));
+                self.plan.fetches[rf as usize].ctx.push((fd, j as u32, anc));
             }
             if anc == 0 {
                 self.ctx_root(from, t, &a.sel, rf);
                 continue;
             }
             // the fetch that selected the ancestor's field
-            let pa = self.paths.plain[anc as usize];
+            let pa = self.plan.paths.plain[anc as usize];
             let mut f = from;
             while f != NONE
-                && !self.above(self.paths.plain[self.fetches[f as usize].path as usize], pa)
+                && !self.above(
+                    self.plan.paths.plain[self.plan.fetches[f as usize].path as usize],
+                    pa,
+                )
             {
-                f = self.fetches[f as usize].parent;
+                f = self.plan.fetches[f as usize].parent;
             }
             if f == NONE {
                 continue;
@@ -374,13 +377,13 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn ctx_root(&mut self, mut f: u32, t: TypeId, sel: &'s KeySel, rf: u32) {
         let s = self.s;
-        while self.fetches[f as usize].parent != NONE {
-            f = self.fetches[f as usize].parent;
+        while self.plan.fetches[f as usize].parent != NONE {
+            f = self.plan.fetches[f as usize].parent;
         }
         let mut deps = Vec::new();
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
             let Some(fd) = s.field(t, *n) else { continue };
-            let top = self.fetches[f as usize].sg;
+            let top = self.plan.fetches[f as usize].sg;
             let g = if s.owns(fd, top) || self.op.mutation {
                 top
             } else {
@@ -395,7 +398,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     x
                 }
             };
-            let root = self.fetches[rf0 as usize].root;
+            let root = self.plan.fetches[rf0 as usize].root;
             self.req_field(rf0, g, root, 0, t, *n, &sel.fargs[i], sub, &mut deps);
             deps.push(rf0);
         }
@@ -407,7 +410,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// hops below fields it can (like `below_parent`).
     fn ctx_deps(&mut self, f: u32, t: TypeId, anc: u32, sel: &'s KeySel, deps: &mut Vec<u32>) {
         let s = self.s;
-        let x = &self.fetches[f as usize];
+        let x = &self.plan.fetches[f as usize];
         let sg = x.sg;
         let at = SelectionContext::new(sg, f, x.root, t, anc);
         deps.extend(self.providers_of(at, t, anc, sel, &mut Vec::new()));

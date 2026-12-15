@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
     /// `fid { ... @defer { … } }`, the field here and what's below it fetched apart where it
     /// can be keyed. False for a leaf
@@ -64,7 +64,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
             return c;
         };
-        self.defer_walk.ifs = true;
+        self.plan.defer_ifs = true;
         let atom = |want| cond::Atom { var: v, want };
         let (off, on) = (
             self.none_of(vec![atom(true)]),
@@ -93,10 +93,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn root_block(&mut self, id: u32) -> u32 {
-        let next = self.defers.len() as u32;
+        let next = self.plan.defers.len() as u32;
         let b = *self.defer_walk.ids.entry((id, 0)).or_insert(next);
         if b == next {
-            self.defers.push(Defer {
+            self.plan.defers.push(Defer {
                 inline: id,
                 path: 0,
                 parent: self.defer_walk.cur,
@@ -126,7 +126,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return (f, false);
         }
         let f = self.new_fetch(g, NONE, 0, false);
-        self.fetches[f as usize].defer = b;
+        self.plan.fetches[f as usize].defer = b;
         self.defer_walk.roots.insert((g, b), f);
         (f, false)
     }
@@ -136,10 +136,12 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn primary_with(&self, fid: u32) -> Option<u32> {
         let sig = self.op.fields[fid as usize].field_signature;
         self.root_memo.values().copied().find(|&f| {
-            self.children(self.fetches[f as usize].root).any(|n| {
-                matches!(self.nodes[n as usize].kind,
+            self.plan
+                .children(self.plan.fetches[f as usize].root)
+                .any(|n| {
+                    matches!(self.plan.nodes[n as usize].kind,
                     SelectionKind::Field(x) if self.op.fields[x as usize].field_signature == sig)
-            })
+                })
         })
     }
 
@@ -160,8 +162,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     // ponytail: only one written before the fragment; one after it is fetched twice
     fn has_here(&self, node: u32, fid: u32) -> bool {
         let full = self.op.fields[fid as usize].subtree_signature;
-        self.children(node).any(|n| {
-            matches!(self.nodes[n as usize].kind,
+        self.plan.children(node).any(|n| {
+            matches!(self.plan.nodes[n as usize].kind,
                 SelectionKind::Field(x) if self.op.fields[x as usize].subtree_signature == full)
         })
     }
@@ -266,16 +268,16 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn defer_fetch(&mut self, c: SelectionContext, e: &Escape) -> u32 {
-        let parent = self.fetches[c.fetch as usize].defer;
+        let parent = self.plan.fetches[c.fetch as usize].defer;
         // ponytail: one block per fragment, the same fragment at two paths
         // shares it; key by (fragment, path of the `... @defer`) if that matters
         let b = *self
             .defer_walk
             .ids
             .entry((e.defer, 0))
-            .or_insert(self.defers.len() as u32);
-        if b as usize == self.defers.len() {
-            self.defers.push(Defer {
+            .or_insert(self.plan.defers.len() as u32);
+        if b as usize == self.plan.defers.len() {
+            self.plan.defers.push(Defer {
                 inline: e.defer,
                 path: e.rel,
                 parent,
@@ -306,13 +308,13 @@ impl<'s, 'o> Plan<'s, 'o> {
         let Some(&f) = self.fetch_memo.get(&(e.sg, path, c.fetch)) else {
             return false;
         };
-        if self.fetches[f as usize].defer != self.fetches[c.fetch as usize].defer {
+        if self.plan.fetches[f as usize].defer != self.plan.fetches[c.fetch as usize].defer {
             return false;
         }
         let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
-        let mut n = self.nodes[self.fetches[f as usize].root as usize].first_child;
+        let mut n = self.plan.nodes[self.plan.fetches[f as usize].root as usize].first_child;
         while n != NONE {
-            let node = &self.nodes[n as usize];
+            let node = &self.plan.nodes[n as usize];
             if matches!(node.kind, SelectionKind::On(t) if t == e.ty) {
                 return self.same_field.contains_key(&(n, unit | 1 << 30));
             }
@@ -338,7 +340,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return f;
         }
         let f = self.new_fetch(sg, parent, path, req);
-        self.fetches[f as usize].defer = self.defer_walk.cur;
+        self.plan.fetches[f as usize].defer = self.defer_walk.cur;
         self.defer_walk.memo.insert(key, f);
         f
     }

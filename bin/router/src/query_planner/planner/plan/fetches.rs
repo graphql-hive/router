@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     /// An entity fetch merged from branches under different type conditions that want
     /// different fields asks every entity for all of them. Each branch gets a fetch of its
     /// own instead, keyed by its typed path, with only its units (aliases of one request,
@@ -17,7 +17,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         let at = std::mem::take(&mut self.unit_at);
         // bucketed by fetch (counting sort), then only fetches with branches sorted
-        let n = self.fetches.len();
+        let n = self.plan.fetches.len();
         let mut start = vec![0u32; n + 1];
         for x in &at {
             start[x.fetch as usize + 1] += 1;
@@ -54,17 +54,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         // what came after a split fetch may read what any of its branches fetched
-        let mut of = vec![NONE; self.fetches.len()];
+        let mut of = vec![NONE; self.plan.fetches.len()];
         for (i, (ef, _)) in made.iter().enumerate() {
             of[*ef as usize] = i as u32;
         }
         let mut add: Vec<u32> = Vec::new();
-        for x in 0..self.fetches.len() {
+        for x in 0..self.plan.fetches.len() {
             if of[x] != NONE {
                 continue;
             }
             add.clear();
-            let f = &self.fetches[x];
+            let f = &self.plan.fetches[x];
             for &d in std::iter::once(&f.parent).chain(f.extra_dependencies.iter()) {
                 if d == NONE || (d as usize) >= of.len() || of[d as usize] == NONE {
                     continue;
@@ -75,14 +75,16 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
             }
             if !add.is_empty() {
-                self.fetches[x].extra_dependencies.extend_from_slice(&add);
+                self.plan.fetches[x]
+                    .extra_dependencies
+                    .extend_from_slice(&add);
             }
         }
         // a fetch planned from a unit hangs under the branch that holds it (its keys are there)
         for &(f, p, u) in &from_unit {
             if let Some(&b) = held.get(&(p, u)) {
-                if self.fetches[f as usize].parent == p {
-                    self.fetches[f as usize].parent = b;
+                if self.plan.fetches[f as usize].parent == p {
+                    self.plan.fetches[f as usize].parent = b;
                 }
             }
         }
@@ -130,7 +132,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !differ {
             return false;
         }
-        let f = &self.fetches[ef as usize];
+        let f = &self.plan.fetches[ef as usize];
         if f.has_requires
             || f.is_nested_query
             || !f.ctx.is_empty()
@@ -153,22 +155,24 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn only_units(&self, n: u32, units: &mut Vec<u32>) -> bool {
-        self.children(n).all(|c| match self.nodes[c as usize].kind {
-            SelectionKind::Unit(u, _) => {
-                units.push(u);
-                true
-            }
-            SelectionKind::On(_) | SelectionKind::Cond(_) => self.only_units(c, units),
-            _ => false,
-        })
+        self.plan
+            .children(n)
+            .all(|c| match self.plan.nodes[c as usize].kind {
+                SelectionKind::Unit(u, _) => {
+                    units.push(u);
+                    true
+                }
+                SelectionKind::On(_) | SelectionKind::Cond(_) => self.only_units(c, units),
+                _ => false,
+            })
     }
 
     #[cold]
     #[inline(never)]
     fn split(&mut self, ef: u32, group: &[UnitAt], held: &mut FxMap<(u32, u32), u32>) -> Vec<u32> {
         let (sg, parent) = (
-            self.fetches[ef as usize].sg,
-            self.fetches[ef as usize].parent,
+            self.plan.fetches[ef as usize].sg,
+            self.plan.fetches[ef as usize].parent,
         );
         let mut made = Vec::new();
         let mut j = 0;
@@ -177,15 +181,15 @@ impl<'s, 'o> Plan<'s, 'o> {
             let end = j + group[j..].iter().take_while(|x| x.path == rel).count();
             let f = if j == 0 {
                 let root = self.append_node(NONE, SelectionKind::Root);
-                let x = &mut self.fetches[ef as usize];
+                let x = &mut self.plan.fetches[ef as usize];
                 x.root = root;
                 x.path = rel;
                 ef
             } else {
                 let f = self.new_fetch(sg, parent, rel, false);
-                self.fetches[f as usize].reps = self.fetches[ef as usize].reps.clone();
-                self.fetches[f as usize].extra_dependencies =
-                    self.fetches[ef as usize].extra_dependencies.clone();
+                self.plan.fetches[f as usize].reps = self.plan.fetches[ef as usize].reps.clone();
+                self.plan.fetches[f as usize].extra_dependencies =
+                    self.plan.fetches[ef as usize].extra_dependencies.clone();
                 made.push(f);
                 f
             };
@@ -194,14 +198,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             } in &group[j..end]
             {
                 held.entry((ef, unit)).or_insert(f);
-                let root = self.fetches[f as usize].root;
+                let root = self.plan.fetches[f as usize].root;
                 let mut node = self.get_or_append_child(root, SelectionKind::On(ty));
                 for span in self.cond_list(conds) {
                     node = self.find_cond(node, span);
                 }
                 if !self
-                    .children(node)
-                    .any(|c| matches!(self.nodes[c as usize].kind, SelectionKind::Unit(u, _) if u == unit))
+                    .plan.children(node)
+                    .any(|c| matches!(self.plan.nodes[c as usize].kind, SelectionKind::Unit(u, _) if u == unit))
                 {
                     self.append_node(node, SelectionKind::Unit(unit, ty));
                 }
@@ -215,12 +219,13 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// that clashed. Planned pieces, fragments and units don't depend on how
     /// fetches are keyed, so they're all reused; only the fetch walk reruns.
     pub(super) fn again(&mut self) {
-        self.stats.second_pass = true;
+        self.plan.stats.second_pass = true;
         self.clash.typed = std::mem::take(&mut self.clash.clashed);
         self.clash.typed_exact = std::mem::take(&mut self.clash.clashed_exact);
         // drop the fetches at clashed paths and everything below them
-        let n = self.fetches.len();
+        let n = self.plan.fetches.len();
         let mut dead: Vec<bool> = self
+            .plan
             .fetches
             .iter()
             .map(|x| {
@@ -228,7 +233,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     && self
                         .clash
                         .typed_exact
-                        .contains(&self.paths.plain[x.path as usize])
+                        .contains(&self.plan.paths.plain[x.path as usize])
             })
             .collect();
         // and what hangs under them or reads from them (a @requires input from another
@@ -240,7 +245,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 if dead[f] {
                     continue;
                 }
-                let x = &self.fetches[f];
+                let x = &self.plan.fetches[f];
                 if (x.parent != NONE && dead[x.parent as usize])
                     || x.extra_dependencies.iter().any(|&d| dead[d as usize])
                 {
@@ -263,7 +268,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         let skipped = std::mem::take(&mut self.replays.skipped);
         for &(c, e, path, econds) in &skipped {
             if !dead[c.fetch as usize]
-                && self.clash.typed.contains(&self.paths.plain[path as usize])
+                && self
+                    .clash
+                    .typed
+                    .contains(&self.plan.paths.plain[path as usize])
             {
                 let fp = self.fpath(path);
                 if self.first_replay(&e, fp, c.fetch, econds) {
@@ -277,7 +285,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Removes the marked fetches, renumbering the rest.
     fn drop_fetches(&mut self, dead: &[bool]) {
-        let mut id = vec![NONE; self.fetches.len()];
+        let mut id = vec![NONE; self.plan.fetches.len()];
         let mut next = 0;
         for (f, d) in id.iter_mut().enumerate() {
             if !dead.get(f).copied().unwrap_or(false) {
@@ -302,11 +310,11 @@ impl<'s, 'o> Plan<'s, 'o> {
                 .collect();
         }
         let mut f = 0;
-        self.fetches.retain(|_| {
+        self.plan.fetches.retain(|_| {
             f += 1;
             !dead.get(f - 1).copied().unwrap_or(false)
         });
-        for x in &mut self.fetches {
+        for x in &mut self.plan.fetches {
             if x.parent != NONE {
                 x.parent = id[x.parent as usize];
             }
@@ -323,9 +331,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         let defer = if parent == NONE {
             NONE
         } else {
-            self.fetches[parent as usize].defer
+            self.plan.fetches[parent as usize].defer
         };
-        self.fetches.push(Fetch {
+        self.plan.fetches.push(Fetch {
             sg,
             root,
             parent,
@@ -338,25 +346,30 @@ impl<'s, 'o> Plan<'s, 'o> {
             ctx: Vec::new(),
             defer,
         });
-        self.fetches.len() as u32 - 1
+        self.plan.fetches.len() as u32 - 1
     }
 
     /// The path entity fetches (and replays) are keyed by: type conditions
     /// left out, except on the way to a path that needs them.
     pub(super) fn fpath(&mut self, path: u32) -> u32 {
         if self.clash.typed.is_empty() {
-            return self.paths.plain[path as usize];
+            return self.plan.paths.plain[path as usize];
         }
         if let Some(&c) = self.clash.canon.get(path as usize).filter(|&&c| c != NONE) {
             return c;
         }
-        let (parent, key, list, on) = self.paths.nodes[path as usize];
+        let (parent, key, list, on) = self.plan.paths.nodes[path as usize];
         let c = if path == 0 {
             0
         } else {
             let cp = self.fpath(parent);
-            let keep = on != NONE && self.clash.typed.contains(&self.paths.plain[path as usize]);
-            self.paths
+            let keep = on != NONE
+                && self
+                    .clash
+                    .typed
+                    .contains(&self.plan.paths.plain[path as usize]);
+            self.plan
+                .paths
                 .child(cp, key, list, if keep { on } else { NONE })
         };
         if self.clash.canon.len() <= path as usize {
@@ -369,7 +382,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// The path an entity fetch is keyed by: plain, or fully typed at a
     /// path that clashed.
     pub(super) fn fetch_path(&mut self, path: u32) -> u32 {
-        let plain = self.paths.plain[path as usize];
+        let plain = self.plan.paths.plain[path as usize];
         if self.clash.typed_exact.is_empty() {
             return plain;
         }
@@ -412,7 +425,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         req: bool,
         v: u32,
     ) -> u32 {
-        if self.defer_walk.cur != NONE && self.fetches[parent as usize].defer != self.defer_walk.cur
+        if self.defer_walk.cur != NONE
+            && self.plan.fetches[parent as usize].defer != self.defer_walk.cur
         {
             return self.block_fetch(sg, path, parent, req, v);
         }
@@ -421,8 +435,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         let key = (sg, path, parent | if req { 1 << 31 } else { 0 } | v << 26);
         if let Some(&f) = self.fetch_memo.get(&key) {
             // reached through another type condition too: the plain path takes both
-            if self.fetches[f as usize].path != typed {
-                self.fetches[f as usize].path = path;
+            if self.plan.fetches[f as usize].path != typed {
+                self.plan.fetches[f as usize].path = path;
             }
             return f;
         }
@@ -440,7 +454,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return f;
         }
         let f = self.new_fetch(sg, parent, path, false);
-        self.fetches[f as usize].is_nested_query = true;
+        self.plan.fetches[f as usize].is_nested_query = true;
         self.query_memo.insert((sg, path, parent), f);
         f
     }
@@ -448,7 +462,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `at`: the object the representation is for (NONE: any of `ty`'s).
     pub(super) fn add_rep(&mut self, f: u32, ty: TypeId, key: u32, req: u32, at: TypeId) {
         let at = if at == ty { NONE } else { at };
-        let reps = &mut self.fetches[f as usize].reps;
+        let reps = &mut self.plan.fetches[f as usize].reps;
         let i = match reps.iter().position(|r| r.ty == ty) {
             Some(i) => {
                 // narrowed only while every caller is
@@ -481,12 +495,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         loop {
             let mut changed = false;
             let mut running = 0;
-            for i in 0..self.fetches.len() {
-                let f = &self.fetches[i];
+            for i in 0..self.plan.fetches.len() {
+                let f = &self.plan.fetches[i];
                 let w = if f.parent != NONE {
-                    let mut w = self.fetches[f.parent as usize].wave;
+                    let mut w = self.plan.fetches[f.parent as usize].wave;
                     for &d in &f.extra_dependencies {
-                        w = w.max(self.fetches[d as usize].wave);
+                        w = w.max(self.plan.fetches[d as usize].wave);
                     }
                     w + 1
                 } else if self.op.mutation && i > 0 {
@@ -495,18 +509,18 @@ impl<'s, 'o> Plan<'s, 'o> {
                     0
                 };
                 running = running.max(w);
-                if self.fetches[i].wave != w {
-                    self.fetches[i].wave = w;
+                if self.plan.fetches[i].wave != w {
+                    self.plan.fetches[i].wave = w;
                     changed = true;
                 }
             }
-            self.max_wave = running;
+            self.plan.max_wave = running;
             if !changed {
                 return;
             }
             // waves only grow past the fetch count when fetches wait on each
             // other in a circle (fields that @require each other)
-            if running as usize > self.fetches.len() {
+            if running as usize > self.plan.fetches.len() {
                 self.record_issue(IssueKind::RequiresCycle, self.s.query, NONE);
                 return;
             }
@@ -516,8 +530,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Wave by parents only (deps come later in compute_waves).
     pub(super) fn depth(&self, mut f: u32) -> u32 {
         let mut d = 0;
-        while self.fetches[f as usize].parent != NONE {
-            f = self.fetches[f as usize].parent;
+        while self.plan.fetches[f as usize].parent != NONE {
+            f = self.plan.fetches[f as usize].parent;
             d += 1;
         }
         d
@@ -532,6 +546,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// and the plain fetch next to it).
     pub(super) fn join_same_place(&mut self) {
         let mut keys: Vec<(SubgraphId, u32, u32, u32, u32, u32)> = self
+            .plan
             .fetches
             .iter()
             .enumerate()
@@ -560,7 +575,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             self.join(to, f);
             if dead.is_empty() {
-                dead = vec![false; self.fetches.len()];
+                dead = vec![false; self.plan.fetches.len()];
             }
             dead[f as usize] = true;
         }
@@ -574,7 +589,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// waits on other fetches may read fields those got only under @skip/@include:
     /// an entity missing one isn't sent at all, so that's only safe without them.
     fn can_join(&self, a: u32, b: u32) -> bool {
-        let (x, y) = (&self.fetches[a as usize], &self.fetches[b as usize]);
+        let (x, y) = (
+            &self.plan.fetches[a as usize],
+            &self.plan.fetches[b as usize],
+        );
         let same_deps = x.extra_dependencies.len() == y.extra_dependencies.len()
             && x.extra_dependencies
                 .iter()
@@ -611,8 +629,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Fetch `b` into `a`: its representations, waits, selection and
     /// everything that pointed at it.
     fn join(&mut self, a: u32, b: u32) {
-        for r in std::mem::take(&mut self.fetches[b as usize].reps) {
-            let reps = &mut self.fetches[a as usize].reps;
+        for r in std::mem::take(&mut self.plan.fetches[b as usize].reps) {
+            let reps = &mut self.plan.fetches[a as usize].reps;
             match reps.iter_mut().find(|x| x.ty == r.ty) {
                 Some(x) => {
                     for q in r.requiring_fields {
@@ -624,12 +642,15 @@ impl<'s, 'o> Plan<'s, 'o> {
                 None => reps.push(r),
             }
         }
-        let deps = std::mem::take(&mut self.fetches[b as usize].extra_dependencies);
+        let deps = std::mem::take(&mut self.plan.fetches[b as usize].extra_dependencies);
         self.add_deps(a, deps);
-        self.fetches[a as usize].has_requires |= self.fetches[b as usize].has_requires;
-        let (ra, rb) = (self.fetches[a as usize].root, self.fetches[b as usize].root);
+        self.plan.fetches[a as usize].has_requires |= self.plan.fetches[b as usize].has_requires;
+        let (ra, rb) = (
+            self.plan.fetches[a as usize].root,
+            self.plan.fetches[b as usize].root,
+        );
         self.graft(ra, rb);
-        for x in &mut self.fetches {
+        for x in &mut self.plan.fetches {
             if x.parent == b {
                 x.parent = a;
             }
@@ -645,24 +666,25 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The children of `src` into `dst`, the same selection merged.
     fn graft(&mut self, dst: u32, src: u32) {
-        let mut c = self.nodes[src as usize].first_child;
+        let mut c = self.plan.nodes[src as usize].first_child;
         while c != NONE {
-            let next = self.nodes[c as usize].next_sibling;
-            let kind = self.nodes[c as usize].kind;
+            let next = self.plan.nodes[c as usize].next_sibling;
+            let kind = self.plan.nodes[c as usize].kind;
             match self
+                .plan
                 .children(dst)
-                .find(|&d| self.nodes[d as usize].kind == kind)
+                .find(|&d| self.plan.nodes[d as usize].kind == kind)
             {
                 Some(d) => self.graft(d, c),
                 None => {
-                    self.nodes[c as usize].next_sibling = NONE;
-                    let last = self.nodes[dst as usize].last_child;
+                    self.plan.nodes[c as usize].next_sibling = NONE;
+                    let last = self.plan.nodes[dst as usize].last_child;
                     if last == NONE {
-                        self.nodes[dst as usize].first_child = c;
+                        self.plan.nodes[dst as usize].first_child = c;
                     } else {
-                        self.nodes[last as usize].next_sibling = c;
+                        self.plan.nodes[last as usize].next_sibling = c;
                     }
-                    self.nodes[dst as usize].last_child = c;
+                    self.plan.nodes[dst as usize].last_child = c;
                 }
             }
             c = next;
@@ -671,13 +693,13 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     pub(super) fn delay_to_batch(&mut self, entity_reuse: bool) {
         // mutation fields run one after another: nothing moves past the next one
-        if self.op.mutation && self.fetches.iter().filter(|x| !x.is_entity()).count() > 1 {
+        if self.op.mutation && self.plan.fetches.iter().filter(|x| !x.is_entity()).count() > 1 {
             return;
         }
-        let n = self.fetches.len();
+        let n = self.plan.fetches.len();
         // what waits on each fetch: `waiting[start[f]..start[f + 1]]`
         let mut start = vec![0u32; n + 1];
-        for x in &self.fetches {
+        for x in &self.plan.fetches {
             for &d in x
                 .extra_dependencies
                 .iter()
@@ -691,7 +713,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         let mut waiting = vec![0u32; start[n] as usize];
         let mut fill = start.clone();
-        for (i, x) in self.fetches.iter().enumerate() {
+        for (i, x) in self.plan.fetches.iter().enumerate() {
             for &d in x
                 .extra_dependencies
                 .iter()
@@ -709,6 +731,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // waves with an entity request per subgraph (and deferred block: requests
         // never merge across blocks), as they were before any move
         let mut waves: Vec<(SubgraphId, u32, u32)> = self
+            .plan
             .fetches
             .iter()
             .filter(|x| x.is_entity())
@@ -718,17 +741,17 @@ impl<'s, 'o> Plan<'s, 'o> {
         waves.dedup();
         // latest first: a fetch moved later lets what it waits on move too
         let mut order: Vec<u32> = (0..n as u32)
-            .filter(|&f| self.fetches[f as usize].is_entity())
+            .filter(|&f| self.plan.fetches[f as usize].is_entity())
             .collect();
-        order.sort_by_key(|&f| (std::cmp::Reverse(self.fetches[f as usize].wave), f));
+        order.sort_by_key(|&f| (std::cmp::Reverse(self.plan.fetches[f as usize].wave), f));
         for f in order {
             let limit = waiting
                 .of(f)
                 .iter()
-                .map(|&w| self.fetches[w as usize].wave)
+                .map(|&w| self.plan.fetches[w as usize].wave)
                 .min()
-                .unwrap_or(self.max_wave + 1);
-            let x = &self.fetches[f as usize];
+                .unwrap_or(self.plan.max_wave + 1);
+            let x = &self.plan.fetches[f as usize];
             // the last wave after this one, before anything waits on it, with
             // a request to the same subgraph (they all end up in that one)
             let i = waves.partition_point(|&(g, d, w)| (g, d, w) <= (x.sg, x.defer, x.wave));
@@ -741,7 +764,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 to = self.reuse_target(c, f, &waves[i..], limit);
             }
             let Some(w) = to else { continue };
-            self.fetches[f as usize].wave = w;
+            self.plan.fetches[f as usize].wave = w;
         }
         self.merge_groups(&waiting, copies.as_ref());
     }
@@ -759,7 +782,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         waves: &[(SubgraphId, u32, u32)],
         limit: u32,
     ) -> Option<u32> {
-        let x = &self.fetches[f as usize];
+        let x = &self.plan.fetches[f as usize];
         let mut to = None;
         for &(g, d, w) in waves {
             if g != x.sg || d != x.defer || w >= limit {
@@ -767,7 +790,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             let mut there = false;
             for &i in &c.1[&(x.sg, x.defer)] {
-                if self.fetches[i as usize].wave != w || i == f {
+                if self.plan.fetches[i as usize].wave != w || i == f {
                     continue;
                 }
                 if c.conflict(f, i) {
@@ -791,7 +814,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if c.0[f as usize].is_none() {
             return false;
         }
-        let x = &self.fetches[f as usize];
+        let x = &self.plan.fetches[f as usize];
         c.1[&(x.sg, x.defer)]
             .iter()
             .any(|&i| i != f && w[i as usize] == to && c.conflict(f, i))
@@ -815,14 +838,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             fetch: u32,
         }
         let mut cand: Vec<ReuseFetch> = Vec::new();
-        for (i, x) in self.fetches.iter().enumerate() {
+        for (i, x) in self.plan.fetches.iter().enumerate() {
             if !x.is_entity() || x.reps.len() != 1 || !x.reps[0].objs.is_empty() {
                 continue;
             }
             if !x.ctx.is_empty() {
                 continue;
             }
-            let top = !self.fetches[x.parent as usize].is_entity();
+            let top = !self.plan.fetches[x.parent as usize].is_entity();
             cand.push(ReuseFetch {
                 sg: x.sg,
                 defer: x.defer,
@@ -833,7 +856,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             });
         }
         cand.sort_unstable();
-        let mut keep = vec![false; self.fetches.len()];
+        let mut keep = vec![false; self.plan.fetches.len()];
         for run in cand.chunk_by(|a, b| (a.sg, a.defer, a.ty) == (b.sg, b.defer, b.ty)) {
             let last = run[run.len() - 1].wave;
             if run.iter().any(|c| c.top && c.wave < last) {
@@ -843,6 +866,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         let mut all: Vec<Option<ReuseCandidate>> = self
+            .plan
             .fetches
             .iter()
             .enumerate()
@@ -851,7 +875,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     return None;
                 }
                 let mut ids = Vec::new();
-                if !self.leaves(self.nodes[x.root as usize].first_child, &mut ids) {
+                if !self.leaves(self.plan.nodes[x.root as usize].first_child, &mut ids) {
                     return None;
                 }
                 ids.retain(|&n| Some(n) != typename);
@@ -868,7 +892,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     mask,
                     ids,
                     first: u32::MAX,
-                    top: !self.fetches[x.parent as usize].is_entity(),
+                    top: !self.plan.fetches[x.parent as usize].is_entity(),
                 })
             })
             .collect();
@@ -926,7 +950,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 peers.entry((c.sg, c.defer)).or_default();
             }
         }
-        for (i, x) in self.fetches.iter().enumerate() {
+        for (i, x) in self.plan.fetches.iter().enumerate() {
             if !x.is_entity() {
                 continue;
             }
@@ -942,15 +966,15 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// its signature. `false` when there's an object field or a condition.
     fn leaves(&self, mut n: u32, out: &mut Vec<u32>) -> bool {
         while n != NONE {
-            let node = &self.nodes[n as usize];
+            let node = &self.plan.nodes[n as usize];
             let ok = match node.kind {
                 SelectionKind::On(_) => self.leaves(node.first_child, out),
                 SelectionKind::Unit(root, _) | SelectionKind::Shared(root, _) => {
-                    self.leaves(self.nodes[root as usize].first_child, out)
+                    self.leaves(self.plan.nodes[root as usize].first_child, out)
                 }
                 SelectionKind::Spread(v, _) => {
-                    let root = self.variants[v as usize].root;
-                    self.leaves(self.nodes[root as usize].first_child, out)
+                    let root = self.plan.variants[v as usize].root;
+                    self.leaves(self.plan.nodes[root as usize].first_child, out)
                 }
                 _ if node.first_child != NONE => false,
                 SelectionKind::Field(fid) => {
@@ -984,9 +1008,9 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn merge_groups(&mut self, waiting: &FetchDependents, copies: Option<&ReuseIndex>) {
-        let n = self.fetches.len();
+        let n = self.plan.fetches.len();
         let mut groups: FxMap<(SubgraphId, u32, u32), u32> = FxMap::default();
-        for x in self.fetches.iter().filter(|x| x.is_entity()) {
+        for x in self.plan.fetches.iter().filter(|x| x.is_entity()) {
             *groups.entry((x.sg, x.defer, x.wave)).or_default() += 1;
         }
         let mut sgs: Vec<(SubgraphId, u32)> = groups.keys().map(|&(g, d, _)| (g, d)).collect();
@@ -995,7 +1019,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if groups.len() == sgs.len() {
             return; // one request per subgraph already
         }
-        let mut waves: Vec<u32> = self.fetches.iter().map(|x| x.wave).collect();
+        let mut waves: Vec<u32> = self.plan.fetches.iter().map(|x| x.wave).collect();
         loop {
             let mut keys: Vec<(SubgraphId, u32, u32)> = groups.keys().copied().collect();
             keys.sort_unstable();
@@ -1012,7 +1036,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     let mut gr = groups.clone();
                     let members: Vec<u32> = (0..n as u32)
                         .filter(|&f| {
-                            let x = &self.fetches[f as usize];
+                            let x = &self.plan.fetches[f as usize];
                             x.is_entity() && x.sg == g && x.defer == d && w[f as usize] == from
                         })
                         .collect();
@@ -1035,7 +1059,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         for (f, w) in waves.into_iter().enumerate() {
-            self.fetches[f].wave = w;
+            self.plan.fetches[f].wave = w;
         }
     }
 
@@ -1049,8 +1073,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         groups: &mut FxMap<(SubgraphId, u32, u32), u32>,
         copies: Option<&ReuseIndex>,
     ) -> bool {
-        let x = &self.fetches[f as usize];
-        if to > self.max_wave {
+        let x = &self.plan.fetches[f as usize];
+        if to > self.plan.max_wave {
             return false;
         }
         if copies.is_some_and(|c| self.clash_at(c, f, to, w)) {
@@ -1069,20 +1093,20 @@ impl<'s, 'o> Plan<'s, 'o> {
             if w[d as usize] > to {
                 continue;
             }
-            let y = &self.fetches[d as usize];
+            let y = &self.plan.fetches[d as usize];
             let at = w[d as usize];
             let alone = groups.get(&(y.sg, y.defer, at)).copied() == Some(1);
             // the first wave after `to` where it adds no request; else its
             // whole request moves along (still one request)
-            let t = (to + 1..=self.max_wave)
+            let t = (to + 1..=self.plan.max_wave)
                 .find(|&t| alone || groups.contains_key(&(y.sg, y.defer, t)));
             let ok = match t {
                 Some(t) => self.push_to(d, t, waiting, w, groups, copies),
                 None => {
                     let (g, df) = (y.sg, y.defer);
-                    let members: Vec<u32> = (0..self.fetches.len() as u32)
+                    let members: Vec<u32> = (0..self.plan.fetches.len() as u32)
                         .filter(|&f| {
-                            let x = &self.fetches[f as usize];
+                            let x = &self.plan.fetches[f as usize];
                             x.is_entity() && x.sg == g && x.defer == df && w[f as usize] == at
                         })
                         .collect();
@@ -1105,7 +1129,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Is path `a` strictly above path `b` (both plain)?
     pub(super) fn above(&self, a: u32, mut b: u32) -> bool {
         while b != 0 {
-            b = self.paths.nodes[b as usize].0;
+            b = self.plan.paths.nodes[b as usize].0;
             if b == a {
                 return true;
             }

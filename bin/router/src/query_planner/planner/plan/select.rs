@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     /// A planner-added field object types side by side type differently: may need an
     /// alias next to its sibling, which it doesn't get, so the plan isn't run
     #[inline]
@@ -29,7 +29,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         for n in owners.iter_mut() {
             // up through `... on` and conditions, to what holds the selection set
             while matches!(
-                self.nodes[*n as usize].kind,
+                self.plan.nodes[*n as usize].kind,
                 SelectionKind::On(_)
                     | SelectionKind::Cond(_)
                     | SelectionKind::Not(_)
@@ -58,7 +58,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Planner-added `name` at `node` gets an alias for its type's signature `sig`.
     fn alias_apart(&mut self, node: u32, name: u32, sig: (TypeId, u16, u8)) {
-        if !matches!(self.nodes[node as usize].kind, SelectionKind::Added(_)) {
+        if !matches!(self.plan.nodes[node as usize].kind, SelectionKind::Added(_)) {
             return; // aliased already (a piece reached from two places)
         }
         let tag = match self.apart_sigs.iter().position(|&x| x == (name, sig)) {
@@ -68,11 +68,11 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.apart_sigs.len() as u32
             }
         };
-        if !self.apart_tags.contains(&(name, tag)) {
-            self.apart_tags.push((name, tag));
+        if !self.plan.apart_tags.contains(&(name, tag)) {
+            self.plan.apart_tags.push((name, tag));
         }
         let id = self.req_id(name, "", tag);
-        self.nodes[node as usize].kind = SelectionKind::Req(id);
+        self.plan.nodes[node as usize].kind = SelectionKind::Req(id);
     }
 
     /// `n`'s parent: made before it, with `n` among its children (which are in id order).
@@ -80,13 +80,13 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// if this shows up
     fn parent_of(&self, n: u32) -> Option<u32> {
         (0..n).rev().find(|&m| {
-            let x = &self.nodes[m as usize];
+            let x = &self.plan.nodes[m as usize];
             if x.first_child == NONE || x.first_child > n || x.last_child < n {
                 return false;
             }
             let mut c = x.first_child;
             while c != NONE && c < n {
-                c = self.nodes[c as usize].next_sibling;
+                c = self.plan.nodes[c as usize].next_sibling;
             }
             c == n
         })
@@ -102,9 +102,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         clashed: &mut Vec<u32>,
     ) {
         let (s, op) = (self.s, self.op);
-        let mut c = self.nodes[n as usize].first_child;
+        let mut c = self.plan.nodes[n as usize].first_child;
         while c != NONE {
-            let (name, added) = match self.nodes[c as usize].kind {
+            let (name, added) = match self.plan.nodes[c as usize].kind {
                 SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
                     let f = &op.fields[fid as usize];
                     // an aliased one has its own response key
@@ -130,7 +130,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                     (NONE, false)
                 }
                 SelectionKind::Spread(v, _) => {
-                    let (root, t) = (self.variants[v as usize].root, self.variants[v as usize].ty);
+                    let (root, t) = (
+                        self.plan.variants[v as usize].root,
+                        self.plan.variants[v as usize].ty,
+                    );
                     self.apart_level(root, t, seen, clashed);
                     (NONE, false)
                 }
@@ -154,14 +157,14 @@ impl<'s, 'o> Plan<'s, 'o> {
                     seen.push((name, sig, if added { c } else { NONE }));
                 }
             }
-            c = self.nodes[c as usize].next_sibling;
+            c = self.plan.nodes[c as usize].next_sibling;
         }
     }
 
     /// The node for planner-added field `n(args)` under `node`.
     pub(super) fn field_here(&mut self, node: u32, n: u32, args: &str) -> u32 {
         self.typed_apart(n, node);
-        if !args.is_empty() || self.is_alias(n) {
+        if !args.is_empty() || self.plan.is_alias(n) {
             let id = self.req_id(n, args, 0);
             return self.get_or_append_child(node, SelectionKind::Req(id));
         }
@@ -171,24 +174,17 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Response key id for a planner-added field (in paths): the operation's
     /// own key when it has one, else one of ours past it.
     pub(super) fn key_id(&mut self, n: u32, args: &str) -> u32 {
-        let name = self.added_key(n, args);
+        let name = self.plan.added_key(n, args);
         if let Some(k) = self.op.keys.get(&name) {
             return k;
         }
         if let Some(&k) = self.extra_ids.get(&name) {
             return k;
         }
-        let k = EXTRA_KEY + self.extra_keys.len() as u32;
-        self.extra_keys.push(name.clone());
+        let k = EXTRA_KEY + self.plan.extra_keys.len() as u32;
+        self.plan.extra_keys.push(name.clone());
         self.extra_ids.insert(name, k);
         k
-    }
-
-    pub fn key_name(&self, k: u32) -> &str {
-        if k >= EXTRA_KEY {
-            return &self.extra_keys[(k - EXTRA_KEY) as usize];
-        }
-        self.op.keys.name(k)
     }
 
     #[cold]
@@ -207,14 +203,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             return self.get_or_append_child(parent, SelectionKind::NoneOf(span.1));
         }
         let text = self.op.text(span);
-        let mut c = self.nodes[parent as usize].first_child;
+        let mut c = self.plan.nodes[parent as usize].first_child;
         while c != NONE {
-            if let SelectionKind::Cond(sp) = self.nodes[c as usize].kind {
+            if let SelectionKind::Cond(sp) = self.plan.nodes[c as usize].kind {
                 if self.op.text(sp) == text {
                     return c;
                 }
             }
-            c = self.nodes[c as usize].next_sibling;
+            c = self.plan.nodes[c as usize].next_sibling;
         }
         self.append_node(parent, SelectionKind::Cond(span))
     }
@@ -233,15 +229,15 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     pub(super) fn push_cond(&mut self, span: Span, parent: u32) -> u32 {
-        self.conds.push((span, parent));
-        self.conds.len() as u32 - 1
+        self.plan.conds.push((span, parent));
+        self.plan.conds.len() as u32 - 1
     }
 
     pub(super) fn chain_onto(&mut self, e: u32, base: u32) -> u32 {
         if e == NONE {
             return base;
         }
-        let (span, parent) = self.conds[e as usize];
+        let (span, parent) = self.plan.conds[e as usize];
         let p = self.chain_onto(parent, base);
         self.push_cond(span, p)
     }
@@ -250,8 +246,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     pub(super) fn cond_list(&self, mut e: u32) -> Vec<Span> {
         let mut v = Vec::new();
         while e != NONE {
-            v.push(self.conds[e as usize].0);
-            e = self.conds[e as usize].1;
+            v.push(self.plan.conds[e as usize].0);
+            e = self.plan.conds[e as usize].1;
         }
         v.reverse();
         v
@@ -259,12 +255,12 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Makes sure `name { sub }` is selected under `node`.
     pub(super) fn ensure(&mut self, node: u32, name: u32, sub: &KeySel) {
-        if self.is_alias(name) {
+        if self.plan.is_alias(name) {
             return self.ensure_aliased(node, name, "", sub);
         }
-        let mut c = self.nodes[node as usize].first_child;
+        let mut c = self.plan.nodes[node as usize].first_child;
         while c != NONE {
-            match self.nodes[c as usize].kind {
+            match self.plan.nodes[c as usize].kind {
                 SelectionKind::Added(n) if n == name => break,
                 SelectionKind::Field(fid) => {
                     let f = &self.op.fields[fid as usize];
@@ -280,7 +276,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
                 _ => {}
             }
-            c = self.nodes[c as usize].next_sibling;
+            c = self.plan.nodes[c as usize].next_sibling;
         }
         if c == NONE {
             self.typed_apart(name, node);
@@ -310,27 +306,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         if let Some(&id) = self.req_ids.get(&key) {
             return id;
         }
-        self.reqf.push((name, args.to_string(), tag));
-        let id = self.reqf.len() as u32 - 1;
+        self.plan.reqf.push((name, args.to_string(), tag));
+        let id = self.plan.reqf.len() as u32 - 1;
         self.req_ids.insert(key, id);
         id
-    }
-
-    /// Does the operation use name `n` as a response key for something else?
-    pub fn is_alias(&self, n: u32) -> bool {
-        self.alias_bits
-            .get(n as usize / 64)
-            .is_some_and(|w| w & 1 << (n % 64) != 0)
-    }
-
-    /// Response key of a planner-added field: aliased with arguments, or
-    /// when the operation uses its name for something else (`is_alias`).
-    pub fn added_key(&self, n: u32, args: &str) -> String {
-        let name = self.s.names.name(n);
-        if args.is_empty() && !self.is_alias(n) {
-            return name.to_string();
-        }
-        req_alias(name, args, 0)
     }
 
     /// The fields of `sub` under `node`, `... on T` parts included.
@@ -349,5 +328,31 @@ impl<'s, 'o> Plan<'s, 'o> {
             let on = self.get_or_append_child(node, SelectionKind::On(t));
             self.ensure_sub(on, s2);
         }
+    }
+}
+
+impl<'s, 'o> Plan<'s, 'o> {
+    pub fn key_name(&self, k: u32) -> &str {
+        if k >= EXTRA_KEY {
+            return &self.extra_keys[(k - EXTRA_KEY) as usize];
+        }
+        self.op.keys.name(k)
+    }
+
+    /// Does the operation use name `n` as a response key for something else?
+    pub fn is_alias(&self, n: u32) -> bool {
+        self.alias_bits
+            .get(n as usize / 64)
+            .is_some_and(|w| w & 1 << (n % 64) != 0)
+    }
+
+    /// Response key of a planner-added field: aliased with arguments, or
+    /// when the operation uses its name for something else (`is_alias`).
+    pub fn added_key(&self, n: u32, args: &str) -> String {
+        let name = self.s.names.name(n);
+        if args.is_empty() && !self.is_alias(n) {
+            return name.to_string();
+        }
+        req_alias(name, args, 0)
     }
 }

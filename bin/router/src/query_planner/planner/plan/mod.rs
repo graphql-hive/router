@@ -835,7 +835,6 @@ struct Replays {
 struct DeferWalk {
     /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
     off: u32,
-    ifs: bool,
     /// (inline fragment, plain path) -> block
     ids: FxMap<(u32, u32), u32>,
     /// (block, subgraph, path) -> fetch
@@ -847,14 +846,14 @@ struct DeferWalk {
     later: Vec<DeferredRoot>,
 }
 
-#[allow(clippy::type_complexity)] // memo keys
+/// A planned operation: its selection tree, fetches and what printing them and building the
+/// program read. What only planning needs stays in `Planner` and is gone once it's done.
 pub struct Plan<'s, 'o> {
     pub s: &'s Schema<'s>,
     pub op: &'o Op<'o>,
     pub nodes: Vec<SelectionNode>,
     pub fetches: Vec<Fetch>,
     pub variants: Vec<FragmentVariant>,
-    pub escapes: Vec<Escape>,
     pub paths: Paths,
     pub spots: Vec<PlanningIssue>,
     pub stats: Stats,
@@ -868,12 +867,33 @@ pub struct Plan<'s, 'o> {
     /// (name, tag) of planner-added fields aliased per type in a selection set where sibling
     /// types type them differently (`check_apart`). The executor reads their values there too
     pub apart_tags: Vec<(u32, u32)>,
-    /// (name, type signature) per tag - 1, see `alias_apart`
-    apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
-    req_ids: FxMap<(u32, String, u32), u32>,
     pub extra_keys: Vec<String>,
     /// (alias, response key) to rename back in responses (see `SelectionKind::Typed`)
     pub renames: Vec<(String, String)>,
+    /// (node, unit) of an escaped field on an abstract entity type: the object types it was
+    /// asked for there, empty for all of them. Entities of other types don't need its
+    /// conditions to hold (see `cond::any_of_for`).
+    pub unit_objs: FxMap<(u32, u32), Vec<TypeId>>,
+    pub defers: Vec<Defer>,
+    /// the last wave a fetch runs in
+    pub max_wave: u32,
+    /// names the operation uses as a response key for something else:
+    /// planner-added fields of that name go under an alias (`added_key`)
+    alias_bits: Vec<u64>,
+    /// the operation has a `... @defer(if: $v)`
+    defer_ifs: bool,
+}
+
+/// Planning state: the plan being built and everything only building it needs
+#[allow(clippy::type_complexity)] // memo keys
+struct Planner<'s, 'o> {
+    s: &'s Schema<'s>,
+    op: &'o Op<'o>,
+    plan: Plan<'s, 'o>,
+    escapes: Vec<Escape>,
+    /// (name, type signature) per tag - 1, see `alias_apart`
+    apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
+    req_ids: FxMap<(u32, String, u32), u32>,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
     /// the field an escape unit is being planned for (see `split_off`)
@@ -882,10 +902,6 @@ pub struct Plan<'s, 'o> {
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
     unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
-    /// (node, unit) of an escaped field on an abstract entity type: the object types it was
-    /// asked for there, empty for all of them. Entities of other types don't need its
-    /// conditions to hold (see `cond::any_of_for`).
-    pub unit_objs: FxMap<(u32, u32), Vec<TypeId>>,
     /// (written parent field, keyless escape it lifts)
     chains: Vec<(u32, u32)>,
     chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
@@ -915,7 +931,6 @@ pub struct Plan<'s, 'o> {
     pends: Vec<PendingKeySelection>,
     rec: Vec<Escape>,
     tmp: Vec<TypeId>,
-    pub max_wave: u32,
     mut_keys: Vec<MutationKey>,
     /// (selection node, response key) -> unit planned there
     unit_keys: FxMap<(u32, u32), u32>,
@@ -933,9 +948,6 @@ pub struct Plan<'s, 'o> {
     /// by op selection set: a @fromContext reader below reads its context here (the nearest
     /// position that sets it), so `ctx_select` goes in. Empty without `ctx_sels`
     ctx_sets: Vec<bool>,
-    /// names the operation uses as a response key for something else:
-    /// planner-added fields of that name go under an alias (`added_key`)
-    alias_bits: Vec<u64>,
     /// by field: it has @include/@skip and its response key is written elsewhere too
     cond_twins: Vec<bool>,
     /// where planner-added fields went whose names some sibling types type differently: see
@@ -945,7 +957,6 @@ pub struct Plan<'s, 'o> {
     apart_owner: u32,
     /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
     cur_set: u32,
-    pub defers: Vec<Defer>,
     /// selecting only, keys for hops below included (a context selection:
     /// no `below_parent` comes after it, see `ctx_select`)
     sel_keys: bool,
@@ -973,9 +984,29 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// an entity fetch right below a root fetch isn't moved into a later request
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
-    let mut p = Plan {
+    let mut p = Planner {
+        plan: Plan {
+            s,
+            op,
+            defers: Vec::new(),
+            nodes: Vec::with_capacity(op.fields.len() * 16),
+            fetches: Vec::new(),
+            variants: Vec::new(),
+            paths: Paths::new(op.fields.len() * 2),
+            spots: Vec::new(),
+            stats: Stats::default(),
+            conds: Vec::new(),
+            reqf: Vec::new(),
+            apart_tags: Vec::new(),
+            extra_keys: Vec::new(),
+            renames: Vec::new(),
+            unit_objs: FxMap::default(),
+            nones: Vec::new(),
+            alias_bits: alias_bits(s, op),
+            defer_ifs: false,
+            max_wave: 0,
+        },
         unit_keys: map_for(op.fields.len() * 6),
-        defers: Vec::new(),
         sel_keys: false,
         ctx_sels: if s.ctx_args.is_empty() {
             Vec::new()
@@ -989,20 +1020,9 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         from_unit: Vec::new(),
         s,
         op,
-        nodes: Vec::with_capacity(op.fields.len() * 16),
-        fetches: Vec::new(),
-        variants: Vec::new(),
         escapes: Vec::new(),
-        paths: Paths::new(op.fields.len() * 2),
-        spots: Vec::new(),
-        stats: Stats::default(),
-        conds: Vec::new(),
-        reqf: Vec::new(),
-        apart_tags: Vec::new(),
         apart_sigs: Vec::new(),
         req_ids: FxMap::default(),
-        extra_keys: Vec::new(),
-        renames: Vec::new(),
         set_links: None,
         unit_root: NONE,
         extra_ids: FxMap::default(),
@@ -1015,7 +1035,6 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         // sized from the operation: these grow with every replay
         same_field: map_for(op.fields.len() * 12),
         unit_memo: FxMap::default(),
-        unit_objs: FxMap::default(),
         chains: Vec::new(),
         chain_memo: FxMap::default(),
         stashed: FxMap::default(),
@@ -1034,10 +1053,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         pends: Vec::new(),
         rec: Vec::new(),
         tmp: Vec::new(),
-        max_wave: 0,
         mut_keys: Vec::new(),
-        nones: Vec::new(),
-        alias_bits: alias_bits(s, op),
         cond_twins: cond_twins(op),
         apart_at: Vec::new(),
         apart_owner: NONE,
@@ -1058,7 +1074,6 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         },
         defer_walk: DeferWalk {
             off: NONE,
-            ifs: false,
             ids: FxMap::default(),
             memo: FxMap::default(),
             cur: NONE,
@@ -1081,7 +1096,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
     p.join_same_place();
     p.delay_to_batch(entity_reuse);
     p.join_same_place();
-    p
+    p.plan
 }
 
 /// Selections of the @fromContext arguments of fields the operation names.
@@ -1254,17 +1269,10 @@ fn map_for<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())
 }
 
-impl<'s, 'o> Plan<'s, 'o> {
-    pub fn children(&self, n: u32) -> Children<'_> {
-        Children {
-            nodes: &self.nodes,
-            cur: self.nodes[n as usize].first_child,
-        }
-    }
-
+impl<'s, 'o> Planner<'s, 'o> {
     fn append_node(&mut self, parent: u32, kind: SelectionKind) -> u32 {
-        let id = self.nodes.len() as u32;
-        self.nodes.push(SelectionNode {
+        let id = self.plan.nodes.len() as u32;
+        self.plan.nodes.push(SelectionNode {
             kind,
             first_child: NONE,
             last_child: NONE,
@@ -1273,38 +1281,65 @@ impl<'s, 'o> Plan<'s, 'o> {
         if parent == NONE {
             return id;
         }
-        let last = self.nodes[parent as usize].last_child;
+        let last = self.plan.nodes[parent as usize].last_child;
         if last == NONE {
-            self.nodes[parent as usize].first_child = id;
+            self.plan.nodes[parent as usize].first_child = id;
         } else {
-            self.nodes[last as usize].next_sibling = id;
+            self.plan.nodes[last as usize].next_sibling = id;
         }
-        self.nodes[parent as usize].last_child = id;
+        self.plan.nodes[parent as usize].last_child = id;
         id
     }
 
     fn get_or_append_child(&mut self, parent: u32, kind: SelectionKind) -> u32 {
-        let mut child_id = self.nodes[parent as usize].first_child;
+        let mut child_id = self.plan.nodes[parent as usize].first_child;
         while child_id != NONE {
-            if self.nodes[child_id as usize].kind == kind {
+            if self.plan.nodes[child_id as usize].kind == kind {
                 return child_id;
             }
-            child_id = self.nodes[child_id as usize].next_sibling;
+            child_id = self.plan.nodes[child_id as usize].next_sibling;
         }
         self.append_node(parent, kind)
     }
 
     fn record_issue(&mut self, kind: IssueKind, ty: TypeId, field: u32) {
         // the second pass can meet the same spot again
-        if self.stats.second_pass
+        if self.plan.stats.second_pass
             && self
+                .plan
                 .spots
                 .iter()
                 .any(|x| x.kind == kind && x.ty == ty && x.field == field)
         {
             return;
         }
-        self.spots.push(PlanningIssue { kind, ty, field });
+        self.plan.spots.push(PlanningIssue { kind, ty, field });
+    }
+}
+
+pub struct Children<'a> {
+    nodes: &'a [SelectionNode],
+    cur: u32,
+}
+
+impl Iterator for Children<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == NONE {
+            return None;
+        }
+        let c = self.cur;
+        self.cur = self.nodes[c as usize].next_sibling;
+        Some(c)
+    }
+}
+
+impl<'s, 'o> Plan<'s, 'o> {
+    pub fn children(&self, n: u32) -> Children<'_> {
+        Children {
+            nodes: &self.nodes,
+            cur: self.nodes[n as usize].first_child,
+        }
     }
 
     /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`.
@@ -1383,7 +1418,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Was a `... @defer(if: $v)` walked both ways (`defer_if`)?
     pub fn has_defer_if(&self) -> bool {
-        self.defer_walk.ifs
+        self.defer_ifs
     }
 
     /// Type at a response path, from the operation's fields.
@@ -1408,22 +1443,5 @@ impl<'s, 'o> Plan<'s, 'o> {
             .filter(|f| f.key == key)
             .find_map(|f| s.field(pt, f.name));
         fd.map_or(NONE, |f| s.fields[f as usize].ret)
-    }
-}
-
-pub struct Children<'a> {
-    nodes: &'a [SelectionNode],
-    cur: u32,
-}
-
-impl Iterator for Children<'_> {
-    type Item = u32;
-    fn next(&mut self) -> Option<u32> {
-        if self.cur == NONE {
-            return None;
-        }
-        let c = self.cur;
-        self.cur = self.nodes[c as usize].next_sibling;
-        Some(c)
     }
 }

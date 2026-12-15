@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     /// Children of `fid` that would be fetched by a key from inside it: when
     /// their subgraph owns `fid` too, fetch `fid` from there as well, next to
     /// this fetch rather than after it (one wave less). Only where that's
@@ -439,10 +439,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         // a leaf another owner has with nothing required: one call instead of two
         let back = match back {
-            Some((g, _)) if self.op.fields[fid as usize].set == NONE && self.has_req(fd, g) => {
+            Some((g, _))
+                if self.op.fields[fid as usize].set == NONE && self.plan.has_req(fd, g) =>
+            {
                 owners
                     .iter()
-                    .filter(|&&h| h != g && !self.has_req(fd, h))
+                    .filter(|&&h| h != g && !self.plan.has_req(fd, h))
                     .find_map(|&h| self.key_here(c, et, h).map(|k| (h, k)))
                     .or(back)
             }
@@ -462,7 +464,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         if let Some((g, key)) = hop {
             // with @requires there: the required fields come first too
-            let req = self.has_req(fd, g);
+            let req = self.plan.has_req(fd, g);
             if req {
                 self.check_required(o, fd, g, c.sg);
             }
@@ -507,7 +509,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let by_parent = c.fetch == NONE
                 && !self.op.mutation
                 && !self.op.subscription
-                && !self.has_req(fd, owners[0]);
+                && !self.plan.has_req(fd, owners[0]);
             if o == s.query && !by_parent {
                 let e = Escape {
                     rel: c.path,
@@ -522,7 +524,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 return self.escape_at(c, e);
             }
             // no key to get there from here: maybe through the parent field
-            if c.fetch == NONE && !self.has_req(fd, owners[0]) {
+            if c.fetch == NONE && !self.plan.has_req(fd, owners[0]) {
                 let at = if s.is_object(o) { o } else { NONE };
                 self.keyless += 1;
                 self.rec.push(Escape {
@@ -537,7 +539,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             return;
         };
-        let req = self.has_req(fd, g);
+        let req = self.plan.has_req(fd, g);
         if req {
             self.check_required(o, fd, g, c.sg);
         }
@@ -559,7 +561,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let multi = !req
             && owners.len() > 1
             && (c.defer != NONE || !owners.contains(&c.sg))
-            && owners.iter().all(|&h| !self.has_req(fd, h));
+            && owners.iter().all(|&h| !self.plan.has_req(fd, h));
         let at = if s.is_object(o) { o } else { NONE };
         let mut e = Escape {
             rel: c.path,
@@ -622,7 +624,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                         };
                         let h = match self.provider_in(o, *n, sub, from, seen) {
                             Ok(None) => from,
-                            Ok(Some((h, _))) if !self.has_req(f, h) => h,
+                            Ok(Some((h, _))) if !self.plan.has_req(f, h) => h,
                             _ => return false,
                         };
                         sub.fields.is_empty() || self.reachable(s.fields[f as usize].ret, sub, h)
@@ -746,7 +748,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// placed here before without an entry was asked for on all types.
     #[inline]
     fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
-        if let Some(objs) = self.unit_objs.get_mut(&(node, unit)) {
+        if let Some(objs) = self.plan.unit_objs.get_mut(&(node, unit)) {
             if at == NONE {
                 objs.clear();
             } else if !objs.is_empty() && !objs.contains(&at) {
@@ -758,14 +760,15 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         let before = self.same_field.contains_key(&(node, unit | 1 << 30));
-        self.unit_objs
+        self.plan
+            .unit_objs
             .insert((node, unit), if before { Vec::new() } else { vec![at] });
     }
 
     /// Records the escape (inside a fragment) or plans it now (in a fetch).
     pub(super) fn escape_at(&mut self, c: SelectionContext, e: Escape) {
         if c.fetch == NONE {
-            self.stats.recorded += 1;
+            self.plan.stats.recorded += 1;
             self.rec.push(e);
             return;
         }
@@ -773,7 +776,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.multi_q.push((c, e));
             return;
         }
-        self.stats.replays += 1;
+        self.plan.stats.replays += 1;
         let at = if e.req && !self.s.ctx_args.is_empty() {
             self.ctx_here(c, &e)
         } else {
@@ -797,7 +800,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         } else {
             self.entity_fetch(e.sg, e.rel, c.fetch, false)
         };
-        if !self.stats.second_pass {
+        if !self.plan.stats.second_pass {
             self.replays.placed.push((ef, c, e));
         }
         if self.cur_unit != NONE && ef != c.fetch {
@@ -806,7 +809,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !e.req && !e.hop && !e.query {
             self.add_rep(ef, e.ty, e.key, NONE, e.at);
         }
-        let root = self.fetches[ef as usize].root;
+        let root = self.plan.fetches[ef as usize].root;
         let mut node = match () {
             _ if here && self.path_ty_is(e.rel, c, e.ty) => at,
             _ if here => self.get_or_append_child(at, SelectionKind::On(e.ty)),
@@ -823,7 +826,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // The escaped field is planned once per (field, subgraph, type) like a
         // fragment; here we only point at it and replay its own escapes.
         let (unit, (a, b)) = self.escape_unit(e.field, e.sg, e.ty);
-        if (e.at != NONE || !self.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
+        if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
             self.note_unit_objs(node, unit, e.at);
         }
         if here || e.req || e.hop || e.query || e.defer != NONE {
@@ -845,7 +848,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         if !self.stashed.is_empty() {
             if let Some(sp) = self.stashed.remove(&unit) {
-                self.spots.extend(sp);
+                self.plan.spots.extend(sp);
             }
         }
         if self.keyless > 0 {
@@ -869,7 +872,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.unit_keys.get(&(node, key)).copied()
         } {
             Some(other) if other != unit && self.units_clash(other, unit) => {
-                let plain = self.paths.plain[self.fetches[ef as usize].path as usize];
+                let plain = self.plan.paths.plain[self.plan.fetches[ef as usize].path as usize];
                 if self.clash.typed_exact.contains(&plain) {
                     // same type conditions, still can't merge: would need aliases
                     self.record_issue(
@@ -882,7 +885,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 // the path and every prefix
                 let mut p = plain;
                 while p != 0 && self.clash.clashed.insert(p) {
-                    p = self.paths.nodes[p as usize].0;
+                    p = self.plan.paths.nodes[p as usize].0;
                 }
             }
             Some(_) => {}
@@ -1295,7 +1298,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         };
         let (u, range) = self.escape_unit(Item::chain(ci), g, c.ty);
-        let root = self.fetches[f as usize].root;
+        let root = self.plan.fetches[f as usize].root;
         if self.same_field.insert((root, u | 1 << 30), u).is_some() {
             return;
         }
@@ -1359,13 +1362,15 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// (response key, node) for the fields selected right under `n`, through
     /// shared pieces, fragments and type conditions.
     pub(super) fn fields_of(&self, n: u32, out: &mut Vec<(u32, u32)>) {
-        for c in self.children(n) {
-            match self.nodes[c as usize].kind {
+        for c in self.plan.children(n) {
+            match self.plan.nodes[c as usize].kind {
                 SelectionKind::Field(fid) => out.push((self.op.fields[fid as usize].key, c)),
                 SelectionKind::Typed(..) => {} // its own response key
                 SelectionKind::Added(_) | SelectionKind::Req(_) => {}
                 SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => self.fields_of(r, out),
-                SelectionKind::Spread(v, _) => self.fields_of(self.variants[v as usize].root, out),
+                SelectionKind::Spread(v, _) => {
+                    self.fields_of(self.plan.variants[v as usize].root, out)
+                }
                 _ => self.fields_of(c, out),
             }
         }
@@ -1373,9 +1378,10 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Same field and arguments (directives may differ: they still merge).
     fn same_field(&self, a: u32, b: u32) -> bool {
-        let (SelectionKind::Field(x), SelectionKind::Field(y)) =
-            (self.nodes[a as usize].kind, self.nodes[b as usize].kind)
-        else {
+        let (SelectionKind::Field(x), SelectionKind::Field(y)) = (
+            self.plan.nodes[a as usize].kind,
+            self.plan.nodes[b as usize].kind,
+        ) else {
             return true;
         };
         let (op, fx, fy) = (
@@ -1425,7 +1431,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 let fd = self.s.field(ty, self.op.fields[fid as usize].name);
                 let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
                 match fd {
-                    Some(fd) if self.has_req(fd, sg) => self.local(c, fid, fd, false),
+                    Some(fd) if self.plan.has_req(fd, sg) => self.local(c, fid, fd, false),
                     _ => self.walk_field(c, fid),
                 }
                 self.unit_root = prev;

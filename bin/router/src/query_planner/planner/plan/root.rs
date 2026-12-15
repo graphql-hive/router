@@ -2,10 +2,10 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn plan_root(&mut self) {
         let op = self.op;
-        let root_ty = self.root_ty();
+        let root_ty = self.plan.root_ty();
         let mut last_root = NONE;
         if !op.mutation {
             self.root_needs(op.root, root_ty);
@@ -179,10 +179,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             // field starts, and a later fetch under the earlier field would run
             // after this one (deferred ones run after every field anyway)
             let last = (*last_root != NONE
-                && self.fetches[*last_root as usize + 1..]
+                && self.plan.fetches[*last_root as usize + 1..]
                     .iter()
                     .all(|x| x.defer != NONE))
-            .then(|| self.fetches[*last_root as usize].sg)
+            .then(|| self.plan.fetches[*last_root as usize].sg)
             .filter(|g| owners.contains(g));
             let pref = match last {
                 Some(g) => g,
@@ -196,7 +196,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         } else if self.defer_walk.cur != NONE {
             let (f, reused) = self.defer_root(fid, fd);
             if reused {
-                defer = self.defers[self.defer_walk.cur as usize].inline;
+                defer = self.plan.defers[self.defer_walk.cur as usize].inline;
             }
             f
         } else {
@@ -217,7 +217,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
             }
         };
-        let mut node = self.fetches[fetch as usize].root;
+        let mut node = self.plan.fetches[fetch as usize].root;
         for &d in wraps {
             node = self.get_or_append_child(node, SelectionKind::Cond(d));
         }
@@ -283,11 +283,11 @@ impl<'s, 'o> Plan<'s, 'o> {
     pub(super) fn none_of(&mut self, mut atoms: Vec<cond::Atom<'o>>) -> u32 {
         atoms.sort_unstable();
         atoms.dedup();
-        if let Some(k) = self.nones.iter().position(|a| *a == atoms) {
+        if let Some(k) = self.plan.nones.iter().position(|a| *a == atoms) {
             return k as u32;
         }
-        self.nones.push(atoms);
-        (self.nones.len() - 1) as u32
+        self.plan.nones.push(atoms);
+        (self.plan.nones.len() - 1) as u32
     }
 
     fn root_walk(&mut self, fetch: u32, node: u32, root_ty: TypeId, conds: u32, fid: u32) {
@@ -304,7 +304,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         fid: u32,
         defer: u32,
     ) {
-        let sg = self.fetches[fetch as usize].sg;
+        let sg = self.plan.fetches[fetch as usize].sg;
         let c = SelectionContext {
             conds,
             defer,
@@ -344,11 +344,11 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// from there (and spots, worth a lot more).
     fn root_cost(&mut self, fid: u32, fd: u32, g: SubgraphId) -> usize {
         let s = self.s;
-        let root_ty = self.root_ty();
+        let root_ty = self.plan.root_ty();
         let c = SelectionContext::new(g, NONE, NONE, root_ty, 0);
         let prov = self.child_prov(c, fd);
         let scope = self.child_scope(c, fd);
-        let before = self.spots.len();
+        let before = self.plan.spots.len();
         let (root, range) = self.set_piece(
             self.op.fields[fid as usize].set,
             g,
@@ -362,11 +362,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         // then how many subgraphs the whole tree goes to, each a request
         let mut used = vec![g];
         self.tree_sgs(range, g, &mut used);
-        let n = (self.keyless_cost(range) + (self.spots.len() - before) * 1000) * 1_000_000
+        let n = (self.keyless_cost(range) + (self.plan.spots.len() - before) * 1000) * 1_000_000
             + used.len() * 10_000
             + idle
             + self.deep_escapes(range);
-        let new: Vec<PlanningIssue> = self.spots.drain(before..).collect();
+        let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
         if !new.is_empty() {
             self.stashed.entry(root).or_default().extend(new);
         }
@@ -376,9 +376,9 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Does the planned selection resolve anything itself (not just
     /// `__typename`, which any subgraph answers)?
     fn has_local(&self, node: u32) -> bool {
-        let mut c = self.nodes[node as usize].first_child;
+        let mut c = self.plan.nodes[node as usize].first_child;
         while c != NONE {
-            let n = &self.nodes[c as usize];
+            let n = &self.plan.nodes[c as usize];
             match n.kind {
                 SelectionKind::Field(fid)
                     if self.op.fields[fid as usize].name == self.s.typename => {}
@@ -690,7 +690,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         let depth = self.depth(c.fetch) + 1;
         let same_wave = || {
             owners.iter().find(|(g, _)| {
-                self.fetches
+                self.plan
+                    .fetches
                     .iter()
                     .enumerate()
                     .any(|(f, x)| x.sg == *g && x.is_entity() && self.depth(f as u32) == depth)
@@ -699,7 +700,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         // a request to it later on: moved there to share it (`delay_to_batch`)
         let later = || {
             owners.iter().find(|(g, _)| {
-                self.fetches
+                self.plan
+                    .fetches
                     .iter()
                     .enumerate()
                     .any(|(f, x)| x.sg == *g && x.is_entity() && self.depth(f as u32) > depth)
@@ -734,11 +736,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         g: SubgraphId,
         o: TypeId,
     ) -> ((u32, u32), usize) {
-        let before = self.spots.len();
+        let before = self.plan.spots.len();
         let (root, r) = self.escape_unit(item, g, o);
-        let n = self.spots.len() - before;
+        let n = self.plan.spots.len() - before;
         if n > 0 {
-            let new: Vec<PlanningIssue> = self.spots.drain(before..).collect();
+            let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
             self.stashed.entry(root).or_default().extend(new);
         }
         (r, n)
@@ -757,7 +759,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let at = set
             .iter()
             .position(|&x| matches!(x, Sel::Field(f) if f == fid))?;
-        let root_ty = self.root_ty();
+        let root_ty = self.plan.root_ty();
         let mut cand = owners.to_vec();
         for &sel in &set[at + 1..] {
             let Sel::Field(next) = sel else { break };

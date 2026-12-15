@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'s, 'o> Plan<'s, 'o> {
+impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn walk_set(&mut self, c: SelectionContext, set: u32) {
         let mark = self.pending.len();
         let outer_set = std::mem::replace(&mut self.cur_set, set);
@@ -15,7 +15,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         self.cur_set = outer_set;
         self.finish_pending(mark);
-        let n = &self.nodes[c.node as usize];
+        let n = &self.plan.nodes[c.node as usize];
         if n.first_child == NONE && !matches!(n.kind, SelectionKind::Root) {
             self.append_node(c.node, SelectionKind::Added(self.s.typename));
         }
@@ -149,7 +149,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 );
             }
             Apply::Split(objs) => {
-                self.stats.splits += 1;
+                self.plan.stats.splits += 1;
                 let on = self.branch_on(c, t);
                 for o in objs {
                     let at = self.get_or_append_child(c.node, SelectionKind::On(o));
@@ -394,8 +394,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !self.same_spread.insert((c.node, v, conds)) {
             return;
         }
-        let range = self.variants[v as usize].esc;
-        if !self.variants[v as usize].empty || range.0 != range.1 {
+        let range = self.plan.variants[v as usize].esc;
+        if !self.plan.variants[v as usize].empty || range.0 != range.1 {
             self.append_node(c.node, SelectionKind::Spread(v, sid));
         }
         if range.0 == range.1 {
@@ -403,7 +403,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         if c.fetch == NONE {
             // inside another fragment: keep a reference, don't copy the list
-            self.stats.recorded += 1;
+            self.plan.stats.recorded += 1;
             self.rec.push(Escape {
                 rel: c.path,
                 conds,
@@ -478,7 +478,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         {
             let e = self.escapes[i as usize];
             let at_root = e.rel == 0;
-            let path = self.paths.concat_on(base, e.rel, on);
+            let path = self.plan.paths.concat_on(base, e.rel, on);
             let econds = self.chain_onto(e.conds, conds);
             // drop escapes for types that can't show up here: at the root by
             // their own type, deeper by the branch's root object type
@@ -521,7 +521,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 let fp = self.fpath(path);
                 !self.first_replay(&e, fp, c.fetch, econds)
             } {
-                if !self.stats.second_pass {
+                if !self.plan.stats.second_pass {
                     self.replays.skipped.push((c, e, path, econds));
                 }
                 return;
@@ -558,12 +558,12 @@ impl<'s, 'o> Plan<'s, 'o> {
     ) -> u32 {
         let on = NONE;
         if let Some(&v) = self.variant_memo.get(&(frag, sg, ty, outer, prov, scope)) {
-            self.stats.frag_reused += 1;
+            self.plan.stats.frag_reused += 1;
             return v;
         }
-        self.stats.frag_computed += 1;
+        self.plan.stats.frag_computed += 1;
         if self.s.type_name(ty) != self.op.text(self.op.frags[frag as usize].cond) {
-            self.stats.object_variants += 1;
+            self.plan.stats.object_variants += 1;
         }
         let root = self.append_node(NONE, SelectionKind::Root);
         let mark = self.rec.len();
@@ -577,8 +577,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.walk_set(c, self.op.frags[frag as usize].set);
         let start = self.escapes.len() as u32;
         self.escapes.extend(self.rec.drain(mark..));
-        let empty = self.nodes[root as usize].first_child == NONE;
-        self.variants.push(FragmentVariant {
+        let empty = self.plan.nodes[root as usize].first_child == NONE;
+        self.plan.variants.push(FragmentVariant {
             frag,
             sg,
             ty,
@@ -587,14 +587,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             esc: (start, self.escapes.len() as u32),
             empty,
         });
-        let v = self.variants.len() as u32 - 1;
+        let v = self.plan.variants.len() as u32 - 1;
         self.variant_memo
             .insert((frag, sg, ty, outer, prov, scope), v);
         v
     }
 
     pub(super) fn walk_field(&mut self, c: SelectionContext, fid: u32) {
-        self.stats.visited += 1;
+        self.plan.stats.visited += 1;
         if self.op.masked(fid) {
             return;
         }
@@ -621,7 +621,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
                 let alias = c.outer != c.ty && self.typed_here(c.sg, fid, fd);
                 self.local(c, fid, fd, alias);
-            } else if c.prov != NONE && self.has_req(fd, c.sg) && self.req_provided(c, fd) {
+            } else if c.prov != NONE && self.plan.has_req(fd, c.sg) && self.req_provided(c, fd) {
                 self.local_provided(c, fid, fd);
             } else {
                 self.escape(c, fid, c.ty, fd);
@@ -670,7 +670,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.local(c, fid, narrow.unwrap_or(fd), false);
             return;
         }
-        self.stats.splits += 1;
+        self.plan.stats.splits += 1;
         let objs_owned = objs.clone();
         self.tmp = objs;
         for o in objs_owned {
@@ -692,7 +692,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 );
                 self.finish_pending(mark);
             } else if c.prov != NONE
-                && self.has_req(fo, c.sg)
+                && self.plan.has_req(fo, c.sg)
                 && self.req_provided(SelectionContext { ty: o, ..c }, fo)
             {
                 // what it requires is provided right here
@@ -751,7 +751,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         if !self.stashed.is_empty() {
             if let Some(sp) = self.stashed.remove(&root) {
-                self.spots.extend(sp);
+                self.plan.spots.extend(sp);
             }
         }
         self.append_node(node, SelectionKind::Shared(root, ty));
@@ -763,7 +763,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.lift(c, fid, fd, range);
         }
         if c.fetch == NONE {
-            self.stats.recorded += 1;
+            self.plan.stats.recorded += 1;
             // `key`: the field the list is below (see `split_list`)
             self.rec.push(Escape {
                 rel: path,
@@ -816,7 +816,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Can this subgraph resolve `fd` on `o` here: it owns it (and there's no
     /// @requires to satisfy), or a parent field's @provides says so.
     fn resolves(&self, c: SelectionContext, o: TypeId, fd: u32) -> bool {
-        (self.s.owns(fd, c.sg) && !self.has_req(fd, c.sg))
+        (self.s.owns(fd, c.sg) && !self.plan.has_req(fd, c.sg))
             || self
                 .provided(c.prov, o, self.s.fields[fd as usize].name)
                 .is_some()
@@ -851,7 +851,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     Some((_, h)) => self.prov_covers(h, w, t, *m, sg),
                     None => {
                         s.field(t, *m)
-                            .is_some_and(|mf| s.owns(mf, sg) && !self.has_req(mf, sg))
+                            .is_some_and(|mf| s.owns(mf, sg) && !self.plan.has_req(mf, sg))
                             && (w.fields.is_empty() && w.on.is_empty()
                                 || self.key_selectable(
                                     s.fields[s.field(t, *m).unwrap() as usize].ret,
@@ -996,10 +996,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             scope,
         );
         if let Some(&p) = self.piece_memo.get(&key) {
-            self.stats.pieces_reused += 1;
+            self.plan.stats.pieces_reused += 1;
             return p;
         }
-        self.stats.pieces += 1;
+        self.plan.stats.pieces += 1;
         let root = self.append_node(NONE, SelectionKind::Root);
         let mark = self.rec.len();
         let c = SelectionContext {
@@ -1013,7 +1013,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.ctx_select(root, ty, sg);
         }
         // whoever reads the response needs the object type at an abstract position
-        if self.nodes[root as usize].first_child == NONE || !self.s.is_object(ty) {
+        if self.plan.nodes[root as usize].first_child == NONE || !self.s.is_object(ty) {
             self.ensure(root, self.s.typename, &KeySel::default());
         }
         let start = self.escapes.len() as u32;
@@ -1049,15 +1049,15 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {
         let key = self.op.keys.name(self.op.fields[fid as usize].key);
         let pair = (typed_alias(key, self.s.type_name(ty)), key.to_string());
-        if !self.renames.contains(&pair) {
-            self.renames.push(pair);
+        if !self.plan.renames.contains(&pair) {
+            self.plan.renames.push(pair);
         }
         SelectionKind::Typed(fid, ty)
     }
 
     pub(super) fn child_pos(&mut self, c: SelectionContext, fid: u32, fd: u32) -> (u32, TypeId) {
         let fdef = &self.s.fields[fd as usize];
-        let path = self.paths.child(
+        let path = self.plan.paths.child(
             c.path,
             self.op.fields[fid as usize].key,
             fdef.flags >> LIST_SHIFT,
