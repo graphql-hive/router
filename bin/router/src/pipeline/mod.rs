@@ -66,7 +66,7 @@ use crate::{
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{execute_plan, PlannedRequest},
+        execution::{execute_plan_with_context, PlannedRequest},
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
@@ -707,7 +707,7 @@ pub async fn execute_pipeline<'exec>(
         }
     }
 
-    let client_request_details = Arc::new(client_request_details.freeze(request_context.clone()));
+    let client_request_details = Arc::new(client_request_details.freeze());
 
     let mut plugin_filter_output = None;
     if let Some(plugin_req_state) = &plugin_req_state {
@@ -827,12 +827,13 @@ pub async fn execute_pipeline<'exec>(
         defer,
     };
 
-    execute_plan(
+    execute_plan_with_context(
         supergraph,
         shared_state,
         planned_request,
         operation_span,
         response_header_sink,
+        request_context.clone(),
     )
     .await
 }

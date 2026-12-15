@@ -60,6 +60,7 @@ use crate::executor::{
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
+    request_context::SharedRequestContext,
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -82,8 +83,12 @@ pub(crate) struct ConnectorBuildContext<'a> {
     pub options: &'a SupergraphOptions,
 }
 
-pub struct ConnectorOperationState<'a> {
+pub(in crate::executor) struct ConnectorOperationState<'a> {
     plan: &'a QueryPlan,
+    /// Plugins receive client request details in hooks such as `on_graphql_analysis`. They must
+    /// access the context through `SharedRequestContext::for_plugin::<Hook>()` so each
+    /// hook's read and write limits apply. Exposing `update` and `read_lock` would bypass them.
+    pub(super) request_context: SharedRequestContext,
     admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
 }
 
@@ -503,9 +508,11 @@ impl SubgraphExecutorMap {
     pub(in crate::executor) fn connector_operation_state<'a>(
         &self,
         plan: &'a QueryPlan,
+        request_context: &SharedRequestContext,
     ) -> Option<ConnectorOperationState<'a>> {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
             plan,
+            request_context: request_context.clone(),
             admitted: Default::default(),
         })
     }
