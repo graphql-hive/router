@@ -1388,6 +1388,87 @@ async fn test_otlp_http_client_transport_failure_sets_graphql_status_and_error_t
     );
 }
 
+/// Body checks run after the subgraph HTTP hooks, and both still land on the
+/// client request metrics with their error code.
+#[ntex::test]
+async fn test_otlp_http_client_empty_body_and_bad_content_type_set_error_type() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+
+    let mut server = mockito::Server::new_async().await;
+    let host = server.host_with_port();
+    let _accounts = server
+        .mock("POST", "/accounts")
+        .with_status(200)
+        .create_async()
+        .await;
+    let _products = server
+        .mock("POST", "/products")
+        .with_status(200)
+        .with_header("content-type", "text/html")
+        .with_body("<html></html>")
+        .create_async()
+        .await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+
+          override_subgraph_urls:
+            subgraphs:
+              accounts:
+                url: "http://{host}/accounts"
+              products:
+                url: "http://{host}/products"
+
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+                  temporality: cumulative
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .build()
+        .start()
+        .await;
+
+    router
+        .send_graphql_request("{ users { id } topProducts { upc } }", None, None)
+        .await;
+
+    wait_for_metrics_export().await;
+
+    let metrics = otlp_collector.metrics_view().await;
+
+    for error_type in [
+        "SUBGRAPH_RESPONSE_BODY_EMPTY",
+        "SUBREQUEST_MALFORMED_RESPONSE",
+    ] {
+        let attrs = [
+            (
+                labels::GRAPHQL_RESPONSE_STATUS,
+                values::GraphQLResponseStatus::Error.as_str(),
+            ),
+            (labels::ERROR_TYPE, error_type),
+        ];
+        assert_histogram_count(&metrics, names::HTTP_CLIENT_REQUEST_DURATION, &attrs, 1);
+    }
+}
+
 /// Ensures `http.route` stays low-cardinality when it comes to the HTTP path, also when pattern matching is used.
 #[ntex::test]
 async fn test_otlp_http_route_metric_is_low_cardinality_for_persisted_document_paths() {

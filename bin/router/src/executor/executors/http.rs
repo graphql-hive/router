@@ -792,13 +792,6 @@ async fn send_request<'a>(
             _ => body,
         };
 
-        if body.is_empty() {
-            return Err(SubgraphExecutorError::EmptyResponseBody(
-                subgraph_name.to_string(),
-                parts.headers.into(),
-            ));
-        }
-
         Ok(SubgraphHttpResponse {
             status: parts.status,
             body,
@@ -1046,21 +1039,28 @@ impl HTTPSubgraphExecutor {
             response = end_payload.response;
         }
 
+        // body checks run after the hooks, so a plugin sees every response the subgraph sent,
+        // empty or not, and can replace it.
+        // Empty goes first: an empty error response often has no content-type either
         let (is_content_type_valid, content_type) =
             validate_response_content_type(&response.headers);
-
-        if !is_content_type_valid {
-            return Err(SubgraphExecutorError::InvalidContentType(
+        let response_result = if response.body.is_empty() {
+            Err(SubgraphExecutorError::EmptyResponseBody(
+                self.subgraph_name.clone(),
+                response.headers,
+            ))
+        } else if !is_content_type_valid {
+            Err(SubgraphExecutorError::InvalidContentType(
                 self.subgraph_name.clone(),
                 content_type.unwrap_or("").to_string(),
                 response.headers,
-            ));
-        }
-
-        let response_result = response.deserialize_http_response(
-            execution_request.custom_scalar_paths,
-            execution_request.response_shape,
-        );
+            ))
+        } else {
+            response.deserialize_http_response(
+                execution_request.custom_scalar_paths,
+                execution_request.response_shape,
+            )
+        };
 
         if let Some(mut http_request_capture) = http_request_capture {
             finish_capture_from_subgraph_result(
