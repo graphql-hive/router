@@ -357,11 +357,19 @@ fn method_inputs_and_selection_references() {
             json!({"http":{"GET":"https://a/{$args.ids->first}"},"selection":"$args.id->get('x')"}),
         );
         assert!(codes(&schema, nullable).is_empty());
-        for body in ["$args.id->jsonStringify()", "$args.id->jsonParse()"] {
+        for body in [
+            "$args.id->jsonStringify()",
+            "$args.id->jsonParse()",
+            "$args.id->echo(1, 2)",
+            "$args.ids->map(@, 2)",
+            "$args.id->slice(0, 1, 2)",
+        ] {
             assert!(codes(&schema, input(body)).is_empty());
         }
         for body in [
             "$args.count->first",
+            "$args.count->eq(3, 4)",
+            "$args.count->gt(3, 4)",
             "$args.id->split(1)",
             "$args.id->encode('hex')",
             "$args.id->decode()",
@@ -411,6 +419,7 @@ fn selection_against_declared_fields() {
     let input = |selection| directives(json!({"http":{"GET":"https://a"},"selection":selection}));
     for (selection, code) in [
         ("sub { unknown }", "SELECTED_FIELD_NOT_FOUND"),
+        ("id: $.id->eq(1, 2)", "INVALID_SELECTION"),
         ("id { id }", "GROUP_SELECTION_IS_NOT_OBJECT"),
         ("search", "CONNECTORS_FIELD_WITH_ARGUMENTS"),
         ("parent { id }", "CIRCULAR_REFERENCE"),

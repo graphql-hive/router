@@ -34,6 +34,10 @@ impl Eval<'_> {
             eval.problems += 1;
             None
         };
+        // ordered comparisons use the first argument at runtime, even though validation rejects extras.
+        if matches!(method, Eq | Ne | Contains | In) && !method.accepts(args) {
+            return fail(self);
+        }
         let has_args = args.is_some();
         let args = args.unwrap_or_default();
         let arg = |eval: &mut Self| match args.first() {
@@ -377,7 +381,7 @@ impl Eval<'_> {
             JsonParse | JsonStringify | Encode | Decode => {
                 let name;
                 let codec = match (method, args) {
-                    (JsonParse | JsonStringify, []) => "json",
+                    (JsonParse | JsonStringify, []) if !has_args => "json",
                     (Encode | Decode, [expr]) => {
                         name = self.expr(expr, scope)?;
                         let Some(codec) = name.as_str() else {
