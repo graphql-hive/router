@@ -496,11 +496,18 @@ impl<'s, 'o> Planner<'s, 'o> {
         })
     }
 
-    /// The field node at `rel`, from `c`'s node down: replaying a shared piece keeps the
-    /// context of the field it's in, the escape can sit deeper. Plain field nodes only (no
-    /// `@include`), through fragments that always apply; anything else is `None`
-    fn node_at(&self, c: SelectionContext, rel: u32) -> Option<u32> {
-        let (s, op, paths) = (self.s, self.op, &self.plan.paths);
+    /// (fetch, node, field node) of `fid`'s list right in the selection at `rel` (or a shared
+    /// piece of it, or a fragment that always applies to a `place` object), unconditionally.
+    /// Replaying a shared piece keeps the context of the field it's in, the escape can sit
+    /// deeper: then it's looked up from `c`'s node down
+    fn local_list(
+        &self,
+        c: SelectionContext,
+        rel: u32,
+        place: TypeId,
+        fid: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let paths = &self.plan.paths;
         let (have, want) = (paths.segments(c.path), paths.segments(rel));
         if want.len() < have.len()
             || want[..have.len()]
@@ -510,42 +517,51 @@ impl<'s, 'o> Planner<'s, 'o> {
         {
             return None;
         }
-        let mut node = c.node;
-        let mut ty = c.ty;
-        for &(key, _, on) in &want[have.len()..] {
-            // the type a fragment on this level must cover: the one the field is selected under
-            let here = if on != NONE { on } else { ty };
-            // a field with its own `@include`/`@skip` may not be there at all: not a step
-            let (_, x) = self.find_in_level(node, here, |y| {
-                let f = &op.fields[y as usize];
-                f.key == key && f.dirs.0 == f.dirs.1
-            })?;
-            let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
-                self.plan.nodes[x as usize].kind
-            else {
-                return None;
-            };
-            // not known: no fragment below covers it, only shared pieces count
-            ty = s
-                .field(here, op.fields[y as usize].name)
-                .map_or(NONE, |fd| s.fields[fd as usize].ret);
-            node = x;
-        }
-        Some(node)
+        let (n, x) = self.list_below(c.node, c.ty, &want[have.len()..], place, fid)?;
+        Some((c.fetch, n, x))
     }
 
-    /// (fetch, node, field node) of `fid`'s list right in the selection at `rel` (or a shared
-    /// piece of it, or a fragment that always applies to a `place` object), unconditionally
-    fn local_list(
+    /// `local_list` from `node` (of type `ty`) down the path `want`. Plain field nodes only
+    /// (no `@include`), through fragments that always apply. Every field with the key is
+    /// tried, a later copy of the parent can be the one with the list
+    fn list_below(
         &self,
-        c: SelectionContext,
-        rel: u32,
+        node: u32,
+        ty: TypeId,
+        want: &[(u32, u8, TypeId)],
         place: TypeId,
         fid: u32,
-    ) -> Option<(u32, u32, u32)> {
-        let node = self.node_at(c, rel)?;
-        let (n, x) = self.find_in_level(node, place, |y| self.same_written(y, fid))?;
-        Some((c.fetch, n, x))
+    ) -> Option<(u32, u32)> {
+        let Some((&(key, _, on), rest)) = want.split_first() else {
+            return self.find_in_level(node, place, |y| self.same_written(y, fid));
+        };
+        let (s, op) = (self.s, self.op);
+        // the type a fragment on this level must cover: the one the field is selected under
+        let here = if on != NONE { on } else { ty };
+        let mut nodes = Vec::new();
+        self.level(node, here, &mut nodes);
+        for n in nodes {
+            for x in self.plan.children(n) {
+                let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
+                    self.plan.nodes[x as usize].kind
+                else {
+                    continue;
+                };
+                // a field with its own `@include`/`@skip` may not be there at all: not a step
+                let f = &op.fields[y as usize];
+                if f.key != key || f.dirs.0 != f.dirs.1 {
+                    continue;
+                }
+                // not known: no fragment below covers it, only shared pieces count
+                let ty = s
+                    .field(here, f.name)
+                    .map_or(NONE, |fd| s.fields[fd as usize].ret);
+                if let Some(found) = self.list_below(x, ty, rest, place, fid) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)

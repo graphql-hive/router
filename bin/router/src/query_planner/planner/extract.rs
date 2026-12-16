@@ -121,6 +121,10 @@ impl<'d, 'a> Extractor<'d, 'a> {
     fn set(&mut self, set: Range, parent_type: &str) {
         let doc = self.doc;
         for &sel in doc.set(set) {
+            // `@skip(if: true)` never runs, its values aren't the request's
+            if always_skipped(doc, sel) {
+                continue;
+            }
             match sel {
                 Sel::Field(i) => self.field(i as usize, parent_type),
                 Sel::Inline(i) => {
@@ -219,6 +223,21 @@ impl<'d, 'a> Extractor<'d, 'a> {
         });
         name
     }
+}
+
+fn always_skipped(doc: &Doc<'_>, sel: Sel) -> bool {
+    doc.sel_dirs(sel).iter().any(|d| {
+        let literal = |b| {
+            doc.args(d.args)
+                .iter()
+                .any(|a| a.name == "if" && matches!(a.value, Value::Bool(v) if v == b))
+        };
+        match d.name {
+            "skip" => literal(true),
+            "include" => literal(false),
+            _ => false,
+        }
+    })
 }
 
 /// Like `same_value`, but floats by their bits: `0.0` and `-0.0` are different values
@@ -403,6 +422,15 @@ mod tests {
         insta::assert_snapshot!(run(
             r#"query Named { node(id: "1") { ...U ... on Post { title(upper: true) } } a: user(id: "1") { ...U } } fragment U on User { name(upper: true) }"#
         ));
+    }
+
+    #[test]
+    fn skips_statically_skipped_selections() {
+        assert_eq!(
+            run(r#"{ a: user(id: "unused") @skip(if: true) { id } b: user(id: "used") { id } ... @include(if: false) { c: user(id: "gone") { id } } }"#),
+            "query($_v0: ID!){ a: user(id: \"unused\") @skip(if: true) { id } b: user(id: $_v0) { id } ... @include(if: false) { c: user(id: \"gone\") { id } } }\n\
+             _v0 = \"used\" at Query.user(id:)"
+        );
     }
 
     #[test]

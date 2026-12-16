@@ -503,6 +503,8 @@ Other choices:
 - A mutation field under many conditions plans instead of being refused.
 - Override labels set in `on_query_plan` change the plan.
 - An interface field is judged by the interface field's rule; per object only through fragments.
+- A field reached twice at one response path (`secret secret @include(if: $show)`) gets one
+  authorization error: it's one response field.
 - Parse error wording names what was found; `affectedPath` has no trailing `|[T]`.
 - The npm planner's `projection` shape changed (major release); `computeCacheKey` hashes
   unparsable text instead of throwing.

@@ -300,27 +300,28 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// A mutation field the document repeats is one field at its first place: the later
     /// ones' selections go there now, before the next root field can join its request. Planned
     /// when reached, the next field could already sit in the request, or go next to the
-    /// fetches below. Later ones inside a fragment with directives wait for their turn.
+    /// fetches below. Later ones inside an `@include`/`@skip` fragment go there under its
+    /// directives; ones inside a fragment with other directives wait for their turn.
     fn walk_later_ones(&mut self, fid: u32, root_ty: TypeId) {
         let op = self.op;
         let key = op.fields[fid as usize].key;
         let mut later = Vec::new();
-        same_key_fields(op, op.root, key, &mut later);
-        later.retain(|&f| f != fid && !op.masked(f));
-        later.dedup();
+        same_key_fields(op, op.root, key, &mut Vec::new(), &mut later);
+        later.retain(|(f, _)| *f != fid && !op.masked(*f));
         if later.is_empty() {
             return;
         }
         let i = self.mut_keys.len() - 1;
         let (sf, sn, sd) = self.mut_keys[i].places[0];
-        for &f in &later {
+        for (f, wraps) in &later {
             let mut node = sn;
-            for d in cond_dirs(op, sd) {
+            for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
                 node = self.get_or_append_child(node, SelectionKind::Cond(d));
             }
-            self.root_walk(sf, node, root_ty, NONE, f);
+            let conds = wraps.iter().fold(NONE, |c, &d| self.push_cond(d, c));
+            self.root_walk(sf, node, root_ty, conds, *f);
         }
-        self.mut_keys[i].prewalked = later;
+        self.mut_keys[i].prewalked = later.into_iter().map(|(f, _)| f).collect();
     }
 
     /// The `nones` entry for `atoms`, shared by equal ones made the same way (`defer`: by
@@ -864,13 +865,20 @@ pub(super) struct MutationKey {
     prewalked: Vec<u32>,
 }
 
-/// Root fields with response key `key` in `set`, through fragments without directives
-fn same_key_fields(op: &Op, set: u32, key: u32, out: &mut Vec<u32>) {
+/// Root fields with response key `key` in `set`, through fragments without directives or with
+/// only `@include`/`@skip`, each with the directives of the fragments it's in (`wraps`)
+fn same_key_fields(
+    op: &Op,
+    set: u32,
+    key: u32,
+    wraps: &mut Vec<Span>,
+    out: &mut Vec<(u32, Vec<Span>)>,
+) {
     for &sel in op.set(set) {
         let (dirs, inner) = match sel {
             Sel::Field(f) => {
-                if op.fields[f as usize].key == key && !out.contains(&f) {
-                    out.push(f);
+                if op.fields[f as usize].key == key && !out.iter().any(|(x, _)| *x == f) {
+                    out.push((f, wraps.clone()));
                 }
                 continue;
             }
@@ -881,9 +889,30 @@ fn same_key_fields(op: &Op, set: u32, key: u32, out: &mut Vec<u32>) {
             }
         };
         if dirs.0 == dirs.1 {
-            same_key_fields(op, inner, key, out);
+            same_key_fields(op, inner, key, wraps, out);
+            continue;
         }
+        if !only_conds(op, dirs) {
+            continue;
+        }
+        wraps.push(dirs);
+        same_key_fields(op, inner, key, wraps, out);
+        wraps.pop();
     }
+}
+
+/// Nothing but `@include`/`@skip` in `dirs`
+fn only_conds(op: &Op, dirs: Span) -> bool {
+    use super::super::op::blank;
+    let text = op.text(dirs);
+    let mut rest = 0;
+    for (a, b) in super::cond_dir_ranges(text) {
+        if !blank(&text[rest..a]) {
+            return false;
+        }
+        rest = b;
+    }
+    rest > 0 && blank(&text[rest..])
 }
 
 /// A root-level `... @defer` fragment, planned after the rest of the root

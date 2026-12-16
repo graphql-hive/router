@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Query planning, old and new</title>
+<meta name="claude:search" content="An illustrated explainer comparing two GraphQL federation query planners in Hive Router: the old pipeline that normalizes the operation and searches paths over a graph, and the new one that walks the query once. Side-by-side pipeline diagrams, a worked example, and step-by-step sections on normalization, path search, fragments, conditions and trade-offs. Reads like an engineering write-up or design note.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaf0);--soft:light-dark(#4a5162,#a9b0c0);--line:light-dark(#d9dce3,#2a303b);--old:light-dark(#c1121f,#ff6b73);--new:light-dark(#0b4f8a,#6cb4ff);--oldbg:light-dark(#fbeaeb,#2a1417);--newbg:light-dark(#e7f0f9,#122133);--code:light-dark(#f4f5f8,#171b22)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Literata,Georgia,serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:600;margin:0 0 18px;max-width:22ch}
+h2{font-size:clamp(26px,3.2vw,36px);line-height:1.1;font-weight:600;margin:0 0 14px;max-width:30ch}
+h3{font-size:20px;margin:22px 0 6px}
+p{max-width:68ch;margin:0 0 14px}
+.lede{font-size:19px;color:var(--soft);max-width:62ch}
+.old{color:var(--old)}.new{color:var(--new)}
+code,pre{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:14px}
+code{background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:16px;border-radius:8px;overflow-x:auto;line-height:1.5;margin:0 0 14px}
+pre .c{color:var(--soft)}
+figure{margin:20px 0}
+figcaption{font-size:15px;color:var(--soft);max-width:72ch;margin-top:8px}
+svg{max-width:100%;height:auto;display:block}
+.scroll{overflow-x:auto}
+nav.scroll{display:flex;gap:18px;font-size:15px;padding-block:14px;border-block:1px solid var(--line);white-space:nowrap}
+nav a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--line)}
+nav a:hover,nav a:focus-visible{border-color:var(--new)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:22px;margin:18px 0}
+.side{border-radius:10px;padding:18px 20px}
+.side.o{background:var(--oldbg)}.side.n{background:var(--newbg)}
+.side h3{margin-top:0}
+.side ol,.side ul{margin:0;padding-left:20px}.side li{margin:4px 0}
+.alt{background:light-dark(#f6f7fa,#13171e)}
+.bars{display:grid;gap:10px;margin:16px 0 6px;max-width:900px}
+.bar{display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr);gap:12px;align-items:center;font-size:15px}
+.bar .t{height:26px;border-radius:4px;display:flex;align-items:center;padding-left:8px;color:#fff;font-size:13px;white-space:nowrap}
+.bar .t.o{background:var(--old)}.bar .t.n{background:var(--new)}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:10px 0}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600}
+td.num,th.num{text-align:right;white-space:nowrap}
+.note{font-size:14px;color:var(--soft)}
+.steps{counter-reset:s;list-style:none;padding:0;margin:12px 0;max-width:72ch}
+.steps li{counter-increment:s;position:relative;padding-left:38px;margin:10px 0}
+.steps li::before{content:counter(s);position:absolute;left:0;top:1px;width:26px;height:26px;border-radius:50%;background:var(--new);color:#fff;font-size:14px;display:grid;place-items:center}
+.steps.o li::before{background:var(--old)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band">
+<div class="wrap">
+<h1>The new planner walks the query once instead of searching for paths</h1>
+<p class="lede">The <span class="old">old pipeline</span> rewrites the query into a big flat form, finds every way to reach each field through a graph of subgraphs, then picks a combination. The <span class="new">new pipeline</span> keeps the query as written and walks it once, staying in a subgraph while it can and handing off what it can't. Most of the speed comes from skipping the rewrite, not from a smarter search.</p>
+
+<figure>
+<svg viewBox="0 0 1000 300" role="img" aria-label="Two pipelines. Old: parse, validate, normalize, build graph paths, pick best paths, fetch graph with optimization passes, plan tree, projection plan. New: parse with its own lexer, one walk, print subgraph requests, program.">
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+</defs>
+<g font-family="Literata,Georgia,serif" font-size="14" fill="currentColor">
+<text x="0" y="22" font-size="16" font-weight="600" fill="var(--old)">Old pipeline</text>
+<g stroke="var(--old)" fill="var(--oldbg)" stroke-width="1.5">
+<rect x="0" y="40" width="92" height="56" rx="6"/>
+<rect x="112" y="40" width="98" height="56" rx="6"/>
+<rect x="230" y="40" width="130" height="56" rx="6" stroke-width="3"/>
+<rect x="380" y="40" width="132" height="56" rx="6" stroke-width="3"/>
+<rect x="532" y="40" width="120" height="56" rx="6"/>
+<rect x="672" y="40" width="150" height="56" rx="6"/>
+<rect x="842" y="40" width="150" height="56" rx="6"/>
+</g>
+<g text-anchor="middle">
+<text x="46" y="73">parse</text>
+<text x="161" y="73">validate</text>
+<text x="295" y="65">normalize</text><text x="295" y="84" font-size="12" fill="var(--soft)">inline, expand</text>
+<text x="446" y="65">find paths</text><text x="446" y="84" font-size="12" fill="var(--soft)">per leaf, in a graph</text>
+<text x="592" y="65">pick best</text><text x="592" y="84" font-size="12" fill="var(--soft)">greedy combo</text>
+<text x="747" y="65">fetch graph</text><text x="747" y="84" font-size="12" fill="var(--soft)">+ merge passes</text>
+<text x="917" y="65">plan tree</text><text x="917" y="84" font-size="12" fill="var(--soft)">+ projection plan</text>
+</g>
+<g stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)">
+<line x1="92" y1="68" x2="110" y2="68"/><line x1="210" y1="68" x2="228" y2="68"/><line x1="360" y1="68" x2="378" y2="68"/><line x1="512" y1="68" x2="530" y2="68"/><line x1="652" y1="68" x2="670" y2="68"/><line x1="822" y1="68" x2="840" y2="68"/>
+</g>
+
+<text x="0" y="172" font-size="16" font-weight="600" fill="var(--new)">New pipeline</text>
+<g stroke="var(--new)" fill="var(--newbg)" stroke-width="1.5">
+<rect x="0" y="190" width="210" height="56" rx="6"/>
+<rect x="230" y="190" width="282" height="56" rx="6" stroke-width="3"/>
+<rect x="532" y="190" width="290" height="56" rx="6"/>
+<rect x="842" y="190" width="150" height="56" rx="6"/>
+</g>
+<g text-anchor="middle">
+<text x="105" y="215">parse + validate</text><text x="105" y="234" font-size="12" fill="var(--soft)">own lexer, shared sets</text>
+<text x="371" y="215">one walk over the query</text><text x="371" y="234" font-size="12" fill="var(--soft)">stay local, escape the rest</text>
+<text x="677" y="215">print subgraph requests</text><text x="677" y="234" font-size="12" fill="var(--soft)">text written once, at plan time</text>
+<text x="917" y="215">program</text><text x="917" y="234" font-size="12" fill="var(--soft)">cached with the plan</text>
+</g>
+<g stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)">
+<line x1="210" y1="218" x2="228" y2="218"/><line x1="512" y1="218" x2="530" y2="218"/><line x1="822" y1="218" x2="840" y2="218"/>
+</g>
+<text x="230" y="282" font-size="13" fill="var(--soft)">no normalized operation, no graph search, no plan tree to convert</text>
+</g>
+</svg>
+<figcaption>The thick boxes are where the time used to go. The new pipeline has no normalize step and no separate path search: the walk decides where each field comes from as it goes.</figcaption>
+</figure>
+
+<nav class="scroll" aria-label="Sections">
+<a href="#example">The example</a><a href="#normalize">Normalization</a><a href="#search">Path search vs one walk</a><a href="#fragments">Fragments</a><a href="#types">Abstract types</a><a href="#conditions">@skip / @include</a><a href="#output">What comes out</a><a href="#numbers">Numbers</a><a href="#tradeoffs">Trade-offs</a>
+</nav>
+</div>
+</header>
+
+<section class="band alt" id="example">
+<div class="wrap">
+<h2>One query to follow through both</h2>
+<p>Four subgraphs: <b>accounts</b> owns users, <b>reviews</b> owns reviews, <b>products</b> owns a product's name and price, <b>inventory</b> owns stock. Users and products are entities, so other subgraphs can fetch them by key (<code>User.id</code>, <code>Product.upc</code>).</p>
+<pre><code>query {
+  me {                    <span class="c"># accounts</span>
+    name                  <span class="c"># accounts</span>
+    reviews {             <span class="c"># reviews, reached from User by its id</span>
+      body
+      product { ...P }    <span class="c"># reviews only knows the upc</span>
+    }
+  }
+  topProducts { ...P }    <span class="c"># products</span>
+}
+
+fragment P on Product {
+  name price              <span class="c"># products</span>
+  inStock                 <span class="c"># inventory, reached from Product by its upc</span>
+}</code></pre>
+<p class="note">A simplified schema for explaining. Real operations, like the benchmarks below, have hundreds of fragments and abstract types.</p>
+</div>
+</section>
+
+<section class="band" id="normalize">
+<div class="wrap">
+<h2>Normalization: the old pipeline flattens the query first</h2>
+<p>The old planner can only work on a query where every field sits directly under the type it belongs to. So before planning, it rewrites the operation in a fixed series of passes:</p>
+<ol class="steps o">
+<li><b>Drop unused operations</b> and fields switched off by a literal <code>@skip(if: true)</code> or <code>@include(if: false)</code>.</li>
+<li><b>Inline every fragment spread.</b> <code>...P</code> becomes a copy of P's fields, at every place it's used.</li>
+<li><b>Flatten fragments.</b> Inline fragments that add nothing are removed.</li>
+<li><b>Expand abstract types.</b> A selection on an interface or union becomes one <code>... on Concrete</code> block per possible type, with the shared fields copied into each.</li>
+<li><b>Merge</b> inline fragments and fields that are now the same, and drop duplicates.</li>
+</ol>
+<p>The result is a big, explicit query where nothing is shared. For the example it's small, but on a large real operation (the wfg benchmark, "query-1") the normalized text was about <b>7 MB</b>, and everything after normalization has to read all of it: the path search, the plan, and a separate "projection plan" that says how to build the client's response.</p>
+
+<div class="two">
+<div class="side o">
+<h3 class="old">Old</h3>
+<ul>
+<li>~10k lines of normalization, minification and projection code.</li>
+<li>Every later step reads the expanded operation.</li>
+<li>Literal arguments become variables (<code>$_v0</code>) during normalization.</li>
+</ul>
+</div>
+<div class="side n">
+<h3 class="new">New</h3>
+<ul>
+<li>No normalized operation. "Normalize" is now a short summary: which operation, its kind and root type, whether a <code>@defer</code> can turn on, the variables.</li>
+<li>The planner reads the client's own text with its own lexer.</li>
+<li>Identical selection sets are stored once (hash-consed), so repetition costs nothing.</li>
+<li>Literal arguments still become variables, as one small rewrite of the text.</li>
+</ul>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="search">
+<div class="wrap">
+<h2>Path search vs one walk</h2>
+<p>This is the heart of the question "do you build all paths, or go greedy?"</p>
+
+<h3 class="old">Old: find paths to every leaf in a graph, then combine</h3>
+<p>The old planner turns the supergraph into a graph. Each node is a type <i>in a subgraph</i> (<code>User@accounts</code>, <code>User@reviews</code>, <code>Product@products</code>, …). Each edge is either a field (stay in the subgraph) or an <b>entity move</b>: jump to the same type in another subgraph using a key.</p>
+<ol class="steps o">
+<li><b>Walk the normalized query and find paths.</b> For every leaf field (<code>name</code>, <code>body</code>, each copy of <code>inStock</code>…), it finds the ways to reach it through the graph. A leaf with two owners or two keys gets several candidate paths.</li>
+<li><b>Pick one path per leaf.</b> Trying every combination would multiply out (3 choices for each of 10 leaves is 59,049 plans), so it's greedy: leaves with one choice go in first, then the rest one at a time, fewest choices first, each taking the candidate that adds the least to the plan so far. "Least" means fewest waves of fetches that must run one after another, then fewest fetches, then smallest cost.</li>
+<li><b>Build a fetch graph</b> from the chosen paths: one step per subgraph call, with dependencies.</li>
+<li><b>Optimize it</b> by running merge passes until nothing changes: merge siblings, merge children into parents, deduplicate, batch entity calls for several types, fold concrete types back into interfaces, and so on.</li>
+<li><b>Turn it into a plan tree</b> (Sequence / Parallel / Flatten / Fetch nodes), then build the projection plan next to it.</li>
+</ol>
+<p>So it's not "every path, cheapest plan". It looks at the paths per leaf and picks greedily, then fixes the result up with merge passes. The cost is that the search runs per leaf of the <i>expanded</i> query, so every inlined copy is searched again.</p>
+
+<h3 class="new">New: one walk, stay local, escape the rest</h3>
+<p>The new planner has no graph and no candidate paths. It walks the query as written, top to bottom, carrying "which subgraph am I in right now".</p>
+<ol class="steps">
+<li><b>Root field:</b> pick an owner. When several subgraphs own it, look ahead a little: prefer the one where fewer fields below would need another fetch, or one another root field already uses.</li>
+<li><b>Each field below:</b> if the current subgraph can answer it, it goes in the same fetch. That's the common case, and it's just a lookup.</li>
+<li><b>A field it can't answer becomes an "escape".</b> The escape is planned once, as a unit, in a subgraph that owns it, and placed as an entity fetch (<code>_entities</code>) at that spot. The planner adds the key it needs (the smallest usable key first) to the parent fetch.</li>
+<li><b>Choice points only where there's a real choice:</b> an escape with several possible owners takes the one that leaves the fewest fields needing yet another fetch. Deep escapes under a root field get a quick greedy cover: which ones move to a root request and which share one entity request.</li>
+<li><b>Escapes whose keys come from elsewhere are planned after the plain ones</b>, so a key that a plain fetch already fetched rides along for free.</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 1000 330" role="img" aria-label="The walk over the example: me and name stay in accounts; reviews escapes to reviews by User id; product name and price escape to products by upc; inStock escapes to inventory by upc; topProducts reuses the same planned fragment.">
+<defs><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g font-family="Literata,Georgia,serif" font-size="14" fill="currentColor">
+<g stroke="var(--new)" fill="var(--newbg)" stroke-width="1.5">
+<rect x="0" y="20" width="200" height="80" rx="8"/>
+<rect x="260" y="20" width="220" height="80" rx="8"/>
+<rect x="540" y="20" width="200" height="80" rx="8"/>
+<rect x="800" y="20" width="200" height="80" rx="8"/>
+<rect x="0" y="210" width="200" height="80" rx="8"/>
+<rect x="540" y="210" width="200" height="80" rx="8"/>
+<rect x="800" y="210" width="200" height="80" rx="8"/>
+</g>
+<g text-anchor="middle">
+<text x="100" y="48" font-weight="600">accounts</text><text x="100" y="72" font-size="13">me { id name }</text>
+<text x="370" y="48" font-weight="600">reviews</text><text x="370" y="72" font-size="13">User { reviews { body</text><text x="370" y="90" font-size="13">product { upc } } }</text>
+<text x="640" y="48" font-weight="600">products</text><text x="640" y="72" font-size="13">Product { name price }</text>
+<text x="900" y="48" font-weight="600">inventory</text><text x="900" y="72" font-size="13">Product { inStock }</text>
+<text x="100" y="238" font-weight="600">products</text><text x="100" y="262" font-size="13">topProducts { upc</text><text x="100" y="280" font-size="13">name price }</text>
+<text x="640" y="238" font-weight="600">same P, local part</text><text x="640" y="262" font-size="13">planned once, reused</text>
+<text x="900" y="238" font-weight="600">inventory</text><text x="900" y="262" font-size="13">Product { inStock }</text>
+</g>
+<g stroke="currentColor" stroke-width="1.3" fill="none" marker-end="url(#ah2)">
+<line x1="200" y1="60" x2="258" y2="60"/><line x1="480" y1="60" x2="538" y2="60"/>
+<path d="M480 80 Q 640 150 798 80"/>
+<line x1="200" y1="250" x2="538" y2="250" stroke-dasharray="5 4"/>
+<path d="M200 280 Q 500 330 798 280"/>
+</g>
+<g font-size="12" fill="var(--soft)" text-anchor="middle">
+<text x="229" y="52">by id</text><text x="509" y="52">by upc</text><text x="640" y="140">by upc</text>
+<text x="369" y="242">P's products part, same unit</text><text x="500" y="318">by upc</text>
+</g>
+</g>
+</svg>
+<figcaption>The walk over the example. Each box is one subgraph call; arrows are entity fetches with the key they use. The fragment P is planned once for products and once for inventory, and the second use under <code>topProducts</code> reuses both. Fetches that can run at the same time (the two inventory calls, here) go out together as aliases of one request.</figcaption>
+</figure>
+
+<div class="two">
+<div class="side o">
+<h3 class="old">Old, in one line</h3>
+<p>Expand the query, find candidate paths per leaf in a graph, choose greedily across leaves, then merge the result into shape.</p>
+</div>
+<div class="side n">
+<h3 class="new">New, in one line</h3>
+<p>Walk the query once, keep fields in the subgraph you're in, plan each hand-off once as a unit, and only weigh options where a field truly has several owners.</p>
+</div>
+</div>
+<p>Both are greedy in the end: neither checks every possible plan. The difference is the unit of work. The old one makes a decision per leaf of the expanded query, inside a general graph search. The new one makes a decision per place the query actually changes subgraph, and most fields need no decision at all.</p>
+</div>
+</section>
+
+<section class="band" id="fragments">
+<div class="wrap">
+<h2>Fragments are planned once per subgraph, not once per use</h2>
+<p>Say <code>...P</code> is used in 100 places. The old pipeline inlines it 100 times during normalization, then searches paths for every field in every copy. The new planner plans P once for each subgraph it's used in:</p>
+<ul>
+<li><b>The part that subgraph can answer</b> becomes a "variant" of the fragment and is printed as a named fragment in that subgraph's query. Every use just points to it.</li>
+<li><b>The part it can't answer</b> (the escapes) is planned once too, and at each use the planner only drops in the already-planned entity fetch.</li>
+</ul>
+<div class="bars" role="img" aria-label="Planning work for a fragment used 100 times: old pipeline 100 full plans, new pipeline 1 plan per subgraph plus 100 cheap reuses.">
+<div class="bar"><span class="old">Old</span><div class="t o" style="width:100%">100 copies, each searched</div></div>
+<div class="bar"><span class="new">New</span><div class="t n" style="width:8%;min-width:max-content;padding-right:8px">1 plan per subgraph + 100 reuses</div></div>
+</div>
+<p>This is the single biggest reason large operations got fast. Real operations reuse fragments heavily, so the expanded form can be many times the size of what the client sent.</p>
+</div>
+</section>
+
+<section class="band alt" id="types">
+<div class="wrap">
+<h2>Abstract types stay as written</h2>
+<p>For a field returning an interface like <code>Media</code>, the old pipeline expands the selection into one block per concrete type (<code>... on Book</code>, <code>... on Movie</code>, …), copying the shared fields into each, and plans each. Later a merge pass tries to fold them back into <code>... on Media</code> where it can.</p>
+<p>The new planner plans the selection on the type the query wrote. It only splits by concrete type where it must: when one type's fields live in another subgraph, or when a subgraph narrows the field (it returns <code>[Book]</code> where the supergraph says <code>[Media]</code>). Selections shared by several types are planned once. It asks for <code>__typename</code> on abstract fields so the executor can tell which type each object is.</p>
+</div>
+</section>
+
+<section class="band" id="conditions">
+<div class="wrap">
+<h2>@skip and @include are worked out while planning</h2>
+<p>Plans never depend on variable values in either pipeline: <code>@include(if: $x)</code> stays a condition, and the same plan serves every value of <code>$x</code>.</p>
+<p>The new planner computes, while it walks, every way a field is asked for as a chain of conditions, and attaches it to each fetch and each batched alias. A fetch that can never run is left out. Fields fetched only for a key or a <code>@requires</code> run under the conditions of the fields that need them. At request time all the conditions are evaluated once into a bitset, and every later check is a single bit test.</p>
+</div>
+</section>
+
+<section class="band alt" id="output">
+<div class="wrap">
+<h2>What comes out is ready to run</h2>
+<div class="two">
+<div class="side o">
+<h3 class="old">Old</h3>
+<p>A plan tree of nodes (Sequence, Parallel, Flatten, Fetch), each fetch holding its own operation document, plus a projection plan built field by field from the expanded operation. The executor walks the tree.</p>
+</div>
+<div class="side n">
+<h3 class="new">New</h3>
+<p>The printer writes each subgraph request's text once, at plan time. Entity fetches to one subgraph in the same wave become aliased <code>_entities</code> calls in one request. Then a "program" is built and cached with the plan: request texts, dependencies, conditions, and layouts that say how to write each object of the client's response. A request goes out as soon as what it waits on is done, not wave by wave.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band" id="numbers">
+<div class="wrap">
+<h2>Where the time went on the biggest operation</h2>
+<p>A cold request (nothing cached) for wfg "query-1", the largest operation in our benchmarks, release build, in milliseconds. This was measured while designing the new pipeline, with the new planner plugged into the old pipeline, so it shows the planner itself rather than today's finished pipeline.</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Step</th><th class="num">Old</th><th class="num">New planner</th></tr></thead>
+<tbody>
+<tr><td>Normalize (inline fragments, expand types)</td><td class="num">560</td><td class="num">skipped</td></tr>
+<tr><td>Projection plan</td><td class="num">430</td><td class="num">140</td></tr>
+<tr><td>Plan</td><td class="num">5,600</td><td class="num">3 + 4 to print</td></tr>
+<tr><td>Parse + validate</td><td class="num">50</td><td class="num">50</td></tr>
+</tbody>
+</table>
+</div>
+<div class="bars" role="img" aria-label="Planning time on query-1: old 5,600 ms, new 7 ms.">
+<div class="bar"><span class="old">Old plan</span><div class="t o" style="width:100%">5,600 ms</div></div>
+<div class="bar"><span class="new">New plan</span><div class="t n" style="width:0.5%;min-width:max-content;padding-right:8px">7 ms</div></div>
+</div>
+<p>In the same design-time check, on the plan corpus the new planner's plans were better than the old one's in 376 cases and worse in 1, and the same otherwise. "Better" means fewer waves or fewer fetches. The planner rules since then: a speed-up may change a plan's text, but must never add fetches, waves or fetched fields.</p>
+<p class="note">Both figures are from the design phase (docs/design/fast-planner/main.md), not re-measured on the current branch.</p>
+</div>
+</section>
+
+<section class="band alt" id="tradeoffs">
+<div class="wrap">
+<h2>What the new approach gives up, and how it copes</h2>
+<ul>
+<li><b>It can miss a plan a wider search would find.</b> The walk decides locally. It compensates with lookahead at real choice points (owners, keys, deep escapes) and with fixed preferences that are usually right: smallest key first, reuse a fetch that already exists, plan escapes with outside keys last.</li>
+<li><b>Order can matter.</b> Because it's one walk, some decisions depend on what was planned earlier. Where that produced wrong results (for example, which copy of a list a deferred fragment should read), the planner now replays parts in a fixed order so the outcome doesn't depend on how the query was written.</li>
+<li><b>Quality is checked, not proven.</b> Every planner change is run against a corpus of real operations, comparing what each plan fetches before and after, and regressions block the change.</li>
+</ul>
+<p>The short version for anyone asking: <b>neither "all paths" nor pure greedy</b>. It's one walk that stays local and plans each hand-off once, with a little lookahead where there's a real choice. The speed comes mostly from never expanding the query.</p>
+</div>
+</section>
+
+</body>
+</html>

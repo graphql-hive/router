@@ -1363,6 +1363,55 @@ mod mutations {
         "#);
     }
 
+    // `create { name } create { id }` is one response field: the denied non-null `id` takes
+    // both copies out of the requests, so the mutation never runs. Same with defer off or on,
+    // a deferred copy still fails on its own.
+    #[test]
+    fn split_selection_takes_every_copy_out() {
+        let supergraph_data = build_supergraph_data(
+            r#"
+            type Query { ok: Boolean }
+            type Mutation { create: Product! }
+            type Product { id: ID! @authenticated name: String }
+        "#,
+        );
+        let rejected = |query: &'static str, defer: bool| {
+            let mut payload = supergraph_data.normalize(query);
+            payload.may_defer = defer;
+            let user_context = UserAuthContext::from_jwt(
+                &JwtRequestDetails::Unauthenticated,
+                &supergraph_data.auth_metadata,
+            );
+            let variables = Default::default();
+            let output = filter_unauthorized(
+                &payload,
+                &supergraph_data.auth_metadata,
+                &supergraph_data.schema_metadata,
+                &variables,
+                &user_context,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let fields = &payload.parsed.doc().fields;
+            let names = output
+                .rejected_fields
+                .iter()
+                .map(|&i| fields[i as usize].name)
+                .collect::<Vec<_>>();
+            let mut names = names;
+            names.sort_unstable();
+            names.join(",")
+        };
+        let split = "mutation { create { name } create { id } }";
+        assert_eq!(rejected(split, false), "create,create,id");
+        let merged = "mutation { create { name id } }";
+        assert_eq!(rejected(merged, false), "create,id");
+        // the deferred copy goes, the primary one stays
+        let deferred = "mutation { create { name } ... @defer { create { id } } }";
+        assert_eq!(rejected(deferred, true), "create,id");
+    }
+
     static MUTATION_SCHEMA: &str = r#"
         type Query {
             posts: [Post!]

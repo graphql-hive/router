@@ -841,12 +841,18 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // the same field written again later in this selection: its list may be what the
         // `... @defer` escapes here share, so they wait till that one's attached too
-        let hold = self.defer
-            && (range.0..range.1).any(|i| self.escapes[i as usize].defer != NONE)
-            && self.key_shared(fid);
+        let hold = self.defer && self.any_deferred(range) && self.key_shared(fid);
         let prev = std::mem::replace(&mut self.hold, hold);
         self.replay_one(pc, range, path, c.conds, (ty, ty), NONE);
         self.hold = prev;
+    }
+
+    /// Is anything in the list, or a list nested in it, from a `... @defer`?
+    fn any_deferred(&self, (a, b): (u32, u32)) -> bool {
+        (a..b).any(|i| {
+            let e = &self.escapes[i as usize];
+            e.defer != NONE || e.field == Item::LIST && self.any_deferred(e.range)
+        })
     }
 
     /// A field the subgraph types differently (say nullable) selected under a

@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The fast pipeline, end to end</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#ffffff; --fg:#111110; --mute:#5b5b57; --line:#d8d8d4; --panel:#f3f3f0;
+  --accent:#ffe600; --accent-fg:#111110; --code:#f3f3f0;
+  --box:#ffffff; --box2:#ecece8;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#1a1a19; --fg:#ededea; --mute:#a3a39d; --line:#3a3a37; --panel:#232322;
+    --accent:#ffe600; --accent-fg:#111110; --code:#232322;
+    --box:#232322; --box2:#2d2d2b;
+  }
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 "Hanken Grotesk",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:860px;margin:0 auto;padding:56px 24px 120px}
+header.top{border-bottom:2px solid var(--fg);padding-bottom:28px;margin-bottom:12px}
+.kicker{font-weight:600;letter-spacing:.12em;text-transform:uppercase;font-size:12px;color:var(--mute)}
+h1{font-size:48px;line-height:1.05;font-weight:800;letter-spacing:-.02em;margin:10px 0 16px}
+h1 mark{background:var(--accent);color:var(--accent-fg);padding:0 .12em}
+.lede{font-size:20px;color:var(--mute);max-width:700px;margin:0}
+nav.toc{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 0;margin:0 0 40px;display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px}
+nav.toc a{color:var(--fg);text-decoration:none;font-weight:500;white-space:nowrap}
+nav.toc a:hover{text-decoration:underline}
+nav.toc span{color:var(--mute);font-variant-numeric:tabular-nums;margin-right:4px}
+h2{font-size:30px;font-weight:800;letter-spacing:-.01em;margin:72px 0 8px;scroll-margin-top:64px}
+h2 .n{color:var(--mute);font-weight:600;margin-right:10px}
+h3{font-size:20px;font-weight:600;margin:36px 0 6px}
+p,li{max-width:720px}
+a{color:inherit}
+code{font:0.86em/1.4 "JetBrains Mono",ui-monospace,monospace;background:var(--code);padding:1px 5px;border-radius:3px}
+.codeblock{margin:18px 0;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.codeblock .bar{display:flex;justify-content:space-between;align-items:center;background:var(--panel);border-bottom:1px solid var(--line);padding:4px 10px;font-size:12px;color:var(--mute)}
+.codeblock button{font:600 12px "Hanken Grotesk",sans-serif;background:transparent;border:1px solid var(--line);color:var(--fg);border-radius:3px;padding:2px 9px;cursor:pointer}
+.codeblock button:hover{border-color:var(--fg)}
+pre{margin:0;padding:14px 16px;overflow-x:auto;background:var(--code);font:13.5px/1.55 "JetBrains Mono",ui-monospace,monospace}
+pre code{background:none;padding:0;font-size:inherit}
+.c{color:var(--mute)}
+figure{margin:28px 0;padding:0}
+figure svg{width:100%;height:auto;display:block}
+figcaption{font-size:14px;color:var(--mute);margin-top:8px;max-width:720px}
+table{border-collapse:collapse;width:100%;margin:18px 0;font-size:15px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;border-bottom:2px solid var(--fg)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.callout{border-left:6px solid var(--accent);background:var(--panel);padding:14px 18px;margin:24px 0}
+.callout p{margin:.3em 0}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:18px 0}
+.card{border:1px solid var(--line);padding:14px 16px;border-radius:4px}
+.card h4{margin:0 0 6px;font-size:15px}
+.card p{margin:0;font-size:15px;color:var(--mute)}
+@media (max-width:680px){h1{font-size:36px}.grid2{grid-template-columns:1fr}}
+/* svg palette */
+svg .box{fill:var(--box);stroke:var(--fg);stroke-width:1.5}
+svg .box2{fill:var(--box2);stroke:var(--line);stroke-width:1}
+svg .hot{fill:var(--accent);stroke:var(--fg);stroke-width:1.5}
+svg .ln{stroke:var(--fg);stroke-width:1.5;fill:none}
+svg .ln2{stroke:var(--mute);stroke-width:1.2;fill:none;stroke-dasharray:4 3}
+svg text{fill:var(--fg);font-family:"Hanken Grotesk",sans-serif;font-size:13px}
+svg text.m{fill:var(--mute);font-size:12px}
+svg text.b{font-weight:600}
+svg text.mono{font-family:"JetBrains Mono",monospace;font-size:12px}
+svg .hot + text, svg text.onhot{fill:#111110}
+</style>
+</head>
+<body>
+<main>
+<header class="top">
+  <div class="kicker">Technical write-up · hive-router · <code>fast-qp</code> + <code>fast-exec</code></div>
+  <h1>The fast pipeline, <mark>end to end</mark></h1>
+  <p class="lede">How a GraphQL operation becomes subgraph requests, how subgraph bodies become client bytes, and why each step is cheap. Parsing, planning, printing, building a program, reading responses, storing data, writing the result.</p>
+</header>
+
+<nav class="toc" aria-label="Sections">
+  <a href="#overview"><span>0</span>Overview</a>
+  <a href="#schema"><span>1</span>Supergraph</a>
+  <a href="#parse"><span>2</span>Parsing</a>
+  <a href="#plan"><span>3</span>Planning</a>
+  <a href="#print"><span>4</span>Printing</a>
+  <a href="#program"><span>5</span>Program</a>
+  <a href="#deser"><span>6</span>Reading responses</a>
+  <a href="#store"><span>7</span>Storage</a>
+  <a href="#run"><span>8</span>Running</a>
+  <a href="#write"><span>9</span>Writing</a>
+  <a href="#why"><span>10</span>Why it's fast</a>
+  <a href="#limits"><span>11</span>Limits</a>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="overview"><span class="n">0</span>Overview</h2>
+
+<p>The fast pipeline is two crates with one idea in common: <strong>never build a tree of values</strong>. The operation stays as written, without inlining fragments or expanding types. Subgraph responses stay as bytes, and the client response is copied out of those bytes.</p>
+
+<ul>
+  <li><code>lib/fast-qp</code> (no dependencies) parses the supergraph and the operation into flat, interned tables. It plans, then prints one request text per subgraph per wave.</li>
+  <li><code>lib/fast-exec</code> turns the plan and the printed requests into a <code>Program</code> once per operation. Each request runs that program: it sends prebuilt bodies, parses subgraph bodies into 16-byte cells that point back into the bytes, and writes the client response by walking precomputed layouts.</li>
+</ul>
+
+<figure>
+<svg viewBox="0 0 820 330" role="img" aria-label="Pipeline: cold path builds a Program, warm path runs it">
+  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+  <g style="color:var(--fg)">
+  <text x="10" y="22" class="b">Cold: once per operation text (cached)</text>
+  <rect class="box" x="10" y="36" width="130" height="58" rx="3"/><text x="75" y="60" text-anchor="middle" class="b">op::parse</text><text x="75" y="80" text-anchor="middle" class="m">flat Op</text>
+  <rect class="box" x="175" y="36" width="130" height="58" rx="3"/><text x="240" y="60" text-anchor="middle" class="b">plan::plan</text><text x="240" y="80" text-anchor="middle" class="m">PNodes, fetches</text>
+  <rect class="box" x="340" y="36" width="140" height="58" rx="3"/><text x="410" y="60" text-anchor="middle" class="b">print::requests</text><text x="410" y="80" text-anchor="middle" class="m">texts + KeySteps</text>
+  <rect class="hot" x="515" y="36" width="140" height="58" rx="3"/><text x="585" y="60" text-anchor="middle" class="b onhot">fast_exec::build</text><text x="585" y="80" text-anchor="middle" class="onhot" style="font-size:12px">Program</text>
+  <rect class="box2" x="690" y="36" width="120" height="58" rx="3"/><text x="750" y="60" text-anchor="middle" class="b">cache</text><text x="750" y="80" text-anchor="middle" class="m">xxh3 key</text>
+  <path class="ln" d="M140 65 H172" marker-end="url(#ar)"/><path class="ln" d="M305 65 H337" marker-end="url(#ar)"/><path class="ln" d="M480 65 H512" marker-end="url(#ar)"/><path class="ln" d="M655 65 H687" marker-end="url(#ar)"/>
+
+  <text x="10" y="150" class="b">Warm: every request</text>
+  <rect class="box" x="10" y="166" width="150" height="62" rx="3"/><text x="85" y="191" text-anchor="middle" class="b">Run::new</text><text x="85" y="211" text-anchor="middle" class="m">vars → cond bits</text>
+  <rect class="box" x="195" y="166" width="150" height="62" rx="3"/><text x="270" y="191" text-anchor="middle" class="b">ready</text><text x="270" y="211" text-anchor="middle" class="m">head + raw vars + reps</text>
+  <rect class="box2" x="380" y="166" width="120" height="62" rx="3"/><text x="440" y="191" text-anchor="middle" class="b">subgraphs</text><text x="440" y="211" text-anchor="middle" class="m">HTTP, bytes back</text>
+  <rect class="box" x="535" y="166" width="130" height="62" rx="3"/><text x="600" y="191" text-anchor="middle" class="b">complete</text><text x="600" y="211" text-anchor="middle" class="m">parse → cells, merge</text>
+  <rect class="hot" x="700" y="166" width="110" height="62" rx="3"/><text x="755" y="191" text-anchor="middle" class="b onhot">finish</text><text x="755" y="211" text-anchor="middle" class="onhot" style="font-size:12px">write bytes</text>
+  <path class="ln" d="M160 197 H192" marker-end="url(#ar)"/><path class="ln" d="M345 197 H377" marker-end="url(#ar)"/><path class="ln" d="M500 197 H532" marker-end="url(#ar)"/><path class="ln" d="M665 197 H697" marker-end="url(#ar)"/>
+  <path class="ln2" d="M600 228 V262 H270 V231" marker-end="url(#ar)"/><text x="435" y="280" text-anchor="middle" class="m">loop while requests are still waiting on a dependency</text>
+  <path class="ln2" d="M750 94 V130 H85 V163" marker-end="url(#ar)"/><text x="420" y="124" text-anchor="middle" class="m">Arc&lt;Program&gt;, shared by every request with the same text, operation name and labels</text>
+  <text x="10" y="318" class="m">Pooled Arena (cells, items, guesses, scratch) is taken at Run::new and given back at finish.</text>
+  </g>
+</svg>
+<figcaption>Figure 0. The cold path happens once per distinct operation. Its output, an <code>Arc&lt;Program&gt;</code>, is cached by an xxh3-128 hash of (query text, operation name, reuse flag, active override labels). A warm request only runs the bottom row.</figcaption>
+</figure>
+
+<p>In the router, <code>bin/router/src/pipeline/fast.rs</code> decides per request whether the fast pipeline can take it. The mode is <code>off</code>, <code>true</code> or <code>strict</code>, set by <code>query_planner.experimental_fast_pipeline</code> or the env var <code>QUERY_PLANNER_EXPERIMENTAL_FAST_PIPELINE</code>. Anything it can't run goes to the usual pipeline; in strict mode it fails with <code>FAST_PIPELINE_REJECTED</code> instead (see <a href="#limits">Limits</a>). The program cache lives in <code>bin/router/src/query_planner/fast.rs</code> (<code>FastSchema</code>): a 10,000-entry moka cache of <code>Result&lt;Arc&lt;Program&gt;, &amp;'static str&gt;</code>, so rejections are cached too.</p>
+
+<!-- ============================================================ -->
+<h2 id="schema"><span class="n">1</span>Reading the supergraph</h2>
+
+<p><code>schema.rs</code> reads only the <code>join__*</code> bits it needs, in one linear pass over the SDL, into flat tables:</p>
+
+<ul>
+  <li>Ids are small integers: <code>TypeId = u32</code>, subgraph <code>Sg = u16</code>, <code>NONE = u32::MAX</code>. Names go through an <code>Interner</code> whose strings borrow from the SDL text, so nothing is copied.</li>
+  <li><code>TypeDef</code>: kind, subgraphs, keys, sorted <code>possible</code> (object, subgraph) pairs, interface-object subgraphs, and <code>hidden</code> (<code>@inaccessible</code>).</li>
+  <li><code>FieldDef</code>: return type, a slice into one shared <code>owners</code> vector, flags (<code>F_LIST</code>, <code>F_REQUIRES</code>, <code>F_PROVIDES</code>, <code>F_SAME</code>, plus list depth in the high bits) and <code>non_null</code>, one bit per list level.</li>
+  <li><code>field_map: (TypeId, name) → field</code>, plus <code>requires</code> and <code>provides</code> keyed by (field, subgraph), and <code>sg_typed</code> for fields a subgraph types differently from the supergraph.</li>
+</ul>
+
+<p>Override labels are resolved at load time: a <code>Schema</code> is loaded per set of active labels, and the router keeps up to 64 variants keyed by a label bitmask. Some answers are precomputed for the planner: <code>objects[t]</code> (the object types a type can be), <code>F_SAME</code> (every implementation agrees on a field's type) and <code>typed_apart</code> (a bit per field name whose implementations disagree).</p>
+
+<!-- ============================================================ -->
+<h2 id="parse"><span class="n">2</span>Parsing the operation</h2>
+
+<h3>The lexer: spans, not strings</h3>
+<p><code>lex.rs</code> is a byte-level lexer shared by the SDL and operation parsers. A token is a kind (<code>Name</code>, <code>Str</code>, <code>Num</code>, <code>P(u8)</code> for punctuation, <code>Spread</code>, <code>Eof</code>) plus a <code>start..end</code> byte range in the source. It never allocates a string. Directives and argument lists are not parsed into values either: the parser keeps the <em>byte span</em> of <code>@dir(args)</code> or <code>(args)</code>, and the printer later copies that span, minified by <code>push_min</code>, straight into the subgraph request.</p>
+
+<h3>The operation: flat tables, nothing inlined</h3>
+<p><code>op.rs</code> keeps the query as written. Fragments are not expanded and abstract types are not split.</p>
+
+<div class="codeblock"><div class="bar"><span>lib/fast-qp/src/op.rs (shape)</span><button data-copy>Copy</button></div><pre><code>pub struct Op&lt;'a&gt; {
+    src: &amp;'a str,
+    keys: Interner,          <span class="c">// response keys</span>
+    sigs: Interner,          <span class="c">// "same text" ids</span>
+    set_sig: Vec&lt;u32&gt;,       <span class="c">// content id per selection set (hash-consed)</span>
+    root: u32,
+    sets: Vec&lt;(u32, u32)&gt;,   <span class="c">// a set is a range into items</span>
+    items: Vec&lt;Sel&gt;,         <span class="c">// Sel::Field(i) | Sel::Inline(i) | Sel::Spread(i)</span>
+    fields: Vec&lt;Field&gt;, inlines: Vec&lt;Inline&gt;, spreads: Vec&lt;Spread&gt;, frags: Vec&lt;Frag&gt;,
+    vars: Vec&lt;(Span, Span)&gt;, <span class="c">// $name, whole definition text</span>
+}</code></pre></div>
+
+<p>Each <code>Field</code> stores its schema name id (looked up only, never added to the schema's interner), its response key, spans for alias, name, args and directives, its sub-selection set, and two ids that make the planner cheap:</p>
+
+<ul>
+  <li><code>sig</code>: same id means the same alias, name, arguments and directives as written. It interns the source slice.</li>
+  <li><code>full</code>: same id means the same field <em>including</em> its whole sub-selection, hash-consed as <code>cons([1&lt;&lt;60 | sig, set_sig(sub)])</code>.</li>
+</ul>
+
+<p>Selection sets are hash-consed bottom-up: each item becomes a tagged <code>u64</code> (field <code>1&lt;&lt;60|full</code>, inline <code>2&lt;&lt;60|…</code>, spread <code>3&lt;&lt;60|sig</code>), and a set's id is the interned list of those codes. Two selection sets written the same anywhere in the document get the same <code>set_sig</code>. Most of the later memoization keys on these ids.</p>
+
+<p><code>@skip</code> and <code>@include</code> stay as spans and are never evaluated against variable values. The one exception is <code>never()</code>: a selection that is off whatever the variables are (<code>@skip(if:true)</code>, <code>@include(if:false)</code>, <code>@include(if:$x) @skip(if:$x)</code>) is dropped at parse time.</p>
+
+<!-- ============================================================ -->
+<h2 id="plan"><span class="n">3</span>Planning</h2>
+
+<p>The planner makes one walk over the query as written. A fetch's selection is a small tree of <code>PNode</code>s in one flat <code>Vec</code>, linked first-child/next-sibling by <code>u32</code> indices. Most nodes just point at something the client wrote. The planner only <em>adds</em> keys, <code>__typename</code>, <code>... on T</code> wrappers and references to shared pieces.</p>
+
+<table>
+<thead><tr><th>PKind</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>Root</code></td><td>the root of a fetch, piece, fragment variant or unit</td></tr>
+<tr><td><code>Field(fid)</code> / <code>Inline(iid)</code></td><td>points at a written field or inline fragment</td></tr>
+<tr><td><code>On(T)</code></td><td>a planner-made <code>... on T</code></td></tr>
+<tr><td><code>Spread(variant, spread)</code></td><td>reference to a fragment planned for this subgraph</td></tr>
+<tr><td><code>Shared(root, T)</code></td><td>a sub-selection planned once, referenced from many places</td></tr>
+<tr><td><code>Unit(root, T)</code></td><td>a field that escaped to another subgraph, planned once</td></tr>
+<tr><td><code>Added(name)</code> / <code>Req(i)</code></td><td>planner-added field: keys, <code>__typename</code>, <code>@requires</code> inputs (<code>Req</code> when it has args or needs an alias)</td></tr>
+<tr><td><code>Typed(fid, T)</code></td><td>a written field aliased <code>key__T</code> because this subgraph types it differently</td></tr>
+<tr><td><code>Cond(span)</code> / <code>Not(span)</code></td><td><code>... @include(..)</code> carried into another subgraph, or its flip</td></tr>
+</tbody>
+</table>
+
+<h3>Who resolves a field</h3>
+<p>At every field the walk asks: can the current subgraph resolve it here? <code>resolves</code> is <em>owns the field and has no <code>@requires</code> for it</em>, or <em>the active <code>@provides</code> covers it</em>. Then:</p>
+<ul>
+  <li><strong>Yes</strong>: <code>local</code>. The field node is deduped by (parent, <code>sig</code>). Its sub-selection becomes a <em>shared piece</em>.</li>
+  <li><strong>No</strong>: <code>escape</code>. The field needs another subgraph. Its key fields are queued (<code>Pend</code>) and added only once the selection is walked, so a key the client wrote wins over an added one.</li>
+  <li><strong>Abstract position</strong>: if every possible object resolves the field, it stays abstract. Otherwise, and only then, the walk splits per object with <code>On(T)</code> (a "type explosion").</li>
+</ul>
+
+<h3>Plan once, replay many times</h3>
+<p>This is the core of the planner's speed. Three things are planned once and then <em>referenced</em>:</p>
+
+<div class="grid2">
+  <div class="card"><h4>Pieces</h4><p>A field's sub-selection, memoized by (written content <code>set_sig</code>, subgraph, type, provides).</p></div>
+  <div class="card"><h4>Fragment variants</h4><p>A fragment, memoized by (fragment, subgraph, type, outer type, provides). Printed as a named fragment.</p></div>
+  <div class="card"><h4>Units</h4><p>A field that escaped, memoized by (<code>full</code>, subgraph, type): the same field escaping from 100 spread sites is one unit.</p></div>
+  <div class="card"><h4>Escapes</h4><p>Pieces and variants are walked in <em>recording mode</em> (<code>fetch = NONE</code>). What can't resolve locally is recorded as a list of escapes, then replayed at each concrete place.</p></div>
+</div>
+
+<figure>
+<svg viewBox="0 0 820 300" role="img" aria-label="A fragment planned once, its escapes replayed at each spread">
+  <defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+  <g style="color:var(--fg)">
+  <rect class="hot" x="300" y="16" width="220" height="74" rx="3"/>
+  <text x="410" y="40" text-anchor="middle" class="b onhot">fragment ProductCard</text>
+  <text x="410" y="58" text-anchor="middle" class="onhot" style="font-size:12px">planned once for subgraph "products"</text>
+  <text x="410" y="76" text-anchor="middle" class="onhot" style="font-size:12px">local part + escapes [reviews → "reviews"]</text>
+
+  <rect class="box" x="20" y="150" width="220" height="56" rx="3"/><text x="130" y="173" text-anchor="middle" class="b">spread at me.cart.@</text><text x="130" y="192" text-anchor="middle" class="m">Spread node + replay escapes</text>
+  <rect class="box" x="300" y="150" width="220" height="56" rx="3"/><text x="410" y="173" text-anchor="middle" class="b">spread at topProducts.@</text><text x="410" y="192" text-anchor="middle" class="m">Spread node + replay escapes</text>
+  <rect class="box" x="580" y="150" width="220" height="56" rx="3"/><text x="690" y="173" text-anchor="middle" class="b">spread at … (×98)</text><text x="690" y="192" text-anchor="middle" class="m">Spread node + replay escapes</text>
+  <path class="ln" d="M360 90 L140 147" marker-end="url(#ar2)"/><path class="ln" d="M410 90 V147" marker-end="url(#ar2)"/><path class="ln" d="M460 90 L680 147" marker-end="url(#ar2)"/>
+
+  <rect class="box2" x="160" y="240" width="500" height="44" rx="3"/>
+  <text x="410" y="260" text-anchor="middle" class="b">one entity fetch to "reviews" per response path</text>
+  <text x="410" y="277" text-anchor="middle" class="m">each holding a reference to the same Unit(reviews)</text>
+  <path class="ln2" d="M130 206 L300 238"/><path class="ln2" d="M410 206 V238"/><path class="ln2" d="M690 206 L520 238"/>
+  </g>
+</svg>
+<figcaption>Figure 1. A fragment is walked once per subgraph and type. Each spread adds one <code>Spread</code> node and replays the recorded escapes at its own path. Nothing is copied, so the planner's work grows with what the client <em>wrote</em>, not with what the fragments expand to.</figcaption>
+</figure>
+
+<h3>Picking a target for an escape</h3>
+<p><code>escape()</code> tries, in order:</p>
+<ol>
+  <li>back into the <em>same</em> subgraph via <code>_entities</code>, if it owns the field but needs <code>@requires</code> inputs;</li>
+  <li>another owner with a key the current subgraph can select;</li>
+  <li>a <em>hop key</em>, whose key fields themselves come from another subgraph first;</li>
+  <li>for a <code>Query</code>-typed field below the root, a root query merged in at that path;</li>
+  <li>a keyless escape, lifted to the parent field;</li>
+  <li>otherwise a <em>spot</em> (<code>"no usable key"</code>), which makes the router fall back.</li>
+</ol>
+<p>When several owners could serve the field and none is the current subgraph, the choice waits until <code>pick_owners</code>. That prefers an owner already fetched at that path, then one in the same wave, then a later wave, then the one that takes the most queued fields.</p>
+
+<h3>Fetches merge by path, with a second pass only when needed</h3>
+<p>Entity fetches are memoized by (subgraph, response path, parent fetch), with type conditions <em>left out</em> of the path. That keeps their number small. If that merge puts two fields together that can't share one selection (same response key, different arguments or types: <code>units_clash</code>), the clashing paths go into <code>clashed</code> and <code>again()</code> plans once more, keeping type conditions in those paths only. Pieces, variants and units don't depend on how fetches are keyed, so they are all reused; only the fetch walk reruns. <code>split_branches</code> then gives each typed branch its own fetch in place, with no further walk.</p>
+
+<h3><code>@requires</code>, waves and batching</h3>
+<ul>
+  <li><code>requires_fetch</code> works out who provides each required field: the parent fetch (queued as a <code>Pend</code>), or provider fetches recorded as <code>deps</code>.</li>
+  <li><code>compute_waves</code> runs a fixed point: <code>wave = 1 + max(parent.wave, deps' waves)</code>. Root fetches are wave 0; mutation root fields run serially. A wave count past the number of fetches means a cycle, which is a spot.</li>
+  <li><code>delay_to_batch</code> moves an entity fetch to a later wave where another request to the same subgraph already runs, never past anything waiting on it. <code>merge_groups</code> moves whole groups so each subgraph gets fewer requests.</li>
+</ul>
+
+<h3>Conditions stay variable-agnostic</h3>
+<p>Plans never depend on variable values. A condition is a span, kept on a parent-linked list in <code>Plan.conds</code>. When an escape lands in a fetch elsewhere, its conditions travel as <code>Cond(span)</code> wrappers, so the subgraph request carries the client's original <code>@include(if:$x)</code>. <code>cond.rs</code> reads off the planned tree <em>when</em> each fetch runs, as a disjunction of conjunctions of <code>(var, want)</code> atoms; the executor evaluates that once per request.</p>
+
+<!-- ============================================================ -->
+<h2 id="print"><span class="n">4</span>Printing requests</h2>
+
+<p><code>print::requests</code> sorts fetches by (wave, defer, entity, subgraph). Root fetches each get a request. Consecutive entity fetches to the same subgraph in the same wave merge into <em>one</em> request. Inside it, fetches whose planned selection has the same content id share one alias, and so one representations list.</p>
+
+<div class="codeblock"><div class="bar"><span>a merged entity request (illustrative)</span><button data-copy>Copy</button></div><pre><code>query($__batch_reps_0:[_Any!]!,$__batch_reps_1:[_Any!]!){
+  _e0:_entities(representations:$__batch_reps_0){...on Product{...ProductCard_reviews}}
+  _e1:_entities(representations:$__batch_reps_1){...on User{_s41}}
+} fragment ProductCard_reviews on Product{reviews{body author{id}}} fragment _s41 on User{...}</code></pre></div>
+
+<ul>
+  <li>One alias prints as <code>_entities(representations:$representations)</code>; several print as <code>_e{i}</code>.</li>
+  <li>A shared piece, variant or unit used more than once in a request becomes a named fragment (<code>F</code>, <code>F_Type</code>, <code>_s{n}</code>, <code>_u{n}</code>), defined once. One used once is inlined, so identical leaves from different fragments merge. Duplicate leaves are dropped by a hash of their printed text.</li>
+  <li>Field text is copied from source spans. Arguments and directives pass through <code>push_min</code> (whitespace collapsed); <code>@defer</code> is stripped. Only the variables actually used are declared.</li>
+  <li>Aliases the planner needs: <code>key__Type:name</code> for <code>Typed</code> fields, and <code>name_&lt;fnv32 of args&gt;[_tag]:name(args)</code> for planner-added fields with arguments.</li>
+</ul>
+
+<h3>KeySteps: the bridge to the executor</h3>
+<p>Besides the text, every alias carries a stream of <code>KeyStep</code>s: <code>Enter(node)</code>, <code>Leaf(node)</code>, <code>Exit</code>, <code>Piece(root)</code>, in print order. They describe exactly the response keys a fetch writes that the client <em>didn't</em> ask for: keys, <code>@requires</code> inputs, <code>__typename</code>, typed aliases. An <code>Enter</code> right before its <code>Exit</code> is dropped, so a fetch that adds nothing costs nothing here. The executor replays these steps to learn every key a response can contain without re-parsing the text.</p>
+
+<!-- ============================================================ -->
+<h2 id="program"><span class="n">5</span>Building the program</h2>
+
+<p><code>fast_exec::build(schema, plan, requests)</code> turns the plan into everything a request needs, so that running it is a straight line of byte copies. A <code>Program</code> has three parts:</p>
+
+<div class="grid2">
+  <div class="card"><h4>Store classes</h4><p>What a response object can contain: the keys the parser recognizes and where each one is stored.</p></div>
+  <div class="card"><h4>Requests</h4><p>Prebuilt body heads, variable lists, dependencies, run conditions, and how to gather representations.</p></div>
+  <div class="card"><h4>Client layouts</h4><p>One per (selection, store class, concrete type). The writer walks these, never the data.</p></div>
+  <div class="card"><h4>Conditions</h4><p>All <code>@include</code>/<code>@skip</code> combinations, interned as ids. Evaluated once per request into a <code>Vec&lt;bool&gt;</code>.</p></div>
+</div>
+
+<h3>Store classes</h3>
+<p>A class is the set of keys that can appear in an object at some position, across the client's selection <em>and</em> everything the fetches add there. It is built in three steps:</p>
+<ol>
+  <li><strong>Client classes.</strong> Starting at the root set, <code>flatten</code> opens fragments (ignoring type conditions) into (response key, child set) pairs. Child sets are canonicalized by <code>set_sig</code> and grouped per key, and the same list of child sets maps to the same class. A fragment spread in 100 places is one class.</li>
+  <li><strong>Union by fetch path.</strong> Each entity alias may be sent for several paths; the classes at those paths are merged with union-find (path halving, iterative worklist). Merging two classes merges their children too.</li>
+  <li><strong>Fetch keys.</strong> The printer's <code>KeySteps</code> are replayed over the classes: <code>Enter</code> descends (creating a child class if needed), <code>Leaf</code> adds a leaf key, <code>Piece</code> replays a shared fragment once per class. <code>Typed</code> leaves are noted as aliases.</li>
+</ol>
+<p><code>finish_classes</code> gives each root a dense id and builds its <code>Key</code>s. <strong>A key's position in its class is its cell index</strong> in the object's block. Alias keys (<code>key__Type</code>) are appended after the real keys and point at the plain key's cell, so a field renamed per type lands in the same cell as its plain spelling.</p>
+
+<div class="codeblock"><div class="bar"><span>lib/fast-exec/src/program.rs</span><button data-copy>Copy</button></div><pre><code>pub struct Key {
+    pub quoted_key: Box&lt;[u8]&gt;, <span class="c">// "name" with quotes</span>
+    pub quoted: u16,            <span class="c">// its length</span>
+    pub prefix: u64,            <span class="c">// first ≤ 8 bytes, little-endian</span>
+    pub key_colon: u128,        <span class="c">// "name": packed into 16 bytes (0 if it doesn't fit)</span>
+    pub child: u32,             <span class="c">// child class, or NO_CLASS for a leaf</span>
+    pub cell: u16,              <span class="c">// own position, or the plain key's cell for an alias</span>
+}</code></pre></div>
+
+<h3>Client layouts</h3>
+<p>A <code>Layout</code> is a list of <code>Entry</code>s in document order. One layout is shared by every concrete type that gets the same entries. Each entry holds everything the writer needs, precomputed:</p>
+<ul>
+  <li><code>key: [u8; 24]</code>: the bytes <code>,"name":</code> padded to a fixed window, written with one fixed-size copy. Longer keys use <code>long_key</code>.</li>
+  <li><code>kind</code>: <code>Typename</code>, <code>Scalar</code>, <code>Enum</code> or <code>Object</code>; <code>depth</code> (list levels); <code>non_null</code> (one bit per level).</li>
+  <li><code>field</code>: the cell to read.</li>
+  <li><code>cond</code>: a condition id (0 = always). <code>types</code>: a guard id, a sorted list of concrete types this entry applies to (0 = all).</li>
+  <li><code>dup</code>: a slot shared by repeated places of one key whose conditions differ. Only the first that holds is written.</li>
+  <li><code>child</code>: the child layout for objects, or the allowed value list for enums.</li>
+</ul>
+<p>Building layouts is where the GraphQL field-collection rules are applied, once: places are collected in document order, conditions ANDed (a contradiction becomes <code>NEVER</code>), type sets narrowed through inline fragments and spreads, then grouped per response key and split into parts by which types see which places.</p>
+
+<h3>Requests</h3>
+<ul>
+  <li><code>head</code> is the JSON prefix <code>{"query":"&lt;text&gt;","variables":{</code>, string-escaped once at build time.</li>
+  <li><code>vars</code>: which client variables to copy. <code>deps</code>/<code>dependents</code>: the request graph. <code>when</code>: the condition ids under which it runs.</li>
+  <li><code>class</code>: the store class the response's <code>data</code> is parsed with. For entity requests, a synthetic class with one key per alias.</li>
+  <li>For each entity alias: the <code>paths</code> to walk for representations, and per type set a <code>Rep</code> listing which cells to copy into the representation (key fields, <code>@requires</code> inputs, nested selections), with any per-type alias cells.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="deser"><span class="n">6</span>Reading subgraph responses</h2>
+
+<p>The parser is <strong>class-driven</strong>: it knows, for every object it enters, which class it is and therefore which keys to expect and where to store each one. A scalar is stored as the byte range the subgraph wrote. Nothing is decoded, no string is allocated, no map is built. The JSON is still fully validated: number grammar, escapes, control characters, UTF-8.</p>
+
+<figure>
+<svg viewBox="0 0 820 300" role="img" aria-label="Key matching with a guess and a 16-byte compare">
+  <g style="color:var(--fg)">
+  <text x="10" y="22" class="b">body bytes</text>
+  <rect class="box2" x="10" y="32" width="800" height="36" rx="3"/>
+  <text x="22" y="55" class="mono">{"id":"u1","name":"Ada","reviews":[{"body":"…","rating":5}, …]}</text>
+  <rect class="hot" x="128" y="36" width="72" height="28" rx="2" style="fill-opacity:.55"/>
+
+  <text x="10" y="104" class="b">at a key: guess first</text>
+  <rect class="box" x="10" y="116" width="380" height="82" rx="3"/>
+  <text x="22" y="138" class="mono">guess slot (after "id") → key 1 "name"</text>
+  <text x="22" y="160" class="mono">load 16 bytes → u128</text>
+  <text x="22" y="182" class="mono">mask to len("name":) == key_colon ✓</text>
+
+  <text x="430" y="104" class="b">miss: slow path</text>
+  <rect class="box" x="430" y="116" width="380" height="82" rx="3"/>
+  <text x="442" y="138" class="mono">u64 word compare vs prefix,</text>
+  <text x="442" y="160" class="mono">guessed key, then every key in class</text>
+  <text x="442" y="182" class="mono">unknown key → validate &amp; skip value</text>
+
+  <text x="10" y="232" class="b">store</text>
+  <rect class="box" x="10" y="244" width="190" height="40" rx="3"/><text x="105" y="269" text-anchor="middle" class="mono">cells[first+1]</text>
+  <text x="215" y="269" class="mono">= Raw(Span{body:0, start:13, len:5})</text>
+  <text x="560" y="269" class="m">"Ada" with quotes, never copied</text>
+  </g>
+</svg>
+<figcaption>Figure 2. Subgraphs answer in the order they were asked, so the parser predicts the next key. Each class has a guess slot per key ("which key came after this one last time"). A hit is one 16-byte load, a mask and one compare, with the colon included so there is no separate <code>expect(':')</code>.</figcaption>
+</figure>
+
+<div class="codeblock"><div class="bar"><span>lib/fast-exec/src/parse.rs: at_key_colon</span><button data-copy>Copy</button></div><pre><code>let word = u128::from_le_bytes(bytes.try_into().expect("16 bytes"));
+let len = key.quoted as usize + 1;   <span class="c">// "name" plus ':'</span>
+word &amp; (u128::MAX &gt;&gt; (128 - 8 * len)) == key.key_colon</code></pre></div>
+
+<h3>The pieces</h3>
+<ul>
+  <li><strong>Entry.</strong> <code>parse_body(arena, classes, widths, class, body)</code> pushes the refcounted <code>Bytes</code> into <code>arena.bodies</code> (no copy) and reads the top level. <code>data</code> is parsed with the request's class. <code>errors</code> and <code>extensions</code> are skipped and kept as byte ranges.</li>
+  <li><strong>Objects.</strong> <code>object(class)</code> allocates a block of <code>keys.len()</code> cells set to <code>Missing</code>, then loops over keys with the guess. A guess miss falls back to a u64-masked compare against the guessed key, then a scan of every key, and updates the guess. Keys the class doesn't know are validated and skipped.</li>
+  <li><strong>Fields.</strong> <code>field()</code> writes the value straight into <code>cells[first + index]</code>. If the key is a per-type alias (<code>key.cell != index</code>), a cold, never-inlined function merges it into the shared cell instead. Keeping that path out of line kept the hot loop's inlining; putting it inline cost about 3.5%.</li>
+  <li><strong>Strings.</strong> <code>string_end</code> checks one 16-byte chunk first (NEON on ARM, SWAR elsewhere): most strings are short. Then a 32-bytes-per-iteration NEON scan, or <code>memchr2</code> plus a fold. UTF-8 is checked only when a non-ASCII byte or an escape was seen.</li>
+  <li><strong>Numbers.</strong> Grammar is checked byte by byte; <code>f64</code> parsing happens only to reject overflow, when there is an exponent or more than 300 digits.</li>
+  <li><strong>Lists.</strong> Items go to <code>arena.scratch</code> while parsing (so nested lists can interleave), then are copied contiguously into <code>arena.items</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="store"><span class="n">7</span>Storage: cells in an arena</h2>
+
+<p>All response data for one client request lives in a handful of <code>Vec</code>s of plain <code>Copy</code> values. There is nothing to drop, so clearing is O(1) and keeps the capacity for the next request.</p>
+
+<div class="codeblock"><div class="bar"><span>lib/fast-exec/src/store.rs</span><button data-copy>Copy</button></div><pre><code>pub enum Cell {                      <span class="c">// 16 bytes, checked by a const assert</span>
+    Missing, Null, True, False,
+    Raw(Span),                       <span class="c">// number, quoted string, or raw JSON</span>
+    Object { class: u32, first: u32 }, <span class="c">// a block of the class's width in `cells`</span>
+    List { start: u32, len: u32 },   <span class="c">// a run in `items`</span>
+}
+pub struct Span { body: u32, start: u32, len: u32 }
+
+pub struct Arena {
+    bodies: Vec&lt;Bytes&gt;,   <span class="c">// subgraph bodies, refcounted, never copied</span>
+    cells: Vec&lt;Cell&gt;,     <span class="c">// object blocks</span>
+    items: Vec&lt;Cell&gt;,     <span class="c">// finished list items</span>
+    scratch: Vec&lt;Cell&gt;,   <span class="c">// lists still being parsed</span>
+    guesses: Vec&lt;u16&gt;,    <span class="c">// parser guess slots</span>
+    run: run::Scratch,    <span class="c">// the run's own buffers</span>
+}</code></pre></div>
+
+<figure>
+<svg viewBox="0 0 820 300" role="img" aria-label="Arena layout: object blocks, list items, spans into bodies">
+  <defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+  <g style="color:var(--fg)">
+  <text x="10" y="22" class="b">cells</text>
+  <g>
+    <rect class="hot" x="70" y="8" width="90" height="30"/><text x="115" y="28" text-anchor="middle" class="mono onhot">Object</text>
+    <rect class="box" x="160" y="8" width="90" height="30"/><text x="205" y="28" text-anchor="middle" class="mono">…</text>
+    <rect class="box" x="270" y="8" width="90" height="30"/><text x="315" y="28" text-anchor="middle" class="mono">Raw</text>
+    <rect class="box" x="360" y="8" width="90" height="30"/><text x="405" y="28" text-anchor="middle" class="mono">Raw</text>
+    <rect class="box" x="450" y="8" width="90" height="30"/><text x="495" y="28" text-anchor="middle" class="mono">List</text>
+    <rect class="box2" x="560" y="8" width="90" height="30"/><text x="605" y="28" text-anchor="middle" class="mono">Raw</text>
+    <rect class="box2" x="650" y="8" width="90" height="30"/><text x="695" y="28" text-anchor="middle" class="mono">Raw</text>
+  </g>
+  <text x="70" y="56" class="m">root block (class 0)</text>
+  <text x="270" y="56" class="m">User block: id · name · reviews</text>
+  <text x="560" y="56" class="m">Review block: body · rating</text>
+  <path class="ln" d="M160 23 Q215 90 300 40" marker-end="url(#ar3)"/>
+
+  <text x="10" y="122" class="b">items</text>
+  <rect class="box" x="450" y="104" width="100" height="30"/><text x="500" y="124" text-anchor="middle" class="mono">Object</text>
+  <rect class="box" x="550" y="104" width="100" height="30"/><text x="600" y="124" text-anchor="middle" class="mono">Object</text>
+  <path class="ln" d="M495 38 V101" marker-end="url(#ar3)"/>
+  <path class="ln" d="M520 119 Q560 80 600 42" marker-end="url(#ar3)"/>
+
+  <text x="10" y="190" class="b">bodies</text>
+  <rect class="box2" x="70" y="172" width="740" height="34" rx="3"/>
+  <text x="80" y="194" class="mono">[0] {"data":{"me":{"id":"u1","name":"Ada","reviews":[{"body":"Nice","rating":5},…]}}}</text>
+  <path class="ln2" d="M315 38 C315 120 300 140 300 169" marker-end="url(#ar3)"/>
+  <path class="ln2" d="M405 38 C405 120 420 140 420 169" marker-end="url(#ar3)"/>
+
+  <text x="10" y="248" class="m">A Raw cell is (body index, start, len). The writer copies those bytes straight to the client.</text>
+  <text x="10" y="268" class="m">An entity response merges into the block already there: missing cells are filled, objects of the same class merge cell by cell.</text>
+  <text x="10" y="288" class="m">Nested objects from the source are shared by index, not copied.</text>
+  </g>
+</svg>
+<figcaption>Figure 3. One object is one contiguous block of cells, as wide as its class. Lists are runs in <code>items</code>. Scalars are spans into the original subgraph bodies.</figcaption>
+</figure>
+
+<h3>Merging</h3>
+<p>When an entity response comes back, every one of its items is merged into the target blocks with <code>merge_object</code>: each <code>Missing</code> target cell takes the source cell, and objects of the same class merge recursively. A null or missing source changes nothing; lists zip by index; anything else replaces. Because every position that may receive data from several subgraphs shares one class (step 2 of class building), a merge is a cell-by-cell loop over a fixed width, never a key lookup.</p>
+
+<h3>Pooling</h3>
+<p>Arenas are pooled per thread (up to 64, within a 4 MiB budget, so a few huge responses don't pin their memory). <code>Run::new</code> takes one; <code>finish</code> clears it and gives it back with the run's scratch buffers folded in. A warm run with the usual shapes allocates almost nothing.</p>
+
+<!-- ============================================================ -->
+<h2 id="run"><span class="n">8</span>Running a request</h2>
+
+<p><code>Run</code> is synchronous and transport-agnostic: the caller sends what <code>ready</code> returns and hands each body back to <code>complete</code>. The same code runs under the router's HTTP transport, in benches and in tests.</p>
+
+<h3>Start: variables become bits</h3>
+<p><code>Run::new</code> indexes the client's variables JSON in place (byte ranges only) and evaluates every interned condition <em>once</em>:</p>
+<div class="codeblock"><div class="bar"><span>lib/fast-exec/src/run.rs</span><button data-copy>Copy</button></div><pre><code>for (i, atoms) in self.program.conds.iter().enumerate() {
+    s.cond_ok[i] = atoms.iter().all(|&amp;(v, want)| s.values[v as usize] == want);
+}</code></pre></div>
+<p>From then on, every <code>@include</code>/<code>@skip</code> check in the run and in the writer is one indexed <code>bool</code> load.</p>
+
+<h3>ready: building bodies by copying</h3>
+<p><code>ready</code> picks every request that is waiting on nothing and whose <code>when</code> holds. Its body is the prebuilt <code>head</code>, then <code>"var":&lt;the client's raw bytes&gt;</code> for each variable it uses (no re-serializing), then the representations, then <code>}}</code>. The buffer is sized from the last body's size (<code>body_hint</code>).</p>
+
+<p>Representations are gathered by walking each alias's paths breadth-first from the root, filtering by <code>__typename</code> bytes at type conditions and flattening lists. For each object found:</p>
+<ol>
+  <li>pick the <code>Rep</code> by the raw typename bytes (or the only one);</li>
+  <li><strong>fingerprint</strong> exactly what would be written: FNV-1a over 8-byte words of the raw spans. A duplicate entity is found by hash <em>before writing anything</em>; it gets the existing index and no bytes;</li>
+  <li>otherwise copy <code>{"__typename":…</code> and the rep's cells as raw bytes. A missing non-null field truncates that entity back out.</li>
+</ol>
+<p>Each target block is recorded as <code>(block, entity index)</code>. Duplicates share an index, so one response item later fills every duplicate target. If the same object was already filled by an earlier fetch in the dependency closure with every wanted leaf, the cells are copied from there and nothing is sent (<code>reuse</code>, leaf fields only for now).</p>
+
+<h3>complete: parse and merge</h3>
+<p><code>complete(ticket, bytes)</code> parses with the request's class and merges: a root request sets or merges into the root; a root query at a path merges into each object at that path; entities merge item <code>idx</code> into every <code>(target, idx)</code>. Subgraph errors come back as byte ranges. The router parses only that slice and maps <code>["_entities"|"_eN", i, …]</code> back to the real response path through <code>entity_target_path</code>. Dependents' waiting counts drop, and the router loops on <code>ready</code> until <code>is_done()</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="write"><span class="n">9</span>Writing the client response</h2>
+
+<p><code>finish</code> writes <code>{"data":…,"errors":[…],"extensions":…}</code> into a buffer sized from the last response (<code>output_hint</code>, plus slack for word-sized copies past the end). The writer walks <em>layouts</em> from the root, with the cells as a side table:</p>
+
+<div class="codeblock"><div class="bar"><span>lib/fast-exec/src/write.rs: Writer::object, per entry</span><button data-copy>Copy</button></div><pre><code>if e.cond != 0 &amp;&amp; !self.run.s.cond_ok[e.cond as usize] { continue; }      <span class="c">// @include/@skip: one bool</span>
+if e.types != 0 &amp;&amp; program.guards[e.types as usize].binary_search(&amp;ty).is_err() { continue; }
+<span class="c">// dup slot: a bit in a u64, skip if this key was already written</span>
+match &amp;e.long_key { Some(k) =&gt; out.extend_from_slice(k), None =&gt; put_window(out, &amp;e.key, e.key_len) }
+let cell = self.run.arena.cells[(first + e.field as u32) as usize];
+<span class="c">// most entries: a scalar the subgraph sent, copied as it is</span>
+if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.depth, cell) {
+    put(out, self.run.arena.json(span));
+    continue;
+}
+if self.value(e, cell, 0, out).is_err() { out.truncate(mark); return Err(Null); }</code></pre></div>
+
+<ul>
+  <li><strong>Keys</strong> are written with a leading comma. The first comma is overwritten with <code>{</code> at the end, so there is no "first field?" branch.</li>
+  <li><strong><code>put_window</code></strong> copies the whole 24-byte key window and advances by its real length. <strong><code>put</code></strong> copies ≤ 16 bytes with two overlapping unaligned word stores instead of a <code>memcpy</code> call; most keys and scalars are a few bytes.</li>
+  <li><strong><code>__typename</code></strong> comes from the layout's concrete type, not from the data.</li>
+  <li><strong>Abstract objects</strong> read the <code>__typename</code> cell to pick the concrete type and layout. An unknown or <code>@inaccessible</code> type is nulled. An interface-object subgraph that names the interface itself falls back to the interface.</li>
+  <li><strong>Enums</strong> are checked against the allowed quoted values (inaccessible values excluded); a bad one is nulled with an error.</li>
+  <li><strong>Null propagation</strong> needs no second pass: each object remembers where it started in the output. A non-null field that ends up null truncates the output back to that mark and returns <code>Err(Null)</code>, and the parent writes <code>null</code> or propagates further.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="why"><span class="n">10</span>Why it's so fast</h2>
+
+<div class="callout"><p><strong>The short version:</strong> every decision that depends only on the operation and the schema is made once, at build time, and stored as bytes and small integers. Every decision that depends on variables is made once per request, as a bit. What's left per value is a load, a compare, and a copy.</p></div>
+
+<h3>Planning: work grows with what was written, not with what it expands to</h3>
+<ul>
+  <li><strong>No inlining.</strong> The operation is never normalized. Fragments and abstract types stay as written, so a large operation stays small. On wfg query-1, the normalized form would be about 7 MB of text.</li>
+  <li><strong>Hash-consed ids</strong> (<code>sig</code>, <code>full</code>, <code>set_sig</code>) make "is this the same thing?" an integer compare. They key every memo.</li>
+  <li><strong>Plan once, reference everywhere.</strong> Pieces, fragment variants and units are planned once per (content, subgraph, type) and referenced; only their escape lists are replayed per place.</li>
+  <li><strong>The second pass is rare and cheap.</strong> It only happens when merged paths clash, and it reuses every piece.</li>
+  <li><strong>Flat everything.</strong> <code>u32</code> indices into <code>Vec</code>s, intrusive child lists, an Fx-style hasher, maps pre-sized from the operation, interned strings that borrow from the source.</li>
+</ul>
+
+<h3>Execution: no value tree, ever</h3>
+<ul>
+  <li><strong>Scalars are never decoded.</strong> A string is (body, start, len) from parse to output. The output bytes are the subgraph's bytes.</li>
+  <li><strong>The parser knows the shape.</strong> Store classes tell it the keys to expect and the cell for each. Guess slots exploit the order subgraphs answer in, so a key match is usually one 16-byte compare.</li>
+  <li><strong>16-byte cells, contiguous blocks.</strong> Merges are a loop over a fixed width; there are no hash maps of fields and no per-object allocations.</li>
+  <li><strong>The writer walks layouts, not data.</strong> Field collection, type conditions, key bytes, nullability and enum sets are all precomputed. Per entry: a bit test, an optional guard search, a fixed-size key copy, a raw copy.</li>
+  <li><strong>Bodies are assembled, not serialized.</strong> Request heads are prebuilt; client variables are copied as raw bytes; representations are raw cell copies, deduplicated by hash before writing.</li>
+  <li><strong>Nothing to free.</strong> Pooled arenas, a pooled program-builder scratch, size hints for bodies and output: a warm run allocates almost nothing.</li>
+  <li><strong>Hot loops stay small.</strong> Rare paths (aliases, wide dup sets, nested lists in keys) are pushed out of line with <code>#[cold]</code>/<code>#[inline(never)]</code>. These choices were measured: the per-type alias path inline cost the parser about 3.5%, and a single 8-byte SWAR string scan was 7–12% slower than the 16-byte-then-NEON scan.</li>
+</ul>
+
+<h3>Numbers</h3>
+<p>Cold path, one large operation (wfg query-1, from the design notes in <code>docs/design/fast-planner/main.md</code>):</p>
+<table>
+<thead><tr><th>Step on wfg query-1</th><th class="num">usual pipeline</th><th class="num">fast-qp</th></tr></thead>
+<tbody>
+<tr><td>normalize (inline fragments, expand types)</td><td class="num">560 ms</td><td class="num">skipped</td></tr>
+<tr><td>plan</td><td class="num">5,600 ms</td><td class="num">3 ms + 4 ms print</td></tr>
+<tr><td>total cold request, at the time of those notes</td><td class="num">~6,700 ms</td><td class="num">~230 ms</td></tr>
+</tbody>
+</table>
+
+<p>Today's planner timings on the large operations (<code>parse + plan</code> / <code>print</code>, release build): wfg query-1 takes <strong>3.9 ms + 1.0 ms</strong>, and the bench operation takes <strong>16 µs</strong> to parse and plan.</p>
+
+<p>Warm runs from the in-process bench (<code>cargo bench -p fast-exec --bench pipeline</code>). It records subgraph bodies once, replays them, and checks the output byte for byte against the usual pipeline before timing. Measured 2026-12-07 on an Apple-silicon laptop:</p>
+<table>
+<thead><tr><th>workload</th><th class="num">warm p50</th><th class="num">building requests</th><th class="num">parsing + merging</th><th class="num">writing</th><th class="num">allocations</th></tr></thead>
+<tbody>
+<tr><td>bench operation: 6 subgraph requests, 80 KB in, 87 KB out</td><td class="num">56 µs</td><td class="num">17.3 µs</td><td class="num">25.2 µs</td><td class="num">15.3 µs</td><td class="num">40</td></tr>
+<tr><td>search: 3 requests, 0.4 KB in</td><td class="num">2.1 µs</td><td class="num">0.9 µs</td><td class="num">0.65 µs</td><td class="num">0.38 µs</td><td class="num">7</td></tr>
+</tbody>
+</table>
+<p>For the bench operation, parsing and merging comes to roughly <strong>3 GB/s</strong> of subgraph JSON (80 KB in 25 µs), and writing to about <strong>5.7 GB/s</strong> of client JSON. Cold, the same operation is parse + plan + print in 39 µs, program build in 18.5 µs, first run in 60 µs. Its whole <code>Program</code> takes 10 KB, of which 1.1 KB is request text.</p>
+
+<!-- ============================================================ -->
+<h2 id="limits"><span class="n">11</span>Limits: when it falls back</h2>
+
+<p><code>decide()</code> sends a request to the usual pipeline (or fails it in strict mode) for: a supergraph the fast planner can't load, plugins, a coprocessor, demand control, authorization rules, JWT claims forwarded to subgraphs, introspection, <code>@defer</code>, a query plan asked for, alias limits, no query text, subgraph APQ, queries over WebSocket, and any plan with <em>spots</em>.</p>
+<p>Spots are the planner's way of saying "I don't handle this": no owner, no usable key, fields that can't merge in one entity selection, a planner-added key clashing with a written alias, a <code>@requires</code> nobody can provide or that loops, <code>@fromContext</code> without a setter, an interface object nobody can resolve. The plan is still produced so it can be inspected, but the router won't run it.</p>
+<p>Correctness is checked independently by <code>check.rs</code>, which deliberately expands fragments and possible types (slowly) to verify ownership, keys, <code>@requires</code>, context, waves and coverage of every (path, type, response key) the client asked for. The router's plan-diff tool compares the client output of both pipelines over the operation corpus with mock subgraphs.</p>
+
+</main>
+<script>
+document.querySelectorAll('[data-copy]').forEach(b=>b.addEventListener('click',()=>{
+  const t=b.closest('.codeblock').querySelector('pre').innerText;
+  navigator.clipboard.writeText(t).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200)});
+}));
+</script>
+</body>
+</html>

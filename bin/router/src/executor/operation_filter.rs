@@ -133,9 +133,14 @@ pub fn filter_doc<'exec>(
         kept: vec![false; doc.fields.len()],
         kept_typed: ahash::HashSet::default(),
         abstract_out: Vec::new(),
+        defer_id: 0,
+        defers: 0,
+        copies: has_repeated_keys(doc),
+        merged: Vec::new(),
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
     ctx.keep_typed_ones();
+    ctx.merge_same_path();
     // a field out at one place and in at another (a fragment spread twice) stays in the
     // requests, the writer nulls it where it's out
     ctx.result.rejected_fields = (0..doc.fields.len() as u32)
@@ -163,6 +168,15 @@ struct DocContext<'exec> {
     /// Fields denied on an interface or union, with that type: `... on Img { label }` next to
     /// a denied `Node.label` still gets Img's
     abstract_out: Vec<(Vec<PathSegment<'exec>>, &'exec str)>,
+    /// which deferred fragment the walk is in, 0 for none. A deferred copy of a field fails
+    /// on its own, so it never takes the primary one down with it
+    defer_id: u32,
+    defers: u32,
+    /// whether two fields with a selection may share a response key, so `merged` is worth it
+    copies: bool,
+    /// Fields with a selection, per visit: (path, defer id, field, gone). Copies at one
+    /// response path are one response field, so if one goes they all go
+    merged: Vec<(u64, u32, u32, bool)>,
 }
 
 impl<'exec> DocContext<'exec> {
@@ -197,7 +211,14 @@ impl<'exec> DocContext<'exec> {
                 }
             };
             let deferred = self.is_deferred(dirs);
-            out = out.or(self.fragment(cond, doc.set(inner), parent, deferred, visitor)?);
+            let outer = self.defer_id;
+            if deferred {
+                self.defers += 1;
+                self.defer_id = self.defers;
+            }
+            let w = self.fragment(cond, doc.set(inner), parent, deferred, visitor);
+            self.defer_id = outer;
+            out = out.or(w?);
         }
         Ok(out)
     }
@@ -324,6 +345,8 @@ impl<'exec> DocContext<'exec> {
                 })))
                 .clone(),
         };
+        let merged =
+            self.copies && field.set.0 != field.set.1 && matches!(decision, FilterDecision::Keep);
         self.path.push(PathSegment::Field(response_key));
         let gone = match decision {
             FilterDecision::Reject { error } => {
@@ -342,6 +365,11 @@ impl<'exec> DocContext<'exec> {
                 if w.is_propagate() {
                     self.reject_here();
                 }
+                // out or kept gets settled in `merge_same_path`, once every copy is seen
+                if merged {
+                    self.merged
+                        .push((self.path_key(), self.defer_id, i, w.is_propagate()));
+                }
                 w.is_propagate()
             }
         };
@@ -353,7 +381,9 @@ impl<'exec> DocContext<'exec> {
             }
         }
         self.path.pop();
-        if gone {
+        if merged {
+            // settled later
+        } else if gone {
             self.out[i as usize] = true;
         } else {
             self.kept[i as usize] = true;
@@ -420,6 +450,30 @@ impl<'exec> DocContext<'exec> {
                 .collect();
             self.result.rejected_paths.retain(|p| *p != path);
             self.result.rejected_paths.extend(out);
+        }
+    }
+
+    /// `create { name } create { id }` with `id` denied: the second copy goes, and the first
+    /// one is the same response field, so it goes too. Kept, it would still run the mutation.
+    fn merge_same_path(&mut self) {
+        if !self.merged.iter().any(|m| m.3) {
+            for &(.., i, _) in &self.merged {
+                self.kept[i as usize] = true;
+            }
+            return;
+        }
+        let gone: ahash::HashSet<(u64, u32)> = self
+            .merged
+            .iter()
+            .filter(|m| m.3)
+            .map(|m| (m.0, m.1))
+            .collect();
+        for &(path, defer_id, i, _) in &self.merged {
+            if gone.contains(&(path, defer_id)) {
+                self.out[i as usize] = true;
+            } else {
+                self.kept[i as usize] = true;
+            }
         }
     }
 
@@ -510,6 +564,51 @@ impl<'exec> DocContext<'exec> {
             Some(_) => true,
         }
     }
+}
+
+/// Whether a selection set may hold two fields with a selection under one response key, looking
+/// through its fragments. A 64-bit filter per set, no allocation: a false yes only costs the
+/// copy tracking.
+fn has_repeated_keys(doc: &Doc<'_>) -> bool {
+    let mut sets = (doc.ops.iter().map(|op| op.set))
+        .chain(doc.fields.iter().map(|f| f.set).filter(|s| s.0 != s.1));
+    sets.any(|set| repeated_key(doc, doc.set(set), &mut 0, 0))
+}
+
+fn repeated_key(doc: &Doc<'_>, sels: &[DocSel], seen: &mut u64, depth: u8) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for &sel in sels {
+        let inner = match sel {
+            DocSel::Field(i) => {
+                let f = &doc.fields[i as usize];
+                if f.set.0 == f.set.1 {
+                    continue;
+                }
+                let key = f.alias.unwrap_or(f.name).as_bytes();
+                let bit = key.len() * 31 + key[0] as usize * 7 + key[key.len() - 1] as usize;
+                let mask = 1u64 << (bit & 63);
+                if *seen & mask != 0 {
+                    return true;
+                }
+                *seen |= mask;
+                continue;
+            }
+            DocSel::Inline(i) => doc.inlines[i as usize].set,
+            DocSel::Spread(i) => {
+                let name = doc.spreads[i as usize].name;
+                let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                    continue;
+                };
+                frag.set
+            }
+        };
+        if repeated_key(doc, doc.set(inner), seen, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 fn hash_path(path: &[PathSegment<'_>]) -> u64 {

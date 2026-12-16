@@ -854,6 +854,16 @@ type Product @join__type(graph: A) { sku: String! label: String }
         query: &str,
         answer: impl Fn(&str) -> &'static str,
     ) -> (String, Vec<String>) {
+        run_with_vars(sdl, query, b"{}", answer)
+    }
+
+    /// `run_with`, with `variables`
+    fn run_with_vars(
+        sdl: &str,
+        query: &str,
+        variables: &[u8],
+        answer: impl Fn(&str) -> &'static str,
+    ) -> (String, Vec<String>) {
         let fast = PlannerSchemas::new(sdl).unwrap();
         let program = fast
             .program(
@@ -863,7 +873,7 @@ type Product @join__type(graph: A) { sku: String! label: String }
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -1277,6 +1287,61 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         );
         assert!(
             !sent.iter().any(|b| b.contains("other")),
+            "{response}\n{sent:#?}"
+        );
+    }
+
+    // the later copy in an `@include` fragment goes to the first place too, under the
+    // fragment's condition: `reset` waits for `secret`, and a null that takes `data` out
+    // stops it
+    #[test]
+    fn a_repeated_mutation_field_in_a_conditional_fragment_finishes_before_the_next() {
+        const SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ok: Boolean }
+type Mutation @join__type(graph: A) {
+  create: User! @join__field(graph: A)
+  reset: Boolean! @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  secret: String! @join__field(graph: B)
+}
+"#;
+        let query = "mutation($read: Boolean!) { create { id } reset ... on Mutation @include(if: $read) { create { secret } } }";
+        let answer = |secret: &'static str| {
+            move |body: &str| -> &'static str {
+                if body.contains("_entities") {
+                    secret
+                } else if body.contains("reset") {
+                    r#"{"data":{"reset":true}}"#
+                } else {
+                    r#"{"data":{"create":{"__typename":"User","id":"1"}}}"#
+                }
+            }
+        };
+        let vars = br#"{"read":true}"#;
+        let ok = r#"{"data":{"_entities":[{"secret":"s"}]}}"#;
+        let (response, sent) = run_with_vars(SDL, query, vars, answer(ok));
+        let order: Vec<&str> = sent
+            .iter()
+            .map(|b| {
+                ["_entities", "reset", "create"]
+                    .into_iter()
+                    .find(|k| b.contains(k))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(order, ["create", "_entities", "reset"], "{sent:#?}");
+        assert!(response.contains(r#""reset":true"#), "{response}");
+        let failed = r#"{"data":{"_entities":[{"secret":null}]},"errors":[{"message":"no"}]}"#;
+        let (response, sent) = run_with_vars(SDL, query, vars, answer(failed));
+        assert!(
+            !sent.iter().any(|b| b.contains("reset")),
             "{response}\n{sent:#?}"
         );
     }
@@ -2399,6 +2464,67 @@ type Dog implements Pet & Node @join__type(graph: A, key: "id") @join__implement
         let q = "{ me { id ... @defer { name } name } }";
         let texts = request_texts(DEFER_LISTS, q);
         assert_eq!(texts.len(), 1, "{texts:#?}");
+    }
+
+    // same with a literal `@include(if: true)` on the plain one, written before or after
+    #[test]
+    fn deferred_field_written_again_with_a_literal_include_needs_no_fetch() {
+        for q in [
+            "{ me { id ... @defer { name } name @include(if: true) } }",
+            "{ me { id name @include(if: true) ... @defer { name } } }",
+        ] {
+            let texts = request_texts(DEFER_LISTS, q);
+            assert_eq!(texts.len(), 1, "{q}\n{texts:#?}");
+        }
+    }
+
+    // a comma or a comment between two literal conditions is still nothing but them
+    #[test]
+    fn literal_conditions_with_a_comma_or_comment_share_the_list() {
+        for q in [
+            "{ products @include(if: true), @skip(if: false) { id } ... @defer { products { name } } }",
+            "{ products @include(if: true) #c\n @skip(if: false) { id } ... @defer { products { name } } }",
+        ] {
+            let (n, texts) = defer_list_reads(q, "products");
+            assert_eq!(n, 1, "{q}\n{texts:#?}");
+        }
+    }
+
+    // the deferred list's grandparent written again later: the list there is found too
+    #[test]
+    fn nested_deferred_list_in_a_later_copy_of_the_grandparent_reads_once() {
+        let q = "{ me { profile { id ... @defer { reviews { body } } } } me { profile { reviews { id } } } }";
+        let (n, texts) = defer_list_reads(q, "reviews");
+        assert!(n == 1 && reads(&texts, "...on Review") == 1, "{texts:#?}");
+    }
+
+    // a field authorization took out under one alias stays out even when a skipped alias
+    // before it has the same selection
+    #[test]
+    fn masked_field_under_a_second_alias_with_the_same_selection_stays_out() {
+        let fast = PlannerSchemas::new(DEFER_LISTS).unwrap();
+        let query =
+            "query($show: Boolean!) { a: me @include(if: $show) { id name } b: me { id name } }";
+        let doc = super::super::planner::doc::parse(query).unwrap();
+        let last = query.rfind("name").unwrap();
+        let rejected: Vec<u32> = (0..doc.fields.len() as u32)
+            .filter(|&i| {
+                let at = doc.fields[i as usize].name.as_ptr() as usize - query.as_ptr() as usize;
+                at == last
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        let texts = fast
+            .with_requests(
+                &input(&parse(query), &rejected, false),
+                &|_| usize::MAX,
+                |_, _, reqs| Ok(reqs.iter().map(|r| r.text.clone()).collect::<Vec<_>>()),
+            )
+            .unwrap();
+        assert!(
+            texts.len() == 1 && texts[0].contains("b:me{id}"),
+            "{texts:#?}"
+        );
     }
 
     /// Every part of the response for `query` with `variables` and `@defer` on, every

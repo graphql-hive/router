@@ -253,15 +253,6 @@ impl<'a> Build<'_, '_, 'a> {
             if dirs.0 != dirs.1 && never(op.text(dirs)) {
                 continue; // `@skip(if: true)` / `@include(if: false)`: not there at all
             }
-            // only `@include(if: true)` / `@skip(if: false)`: always there, just like without
-            if dirs.0 != dirs.1 && always(op.text(dirs)) {
-                let none = (dirs.0, dirs.0);
-                match sel.0 {
-                    Sel::Field(i) => op.fields[i as usize].dirs = none,
-                    Sel::Inline(i) => op.inlines[i as usize].dirs = none,
-                    Sel::Spread(i) => op.spreads[i as usize].dirs = none,
-                }
-            }
             self.stack.push(sel);
         }
         let start = op.items.len() as u32;
@@ -289,7 +280,7 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Spread(i) => {
                 let s = &self.doc.spreads[i as usize];
                 let name = span_of(src, s.name);
-                let dirs = s.dirs_span;
+                let dirs = drop_always(src, s.dirs_span);
                 let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
                 let code = 3 << 60 | op.sigs.intern(&src[name.0 as usize..end as usize]) as u64;
                 self.spread_names.push(s.name);
@@ -299,7 +290,7 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Inline(i) => {
                 let inl = &self.doc.inlines[i as usize];
                 let cond = inl.cond.map(|c| span_of(src, c));
-                let dirs = inl.dirs_span;
+                let dirs = drop_always(src, inl.dirs_span);
                 let set = self.set(inl.set, op);
                 let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
                 let d = op.sigs.intern(op.text(dirs)) as u64;
@@ -318,7 +309,7 @@ impl<'a> Build<'_, '_, 'a> {
         // `id: id` is just `id`
         let alias = f.alias.filter(|&a| a != f.name).map(|a| span_of(src, a));
         let first = alias.unwrap_or(name_span);
-        let (args, dirs) = (f.args_span, f.dirs_span);
+        let (args, dirs) = (f.args_span, drop_always(src, f.dirs_span));
         // a field always has a selection set range when it has a sub-selection, never (0, 0)
         let set = if f.set == (0, 0) {
             NONE
@@ -380,13 +371,22 @@ fn never(dirs: &str) -> bool {
     false
 }
 
+/// Only `@include(if: true)` / `@skip(if: false)`: always there, just like without. Done before
+/// the selection's signature is taken, so it matches the same selection written bare.
+fn drop_always(src: &str, dirs: Span) -> Span {
+    if dirs.0 == dirs.1 || !always(&src[dirs.0 as usize..dirs.1 as usize]) {
+        return dirs;
+    }
+    (dirs.0, dirs.0)
+}
+
 /// Nothing but `@include(if: true)` / `@skip(if: false)` in `dirs`
 fn always(dirs: &str) -> bool {
     use super::cond::{parse_dir, Value};
     let ranges = super::plan::cond_dir_ranges(dirs);
     let mut rest = 0;
     for &(a, b) in &ranges {
-        if !dirs[rest..a].trim().is_empty() {
+        if !blank(&dirs[rest..a]) {
             return false;
         }
         rest = b;
@@ -395,7 +395,12 @@ fn always(dirs: &str) -> bool {
             _ => return false,
         }
     }
-    !ranges.is_empty() && dirs[rest..].trim().is_empty()
+    !ranges.is_empty() && blank(&dirs[rest..])
+}
+
+/// Only whitespace, commas and comments: the lexer sees no token
+pub(crate) fn blank(s: &str) -> bool {
+    graphql_tools::lex::Lex::new(s).tk == graphql_tools::lex::Tk::Eof
 }
 
 /// Adds the written fields `rejected` (indexes into `doc`'s field table, `op` built from `doc`)
@@ -411,6 +416,60 @@ pub fn mask_written(op: &mut Op, doc: &Doc, rejected: &[u32]) {
         };
         if let Some(&fid) = at.get(&span_of(op.src, field.name).0) {
             op.masked[fid as usize] = true;
+        }
+    }
+    resign_masked(op);
+}
+
+/// Signatures were taken before the mask. A masked field and everything above it get fresh
+/// ones, so `a: me { email }` and a masked `b: me { email }` aren't planned as the same piece.
+/// Spreads keep theirs: a fragment body is masked the same for every spread.
+#[cold]
+fn resign_masked(op: &mut Op) {
+    // the set each field / inline fragment is written in, and who owns each set
+    let mut field_in = vec![NONE; op.fields.len()];
+    let mut inline_in = vec![NONE; op.inlines.len()];
+    for set in 0..op.sets.len() as u32 {
+        for sel in op.set(set) {
+            match *sel {
+                Sel::Field(f) => field_in[f as usize] = set,
+                Sel::Inline(i) => inline_in[i as usize] = set,
+                Sel::Spread(_) => {}
+            }
+        }
+    }
+    let mut owner = vec![None; op.sets.len()];
+    for (fid, f) in op.fields.iter().enumerate() {
+        if f.set != NONE {
+            owner[f.set as usize] = Some(Sel::Field(fid as u32));
+        }
+    }
+    for (i, inl) in op.inlines.iter().enumerate() {
+        owner[inl.set as usize] = Some(Sel::Inline(i as u32));
+    }
+    let fields = op.fields.iter().map(|f| f.subtree_signature);
+    let mut next = op.set_sig.iter().copied().chain(fields).max().unwrap_or(0) + 1;
+    let mut done = vec![false; op.sets.len()];
+    for fid in 0..op.fields.len() {
+        if !op.masked[fid] {
+            continue;
+        }
+        op.fields[fid].subtree_signature = next;
+        next += 1;
+        let mut set = field_in[fid];
+        while set != NONE && !done[set as usize] {
+            done[set as usize] = true;
+            op.set_sig[set as usize] = next;
+            next += 1;
+            set = match owner[set as usize] {
+                Some(Sel::Field(f)) => {
+                    op.fields[f as usize].subtree_signature = next;
+                    next += 1;
+                    field_in[f as usize]
+                }
+                Some(Sel::Inline(i)) => inline_in[i as usize],
+                _ => NONE,
+            };
         }
     }
 }
