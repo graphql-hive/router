@@ -602,6 +602,97 @@ mod subgraph_compression_e2e_tests {
         }
     }
 
+    // an empty body has nothing to decode, so it skips decompression and fails as empty
+    // (after the subgraph http hooks), not as a decompression failure
+    #[ntex::test]
+    async fn should_not_decompress_an_empty_subgraph_response() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("accounts").then(|| ResponseLike {
+                    status: StatusCode::BAD_REQUEST,
+                    headers: {
+                        let mut h = http::HeaderMap::new();
+                        h.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+                        h
+                    },
+                    body: Some(Bytes::new()),
+                })
+            })
+            .build()
+            .start()
+            .await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+
+        let body = res.json_body().await;
+        assert_eq!(
+            body["errors"][0]["extensions"]["code"].as_str(),
+            Some("SUBGRAPH_RESPONSE_BODY_EMPTY"),
+            "got: {body:?}"
+        );
+    }
+
+    // identical requests in flight share an empty response like any other: the subgraph is
+    // asked once and every client gets the same error
+    #[ntex::test]
+    async fn deduplicated_requests_share_an_empty_subgraph_response() {
+        let mut server = mockito::Server::new_async().await;
+        let host = server.host_with_port();
+        let accounts = server
+            .mock("POST", "/accounts")
+            .with_status(400)
+            .with_chunked_body(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(())
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                override_subgraph_urls:
+                    subgraphs:
+                        accounts:
+                            url: "http://{host}/accounts"
+                "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        let send = || router.send_graphql_request("{ users { id } }", None, None);
+        let (a, b, c) = futures::join!(send(), send(), send());
+        for res in [a, b, c] {
+            let body = res.json_body().await;
+            assert_eq!(
+                body["errors"][0]["extensions"]["code"].as_str(),
+                Some("SUBGRAPH_RESPONSE_BODY_EMPTY"),
+                "got: {body:?}"
+            );
+        }
+        accounts.assert_async().await;
+    }
+
     // Content-Length must describe the bytes actually sent (the compressed body), not the
     // original JSON's length - a wrong length here would silently truncate or corrupt
     // every compressed subgraph request

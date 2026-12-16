@@ -96,7 +96,7 @@ impl RouterPlugin for PropagateStatusCodePlugin {
 mod tests {
     use e2e::{
         mockito,
-        testkit::{EnvVarsGuard, TestRouter},
+        testkit::{ClientResponseExt, EnvVarsGuard, TestRouter},
     };
     use hive_router::ntex;
 
@@ -141,6 +141,51 @@ mod tests {
         assert_eq!(res.status().as_u16(), 207);
         accounts_mock_207.assert_async().await;
         products_mock_206.assert_async().await;
+    }
+
+    // an empty body still reaches the hooks, so the plugin sees the subgraph's 400
+    #[ntex::test]
+    async fn propagates_status_code_of_empty_response() {
+        let mut subgraphs_server = mockito::Server::new_async().await;
+        let accounts_mock_400 = subgraphs_server
+            .mock("POST", "/accounts")
+            .with_status(400)
+            .create_async()
+            .await;
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                  source: file
+                  path: ../../e2e/supergraph.graphql
+                override_subgraph_urls:
+                  subgraphs:
+                    accounts:
+                      url: "http://{}/accounts"
+                plugins:
+                  propagate_status_code:
+                    enabled: true
+                    config:
+                      status_codes: [400]
+                "#,
+                subgraphs_server.host_with_port()
+            ))
+            .register_plugin::<super::PropagateStatusCodePlugin>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+        assert_eq!(res.status().as_u16(), 400);
+        let body = res.string_body().await;
+        assert!(
+            body.contains("SUBGRAPH_RESPONSE_BODY_EMPTY"),
+            "expected the empty body error, got {body}"
+        );
+        accounts_mock_400.assert_async().await;
     }
 
     #[ntex::test]

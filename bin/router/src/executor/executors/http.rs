@@ -822,8 +822,11 @@ async fn send_request<'a>(
         };
 
         let body = match parts.headers.get(http::header::CONTENT_ENCODING) {
-            // `identity` (RFC 9110 §8.4.1) and an empty token both mean "no encoding"
-            Some(content_encoding) if !is_identity_or_empty_encoding(content_encoding) => {
+            // `identity` (RFC 9110 §8.4.1) and an empty token both mean "no encoding".
+            // An empty body has nothing to decode, it goes to the hooks as is
+            Some(content_encoding)
+                if !body.is_empty() && !is_identity_or_empty_encoding(content_encoding) =>
+            {
                 let algorithm = content_encoding
                     .to_str()
                     .ok()
@@ -844,11 +847,9 @@ async fn send_request<'a>(
             _ => body,
         };
 
+        // the empty body fails later, after the hooks, but the span ends here
         if body.is_empty() {
-            return Err(SubgraphExecutorError::EmptyResponseBody(
-                subgraph_name.to_string(),
-                parts.headers.into(),
-            ));
+            http_request_span.record_error("SUBGRAPH_RESPONSE_BODY_EMPTY");
         }
 
         Ok(SubgraphHttpResponse {
@@ -1104,29 +1105,13 @@ impl HTTPSubgraphExecutor {
             response = end_payload.response;
         }
 
-        let (is_content_type_valid, content_type) =
-            validate_response_content_type(&response.headers);
-
-        if !is_content_type_valid {
-            return Err(SubgraphExecutorError::InvalidContentType(
-                self.subgraph_name.clone(),
-                content_type.unwrap_or("").to_string(),
-                response.headers,
-            ));
-        }
-
-        let response_result = if execution_request.unparsed_body {
-            Ok(SubgraphResponse {
-                data: Default::default(),
-                errors: None,
-                extensions: None,
-                headers: Some(response.headers),
-                bytes: Some(response.body),
-                status: Some(response.status),
-            })
-        } else {
-            response.deserialize_http_response(execution_request.custom_scalar_paths)
-        };
+        // body checks run after the hooks, so a plugin sees every response the subgraph sent,
+        // empty or not, and can replace it
+        let response_result = response.deserialize_http_response(
+            &self.subgraph_name,
+            execution_request.custom_scalar_paths,
+            execution_request.unparsed_body,
+        );
 
         if let Some(mut http_request_capture) = http_request_capture {
             finish_capture_from_subgraph_result(
@@ -1596,8 +1581,38 @@ fn validate_response_content_type(headers: &HeaderMap) -> (bool, Option<&str>) {
 impl SubgraphHttpResponse {
     fn deserialize_http_response(
         self,
+        subgraph_name: &str,
         custom_scalar_paths: Option<&CustomScalarPaths>,
+        unparsed_body: bool,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        // empty first: an empty error response often has no content-type either
+        if self.body.is_empty() {
+            return Err(SubgraphExecutorError::EmptyResponseBody(
+                subgraph_name.to_string(),
+                self.headers,
+            ));
+        }
+
+        let (is_content_type_valid, content_type) = validate_response_content_type(&self.headers);
+        if !is_content_type_valid {
+            return Err(SubgraphExecutorError::InvalidContentType(
+                subgraph_name.to_string(),
+                content_type.unwrap_or("").to_string(),
+                self.headers,
+            ));
+        }
+
+        if unparsed_body {
+            return Ok(SubgraphResponse {
+                data: Default::default(),
+                errors: None,
+                extensions: None,
+                headers: Some(self.headers),
+                bytes: Some(self.body),
+                status: Some(self.status),
+            });
+        }
+
         SubgraphResponse::deserialize_from_bytes(self.body, custom_scalar_paths)
             .map(|mut resp: SubgraphResponse| {
                 resp.headers = Some(self.headers.clone());
