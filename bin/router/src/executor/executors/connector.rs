@@ -307,7 +307,7 @@ impl ConnectorExecutor {
         let mut calls = fields.into_iter().map(|(key, group)| {
             let operation = &operation;
             let invocation = &invocation;
-            let mut vars = vars.clone();
+            let mut vars = vars.overlay();
             async move {
                 let field = group[0];
                 let mut untyped = operation::Untyped::new(&self.interface_objects);

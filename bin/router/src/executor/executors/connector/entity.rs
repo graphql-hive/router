@@ -128,15 +128,15 @@ impl ConnectorExecutor {
         let entity_responses;
         let batch_responses;
         let results: Vec<_> = if self.batch_key.is_empty() {
-            entity_responses = join_all(calls.into_iter().map(|(representation, args)| {
-                let mut vars = base_vars.clone();
+            entity_responses = join_all(calls.iter().map(|(representation, args)| {
+                let mut vars = base_vars.overlay();
                 if uses_args {
-                    vars.insert("args".into(), representation.into_owned());
+                    vars.insert_borrowed("args".into(), representation);
                 } else {
-                    vars.insert("this".into(), representation.into_owned());
-                    vars.insert(
+                    vars.insert_borrowed("this".into(), representation);
+                    vars.insert_borrowed(
                         "args".into(),
-                        args.map_or(Value::Null, |args| field_args[args].clone()),
+                        args.map_or(&Value::Null, |args| &field_args[args]),
                     );
                 }
                 self.invoke(invocation, vars)
@@ -158,7 +158,7 @@ impl ConnectorExecutor {
                 .map_or(usize::MAX, |size| size as usize);
             let chunks = representations.chunks(max_size);
             batch_responses = join_all(chunks.clone().map(|chunk| async move {
-                let mut vars = base_vars.clone();
+                let mut vars = base_vars.overlay();
                 vars.insert(
                     "batch".into(),
                     Value::Array(chunk.iter().map(|item| item.as_ref().clone()).collect()),

@@ -519,6 +519,24 @@ fn parse_int_saturates_numbers_but_not_strings() {
 }
 
 #[test]
+fn overlays_inherit_variables_without_changing_sibling_calls() {
+    let base = Variables::from([
+        ("context".into(), json!({"currency": "EUR"})),
+        ("args".into(), json!({"id": 1})),
+    ]);
+    let args = json!({"id": 2});
+    let mut call = base.overlay();
+    call.insert_borrowed("args".into(), &args);
+    let selection = Selection::parse("id: $args.id currency: $context.currency", V0_4).unwrap();
+    for (vars, id) in [(call, 2), (base.overlay(), 1)] {
+        assert_eq!(
+            selection.apply(&Value::Null, &vars, &mut 0).unwrap(),
+            Some(json!({"id": id, "currency": "EUR"}))
+        );
+    }
+}
+
+#[test]
 fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
     let selection = Selection::parse(
         "local: 1->as($args)->echo($args) derived: $this.product->as($args)->echo($args.sku) original: $args.id",

@@ -9,29 +9,45 @@ use super::{Coalesce, Expr, Head, Member, Selection, Step};
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
 /// Evaluation never accesses the environment or request data directly.
 #[derive(Clone, Default)]
-pub struct Variables<'a>(HashMap<String, Cow<'a, Value>>);
+pub struct Variables<'a> {
+    base: Option<&'a Variables<'a>>,
+    values: HashMap<String, Cow<'a, Value>>,
+}
 
 impl<'a> Variables<'a> {
+    /// Borrows the current bindings. Variables inserted into the overlay shadow them
+    /// without changing the original bindings or copying their values.
+    pub fn overlay(&self) -> Variables<'_> {
+        Variables {
+            base: Some(self),
+            values: HashMap::new(),
+        }
+    }
+
     /// Binds a variable to an owned JSON value, replacing any previous binding.
     pub fn insert(&mut self, name: String, value: Value) {
-        self.0.insert(name, Cow::Owned(value));
+        self.values.insert(name, Cow::Owned(value));
     }
 
     /// Binds a variable without copying its value, replacing any previous binding.
     pub fn insert_borrowed(&mut self, name: String, value: &'a Value) {
-        self.0.insert(name, Cow::Borrowed(value));
+        self.values.insert(name, Cow::Borrowed(value));
     }
 
     fn get(&self, name: &str) -> Option<&Value> {
-        self.0.get(name).map(Cow::as_ref)
+        self.values
+            .get(name)
+            .map(Cow::as_ref)
+            .or_else(|| self.base?.get(name))
     }
 }
 
 impl<const N: usize> From<[(String, Value); N]> for Variables<'_> {
     fn from(values: [(String, Value); N]) -> Self {
-        Self(HashMap::from(
-            values.map(|(name, value)| (name, Cow::Owned(value))),
-        ))
+        Self {
+            base: None,
+            values: HashMap::from(values.map(|(name, value)| (name, Cow::Owned(value)))),
+        }
     }
 }
 
