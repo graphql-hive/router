@@ -14,6 +14,57 @@ use crate::testkit::{
 };
 
 #[ntex::test]
+async fn should_frame_get_and_delete_bodies_on_the_wire() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql")
+            .replace(r#"/plain/{$args.id}""#, r#"/plain", body: "id: $args.id""#)
+            .replace(r#"POST: "/update""#, r#"DELETE: "/update""#),
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "supergraph: {{ source: file, path: {} }}",
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let empty = server
+        .mock("GET", "/anon")
+        .match_header("content-length", mockito::Matcher::Missing)
+        .match_header("transfer-encoding", mockito::Matcher::Missing)
+        .match_body("")
+        .with_body(r#""empty""#)
+        .create_async()
+        .await;
+    let body = r#"{"id":"café"}"#;
+    for (method, path, query) in [
+        ("GET", "/plain", r#"{ anonymous plain(id: "café") }"#),
+        (
+            "DELETE",
+            "/v1/catalog/update?scope=base&scope=source",
+            r#"mutation { update(id: "café") }"#,
+        ),
+    ] {
+        let mock = server
+            .mock(method, path)
+            .match_header("content-length", body.len().to_string().as_str())
+            .match_header("transfer-encoding", mockito::Matcher::Missing)
+            .match_body(body)
+            .with_body(r#""ok""#)
+            .create_async()
+            .await;
+        router.send_graphql_request(query, None, None).await;
+        mock.assert_async().await;
+    }
+    empty.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_negotiate_and_decode_compressed_responses() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
