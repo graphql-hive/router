@@ -51,15 +51,6 @@ impl ConnectionLimitMetrics {
     pub fn slot_wait(
         &self,
         subgraph_name: &str,
-        server_address: &str,
-        server_port: u16,
-    ) -> SlotWaitMetrics {
-        self.slot_wait_attributed(subgraph_name, Some((server_address, server_port)))
-    }
-
-    pub(crate) fn slot_wait_attributed(
-        &self,
-        subgraph_name: &str,
         authority: Option<(&str, u16)>,
     ) -> SlotWaitMetrics {
         let Some(instruments) = &self.instruments else {
