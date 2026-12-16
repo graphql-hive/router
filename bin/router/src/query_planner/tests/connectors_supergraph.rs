@@ -1560,9 +1560,21 @@ fn loads_supergraph_with_unknown_connector_method() {
 }
 
 #[test]
-fn malformed_connector_literals_fail_load_with_coordinates() {
+fn invalid_connector_declarations_fail_load_with_coordinates() {
     let catalogs = CATALOG.map(read_supergraph);
     for (valid, invalid, coordinate, reason) in [
+        (
+            r#"id: "plantBySku""#,
+            r#"id: "private-marker""#,
+            "Query.plant @http (catalog)",
+            "id must be a GraphQL name",
+        ),
+        (
+            "type Plant",
+            "interface Plant",
+            "Query.plants @http (catalog)",
+            "abstract type Plant requires Connect v0.4",
+        ),
         (
             r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id""#,
             r#"source: "missing", http: {GET: "/"}, selection: "{""#,

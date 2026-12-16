@@ -118,6 +118,20 @@ pub struct ValidationResult {
     pub connectors: Vec<Connector>,
 }
 
+pub(crate) fn check_connector_id(id: &str) -> Result<(), Diagnostic> {
+    if id.is_empty()
+        || id.as_bytes()[0].is_ascii_digit()
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(Diagnostic::new(
+            "INVALID_CONNECTOR_ID_NAME",
+            "id",
+            "id must be a GraphQL name",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks Hive Router's runtime restrictions after [`validate`] succeeds. Returns the first
 /// load error for each invalid declaration, in source and connector declaration order.
 ///
@@ -136,11 +150,17 @@ pub fn check_runtime(schema: &SubgraphSchema, directives: &Directives) -> Vec<Di
         }
     }
     for (index, (position, args)) in directives.connectors.iter().enumerate() {
-        if let Err(error) =
+        let result =
             Connector::compile_with(schema.version, position.clone(), args.clone(), |name| {
                 names.contains(name)
             })
-        {
+            .and_then(|_| {
+                if let Some(field) = &position.field_name {
+                    schema.connector_field(&position.type_name, field)?;
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
             diagnostics.push(error.at(Location::Connector(index, position.clone())));
         }
     }
@@ -282,18 +302,8 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> ValidationRe
             }
         }
         if let Some(id) = &connector.id {
-            if id.is_empty()
-                || id.as_bytes()[0].is_ascii_digit()
-                || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "INVALID_CONNECTOR_ID_NAME",
-                        "id",
-                        format!("{id:?} is not a GraphQL name"),
-                    )
-                    .at(location.clone()),
-                );
+            if let Err(error) = check_connector_id(id) {
+                diagnostics.push(error.at(location.clone()));
             } else {
                 let count = ids.entry(id.clone()).or_insert(0);
                 *count += 1;

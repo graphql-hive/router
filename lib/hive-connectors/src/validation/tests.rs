@@ -813,6 +813,35 @@ fn independent_argument_errors_do_not_mask_each_other() {
 }
 
 #[test]
+fn runtime_checks_connector_names_and_abstract_results() {
+    let mut schema = schema();
+    for id in [json!(""), json!("1item"), json!("a-b"), json!(null)] {
+        let input = directives(json!({"id": id, "selection":"1"}));
+        assert_eq!(
+            check_runtime(&schema, &input)[0].code,
+            "INVALID_CONNECTOR_ID_NAME"
+        );
+    }
+
+    schema
+        .types
+        .insert("Query".into(), object(&[("item", "[Result!]!")]));
+    let input = directives(json!({"id":"_item2", "http":{"GET":"https://a"}, "selection":"id"}));
+    for kind in [TypeKind::Interface, TypeKind::Union] {
+        schema
+            .types
+            .insert("Result".into(), TypeDefinition::new(kind));
+        schema.version = V0_3;
+        assert_eq!(
+            check_runtime(&schema, &input)[0].code,
+            "CONNECTORS_UNSUPPORTED_ABSTRACT_TYPE"
+        );
+        schema.version = V0_4;
+        assert!(check_runtime(&schema, &input).is_empty());
+    }
+}
+
+#[test]
 fn runtime_checks_the_same_declarations_as_the_router() {
     let schema = schema();
     for (args, code) in [

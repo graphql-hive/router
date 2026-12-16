@@ -119,6 +119,9 @@ impl Connector {
         arguments: Value,
         source_exists: impl FnOnce(&str) -> bool,
     ) -> Result<Self, Diagnostic> {
+        if let Some(id) = arguments.get("id") {
+            crate::validation::check_connector_id(id.as_str().unwrap_or_default())?;
+        }
         let args: ConnectArguments = decode_args(arguments)?;
         let http = args.http.map(ConnectHttpArguments::validate).transpose()?;
         if http.is_none() && version != ConnectVersion::V0_4 {
