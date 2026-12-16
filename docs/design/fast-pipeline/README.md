@@ -333,6 +333,9 @@ story.
   the alias's own path. (54e9308ae, adfe8a70b, c5a02bb8e, ad8c0148d, e934b6730)
 - **Errors are recorded (span, metric) before masking**, for responses, @defer parts and events,
   the router's own `NON_NULL_VIOLATION`s too. (f1024c976, 98044b98c)
+- **The router's own `NON_NULL_VIOLATION`s are found while writing**, after the end hooks and
+  `on_graphql_error` (their patches can add or remove nulls): plugins don't see them and can't
+  change them or the status for them. They're recorded and reach the client.
 - **A failing header rule fails only its requests** (`HEADER_PROPAGATION_FAILURE`), not the
   whole response. (7fb790602)
 - **`partial_response` is read from the written response**, and so is the usage report's error
@@ -351,8 +354,11 @@ story.
   limits and entity reuse. It's a flat `FetchPlan` (requests with kind, subgraph, waits-for,
   variables, operation), re-planned per exposed request since it's debug-only. (8d06f962b,
   3ef45d1f9, be8c35140)
-- **Request dedupe merges identical in-flight subgraph queries**; never mutations, subscription
-  events or @defer operations. (c8b73d8b7, 2ba4d426a)
+- **Request dedupe merges identical in-flight subgraph queries**, `@defer` operations'
+  included; never mutations or subscription events. A plugin's `on_execute` can turn it off
+  with `dedupe_subgraph_requests = false` (the old pipeline ignored that field), never on for
+  a mutation. Router dedupe of whole client requests (`traffic_shaping.router.dedupe`) leaves
+  `@defer` operations alone: later parts go to one client only. (c8b73d8b7, 2ba4d426a)
 - **`concurrency_limit` takes a permit only for programs that call subgraphs.** (120aaa25b)
 - **An operation type the supergraph lacks is a 400**, not a panic. (7bd2eafac)
 - **The `graphql.normalize` span is gone**, there's no such step; cache metric names stay.
@@ -386,6 +392,9 @@ story.
 - **Plugins don't modify plans.** `on_query_plan` lost the planner and the plan; `on_execute`
   lost the plan and `data` from its start payload. Override labels set in `on_query_plan` are
   read before planning. (a0a49170a, fcd87a717)
+- **`on_query_plan` and `on_execute` read the client's operation as sent**: fields that
+  authorization or plugin filters removed are still in `operation`; their errors are in
+  `errors`.
 - **`ResponseData` edits are patches applied by the writer**, with null bubbling; a const generic
   keeps the no-plugin path at parity. (0917cbc3f, fa20580fb)
 - **`on_subgraph_execute` reads the request from the prebuilt body and can change only the

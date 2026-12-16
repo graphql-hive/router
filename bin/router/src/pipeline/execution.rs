@@ -695,14 +695,31 @@ fn run_end_hooks<'exec>(
     }
 }
 
-/// Adds `extensions` members written as JSON (`"a":1,"b":2` inside braces) to `to`
+/// Adds `extensions` members written as JSON (`"a":1,"b":2` inside braces) to `to`. A key
+/// already in `to` stays: what the router or a plugin set wins over a subgraph's
 fn merge_members(to: &mut HashMap<String, sonic_rs::Value>, members: &[u8]) {
     if members.is_empty() {
         return;
     }
     let written: HashMap<String, sonic_rs::Value> =
         sonic_rs::from_slice(members).unwrap_or_default();
-    to.extend(written);
+    for (k, v) in written {
+        to.entry(k).or_insert(v);
+    }
+}
+
+#[cfg(test)]
+mod merge_members_tests {
+    use super::*;
+
+    #[test]
+    fn keys_already_set_win() {
+        let mut to = HashMap::new();
+        to.insert("a".to_string(), sonic_rs::json!("plugin"));
+        merge_members(&mut to, br#"{"a":"subgraph","b":2}"#);
+        assert_eq!(to["a"], sonic_rs::json!("plugin"));
+        assert_eq!(to["b"], sonic_rs::json!(2));
+    }
 }
 
 /// `extensions` as the writer writes them, nothing when empty
