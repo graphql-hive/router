@@ -65,7 +65,8 @@ pub(super) fn build(
         Vec::new()
     };
     let method = Method::from(connect.method);
-    if matches!(method, Method::POST | Method::PUT | Method::PATCH) || !body.is_empty() {
+    // hyper frames nonempty bodies on other methods from the exact size of Full<Bytes>.
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
     }
     if let Some(value) = super::DEFAULT_ACCEPT_ENCODING.as_ref() {
@@ -516,6 +517,8 @@ mod tests {
             }],
         };
         for (method, wire) in [
+            (ConnectorHttpMethod::Get, Method::GET),
+            (ConnectorHttpMethod::Post, Method::POST),
             (ConnectorHttpMethod::Put, Method::PUT),
             (ConnectorHttpMethod::Patch, Method::PATCH),
             (ConnectorHttpMethod::Delete, Method::DELETE),
@@ -537,7 +540,8 @@ mod tests {
             assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
             assert_eq!(
                 request.headers().get(header::CONTENT_LENGTH),
-                (wire != Method::DELETE).then_some(&HeaderValue::from_static("0"))
+                (!matches!(wire, Method::GET | Method::DELETE))
+                    .then_some(&HeaderValue::from_static("0"))
             );
         }
         let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
@@ -580,20 +584,33 @@ mod tests {
         );
 
         connect.query_params = None;
-        let request = build(
-            None,
-            None,
-            &connect,
-            &connect.headers,
-            &HeaderMap::new(),
-            &vars,
-            &mut 0,
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(request.headers()["x-label"], "");
-        assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
-        assert_eq!(request.into_body(), "null");
+        for (method, length) in [
+            (ConnectorHttpMethod::Get, None),
+            (ConnectorHttpMethod::Delete, None),
+            (ConnectorHttpMethod::Post, Some("4")),
+            (ConnectorHttpMethod::Put, Some("4")),
+            (ConnectorHttpMethod::Patch, Some("4")),
+        ] {
+            connect.method = method;
+            let request = build(
+                None,
+                None,
+                &connect,
+                &connect.headers,
+                &HeaderMap::new(),
+                &vars,
+                &mut 0,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(request.headers()["x-label"], "");
+            assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                request.headers().get(header::CONTENT_LENGTH),
+                length.map(HeaderValue::from_static).as_ref()
+            );
+            assert_eq!(request.into_body(), "null");
+        }
         assert!(form(&Value::Null).is_err());
     }
 
