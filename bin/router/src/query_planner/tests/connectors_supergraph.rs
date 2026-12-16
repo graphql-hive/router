@@ -1728,9 +1728,9 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
         ),
         (
             "connect/v0.2",
-            "connect/v0.5",
+            "connect/v0.9",
             "schema @link(connect) (status)",
-            "unsupported connect version v0.5",
+            "unsupported connect version v0.9",
         ),
         (
             "connect/v0.2",
