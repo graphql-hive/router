@@ -255,10 +255,7 @@ impl RouterBuilder {
     pub async fn build(self) -> Result<Router, RouterBuildError> {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
-        // The router sets up TLS for its subgraph clients even when no subgraph uses it.
-        // Without a provider, rustls panics on the first of those: a default build has both of
-        // its providers in it, so it can't pick one by itself.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
+        if !crate::has_rustls_crypto_provider() {
             return Err(RouterBuildError::NoCryptoProvider);
         }
         let router_config = self.config.into_static();

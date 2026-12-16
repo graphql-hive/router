@@ -625,7 +625,17 @@ pub fn build_http_service_config(router_config: &HiveRouterConfig) -> HttpServic
     }
 }
 
+/// Runs the router with its HTTP server, until it's stopped.
+///
+/// The process needs a rustls crypto provider first: [`init_rustls_crypto_provider`] installs
+/// the one this crate is built with, and an application can install another. Fails with
+/// [`RouterInitError::NoCryptoProvider`] when there's none.
 pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), RouterInitError> {
+    // first, as it's about the binary and not its config
+    if !has_rustls_crypto_provider() {
+        return Err(RouterInitError::NoCryptoProvider);
+    }
+
     if cfg!(debug_assertions) && std::env::var("CARGO").is_err() {
         eprintln!("WARNING: You are running Hive Router using a debug binary, which is not recommended for production use.");
         eprintln!("  Please consider to use the official binary / Docker image instead:");
@@ -1093,12 +1103,42 @@ pub fn init_rustls_crypto_provider() {
     }
 }
 
+/// Whether the process has a rustls crypto provider. Both ways to start the router check it
+/// before they set up anything, as the router panics later without one, and where depends on
+/// the build and the config. reqwest panics when it creates a client (the Hive CDN's, say): the
+/// router compiles it without a crypto backend of its own. rustls picks its backend by itself
+/// when the build has one, and panics on its first TLS config when the build has both.
+pub(crate) fn has_rustls_crypto_provider() -> bool {
+    rustls::crypto::CryptoProvider::get_default().is_some()
+}
+
 #[macro_export]
 macro_rules! configure_global_allocator {
     () => {
         #[global_allocator]
         static GLOBAL: RouterGlobalAllocator = RouterGlobalAllocator;
     };
+}
+
+#[cfg(test)]
+mod crypto_provider_tests {
+    use super::{error::RouterInitError, router_entrypoint, PluginRegistry};
+
+    #[ntex::test]
+    async fn router_entrypoint_fails_without_a_crypto_provider() {
+        // each test runs in a process of its own, so nothing installed one here. That doesn't
+        // hold when the tests share a process, and one of the others got to it first
+        if rustls::crypto::CryptoProvider::get_default().is_some() {
+            return;
+        }
+
+        let result = router_entrypoint(PluginRegistry::new()).await;
+
+        assert!(
+            matches!(result, Err(RouterInitError::NoCryptoProvider)),
+            "unexpected result: {result:?}"
+        );
+    }
 }
 
 #[cfg(test)]
