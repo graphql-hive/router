@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     executor::{
-        execution::error::ExecutionFailure, introspection::schema::SchemaMetadata,
+        executors::error::SubgraphExecutorError, introspection::schema::SchemaMetadata,
         response::graphql_error::GraphQLError,
     },
     query_planner::connectors::mapping::Variables,
@@ -37,7 +37,7 @@ impl ConnectorExecutor {
         groups: Vec<(&'a str, Vec<&'a gql::Field>)>,
         base_vars: &Variables<'_>,
         invocation: &Invocation<'_>,
-    ) -> Result<(Map<String, Value>, Vec<GraphQLError>), ExecutionFailure> {
+    ) -> Result<(Map<String, Value>, Vec<GraphQLError>), SubgraphExecutorError> {
         let connector = &self.connector;
         let parent = &connector.position.type_name;
         let field_name = connector.position.field_name.as_deref();
@@ -63,7 +63,7 @@ impl ConnectorExecutor {
                     _ => None,
                 })
             else {
-                return Err(ExecutionFailure::ConnectorInvalidOperation(
+                return Err(SubgraphExecutorError::ConnectorInvalidOperation(
                     "the entity fetch has no representations",
                 ));
             };

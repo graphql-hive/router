@@ -35,8 +35,7 @@ use tracing::{debug, error};
 
 use crate::executor::{
     execution::{
-        client_request_details::ClientRequestDetails,
-        demand_control::DemandControlExecutionContext, error::ExecutionFailure,
+        client_request_details::ClientRequestDetails, demand_control::DemandControlExecutionContext,
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
@@ -84,7 +83,8 @@ pub(crate) struct ConnectorBuildContext<'a> {
     pub options: &'a SupergraphOptions,
 }
 
-pub(in crate::executor) struct ConnectorOperationState<'a> {
+/// Per-operation state shared by the Apollo Connectors fetches of one query plan run.
+pub struct ConnectorOperationState<'a> {
     plan: &'a QueryPlan,
     /// Plugins receive client request details in hooks such as `on_graphql_analysis`. They must
     /// access the context through `SharedRequestContext::for_plugin::<Hook>()` so each
@@ -438,7 +438,7 @@ impl SubgraphExecutorMap {
         Ok(())
     }
 
-    pub(in crate::executor) fn is_connector(&self, service: &str) -> bool {
+    fn is_connector(&self, service: &str) -> bool {
         self.connectors.contains_key(service)
     }
 
@@ -507,10 +507,15 @@ impl SubgraphExecutorMap {
         self.callback_subscriptions.clone()
     }
 
-    fn check_demand_control(
-        subgraph_name: &str,
+    pub async fn execute<'exec>(
+        &self,
+        subgraph_name: &'exec str,
+        mut execution_request: SubgraphExecutionRequest<'exec>,
+        client_request: &ClientRequestDetails<'exec>,
+        plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
-    ) -> Result<(), SubgraphExecutorError> {
+        connector_state: Option<&ConnectorOperationState<'_>>,
+    ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         if let Some(demand_control_opts) = demand_control_ctx {
             if let Some(subgraph_max_cost) = demand_control_opts
                 .subgraphs
@@ -546,25 +551,12 @@ impl SubgraphExecutorMap {
             }
         }
 
-        Ok(())
-    }
-
-    pub(in crate::executor) async fn execute_with_connectors<'exec>(
-        &self,
-        subgraph_name: &'exec str,
-        mut execution_request: SubgraphExecutionRequest<'exec>,
-        client_request: &ClientRequestDetails<'exec>,
-        plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
-        demand_control_ctx: Option<&DemandControlExecutionContext>,
-        connector_state: Option<&ConnectorOperationState<'_>>,
-    ) -> Result<SubgraphResponse<'exec>, ExecutionFailure> {
         if let Some(executor) = self.connectors.get(subgraph_name) {
-            Self::check_demand_control(subgraph_name, demand_control_ctx)?;
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
             summary::record(|s| s.record_subgraph(executor.subgraph()));
             let started = Instant::now();
-            let state = connector_state.ok_or(ExecutionFailure::ConnectorInvalidOperation(
+            let state = connector_state.ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
                 "the operation has no connector state",
             ))?;
             let result = executor
@@ -586,26 +578,6 @@ impl SubgraphExecutorMap {
             return Ok(result);
         }
 
-        self.execute(
-            subgraph_name,
-            execution_request,
-            client_request,
-            plugin_req_state,
-            demand_control_ctx,
-        )
-        .await
-        .map_err(Into::into)
-    }
-
-    pub async fn execute<'exec>(
-        &self,
-        subgraph_name: &'exec str,
-        mut execution_request: SubgraphExecutionRequest<'exec>,
-        client_request: &ClientRequestDetails<'exec>,
-        plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
-        demand_control_ctx: Option<&DemandControlExecutionContext>,
-    ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
-        Self::check_demand_control(subgraph_name, demand_control_ctx)?;
         // resolve once because both the normal http executor and any websocket pool lookup must
         // use the same destination, including request-dependent endpoint overrides
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
@@ -931,7 +903,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<Arc<str>, SubgraphExecutorError> {
         if self.is_connector(subgraph_name) {
-            return Err(SubgraphExecutorError::StaticEndpointNotFound);
+            return Err(SubgraphExecutorError::ConnectorSubscriptionUnsupported);
         }
         let expression = self
             .expression_endpoints_by_subgraph
