@@ -42,6 +42,15 @@ mod tests {
             .start()
             .await;
 
+        // readiness probes would hit the plugin and the mock, so wait on the schema state instead
+        hive_router::tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while router.schema_state().configured_runtime().is_none() {
+                hive_router::tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supergraph did not load in time");
+
         let res = router
             .send_graphql_request("{ me { name } }", None, None)
             .await;
