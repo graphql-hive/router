@@ -212,14 +212,14 @@ impl ConnectorExecutor {
         )
     }
 
-    pub(super) async fn execute(
+    pub(super) async fn execute<'exec>(
         &self,
         service: &str,
-        request: SubgraphExecutionRequest<'_>,
+        mut request: SubgraphExecutionRequest<'_>,
         timeout: Option<Duration>,
-        state: &ConnectorOperationState<'_>,
+        state: &'exec ConnectorOperationState<'_>,
         client_request: &ClientRequestDetails<'_>,
-    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+    ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         let parsed;
         let pruned;
         let (document, selection) = match state.plan.parsed_fetch(request.query, service) {
@@ -234,7 +234,7 @@ impl ConnectorExecutor {
                 (&parsed, &pruned)
             }
         };
-        let operation = operation::Operation::new(document, &request).map_err(|_| {
+        let operation = operation::Operation::new(document, &mut request).map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation(
                 "the fetch operation could not be read",
             )
@@ -356,16 +356,18 @@ impl ConnectorExecutor {
             };
             data.insert(key.to_owned(), value);
         }
-        // json! would deep copy data via to_value, so build the wrapper by moving it
-        let bytes =
-            Value::Object(Map::from_iter([("data".into(), Value::Object(data))])).to_string();
-        // sonic errors can quote the input, keep them away from logs and clients
-        let mut result = SubgraphResponse::deserialize_from_bytes(
-            bytes.into_bytes().into(),
-            request.custom_scalar_paths,
-        )
-        .map_err(|_| SubgraphExecutorError::MalformedResponse(None))?;
-        result.errors = (!errors.is_empty()).then_some(errors);
+        let result = SubgraphResponse {
+            data: response::into_data(
+                Value::Object(data),
+                request.custom_scalar_paths,
+                &state.keys,
+                &mut HashSet::new(),
+            ),
+            errors: (!errors.is_empty()).then_some(errors),
+            // cache-control counts responses with a buffer, even when no bytes were needed
+            bytes: Some(Bytes::new()),
+            ..Default::default()
+        };
         let connector_source = self.source.as_ref().map(|source| source.name.as_str());
         let unresolved = invocation.unresolved.load(Ordering::Relaxed);
         if unresolved > 0 {

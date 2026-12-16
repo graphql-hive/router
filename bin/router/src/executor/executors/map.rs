@@ -85,6 +85,8 @@ pub(crate) struct ConnectorBuildContext<'a> {
 /// Per-operation state shared by the Apollo Connectors fetches of one query plan run.
 pub struct ConnectorOperationState<'a> {
     pub(super) plan: &'a QueryPlan,
+    // the response borrows object keys for the rest of the execution
+    pub(super) keys: boxcar::Vec<String>,
     /// Plugins receive client request details in hooks such as `on_graphql_analysis`. They must
     /// access the context through `SharedRequestContext::for_plugin::<Hook>()` so each
     /// hook's read and write limits apply. Exposing `update` and `read_lock` would bypass them.
@@ -433,7 +435,7 @@ impl SubgraphExecutorMap {
         Ok(())
     }
 
-    fn is_connector(&self, service: &str) -> bool {
+    pub(in crate::executor) fn is_connector(&self, service: &str) -> bool {
         self.connectors.contains_key(service)
     }
 
@@ -500,6 +502,7 @@ impl SubgraphExecutorMap {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
             plan,
             request_context: request_context.clone(),
+            keys: Default::default(),
             admitted: Default::default(),
         })
     }
@@ -520,7 +523,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
-        connector_state: Option<&ConnectorOperationState<'_>>,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         if let Some(demand_control_opts) = demand_control_ctx {
             if let Some(subgraph_max_cost) = demand_control_opts

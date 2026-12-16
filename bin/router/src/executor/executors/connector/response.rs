@@ -1,4 +1,5 @@
 use bytes::{Bytes, BytesMut};
+use std::collections::HashSet;
 use tokio::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
@@ -8,13 +9,63 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     config::traffic_shaping::CompressionAlgorithm,
-    executor::response::graphql_error::GraphQLError,
+    executor::response::{graphql_error::GraphQLError, value::Value as ResponseValue},
     http_utils::compression::{decompress_limited, LimitedDecodeError},
     query_planner::connectors::mapping::Variables,
+    query_planner::planner::plan_nodes::CustomScalarPaths,
 };
 
 use super::super::http::{is_identity_or_empty_encoding, next_chunk, until};
 use super::{ConnectorExecutor, ConnectorFailure};
+
+pub(super) fn into_data<'a>(
+    value: Value,
+    paths: Option<&CustomScalarPaths>,
+    keys: &'a boxcar::Vec<String>,
+    names: &mut HashSet<&'a str>,
+) -> ResponseValue<'a> {
+    if paths.is_some_and(|paths| paths.terminal) {
+        return ResponseValue::RawJson(value.to_string().into());
+    }
+    match value {
+        Value::Null => ResponseValue::Null,
+        Value::Bool(b) => ResponseValue::Bool(b),
+        Value::Number(n) => {
+            if let Some(n) = n.as_u64() {
+                ResponseValue::U64(n)
+            } else if let Some(n) = n.as_i64() {
+                ResponseValue::I64(n)
+            } else {
+                ResponseValue::F64(n.as_f64().expect("json number"))
+            }
+        }
+        Value::String(s) => ResponseValue::String(s.into()),
+        Value::Array(items) => ResponseValue::Array(
+            items
+                .into_iter()
+                .map(|item| into_data(item, paths, keys, names))
+                .collect(),
+        ),
+        Value::Object(fields) => ResponseValue::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| {
+                    let key = if let Some(key) = names.get(name.as_str()) {
+                        *key
+                    } else {
+                        let key = keys[keys.push(name)].as_str();
+                        names.insert(key);
+                        key
+                    };
+                    (
+                        key,
+                        into_data(value, paths.and_then(|p| p.child(key)), keys, names),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
 
 pub(super) async fn read_http_body(
     headers: &HeaderMap,
@@ -198,6 +249,23 @@ fn merge_object(target: &mut Map<String, Value>, source: Map<String, Value>) {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn keeps_custom_scalars_raw_and_reuses_keys() {
+        let keys = boxcar::Vec::new();
+        let mut paths = CustomScalarPaths::default();
+        paths.insert_path(["rows", "payload"]);
+        let data = json!({"rows": [
+            {"id": u64::MAX, "payload": {"a\tb": 1}},
+            {"id": -1, "payload": [true, null, 2.5]}
+        ]});
+        let result = into_data(data.clone(), Some(&paths), &keys, &mut HashSet::new());
+        assert_eq!(keys.count(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(&sonic_rs::to_string(&result).unwrap()).unwrap(),
+            data
+        );
+    }
 
     #[test]
     fn content_type_controls_decoding() {

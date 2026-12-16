@@ -63,7 +63,7 @@ use crate::executor::{
     },
     execution_context::ExecutionContext,
     executors::{
-        common::SubgraphExecutionRequest,
+        common::{FetchVariable, SubgraphExecutionRequest},
         map::{ConnectorOperationState, SubgraphExecutorMap},
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
@@ -784,6 +784,7 @@ fn execute_deferred(
                 plugin_response: true,
             })
         };
+        let connectors = executors.connector_operation_state(&defer.query_plan, &request_context);
         let aliased_requests = AliasedRequests::default();
         let executor = Executor {
             variable_values: &variables,
@@ -874,7 +875,6 @@ fn execute_deferred(
             }
         };
 
-        let connectors = executors.connector_operation_state(&defer.query_plan, &request_context);
         let mut run = FetchRun::new(&defer.query_plan, connectors.as_ref());
         // the deferred part each fetch is for, to tell when a part is ready
         let fills: SmallVec<[Option<DeferId>; 16]> =
@@ -1149,6 +1149,9 @@ async fn execute_query_plan_with_data<'exec>(
     request_context: &SharedRequestContext,
 ) -> Result<PlanExecutionOutput, PlanExecutionError> {
     // declared first so it outlives everything that borrows from it
+    let connectors = opts
+        .executors
+        .connector_operation_state(opts.query_plan, request_context);
     let aliased_requests = AliasedRequests::default();
     let mut errors = opts.initial_errors;
 
@@ -1217,7 +1220,7 @@ async fn execute_query_plan_with_data<'exec>(
     };
 
     executor
-        .execute_plan(&mut exec_ctx, opts.query_plan, request_context)
+        .execute_plan(&mut exec_ctx, opts.query_plan, connectors.as_ref())
         .await;
 
     let error_count = exec_ctx.errors.len(); // Added for usage reporting
@@ -1407,7 +1410,7 @@ pub enum ExecutionJob<'exec> {
 /// BatchFetch.
 struct PreparedRequest<'exec, M> {
     operation: &'exec SubgraphFetchOperation,
-    variables: Vec<(&'exec str, Vec<u8>)>,
+    variables: Vec<(&'exec str, FetchVariable)>,
     custom_scalar_paths: Option<&'exec CustomScalarPaths>,
     merge: M,
     /// Set when several groups went in one aliased request
@@ -1431,7 +1434,10 @@ impl<'exec> Unalias<'exec> {
 }
 
 /// The variables of one wave of a BatchFetch, and what each alias sends in it.
-type BatchWave<'exec> = (Vec<(&'exec str, Vec<u8>)>, Vec<AliasBatchState<'exec>>);
+type BatchWave<'exec> = (
+    Vec<(&'exec str, FetchVariable)>,
+    Vec<AliasBatchState<'exec>>,
+);
 
 pub struct AliasBatchState<'exec> {
     alias_spec: &'exec EntityBatchAlias,
@@ -1528,8 +1534,8 @@ impl<'exec> ExecutionJob<'exec> {
     }
 }
 
-struct PrepareExecutionJobOpts<'exec, 'wave> {
-    connector_state: Option<&'wave ConnectorOperationState<'exec>>,
+struct PrepareExecutionJobOpts<'exec> {
+    connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     // The name of the subgraph
     subgraph_name: &'exec str,
     // Variable usages
@@ -1545,7 +1551,7 @@ struct PrepareExecutionJobOpts<'exec, 'wave> {
     // Response paths whose values should stay raw JSON in `data`
     custom_scalar_paths: Option<&'exec CustomScalarPaths>,
     // If the fetch job is for a flatten node, we pass the filtered representations,
-    raw_variable_values: Option<Vec<(&'exec str, Vec<u8>)>>,
+    raw_variable_values: Option<Vec<(&'exec str, FetchVariable)>>,
     // and the path to the representations in the original response for error handling and normalization
     affected_path: Option<ResponsePathRef<'exec>>,
 }
@@ -1556,7 +1562,7 @@ type JobResult<'exec> = Result<ExecutionJob<'exec>, PlanExecutionError>;
 /// plan's schedule says which), results are merged as they come in, and every fetch that's done
 /// lets go of the ones waiting for it.
 struct FetchRun<'exec, 'wave> {
-    connector_state: Option<&'wave ConnectorOperationState<'exec>>,
+    connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     fetches: SmallVec<[&'exec PlanNode; 16]>,
     schedule: &'exec PlanSchedule,
     /// How many fetches each one still waits for.
@@ -1626,7 +1632,7 @@ impl<'exec> Executor<'exec> {
 impl<'exec, 'wave> FetchRun<'exec, 'wave> {
     fn new(
         plan: &'exec QueryPlan,
-        connector_state: Option<&'wave ConnectorOperationState<'exec>>,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> Self {
         let fetches = plan.node().map(plan_fetches).unwrap_or_default();
         let schedule = plan.schedule();
@@ -1797,12 +1803,9 @@ impl<'exec> Executor<'exec> {
         &self,
         ctx: &mut ExecutionContext<'exec>,
         plan: &'exec QueryPlan,
-        request_context: &SharedRequestContext,
+        connectors: Option<&'exec ConnectorOperationState<'exec>>,
     ) {
-        let connectors = self
-            .executors
-            .connector_operation_state(plan, request_context);
-        let mut run = FetchRun::new(plan, connectors.as_ref());
+        let mut run = FetchRun::new(plan, connectors);
         loop {
             run.start(self, ctx);
             if !run.next(self, ctx).await {
@@ -1827,7 +1830,7 @@ impl<'exec> Executor<'exec> {
         &'wave self,
         flatten_node: &'exec FlattenNode,
         fetch_node: &'exec FetchNode,
-        connector_state: Option<&'wave ConnectorOperationState<'exec>>,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>> {
         self.prepare_execution_job(PrepareExecutionJobOpts {
             connector_state,
@@ -2044,7 +2047,7 @@ impl<'exec> Executor<'exec> {
         node: &'exec PlanNode,
         data: &Value<'exec>,
         copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
-        connector_state: Option<&'wave ConnectorOperationState<'exec>>,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> Vec<BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>>> {
         match node {
             PlanNode::Fetch(fetch_node) if !self.runs(fetch_node.run_if.as_deref()) => Vec::new(),
@@ -2072,6 +2075,8 @@ impl<'exec> Executor<'exec> {
                         .entity_keys
                         .of_subgraph(&batch_fetch_node.service_name),
                     copy_into,
+                    connector_state.is_some()
+                        && self.executors.is_connector(&batch_fetch_node.service_name),
                 );
 
                 if waves.is_empty() {
@@ -2162,6 +2167,8 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
+                    connector_state.is_some()
+                        && self.executors.is_connector(&fetch_node.service_name),
                 );
                 let target_entities = targets.pop().unwrap_or_default();
                 if let Some(copy_into) = copy_into.filter(|_| !copies.is_empty()) {
@@ -2642,6 +2649,7 @@ impl<'exec> Executor<'exec> {
         data: &Value<'exec>,
         subgraph_keys: Option<&KeysByType>,
         mut copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
+        connector: bool,
     ) -> Vec<BatchWave<'exec>> {
         let mut prepared: Vec<_> = entity_batch
             .aliases
@@ -2667,6 +2675,7 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
+                    connector,
                 );
                 if let Some(copy_into) = copy_into.as_deref_mut().filter(|_| !copies.is_empty()) {
                     copy_into.push(Copies {
@@ -2689,7 +2698,7 @@ impl<'exec> Executor<'exec> {
             .unwrap_or_default();
         let mut waves = Vec::with_capacity(wave_count);
         for wave in 0..wave_count {
-            let mut raw_variable_values: Vec<(&'exec str, Vec<u8>)> =
+            let mut raw_variable_values: Vec<(&'exec str, FetchVariable)> =
                 Vec::with_capacity(entity_batch.aliases.len());
             let mut aliases = Vec::with_capacity(entity_batch.aliases.len());
             for (alias_spec, (groups, path_entities)) in
@@ -2713,7 +2722,14 @@ impl<'exec> Executor<'exec> {
                             .iter()
                             .any(|(existing, _)| *existing == name)
                         {
-                            raw_variable_values.push((name, b"null".to_vec()));
+                            raw_variable_values.push((
+                                name,
+                                if connector {
+                                    FetchVariable::Value(Box::default())
+                                } else {
+                                    FetchVariable::Json(b"null".to_vec())
+                                },
+                            ));
                         }
                     }
                 }
@@ -2723,10 +2739,16 @@ impl<'exec> Executor<'exec> {
                     .iter()
                     .any(|(name, _)| *name == variable_name)
                 {
-                    let representations = group
-                        .as_mut()
-                        .map(|group| std::mem::take(&mut group.representations))
-                        .unwrap_or_else(|| b"[]".to_vec());
+                    let representations = if let Some(group) = group.as_mut() {
+                        std::mem::replace(
+                            &mut group.representations,
+                            FetchVariable::Json(Vec::new()),
+                        )
+                    } else if connector {
+                        FetchVariable::Value(Box::new(serde_json::Value::Array(Vec::new())))
+                    } else {
+                        FetchVariable::Json(b"[]".to_vec())
+                    };
                     raw_variable_values.push((variable_name, representations));
                 }
                 aliases.push(AliasBatchState {
@@ -2754,7 +2776,7 @@ impl<'exec> Executor<'exec> {
 
     async fn prepare_execution_job(
         &self,
-        opts: PrepareExecutionJobOpts<'exec, '_>,
+        opts: PrepareExecutionJobOpts<'exec>,
     ) -> Result<ExecutionJob<'exec>, PlanExecutionError> {
         let connector_span = self.executors.connector_operation_span(opts.subgraph_name);
         let (span, subgraph_operation_span) = match &connector_span {
@@ -2928,7 +2950,7 @@ mod tests {
         SubgraphExecutorMap,
     };
 
-    use super::select_fetch_variables;
+    use super::{select_fetch_variables, FetchVariable};
     use crate::query_planner::{
         ast::{
             document::Document, operation::PlanningFetchOperation, requires::RequiresSelectionSet,
@@ -3214,7 +3236,7 @@ mod tests {
             ],
         };
 
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
 
         assert_eq!(waves.len(), 1);
         let (raw_variable_values, aliases) = &waves[0];
@@ -3229,10 +3251,14 @@ mod tests {
                 Some(Vec::new()),
             );
         }
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
         assert_eq!(waves.len(), 1);
-        assert!(waves[0].0.contains(&("__context_0", b"null".to_vec())));
-        assert!(waves[0].0.contains(&("__context_1", b"null".to_vec())));
+        assert!(waves[0]
+            .0
+            .contains(&("__context_0", FetchVariable::Json(b"null".to_vec()))));
+        assert!(waves[0]
+            .0
+            .contains(&("__context_1", FetchVariable::Json(b"null".to_vec()))));
 
         // _e0 gets one group per product and _e1 a single group, so _e1 has fewer groups than
         // there are waves and must send its first group's values in every wave
@@ -3266,11 +3292,32 @@ mod tests {
                     rename_key_to: "__context_1".into(),
                 }]),
             );
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
         assert_eq!(waves.len(), 2);
+        let connector =
+            executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, true);
+        assert_eq!(connector.len(), waves.len());
+        for ((values, _), (encoded, _)) in connector.iter().zip(&waves) {
+            assert_eq!(values.len(), encoded.len());
+            for ((key, value), (name, bytes)) in values.iter().zip(encoded) {
+                assert_eq!(key, name);
+                let (FetchVariable::Value(value), FetchVariable::Json(bytes)) = (value, bytes)
+                else {
+                    panic!("expected a connector value and its GraphQL encoding")
+                };
+                assert_eq!(
+                    **value,
+                    serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
+                );
+            }
+        }
         for (wave, upc) in waves.iter().zip(["\"1\"", "\"2\""]) {
-            assert!(wave.0.contains(&("__context_0", upc.as_bytes().to_vec())));
-            assert!(wave.0.contains(&("__context_1", b"\"USD\"".to_vec())));
+            assert!(wave
+                .0
+                .contains(&("__context_0", FetchVariable::Json(upc.as_bytes().to_vec()))));
+            assert!(wave
+                .0
+                .contains(&("__context_1", FetchVariable::Json(b"\"USD\"".to_vec()))));
         }
     }
 
@@ -3427,9 +3474,7 @@ mod tests {
             })),
             PlanSchedule::from_dependencies(2, Vec::new()),
         );
-        executor
-            .execute_plan(&mut exec_ctx, &plan, &Default::default())
-            .await;
+        executor.execute_plan(&mut exec_ctx, &plan, None).await;
         mock_a.assert();
         mock_b.assert();
 
