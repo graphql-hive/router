@@ -81,6 +81,7 @@ impl<'de> de::Deserialize<'de> for SubgraphResponse<'de> {
 static EMPTY_CUSTOM_SCALAR_PATHS: CustomScalarPaths = CustomScalarPaths {
     children: std::collections::BTreeMap::new(),
     terminal: false,
+    group_suffixed: false,
 };
 
 struct SubgraphResponseSeed<'a> {
@@ -360,6 +361,17 @@ fn escaped_key(keys: &[Key], quoted: &[u8]) -> Option<usize> {
     })
 }
 
+/// A top-level key written with escapes (`"err\u006frs"`) read as what it says, when it's one
+/// of the three that matter
+#[cold]
+#[inline(never)]
+fn top_level_key(quoted: &[u8]) -> Option<&'static [u8]> {
+    let name: String = sonic_rs::from_slice(quoted).ok()?;
+    [&b"data"[..], b"errors", b"extensions"]
+        .into_iter()
+        .find(|k| *k == name.as_bytes())
+}
+
 pub struct ParsedSubgraphBody {
     /// `data`, `Missing` when the body has none
     pub data: Cell,
@@ -456,7 +468,15 @@ impl Parser<'_, '_> {
                 self.whitespace();
                 let (start, end) = self.read_key_range()?;
                 self.expect(b':')?;
-                match &self.input[start..end] {
+                let key = &self.input[start..end];
+                let unescaped;
+                let key = if key.contains(&b'\\') {
+                    unescaped = top_level_key(&self.input[start - 1..end + 1]);
+                    unescaped.unwrap_or(key)
+                } else {
+                    key
+                };
+                match key {
                     b"data" if !saw_data => {
                         saw_data = true;
                         parsed.data = self.value(class)?;
@@ -1155,20 +1175,38 @@ pub fn has_errors(body: &[u8]) -> bool {
     found
 }
 
-/// Whether a body read later is a valid response without errors: malformed JSON isn't
-pub fn is_ok_body(body: &[u8]) -> bool {
-    let mut errors = false;
-    let valid = object_entries(body, |key, start, end| {
+/// Whether a body read later has errors, `None` when it isn't a GraphQL response: not one JSON
+/// object, `errors` that isn't a list or null, or neither `data` nor `errors`. Without reading
+/// the values, for a check the run's own read comes after (capture, the circuit breaker).
+pub fn body_has_errors(body: &[u8]) -> Option<bool> {
+    let (mut data, mut errors, mut valid) = (false, false, true);
+    let end = object_entries_end(body, |key, start, end| {
         let value = &body[start as usize..end as usize];
-        let empty = value.iter().filter(|b| !b.is_ascii_whitespace()).eq(b"[]");
-        errors |= key == b"errors" && value.first() == Some(&b'[') && !empty;
-    });
-    valid.is_some() && !errors
+        match key {
+            b"data" => data = value != b"null",
+            b"errors" if value == b"null" => {}
+            b"errors" => {
+                valid &= value.first() == Some(&b'[');
+                errors = value
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .ne(b"[]".iter());
+            }
+            _ => {}
+        }
+    })?;
+    let rest_blank = body[end..].iter().all(u8::is_ascii_whitespace);
+    (valid && rest_blank && (data || errors)).then_some(errors)
 }
 
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
 /// quotes, the value's range). `None` when it isn't a valid object.
-pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
+pub fn object_entries(input: &[u8], f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
+    object_entries_end(input, f).map(|_| ())
+}
+
+/// `object_entries`, giving where the object ends (just past its closing brace)
+fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<usize> {
     let mut arena = Arena::default();
     let mut p = Parser {
         input,
@@ -1182,7 +1220,7 @@ pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
     p.whitespace();
     p.expect(b'{')?;
     if p.consume_if_closed(b'}') {
-        return Some(());
+        return Some(p.pos);
     }
     loop {
         p.whitespace();
@@ -1193,7 +1231,7 @@ pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
         p.skip_value()?;
         f(&input[ks..ke], start as u32, p.pos as u32);
         if !p.consume_separator_or_end(b'}')? {
-            return Some(());
+            return Some(p.pos);
         }
     }
 }
@@ -1287,11 +1325,20 @@ mod tests {
         assert!(!has(r#"{"data":{"a":1},"errors":[ ]}"#));
         assert!(!has(r#"{"data":{"errors":["x"]}}"#));
         assert!(!has(r#"{"data":{"a":"\"errors\""}}"#));
-        let ok = |s: &str| super::is_ok_body(s.as_bytes());
-        assert!(ok(r#"{"data":{"a":1}}"#));
-        assert!(!ok(r#"{"data":null,"errors":[{"message":"x"}]}"#));
-        assert!(!ok(r#"{"data":{"a":1"#));
-        assert!(!ok("<html>"));
+        let read = |s: &str| super::body_has_errors(s.as_bytes());
+        assert_eq!(read(r#"{"data":{"a":1}}"#), Some(false));
+        assert_eq!(read(r#"{"data":{"a":1},"errors":[]}"#), Some(false));
+        assert_eq!(
+            read(r#"{"data":null,"errors":[{"message":"x"}]}"#),
+            Some(true)
+        );
+        assert_eq!(read(r#"{"data":{"a":1}"#), None);
+        assert_eq!(read("<html>"), None);
+        assert_eq!(read("{}"), None);
+        assert_eq!(read(r#"{"data":null}"#), None);
+        assert_eq!(read(r#"{"data":{},"errors":{}}"#), None);
+        assert_eq!(read(r#"{"data":{}}junk"#), None);
+        assert_eq!(read("{\"data\":{}}\n"), Some(false));
     }
 
     #[test]

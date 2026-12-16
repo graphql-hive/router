@@ -171,7 +171,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         self.anchors
             .push(crate::executor::projection::plan::layout::DeferAnchor { block, cond, types });
-        let atom = self.intern_cond(&mut vec![(DEFER_ATOM + block as u16, true)]);
+        let atom = self.intern_cond(&mut vec![(DEFER_ATOM.wrapping_add(block as u16), true)]);
         self.and(cond, atom)
     }
 

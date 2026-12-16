@@ -124,8 +124,12 @@ impl ExecutionProgram {
         if self.classes.iter().any(|c| c.keys.iter().any(long)) {
             return Some("a field or alias longer than 65533 characters");
         }
-        if self.vars.len() > max {
-            return Some("more than 65534 variables");
+        // variable ids and `@defer` blocks share the condition atoms, blocks from `DEFER_ATOM`
+        if self.vars.len() >= DEFER_ATOM as usize {
+            return Some("more than 32767 variables");
+        }
+        if self.blocks.len() > (NO_FIELD - DEFER_ATOM) as usize {
+            return Some("more than 32767 @defer fragments");
         }
         if self.layouts.iter().any(|l| l.entries.len() > max) {
             return Some("more than 65534 fields on one object");
@@ -332,11 +336,13 @@ impl ExecutionProgram {
                     RequestKind::Query(_) => Some(s.query_type),
                     RequestKind::Entities(_) => None,
                 };
-                crate::query_planner::planner::plan_nodes::custom_scalar_paths_for_document(
-                    &doc, root, s,
-                )
-                .filter(|paths| !paths.is_empty())
-                .map(Box::new)
+                let mut paths =
+                    crate::query_planner::planner::plan_nodes::custom_scalar_paths_for_document(
+                        &doc, root, s,
+                    )
+                    .filter(|paths| !paths.is_empty())?;
+                paths.group_suffixed = root.is_none();
+                Some(Box::new(paths))
             })
             .as_deref()
     }

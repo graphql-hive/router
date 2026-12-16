@@ -1536,18 +1536,23 @@ fn finish_capture_from_subgraph_result(
     if capture.get().is_none() {
         return;
     }
-    let error_code = response_result.as_ref().err().map(|err| err.error_code());
-    // a body read later (`unparsed_body`) is looked into here: malformed or with `errors`
-    let ok =
-        response_result
-            .as_ref()
-            .is_ok_and(|response| match (&response.errors, &response.bytes) {
-                (Some(errors), _) => errors.is_empty(),
-                (None, Some(body)) => {
-                    crate::executor::response::subgraph_response::is_ok_body(body)
-                }
-                (None, None) => true,
-            });
+    use crate::executor::response::subgraph_response::body_has_errors;
+    let (ok, error_code) = match response_result {
+        Err(err) => (false, Some(err.error_code())),
+        Ok(response) => match (&response.errors, &response.bytes) {
+            (Some(errors), _) => (errors.is_empty(), None),
+            // a body read later (`unparsed_body`) is looked into here; one that isn't a
+            // GraphQL response is read in full for the error the usual read gives
+            (None, Some(body)) => match body_has_errors(body) {
+                Some(errors) => (!errors, None),
+                None => match SubgraphResponse::deserialize_from_bytes(body.clone(), None) {
+                    Ok(read) => (read.errors.as_ref().is_none_or(Vec::is_empty), None),
+                    Err(err) => (false, Some(err.error_code())),
+                },
+            },
+            (None, None) => (true, None),
+        },
+    };
     let graphql_response_status = if ok {
         GraphQLResponseStatus::Ok
     } else {

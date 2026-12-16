@@ -324,6 +324,58 @@ mod circuit_breaker_e2e_tests {
         );
     }
 
+    /// A 200 whose body isn't a GraphQL response counts as a failure
+    #[ntex::test]
+    async fn should_open_circuit_breaker_after_malformed_bodies() {
+        let mut accounts_server = mockito::Server::new_async().await;
+        let host = accounts_server.host_with_port();
+
+        let malformed = accounts_server
+            .mock("POST", "/accounts")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":"#)
+            .expect(4)
+            .create_async()
+            .await;
+
+        let router = TestRouter::builder()
+            .inline_config(&format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                traffic_shaping:
+                    all:
+                        circuit_breaker:
+                            enabled: true
+                            error_threshold: 50%
+                            volume_threshold: 3
+                            reset_timeout: 30s
+                override_subgraph_urls:
+                    subgraphs:
+                        accounts:
+                            url: "http://{host}/accounts"
+                "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        for _ in 1..=4 {
+            let _ = router
+                .send_graphql_request("{ users { id } }", None, None)
+                .await;
+        }
+        malformed.assert_async().await;
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+        let body = res.string_body().await;
+        assert!(body.contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"), "{body}");
+    }
+
     #[ntex::test]
     async fn should_close_circuit_breaker_after_reset_timeout() {
         let mut accounts_server = mockito::Server::new_async().await;

@@ -59,7 +59,7 @@ pub(crate) async fn subscribe_query_plan<F>(
     client_request: &ClientRequestDetails<'_>,
 ) -> Result<PlanSubscriptionOutput, PipelineError>
 where
-    F: Fn(Executed<'_, '_>) -> Vec<u8> + Send + 'static,
+    F: Fn(Executed<'_, '_>, &mut dyn FnMut(&[GraphQLError])) -> Vec<u8> + Send + 'static,
 {
     let runtime = &sub.supergraph.runtime;
     let mut body = sub.request.clone();
@@ -166,6 +166,21 @@ where
                     body.push(b']');
                 }
                 body.push(b'}');
+                // its cost too: nothing fetched, the root fields' own by the response shape
+                if let Some(dc) = sub.demand_control.as_deref() {
+                    let actual = match dc.actual.cost_plan.as_ref() {
+                        CompiledActualCostPlan::ByResponseShape(plan) => {
+                            estimate_actual_response_shape_cost_with_compiled_plan(
+                                plan,
+                                &Value::Null,
+                                &sub.variable_payload.variables_map,
+                                &dc.actual.supergraph.schemas().supergraph_state,
+                            )
+                        }
+                        _ => 0,
+                    };
+                    dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
+                }
                 yield body;
                 continue;
             }
@@ -221,7 +236,10 @@ where
                             crate::pipeline::execution::set_run_errors(&mut executed.run, &errors);
                         }
                     }
-                    yield (sub.finish)(executed);
+                    let mut record = |errors: &[GraphQLError]| {
+                        record_found_errors(span, recorder.as_ref(), errors, &mut recorded);
+                    };
+                    yield (sub.finish)(executed, &mut record);
                 }
                 Err(err) => {
                     error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription event failed");

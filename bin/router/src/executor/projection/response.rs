@@ -30,7 +30,7 @@ pub(crate) fn response(
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
-) -> usize {
+) -> (usize, Vec<u8>) {
     out.extend_from_slice(b"{\"data\":");
     let (nulls, null_count) = data(run, rejected, patches, out);
     let errors = &run.buffers.errors;
@@ -48,7 +48,7 @@ pub(crate) fn response(
         out.extend_from_slice(extensions);
     }
     out.push(b'}');
-    run.buffers.error_count + null_count
+    (run.buffers.error_count + null_count, nulls)
 }
 
 /// Only what goes under `data`. Gives back the errors of the nulls it wrote (JSON objects,
@@ -72,10 +72,11 @@ pub(crate) fn data(
 }
 
 /// `data` with each object's `__typename` first, asked for or not: what the response-shape
-/// cost walk reads to tell which fragments apply
+/// cost walk reads to tell which fragments apply. A null in a non-null place stays where it
+/// is: what's around it was fetched, and costs.
 pub(crate) fn typed_data(run: &OperationRun, rejected: Option<&Trie>, out: &mut Vec<u8>) {
     let mut w = Writer::new(run, rejected);
-    w.typenames = true;
+    w.cost_shape = true;
     w.root(None, out);
 }
 
@@ -395,18 +396,25 @@ pub(crate) fn object_type(
     }
     let schema = run.schema;
     let types = schema.written_types(children.ty);
-    // one possible type: no need to read `__typename`, unless it's @inaccessible
-    if types.len() == 1 {
-        let t = types[0];
-        return (!schema.types[t as usize].hidden).then_some((children.layout, t));
-    }
     let tn = program.classes[class as usize].typename;
-    let name = if tn == NO_FIELD {
-        None
-    } else {
+    let name = || {
+        if tn == NO_FIELD {
+            return None;
+        }
         run.arena
             .plain_str(run.arena.cells[(first + tn as u32) as usize])
     };
+    // one possible type: it's that one, unless it's @inaccessible or, on an abstract field, the
+    // subgraph names another type (null, as main)
+    if types.len() == 1 {
+        let t = types[0];
+        let named_other = t != children.ty
+            && name().is_some_and(|n| {
+                schema.type_name(t).as_bytes() != n && schema.type_name(children.ty).as_bytes() != n
+            });
+        return (!named_other && !schema.types[t as usize].hidden).then_some((children.layout, t));
+    }
+    let name = name();
     // an interface object subgraph names the interface itself, and a subgraph that leaves
     // `__typename` out names nothing: write what doesn't hang on the object type. An interface
     // nothing implements never has a value, so it stays null
@@ -466,8 +474,8 @@ struct Writer<'r, 'p, 's> {
     rejected: Option<&'r Trie<'r>>,
     /// The nulls in non-null places and invalid enum values so far, see the module docs
     open: Vec<Open<'p>>,
-    /// every object gets its `__typename`, see `typed_data`
-    typenames: bool,
+    /// every object gets its `__typename` and nulls don't bubble up, see `typed_data`
+    cost_shape: bool,
 }
 
 /// How a value went
@@ -487,7 +495,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             run,
             rejected,
             open: Vec::new(),
-            typenames: false,
+            cost_shape: false,
         }
     }
 
@@ -577,7 +585,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         };
         let l: &ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
-        if self.typenames {
+        if self.cost_shape {
             out.extend_from_slice(b",\"__typename\":\"");
             out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
             out.push(b'"');
@@ -702,7 +710,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let non_null = e.non_null_mask & (1 << level) != 0;
+        let non_null = e.non_null_mask & (1 << level) != 0 && !self.cost_shape;
         // a null from below stopped here when this is nullable: errors under it may want their
         // path, so it's dirty
         let null = |out: &mut Vec<u8>| {

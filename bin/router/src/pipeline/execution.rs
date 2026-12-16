@@ -220,15 +220,17 @@ pub async fn execute_plan<'exec>(
                     })
                     .collect();
                 let sink = response_header_sink.clone();
-                let finish = move |mut executed: Executed<'_, '_>| {
-                    let trie = rejected
-                        .as_ref()
-                        .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
-                    if let Some((_, errors)) = &rejected {
-                        prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
-                    }
-                    executed.finish(trie.as_ref(), None, &sink).body
-                };
+                let finish =
+                    move |mut executed: Executed<'_, '_>,
+                          record: &mut dyn FnMut(&[GraphQLError])| {
+                        let trie = rejected
+                            .as_ref()
+                            .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
+                        if let Some((_, errors)) = &rejected {
+                            prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
+                        }
+                        executed.finish(trie.as_ref(), None, &sink, record).body
+                    };
                 let sub = SubscriptionRun {
                     program: planned_request.program.clone(),
                     supergraph: supergraph.clone(),
@@ -432,7 +434,7 @@ pub async fn execute_plan<'exec>(
                         }
                         set_run_errors(&mut executed.run, &errors);
                     }
-                    executed.finish(rejected.as_ref(), None, &response_header_sink)
+                    executed.finish(rejected.as_ref(), None, &response_header_sink, record)
                 }
             };
             Ok(QueryPlanExecutionResult::Single(output))
@@ -771,7 +773,7 @@ fn finish_with_plugins<'exec>(
     masking: Option<&ErrorMaskingRuntime>,
     rejected: Option<&'exec Trie<'exec>>,
     response_header_sink: &ResponseHeaderSink,
-    record: impl FnOnce(&[GraphQLError]),
+    record: impl Fn(&[GraphQLError]),
 ) -> PlanExecutionOutput {
     errors.extend(run_errors(&executed.run));
     record(&errors);
@@ -814,7 +816,7 @@ fn finish_with_plugins<'exec>(
     // the errors and extensions as the writer writes them
     set_run_errors(&mut executed.run, &errors);
     executed.extensions = members_json(&extensions);
-    let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink);
+    let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink, &record);
     output.status_code = status_code;
     output
 }

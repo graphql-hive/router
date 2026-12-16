@@ -339,11 +339,23 @@ pub struct CustomScalarPaths {
     pub children: BTreeMap<String, CustomScalarPaths>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Set on the paths of an entity request, whose `@fromContext` groups may go in one request
+    /// with a group number added to each key: `_entities_3` reads the paths of `_entities`
+    #[serde(skip)]
+    pub group_suffixed: bool,
 }
 
 impl CustomScalarPaths {
     /// The paths under `key`.
     pub fn child(&self, key: &str) -> Option<&Self> {
+        let found = self.children.get(key);
+        if found.is_some() || !self.group_suffixed {
+            return found;
+        }
+        let (key, group) = key.rsplit_once('_')?;
+        if group.is_empty() || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         self.children.get(key)
     }
 
@@ -395,7 +407,11 @@ impl CustomScalarPathState {
         }
 
         let terminal = self.custom_scalar_seen && !self.standard_scalar_seen && children.is_empty();
-        let paths = CustomScalarPaths { children, terminal };
+        let paths = CustomScalarPaths {
+            children,
+            terminal,
+            group_suffixed: false,
+        };
 
         (!paths.is_empty()).then_some(paths)
     }

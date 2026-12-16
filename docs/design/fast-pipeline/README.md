@@ -246,7 +246,9 @@ story.
 - **@fromContext**: the context selection is taken only at the nearest ancestor that sets it;
   a `@context` on a union or interface is set by its members too. Values go as `__context_<n>`
   variables; groups of entities with the same context values go in one request with a copy of
-  the call per group. (184dc3984, 99f087bf5, 271664d43, cde21f499)
+  the call per group, at most 64 copies per request (more go in more requests). A client
+  variable named like a copy (`$representations_0`) sends a request per group instead.
+  (184dc3984, 99f087bf5, 271664d43, cde21f499)
 - **With entity reuse on, the planner doesn't batch a fetch into a later request when that would
   delay a fetch it's the first source for.** With reuse off plans are byte-identical. (5cd877fb0)
 - **`max_aliases_per_request` splits batches, and a fetch whose body an earlier request has
@@ -326,8 +328,8 @@ story.
 - **Entity errors go to every place the entity fills**; errors of a query fetched at a path go
   under that path; an error pointing at no entity goes out without a path. `affectedPath` names
   the alias's own path. (54e9308ae, adfe8a70b, c5a02bb8e, ad8c0148d, e934b6730)
-- **Errors are recorded (span, metric) before masking**, for responses, @defer parts and events.
-  (f1024c976, 98044b98c)
+- **Errors are recorded (span, metric) before masking**, for responses, @defer parts and events,
+  the router's own `NON_NULL_VIOLATION`s too. (f1024c976, 98044b98c)
 - **A failing header rule fails only its requests** (`HEADER_PROPAGATION_FAILURE`), not the
   whole response. (7fb790602)
 - **`partial_response` is read from the written response.** (8cc3fc3e2)
@@ -429,7 +431,8 @@ story.
 - **Conditions on router-made variables are turned back into conditions on the client's**, or a
   mutation repeated under conditions would cost 0 and bypass `operation_cost.max`. (951d5b381)
 - **`by_response_shape` reads the client's parse, every object with `__typename`, and leaves out
-  fields authorization or filters removed.** (807ac4dc1, bca952929)
+  fields authorization or filters removed.** A null in a non-null place doesn't take its parent
+  with it there: what was fetched around it costs. (807ac4dc1, bca952929)
 
 ### Schema loading and memory
 
@@ -448,8 +451,11 @@ Spec over parity:
 - `@skip(if: $s)` with an explicit null writes the field (the spec skips only on true).
 - An unknown `__bar` field is a validation error.
 - A null in a non-null field gets a `NON_NULL_VIOLATION` error with its path.
-- Wrong-typed subgraph values, unknown or inaccessible enum values and an unknown `__typename`
-  become a field error and a null.
+- Wrong-typed subgraph values and unknown or inaccessible enum values become a field error and
+  a null. An unknown or `@inaccessible` `__typename` is a null (an error only where the field
+  is non-null), also when the field has one possible type.
+- A field skipped by `@skip`/`@include` doesn't take its response key's place: with the first
+  of two same-key fields skipped, the key goes where the second one is.
 - `max_tokens` counts string, float and block-string literals, and exactly n passes.
 - A supergraph field of an undefined type refuses to load.
 - No `@skip`/`@include` on a subscription root field.
@@ -459,8 +465,8 @@ Other choices:
 - Subgraph request text differs (inline literals, alias numbering, key-first representations);
   responses and request counts are the same.
 - An entity missing a key field is dropped, not sent incomplete.
-- Sibling root `@defer`s share a request; `extensions` go in the last part; `x-cost-actual` is
-  the primary part's.
+- Sibling root `@defer`s get a request each, so a deferred part never waits on another;
+  `extensions` go in the last part; `x-cost-actual` is the primary part's.
 - Calls `max_aliases_per_request` splits aren't folded (`max_aliases_per_request_splits_batches`
   is an accepted e2e failure).
 - A mutation field under many conditions plans instead of being refused.

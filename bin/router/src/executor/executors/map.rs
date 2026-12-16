@@ -520,9 +520,18 @@ impl SubgraphExecutorMap {
                         // 503 and 504.
                         let exec_fut = exec_fut.map(move |exec_res| match exec_res {
                             Ok(succ_res) => {
-                                if succ_res.status.is_some_and(|status| {
-                                    error_status_codes.iter().any(|m| m.matches(status))
-                                }) {
+                                // a body read later that isn't a GraphQL response fails, as
+                                // one read here would
+                                let malformed = succ_res.errors.is_none()
+                                    && succ_res.bytes.as_deref().is_some_and(|body| {
+                                        crate::executor::response::subgraph_response::body_has_errors(body)
+                                            .is_none()
+                                    });
+                                if malformed
+                                    || succ_res.status.is_some_and(|status| {
+                                        error_status_codes.iter().any(|m| m.matches(status))
+                                    })
+                                {
                                     // Save the original response in case the circuit breaker treats it as an error and returns it through the error variant
                                     Err(SubgraphExecutorError::InternalServerError(succ_res.into()))
                                 } else {
@@ -621,11 +630,12 @@ impl SubgraphExecutorMap {
         }
 
         if tracing::enabled!(target: targets::EXECUTOR, tracing::Level::DEBUG) {
-            // a body read later has its errors and data still in the bytes
+            // a body read later has its errors and data still in the bytes; one the end hooks
+            // read is in the result, as they left it
             let unread = execution_result
                 .bytes
                 .as_deref()
-                .filter(|_| unparsed && execution_result.errors.is_none());
+                .filter(|_| unparsed && !write_back && execution_result.errors.is_none());
             let (error_count, has_data) = match unread {
                 Some(body) => (
                     sonic_rs::get(body, &["errors"])

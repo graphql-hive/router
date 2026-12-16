@@ -221,7 +221,8 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// `finish` with the response's `extensions`, a JSON object (none when empty).
     pub fn finish_with(self, extensions: &[u8]) -> (Vec<u8>, usize) {
-        self.finish_masked(extensions, None, None)
+        let (out, error_count, _) = self.finish_masked(extensions, None, None);
+        (out, error_count)
     }
 
     /// No root data: the root fields are written as missing (null, or nothing when skipped)
@@ -235,13 +236,14 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
     }
 
-    /// `finish_with`, with the fields `rejected` marks written as null
+    /// `finish_with`, with the fields `rejected` marks written as null. Also gives the errors
+    /// of the nulls the writer found (JSON objects, commas between them).
     pub(crate) fn finish_masked(
         mut self,
         extensions: &[u8],
         rejected: Option<&crate::pipeline::trie::Trie>,
         patches: Option<&crate::executor::projection::response::Patch>,
-    ) -> (Vec<u8>, usize) {
+    ) -> (Vec<u8>, usize, Vec<u8>) {
         let hint = self
             .program
             .output_hint
@@ -249,7 +251,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         // slack for the writer's word copies past the end, so the last one doesn't double it
         let mut out = Vec::with_capacity(hint + 64);
         self.ensure_root();
-        let error_count = crate::executor::projection::response::response(
+        let (error_count, nulls) = crate::executor::projection::response::response(
             &self, extensions, rejected, patches, &mut out,
         );
         self.program
@@ -258,6 +260,6 @@ impl<'p, 's> OperationRun<'p, 's> {
         let mut arena = std::mem::take(&mut self.arena);
         arena.run = std::mem::take(&mut self.buffers);
         arena.give_back();
-        (out, error_count)
+        (out, error_count, nulls)
     }
 }

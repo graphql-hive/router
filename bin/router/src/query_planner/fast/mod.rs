@@ -686,6 +686,181 @@ type Query @join__type(graph: A) { amount: Decimal label: String }
         String::from_utf8(run.finish().0).unwrap()
     }
 
+    // a grouped `@fromContext` call names its fields `_entities_0`, `_entities_1`…: they read
+    // the paths of `_entities`
+    #[test]
+    fn grouped_entity_calls_find_their_custom_scalar_paths() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+scalar Decimal @join__type(graph: B)
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: Decimal @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(SDL).unwrap(),
+        );
+        let program = fast
+            .program(
+                &input(&parse("{ ps { items { price } } }"), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let index = program
+            .requests
+            .iter()
+            .position(|r| matches!(r.kind, crate::fast_exec::program::RequestKind::Entities(_)))
+            .unwrap();
+        let paths = program.scalar_paths(index as u32, &state).expect("paths");
+        let key = paths.children.keys().next().unwrap().clone();
+        assert!(paths.child(&format!("{key}_1")).is_some(), "{paths:?}");
+        assert!(paths.child(&format!("{key}_x")).is_none());
+    }
+
+    // variable ids stop below the `@defer` block atoms: one past them is refused, not read as
+    // a block
+    #[test]
+    fn too_many_variables_are_refused() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { a(n: [Int]): Int b: Int }
+"#;
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let query = |n: usize| {
+            let defs: Vec<String> = (0..n).map(|i| format!("$v{i}:Int")).collect();
+            let uses: Vec<String> = (0..n).map(|i| format!("$v{i}")).collect();
+            format!(
+                "query({},$show:Boolean!) {{ a(n:[{}]) @include(if:$show) ... @defer {{ b }} }}",
+                defs.join(","),
+                uses.join(",")
+            )
+        };
+        let plan = |n: usize| {
+            fast.program(
+                &input(&parse(&query(n)), &[], true),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+        };
+        assert!(plan(100).is_ok());
+        let err = plan(32_767).expect_err("refused");
+        assert!(err.contains("more than 32767 variables"), "{err}");
+    }
+
+    // the response-shape cost reads what was fetched: a null in a non-null place doesn't take
+    // its object with it there, as it does in the response
+    #[test]
+    fn cost_shape_keeps_objects_a_null_bubbles_out_of() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { product: Product }
+type Product @join__type(graph: A) { sku: String! label: String }
+"#;
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(
+                &input(&parse("{ product { sku label } }"), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        run.prepare_ready_requests(&mut out);
+        let body = r#"{"data":{"product":{"label":"A","sku":null}}}"#;
+        run.complete(out[0].ticket, bytes::Bytes::from_static(body.as_bytes()));
+        let mut shape = Vec::new();
+        crate::executor::projection::response::typed_data(&run, None, &mut shape);
+        let shape = String::from_utf8(shape).unwrap();
+        assert!(shape.contains(r#""label":"A""#), "{shape}");
+        let response = String::from_utf8(run.finish().0).unwrap();
+        assert!(response.contains(r#""product":null"#), "{response}");
+    }
+
+    /// The response for `query` and the bodies sent, every request answered by `answer(body)`
+    fn run_with(
+        sdl: &str,
+        query: &str,
+        answer: impl Fn(&str) -> &'static str,
+    ) -> (String, Vec<String>) {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(
+                &input(&parse(query), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let reply = answer(&body);
+                sent.push(body);
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        (String::from_utf8(run.finish().0).unwrap(), sent)
+    }
+
+    // two entities with the same key but different required lists are two representations:
+    // a list's length never hashes like the cell after it
+    #[test]
+    fn different_required_lists_are_different_representations() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  flags: [[Boolean]] @join__field(graph: A) @join__field(graph: B, external: true)
+  score: Int @join__field(graph: B, requires: "flags")
+}
+"#;
+        let (_, sent) = run_with(SDL, "{ ps { score } }", |body| {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"score":1},{"score":2}]}}"#
+            } else {
+                r#"{"data":{"ps":[{"__typename":"P","id":"1","flags":[null,[null,null,null,null]]},{"__typename":"P","id":"1","flags":[[null,null,null,null],null]}]}}"#
+            }
+        });
+        let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+        assert_eq!(entities.len(), 1, "{sent:#?}");
+        assert_eq!(
+            entities[0].matches("\"flags\"").count(),
+            2,
+            "{}",
+            entities[0]
+        );
+    }
+
     const NODES: &str = r#"
 schema { query: Query }
 enum join__Graph { A @join__graph(name: "a", url: "") }
@@ -714,6 +889,57 @@ type InternalNode implements Node @join__type(graph: A) @join__implements(graph:
         );
         assert!(!body.contains("InternalNode"), "{body}");
         assert!(body.contains(r#""node":null"#), "{body}");
+    }
+
+    // with one possible type, a `__typename` naming another one is null, not that type
+    #[test]
+    fn a_lone_type_with_another_name_is_null() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { node: Node }
+interface Node @join__type(graph: A) { id: ID! }
+type User implements Node @join__type(graph: A) @join__implements(graph: A, interface: "Node") { id: ID! }
+"#;
+        let ghost = respond(
+            sdl,
+            "{ node { __typename id } }",
+            r#"{"data":{"node":{"__typename":"Ghost","id":"7"}}}"#,
+        );
+        assert!(ghost.contains(r#""node":null"#), "{ghost}");
+        let user = respond(
+            sdl,
+            "{ node { __typename id } }",
+            r#"{"data":{"node":{"__typename":"User","id":"7"}}}"#,
+        );
+        assert!(user.contains(r#""__typename":"User""#), "{user}");
+    }
+
+    // a top-level key written with escapes is the key it says: its errors aren't lost
+    #[test]
+    fn escaped_top_level_errors_key() {
+        let fast = PlannerSchemas::new(NODES).unwrap();
+        let program = fast
+            .program(
+                &input(&parse("{ state }"), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        run.prepare_ready_requests(&mut out);
+        let body = r#"{"data":{"state":null},"err\u006frs":[{"message":"x"}]}"#;
+        let done = run.complete(out[0].ticket, bytes::Bytes::from_static(body.as_bytes()));
+        let crate::executor::execution::plan::Completion::Done {
+            errors: Some((a, b)),
+            ..
+        } = done
+        else {
+            panic!("no errors read");
+        };
+        assert_eq!(&body[a as usize..b as usize], r#"[{"message":"x"}]"#);
     }
 
     // enum values and type names written with escapes read like plain ones

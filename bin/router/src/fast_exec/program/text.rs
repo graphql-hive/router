@@ -37,9 +37,17 @@ pub(super) fn ctx_template(
         let name = def.strip_prefix('$')?.split(':').next()?;
         if grouped.iter().any(|g| g == name) {
             copied.push(format!("${name}_\u{1}{}", &def[1 + name.len()..]));
-        } else {
-            shared.push(def.to_string());
+            continue;
         }
+        // a variable named like a copy (`$representations_0`) would be declared twice: no
+        // copies, a request per group
+        let copy_of = name
+            .rsplit_once('_')
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if copy_of.is_some_and(|(base, _)| grouped.iter().any(|g| g == base)) {
+            return None;
+        }
+        shared.push(def.to_string());
     }
     let mut out_fields = Vec::new();
     for field in split_top(fields, b' ') {
@@ -352,4 +360,17 @@ pub fn json_string(out: &mut Vec<u8>, s: &str) {
     }
     out.extend_from_slice(rest);
     out.push(b'"');
+}
+
+#[cfg(test)]
+mod tests {
+    // a client variable named like a group's copy turns the copies off: it'd be declared twice
+    #[test]
+    fn a_variable_named_like_a_copy_turns_copies_off() {
+        let grouped = ["representations".to_string()];
+        let text = "query($representations:[_Any!]!,$s:Int){_entities(representations:$representations){...on I{price(scale:$s)}}}";
+        assert!(super::ctx_template(text, &grouped).is_some());
+        let clash = text.replace("$s", "$representations_0");
+        assert!(super::ctx_template(&clash, &grouped).is_none(), "{clash}");
+    }
 }

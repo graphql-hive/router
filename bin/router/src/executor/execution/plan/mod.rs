@@ -424,15 +424,21 @@ impl Executed<'_, '_> {
         self.finalized = true;
     }
 
-    /// Writes the response, with what plugins changed in `patches`
+    /// Writes the response, with what plugins changed in `patches`. The errors of the nulls
+    /// the writer finds go to `record` (the span and the error metric).
     pub(crate) fn finish(
         mut self,
         rejected: Option<&crate::pipeline::trie::Trie<'_>>,
         patches: Option<&crate::executor::projection::response::Patch>,
         response_header_sink: &ResponseHeaderSink,
+        record: impl FnOnce(&[GraphQLError]),
     ) -> PlanExecutionOutput {
         let mutation = self.run.program.mutation;
-        let (body, error_count) = self.run.finish_masked(&self.extensions, rejected, patches);
+        let (body, error_count, nulls) =
+            self.run.finish_masked(&self.extensions, rejected, patches);
+        if !nulls.is_empty() {
+            record(&null_errors(&nulls));
+        }
         // what the client got: a null went up to `data` (or a plugin nulled it)
         let data_is_null = body.starts_with(b"{\"data\":null");
         summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
@@ -450,6 +456,16 @@ impl Executed<'_, '_> {
             status_code: StatusCode::OK,
         }
     }
+}
+
+/// The writer's null errors (JSON objects, commas between them), parsed
+#[cold]
+fn null_errors(nulls: &[u8]) -> Vec<GraphQLError> {
+    let mut list = Vec::with_capacity(nulls.len() + 2);
+    list.push(b'[');
+    list.extend_from_slice(nulls);
+    list.push(b']');
+    sonic_rs::from_slice(&list).unwrap_or_default()
 }
 
 /// See `run_query_plan`'s `progress`

@@ -257,7 +257,7 @@ impl OperationRun<'_, '_> {
                 Some(mix(h, 2))
             }
             Cell::List { start, len } => {
-                let mut h = mix(h, 3 + len as u64);
+                let mut h = mix(h, LIST | len as u64);
                 for i in 0..len {
                     let item = self.arena.items[(start + i) as usize];
                     h = self.fingerprint_value(f, item, h)?;
@@ -286,6 +286,11 @@ pub(crate) fn named_seed(r: usize, k: usize) -> u64 {
     mix(r as u64, 1 << 63 | k as u64)
 }
 
+/// A list's tag, its length below: apart from the small tags of the other cells, so a list's
+/// length never reads as the cell after it (`[null,[null,null,null,null]]` and
+/// `[[null,null,null,null],null]` hashed the same when a list was `3 + len` and null `7`)
+const LIST: u64 = 1 << 62;
+
 #[inline]
 pub(crate) fn mix(h: u64, v: u64) -> u64 {
     let x = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -308,7 +313,7 @@ pub(crate) fn mix_cell(arena: &Arena, h: u64, cell: Cell) -> u64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn mix_list(arena: &Arena, h: u64, start: u32, len: u32) -> u64 {
-    let mut h = mix(h, 8 + len as u64);
+    let mut h = mix(h, LIST | len as u64);
     for i in 0..len {
         h = mix_cell(arena, h, arena.items[(start + i) as usize]);
     }
