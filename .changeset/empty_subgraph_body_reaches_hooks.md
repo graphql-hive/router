@@ -14,4 +14,5 @@ Other effects:
 
 - With request deduplication on, requests waiting on the same in-flight request now share its empty response. Before, each of them sent the request again, one after another.
 - The HTTP client span of such a request no longer carries `error.type=SUBGRAPH_RESPONSE_BODY_EMPTY`. The error code is still on the subgraph operation span and on the `http.client.request.duration` metric.
+- An empty body with a `Content-Encoding` header is no longer decompressed, so it fails with `SUBGRAPH_RESPONSE_BODY_EMPTY` instead of `SUBGRAPH_RESPONSE_DECOMPRESSION_FAILURE`.
 - A response with an invalid content-type is now recorded on the HTTP client metrics, with `error.type=SUBREQUEST_MALFORMED_RESPONSE`. Before, it was left out.
