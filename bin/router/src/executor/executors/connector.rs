@@ -835,7 +835,7 @@ impl ConnectorExecutor {
                 .telemetry
                 .metrics
                 .connection_limit
-                .slot_wait_attributed(&self.subgraph, authority);
+                .slot_wait(&self.subgraph, authority);
             let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
                 .await
                 .map_err(|_| fail(ConnectorFailure::SlotTimeout, None, None))?;
@@ -850,7 +850,7 @@ impl ConnectorExecutor {
                 &self.url_template,
                 authority,
             );
-            let mut capture = self.telemetry.metrics.http_client.capture_attributed(
+            let mut capture = self.telemetry.metrics.http_client.capture_request(
                 &request,
                 request.body().size_hint().exact().unwrap_or_default(),
                 Some(&self.subgraph),

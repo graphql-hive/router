@@ -120,28 +120,6 @@ impl HttpClientMetrics {
         &'a self,
         request: &http::Request<T>,
         body_size: u64,
-        subgraph_name: Option<&str>,
-    ) -> Capture<HttpClientRequestState<'a>> {
-        let scheme = request.uri().scheme_static_str();
-        let server_address = request.uri().host().unwrap_or("unknown");
-        let server_port =
-            request
-                .uri()
-                .port_u16()
-                .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
-        self.capture_attributed(
-            request,
-            body_size,
-            subgraph_name,
-            None,
-            Some((server_address, server_port)),
-        )
-    }
-
-    pub(crate) fn capture_attributed<'a, T>(
-        &'a self,
-        request: &http::Request<T>,
-        body_size: u64,
         subgraph: Option<&str>,
         source: Option<&str>,
         authority: Option<(&str, u16)>,
