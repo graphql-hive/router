@@ -99,6 +99,54 @@ fn literal_and_key_contexts() {
 }
 
 #[test]
+fn large_lists_are_charged_once_even_inside_an_object() {
+    let row = json!({"id": 1, "name": "fern", "price": 12});
+    let mut input = json!({});
+    input["items"] = Value::Array(vec![row; 200_000]);
+    for (text, expected) in [
+        ("$.items { id name price }", &input["items"]),
+        ("items: $.items { id name price }", &input),
+    ] {
+        let mut problems = 0;
+        let value = Selection::parse(text, V0_4)
+            .unwrap()
+            .apply(&input, &Variables::default(), &mut problems)
+            .unwrap();
+        assert_eq!(problems, 0);
+        assert!(value.as_ref() == Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn template_expressions_cannot_hide_excessive_depth_as_missing_values() {
+    let nested = (0..129).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+    let vars = Variables::from([("args".into(), nested)]);
+    let template = StringTemplate::parse("/items/{$args.id}", V0_4).unwrap();
+    let error = template
+        .render(&vars, TemplateMode::Url, &mut 0)
+        .unwrap_err();
+    assert_eq!(error.reason, "Connector mapping evaluation limit exceeded");
+}
+
+#[test]
+fn repeated_input_copies_and_string_builders_are_bounded() {
+    let input = json!({"rows": vec![0; 1024], "text": "x".repeat(65536)});
+    for text in [
+        "$.rows->map($)",
+        "$.rows->joinNotNull($.text)",
+        "$.rows->map($.text->jsonStringify)",
+    ] {
+        let selection = Selection::parse(text, V0_4).unwrap();
+        assert!(
+            selection
+                .apply(&input, &Variables::default(), &mut 0)
+                .is_err(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn repeated_local_copies_are_bounded() {
     let mut text = String::from("$->as($a0, {x: 1})");
     for i in 0..25 {

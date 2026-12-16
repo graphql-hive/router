@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::fmt::{self, Write};
 
 use base64::{engine::general_purpose as b64, Engine as _};
 use heck::ToLowerCamelCase;
@@ -6,6 +7,19 @@ use serde_json::{json, Map, Number, Value};
 
 use super::eval::{Eval, Scope};
 use super::{Expr, Head, Method};
+
+struct MappingString<'a, 'b> {
+    eval: &'a mut Eval<'b>,
+    text: String,
+}
+
+impl Write for MappingString<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.eval.spend(text.len()).ok_or(fmt::Error)?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
 
 impl Eval<'_> {
     pub(super) fn method(
@@ -43,8 +57,9 @@ impl Eval<'_> {
         {
             return fail(self);
         }
-        match method {
-            Echo => arg(self),
+        // methods that move already charged results return them directly.
+        let output = match method {
+            Echo => return arg(self),
             As => {
                 let binding = match args.first() {
                     Some(Expr::Path(Head::Variable(name), steps, None))
@@ -57,7 +72,7 @@ impl Eval<'_> {
                 if let Some(name) = binding {
                     let value = match args.get(1) {
                         Some(expr) => self.expr(expr, scope),
-                        None => Some(data.clone()),
+                        None => self.copy(data),
                     };
                     if let Some(value) = value {
                         self.bind_local(name.clone(), value);
@@ -65,47 +80,49 @@ impl Eval<'_> {
                 } else {
                     fail(self);
                 }
-                Some(data.clone())
+                return self.copy(data);
             }
-            Map | Filter | Find => {
+            Map => {
                 let Some(expr) = args.first() else {
                     return fail(self);
                 };
+                if let Value::Array(items) = data {
+                    return self.array(items, |eval, item| eval.expr(expr, scope.at(item)));
+                }
+                return self.container(|eval| Some(Value::Array(vec![eval.expr(expr, scope)?])));
+            }
+            Filter | Find => {
+                let Some(expr) = args.first() else {
+                    return fail(self);
+                };
+                if method != Find {
+                    self.spend(size_of::<Value>())?;
+                }
                 let mut output = Vec::new();
                 let mut invalid = false;
                 let array = data.as_array();
                 for item in array.map_or_else(|| std::slice::from_ref(data), Vec::as_slice) {
-                    let input = if array.is_some() {
-                        scope.at(item)
-                    } else {
-                        scope
-                    };
-                    let result = self.expr(expr, input);
-                    if method == Map {
-                        if array.is_some() {
-                            output.push(result.unwrap_or(Value::Null));
-                        } else {
-                            output.push(result?);
-                        }
-                    } else {
-                        match result {
-                            Some(Value::Bool(true)) if method == Find => return Some(item.clone()),
-                            Some(Value::Bool(true)) => output.push(item.clone()),
-                            Some(Value::Bool(false)) => {}
-                            value => {
-                                // predicate must be a boolean
-                                if value.is_some() || array.is_some() {
-                                    self.problems += 1;
-                                }
-                                if method == Find {
-                                    return None;
-                                }
-                                invalid = true;
+                    let result = self.expr(expr, scope.at(item));
+                    if self.remaining == 0 {
+                        return None;
+                    }
+                    match result {
+                        Some(Value::Bool(true)) if method == Find => return self.copy(item),
+                        Some(Value::Bool(true)) => output.push(self.copy(item)?),
+                        Some(Value::Bool(false)) => {}
+                        value => {
+                            // predicate must be a boolean
+                            if value.is_some() || array.is_some() {
+                                self.problems += 1;
                             }
+                            if method == Find {
+                                return None;
+                            }
+                            invalid = true;
                         }
                     }
                 }
-                (!invalid && method != Find).then_some(Value::Array(output))
+                return (!invalid && method != Find).then_some(Value::Array(output));
             }
             Match => {
                 // apollo ignores singleton arms; use [@, value] for a fallback.
@@ -208,16 +225,22 @@ impl Eval<'_> {
                 let items = data
                     .as_array()
                     .map_or_else(|| std::slice::from_ref(data), Vec::as_slice);
-                let mut strings = Vec::new();
-                for item in items {
-                    if !item.is_null() {
-                        let Ok(text) = scalar_string(item) else {
-                            return fail(self);
-                        };
-                        strings.push(text);
+                self.spend(size_of::<Value>())?;
+                let mut output = MappingString {
+                    eval: self,
+                    text: String::new(),
+                };
+                for (index, item) in items.iter().filter(|item| !item.is_null()).enumerate() {
+                    if index != 0 {
+                        output.write_str(separator).ok()?;
+                    }
+                    match item {
+                        Value::String(text) => output.write_str(text).ok()?,
+                        Value::Number(_) | Value::Bool(_) => write!(output, "{item}").ok()?,
+                        _ => return fail(self),
                     }
                 }
-                Some(Value::from(strings.join(separator)))
+                return Some(Value::String(output.text));
             }
             Eq | Ne => Some(Value::Bool(equal(data, &arg(self)?) == (method == Eq))),
             Gt | Gte | Lt | Lte => {
@@ -365,7 +388,13 @@ impl Eval<'_> {
                     _ => return fail(self),
                 };
                 if matches!(method, Encode | JsonStringify) && codec == "json" {
-                    return Some(Value::String(data.to_string()));
+                    self.spend(size_of::<Value>())?;
+                    let mut output = MappingString {
+                        eval: self,
+                        text: String::new(),
+                    };
+                    write!(output, "{data}").ok()?;
+                    return Some(Value::String(output.text));
                 }
                 let Some(text) = data.as_str() else {
                     return fail(self);
@@ -403,15 +432,20 @@ impl Eval<'_> {
                 let Some(text) = data.as_str() else {
                     return fail(self);
                 };
-                let parts = if separator.is_empty() {
-                    text.chars()
-                        .take(limit)
-                        .map(|ch| Value::from(ch.to_string()))
-                        .collect()
+                self.spend(size_of::<Value>())?;
+                let mut parts = Vec::new();
+                if separator.is_empty() {
+                    for ch in text.chars().take(limit) {
+                        self.spend(size_of::<Value>() + ch.len_utf8())?;
+                        parts.push(Value::String(ch.to_string()));
+                    }
                 } else {
-                    text.split(separator).take(limit).map(Value::from).collect()
-                };
-                Some(Value::Array(parts))
+                    for part in text.split(separator).take(limit) {
+                        self.spend(size_of::<Value>() + part.len())?;
+                        parts.push(Value::from(part));
+                    }
+                }
+                return Some(Value::Array(parts));
             }
             Trim | TrimStart | TrimEnd => {
                 let Some(text) = data.as_str() else {
@@ -431,9 +465,11 @@ impl Eval<'_> {
                 // the message isn't reported to clients, it only counts as a problem
                 self.expr(expr, scope);
                 self.problems += 1;
-                Some(data.clone())
+                return self.copy(data);
             }
-        }
+        }?;
+        self.charge(&output, 0)?;
+        Some(output)
     }
 
     fn camel_case_keys(&mut self, input: &Value, deep: bool) -> Value {
