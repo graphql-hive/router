@@ -454,6 +454,13 @@ pub(super) fn output_id(value: &Value) -> Option<Cow<'_, Value>> {
         Value::Number(number) if number.is_i64() || number.is_u64() => {
             Some(Cow::Owned(Value::String(number.to_string())))
         }
+        Value::Number(number) => {
+            // beyond this range a rounded float could identify a different entity
+            const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+            let id = number.as_f64()?;
+            (id.abs() <= MAX_SAFE_INTEGER && id.fract() == 0.0)
+                .then(|| Cow::Owned(Value::String((id as i64).to_string())))
+        }
         _ => None,
     }
 }
@@ -709,12 +716,18 @@ mod tests {
         for (input, expected) in [
             (
                 json!({
-                    "id": u64::MAX, "ids": [[1, -2, "03", 4.5, true, null], "not a list"],
+                    "id": u64::MAX, "ids": [
+                        [1, -2, "03", 4.5, true, null], "not a list",
+                        [-0.0, 42.0, -9_007_199_254_740_991.0, 9_007_199_254_740_992.0, -9_007_199_254_740_992.0]
+                    ],
                     "title": 7, "count": "2", "ratio": "2.5", "active": {}, "state": "NEW",
                     "states": ["READY", "NEW", 1], "payload": {"a": [1, 2]}, "payloads": [[3], {}]
                 }),
                 json!({
-                    "key": "18446744073709551615", "ids": [["1", "-2", "03", null, null, null], null],
+                    "key": "18446744073709551615", "ids": [
+                        ["1", "-2", "03", null, null, null], null,
+                        ["0", "42", "-9007199254740991", null, null]
+                    ],
                     "title": null, "count": null, "ratio": null, "active": null, "state": null,
                     "states": ["READY", null, null], "payload": {"a": [1, 2]}, "payloads": [[3], {}]
                 }),
