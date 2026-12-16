@@ -4,9 +4,39 @@ use super::Location;
 use crate::{
     expand::{output_items, FieldSet},
     mapping::{OutputShape, Selection},
-    schema::{split_type_ref, TypeKind},
+    schema::{split_type_ref, Field, TypeKind},
     ConnectVersion, Connector, Diagnostic, SubgraphSchema,
 };
+
+impl SubgraphSchema {
+    fn check_type_version(&self, name: &str) -> Result<(), Diagnostic> {
+        if self.version != ConnectVersion::V0_4
+            && matches!(self.kind(name), Some(TypeKind::Union | TypeKind::Interface))
+        {
+            return Err(Diagnostic::new(
+                "CONNECTORS_UNSUPPORTED_ABSTRACT_TYPE",
+                "",
+                format!("abstract type {name} requires Connect v0.4"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn connector_field(&self, parent: &str, name: &str) -> Result<&Field, Diagnostic> {
+        let field = self.lookup_field(parent, name).map_err(|_| {
+            Diagnostic::new(
+                "GRAPHQL_ERROR",
+                "",
+                format!(
+                    "connector subgraph {} does not declare field {parent}.{name}",
+                    self.name
+                ),
+            )
+        })?;
+        self.check_type_version(split_type_ref(&field.ty).0)?;
+        Ok(field)
+    }
+}
 
 pub(super) fn check(
     schema: &SubgraphSchema,
@@ -16,7 +46,7 @@ pub(super) fn check(
     seen: Vec<(String, String)>,
 ) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
-    for (name, ty) in &schema.types {
+    for name in schema.types.keys() {
         if schema.subscription.as_ref() == Some(name) {
             errors.push(
                 Diagnostic::new(
@@ -26,17 +56,8 @@ pub(super) fn check(
                 )
                 .at(Location::Type(name.clone())),
             );
-        } else if schema.version != ConnectVersion::V0_4
-            && matches!(ty.kind, TypeKind::Union | TypeKind::Interface)
-        {
-            errors.push(
-                Diagnostic::new(
-                    "CONNECTORS_UNSUPPORTED_ABSTRACT_TYPE",
-                    "",
-                    "abstract types require Connect v0.4",
-                )
-                .at(Location::Type(name.clone())),
-            );
+        } else if let Err(error) = schema.check_type_version(name) {
+            errors.push(error.at(Location::Type(name.clone())));
         }
     }
     for (index, name) in imports.iter().enumerate() {
