@@ -287,6 +287,9 @@ pub struct RunBuffers {
     pub(crate) error_count: usize,
     /// Something failed in this run, even when `@defer` already sent its errors
     pub(crate) failed: bool,
+    /// The response had errors before the run (start hooks, authorization): a null a mutation
+    /// field leaves may be theirs
+    pub(crate) errors_before: bool,
     /// Requests that failed, or sent errors the router couldn't place: the nulls under them
     /// are theirs, they get no error of their own
     pub(crate) failed_requests: Vec<u32>,
@@ -320,6 +323,7 @@ impl RunBuffers {
         self.errors.clear();
         self.error_count = 0;
         self.failed = false;
+        self.errors_before = false;
         self.failed_requests.clear();
         self.seen.clear();
         self.parts.clear();

@@ -146,7 +146,15 @@ impl<'p, 's> OperationRun<'p, 's> {
                 let mut found = std::mem::take(&mut self.buffers.found);
                 found.clear();
                 self.walk(path, &mut found);
-                for &cell in &found {
+                // one answer for a few places: each one after the first gets its own nested
+                // objects when a `@fromContext` request may write under them (see `Entities`)
+                let has_ctx = found.len() > 1 && program.requests.iter().any(|r| r.ctx.is_some());
+                for (n, &cell) in found.iter().enumerate() {
+                    let data = if has_ctx && n > 0 {
+                        self.arena.deep_copy(&program.widths, data)
+                    } else {
+                        data
+                    };
                     let _ = self.arena.merge(&program.widths, cell, data);
                 }
                 self.buffers.found = found;

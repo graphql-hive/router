@@ -96,6 +96,7 @@ pub(crate) async fn defer_query_plan(
             recorded.store(total, std::sync::atomic::Ordering::Relaxed);
         };
         let rejected = trie.as_ref();
+        let errors_before = !errors.is_empty();
         let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
         incremental.rejected = rejected;
         incremental.masking = masking;
@@ -214,6 +215,7 @@ pub(crate) async fn defer_query_plan(
                     .map(|dc| (dc, &d.variable_payload.variables_map)),
                 progress: Some(&mut progress),
                 dedupe,
+                errors_before,
                 local: d.local.clone(),
                 ..Default::default()
             },

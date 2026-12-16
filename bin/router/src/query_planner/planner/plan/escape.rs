@@ -784,7 +784,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         let here = at != NONE;
         // a deferred field the part it's in fetches already, at the same place
-        if !here && e.defer != NONE && !e.query && self.fetched_apart(c, &e) {
+        if !here
+            && e.defer != NONE
+            && !e.query
+            && (self.fetched_apart(c, &e) || self.defer_in_primary(c, &e))
+        {
             return;
         }
         let ef = if here {

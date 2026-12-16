@@ -328,7 +328,7 @@ story.
   of errors (`null` too) fails the body. Capture, the circuit breaker and an end hook's reader
   read a body the way the run does: escaped keys, a key twice, `errors`. (88ceb5152, 4bd29335c)
 - **Entity errors go to every place the entity fills**; errors of a query fetched at a path go
-  under that path; an error pointing at no entity goes out without a path. `affectedPath` names
+  under that path, and the query isn't sent when nothing is at its path (its parent is null); an error pointing at no entity goes out without a path. `affectedPath` names
   the alias's own path. (54e9308ae, adfe8a70b, c5a02bb8e, ad8c0148d, e934b6730)
 - **Errors are recorded (span, metric) before masking**, for responses, @defer parts and events,
   the router's own `NON_NULL_VIOLATION`s too. (f1024c976, 98044b98c)
@@ -380,7 +380,8 @@ story.
 
 - **Router internals are `pub(crate)`; plugins get views and setters.** `QueryPlan`, the planner,
   documents and `Value` aren't public. Plugins read operations through `OperationView`, schemas
-  through `SchemaView`, responses through `ResponseData`. (fc40f0bf3, fbea32d69)
+  through `SchemaView`, responses through `ResponseData`. `on_graphql_parse`'s end payload is
+  read-only: a plugin can't replace the document. (fc40f0bf3, fbea32d69)
 - **Plugins don't modify plans.** `on_query_plan` lost the planner and the plan; `on_execute`
   lost the plan and `data` from its start payload. Override labels set in `on_query_plan` are
   read before planning. (a0a49170a, fcd87a717)
@@ -455,7 +456,8 @@ Spec over parity:
 - `@skip(if: $s)` with an explicit null writes the field (the spec skips only on true).
 - An unknown `__bar` field is a validation error.
 - A null in a non-null field gets a `NON_NULL_VIOLATION` error with its path.
-- Unknown or inaccessible enum values become a field error and a null. A value of the wrong
+- Unknown or inaccessible enum values become a field error and a null, per list item too (the
+  null goes up by the item's nullability). A value of the wrong
   shape (a scalar where a list or an object goes) is a null, a wrong built-in scalar is written
   as sent; neither gets an error. An unknown or `@inaccessible` `__typename` is a null (an error only where the field
   is non-null), also when the field has one possible type.
@@ -471,7 +473,9 @@ Other choices:
   responses and request counts are the same.
 - An entity missing a key field is dropped, not sent incomplete.
 - Sibling root `@defer`s get a request each, so a deferred part never waits on another;
-  `extensions` go in the last part; `x-cost-actual` is the primary part's.
+  `extensions` go with the part whose request returned them; `x-cost-actual` is the primary
+  part's. After a timeout, the response-shape actual cost covers the primary part only (the
+  subgraph one covers every answer in).
 - Calls `max_aliases_per_request` splits aren't folded (`max_aliases_per_request_splits_batches`
   is an accepted e2e failure).
 - A mutation field under many conditions plans instead of being refused.

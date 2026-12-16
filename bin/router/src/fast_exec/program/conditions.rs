@@ -101,6 +101,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             json_key: format!("\"{name}\":").into_bytes().into(),
             default_bool: None,
             none_of: None,
+            defer_none: false,
         });
         (self.vars.len() - 1) as u16
     }

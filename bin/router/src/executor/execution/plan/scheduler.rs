@@ -120,7 +120,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         // a null with no error is a subgraph breaking its schema, not a failed field: the
         // fields after it still run. `failed`, not `errors`: `@defer` takes the errors as it
         // sends them, before the next mutation field is ready
-        if !self.program.mutation || !self.buffers.failed {
+        if !self.program.mutation || !(self.buffers.failed || self.buffers.errors_before) {
             return false;
         }
         let done = |cell: u16| {

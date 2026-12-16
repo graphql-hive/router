@@ -262,7 +262,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     leaves.clear();
                     break;
                 }
-                let k = self.none_of(atoms);
+                let k = self.none_of(atoms, false);
                 for l in leaves.iter_mut() {
                     *l = self.get_or_append_child(*l, SelectionKind::NoneOf(k));
                 }
@@ -287,14 +287,23 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.mut_keys[i].occurrences.push(mine);
     }
 
-    /// The `nones` entry for `atoms`, shared by equal ones
-    pub(super) fn none_of(&mut self, mut atoms: Vec<cond::Atom<'o>>) -> u32 {
+    /// The `nones` entry for `atoms`, shared by equal ones made the same way (`defer`: by
+    /// `@defer(if:)`, see `defer_nones`)
+    pub(super) fn none_of(&mut self, mut atoms: Vec<cond::Atom<'o>>, defer: bool) -> u32 {
         atoms.sort_unstable();
         atoms.dedup();
-        if let Some(k) = self.plan.nones.iter().position(|a| *a == atoms) {
+        let same = |(a, &d): (&Vec<cond::Atom<'o>>, &bool)| *a == atoms && d == defer;
+        if let Some(k) = self
+            .plan
+            .nones
+            .iter()
+            .zip(&self.plan.defer_nones)
+            .position(same)
+        {
             return k as u32;
         }
         self.plan.nones.push(atoms);
+        self.plan.defer_nones.push(defer);
         (self.plan.nones.len() - 1) as u32
     }
 

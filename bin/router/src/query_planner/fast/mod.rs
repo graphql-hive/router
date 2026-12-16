@@ -877,6 +877,225 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
         );
     }
 
+    // the same through a nested `Query`: one answer fills both stores' `query`, each gets
+    // its own `offer` for its own currency
+    #[test]
+    fn a_nested_query_answer_gets_each_contexts_value() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) {
+  stores: [Store] @join__field(graph: A)
+  offer: Offer @join__field(graph: B)
+}
+type Store @join__type(graph: A, key: "id") @context(name: "s") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  query: Query @join__field(graph: A)
+}
+type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: C, contextArguments: [{context: "s", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let (response, sent) = run_with(
+            SDL,
+            "{ stores { currency query { offer { price } } } }",
+            |body| {
+                if body.contains("\"USD\"") && body.contains("\"EUR\"") {
+                    if body.find("USD") < body.find("EUR") {
+                        r#"{"data":{"_entities_0":[{"price":10}],"_entities_1":[{"price":9}]}}"#
+                    } else {
+                        r#"{"data":{"_entities_0":[{"price":9}],"_entities_1":[{"price":10}]}}"#
+                    }
+                } else if body.contains("offer") {
+                    r#"{"data":{"offer":{"__typename":"Offer","id":"7"}}}"#
+                } else {
+                    r#"{"data":{"stores":[{"__typename":"Store","id":"s1","currency":"USD","query":{}},{"__typename":"Store","id":"s2","currency":"EUR","query":{}}]}}"#
+                }
+            },
+        );
+        assert!(
+            response.contains(r#""currency":"USD","query":{"offer":{"price":10}}"#)
+                && response.contains(r#""currency":"EUR","query":{"offer":{"price":9}}"#),
+            "{response}\n{sent:#?}"
+        );
+    }
+
+    // a null a mutation field leaves with no error of its own stops the next field when the
+    // response already had errors before the run (a start hook's, authorization's): the null
+    // may be theirs
+    #[test]
+    fn errors_before_the_run_stop_a_mutation() {
+        let sdl =
+            std::fs::read_to_string("fixture/tests/mutation-stops-on-null.supergraph.graphql")
+                .unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let query =
+            r#"mutation { create(name: "silent") { id isExpensive } double: multiply(by: 2) }"#;
+        let program = fast
+            .program(
+                &input(&parse(query), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let sent = |errors_before: bool| {
+            let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+            run.buffers.errors_before = errors_before;
+            let (mut out, mut sent) = (Vec::new(), Vec::new());
+            while !run.is_done() {
+                out.clear();
+                run.prepare_ready_requests(&mut out);
+                if out.is_empty() {
+                    break;
+                }
+                for prepared in out.drain(..) {
+                    let body = String::from_utf8(prepared.body).unwrap();
+                    let reply: &'static str = if body.contains("create") {
+                        r#"{"data":{"create":null}}"#
+                    } else {
+                        r#"{"data":{"double":4}}"#
+                    };
+                    sent.push(body);
+                    run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+                }
+            }
+            sent.iter().any(|b| b.contains("multiply"))
+        };
+        assert!(
+            sent(false),
+            "a null with no error doesn't stop the mutation"
+        );
+        assert!(!sent(true), "errors before the run stop it");
+    }
+
+    // a null `$d` is true for `@defer(if: $d)` only: a repeated mutation field the earlier
+    // `@include(if: $d)` turned off still goes out
+    #[test]
+    fn a_null_defer_variable_keeps_a_repeated_mutation_field() {
+        let sdl =
+            std::fs::read_to_string("fixture/tests/mutation-stops-on-null.supergraph.graphql")
+                .unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let query = r#"mutation M($d: Boolean = false, $b: Boolean!) {
+            create(name: "x") @include(if: $d) @skip(if: $b) { id }
+            createMaybe(name: "y") { id ... @defer(if: $d) { isExpensive } }
+            create(name: "x") { id }
+        }"#;
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let sent = |variables: &'static [u8]| {
+            let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
+            let (mut out, mut sent) = (Vec::new(), Vec::new());
+            while !run.is_done() {
+                out.clear();
+                run.prepare_ready_requests(&mut out);
+                if out.is_empty() {
+                    break;
+                }
+                for prepared in out.drain(..) {
+                    let body = String::from_utf8(prepared.body).unwrap();
+                    let reply: &'static str = if body.contains("_entities") {
+                        r#"{"data":{"_entities":[{"isExpensive":true}]}}"#
+                    } else if body.contains("createMaybe") {
+                        r#"{"data":{"createMaybe":{"__typename":"Product","id":"y"}}}"#
+                    } else {
+                        r#"{"data":{"create":{"__typename":"Product","id":"x"}}}"#
+                    };
+                    sent.push(body);
+                    run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+                }
+            }
+            sent
+        };
+        let creates = |sent: &[String]| {
+            sent.iter()
+                .filter(|b| b.contains("create(") && !b.contains("createMaybe"))
+                .count()
+        };
+        let off = sent(br#"{"d":false,"b":false}"#);
+        assert_eq!(creates(&off), 1, "{off:#?}");
+        let null = sent(br#"{"d":null,"b":false}"#);
+        assert_eq!(creates(&null), 1, "{null:#?}");
+    }
+
+    // deferred fields of a list the primary part selects too come by the items' key: the
+    // subgraph can send the list in another order the second time, a body still lands on
+    // its own review
+    #[test]
+    fn deferred_fields_of_a_shared_list_go_by_key() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  reviews: [Review] @join__field(graph: B)
+}
+type Review @join__type(graph: B, key: "id") {
+  id: ID!
+  body: String @join__field(graph: B)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let query = "{ me { id reviews { id } ... @defer { reviews { body } } } }";
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                break;
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let reply: &'static str = if body.contains("...on Review") {
+                    // answered in the order the representations came
+                    if body.find(r#""id":"1""#) < body.find(r#""id":"2""#) {
+                        r#"{"data":{"_entities":[{"body":"b1"},{"body":"b2"}]}}"#
+                    } else {
+                        r#"{"data":{"_entities":[{"body":"b2"},{"body":"b1"}]}}"#
+                    }
+                } else if body.contains("body") {
+                    // the list again, the other way around
+                    r#"{"data":{"_entities":[{"reviews":[{"body":"b2"},{"body":"b1"}]}]}}"#
+                } else if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"reviews":[{"__typename":"Review","id":"1"},{"__typename":"Review","id":"2"}]}]}}"#
+                } else {
+                    r#"{"data":{"me":{"__typename":"User","id":"u1"}}}"#
+                };
+                sent.push(body);
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        let parts: Vec<String> = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        let all = parts.concat();
+        assert!(
+            all.contains(r#""reviews":[{"body":"b1"},{"body":"b2"}]"#),
+            "{parts:#?}\n{sent:#?}"
+        );
+    }
+
     // two entities with the same key but different required lists are two representations:
     // a list's length never hashes like the cell after it
     #[test]

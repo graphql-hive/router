@@ -147,6 +147,8 @@ pub struct Var {
     /// One the router works out (`SelectionKind::NoneOf`): true unless all of these (variable id,
     /// wanted value) hold. The client doesn't send it.
     pub none_of: Option<Box<[(u16, bool)]>>,
+    /// `none_of` made by `@defer(if:)`: a `@defer` variable sent as null reads as true in it
+    pub defer_none: bool,
 }
 
 pub struct StoreClass {
@@ -915,6 +917,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     json_key: format!("\"{name}\":").into_bytes().into(),
                     default_bool,
                     none_of: None,
+                    defer_none: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -947,6 +950,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 json_key: format!("\"{name}\":").into_bytes().into(),
                 default_bool: None,
                 none_of: Some(atoms.iter().map(|a| (id(a.var), a.want)).collect()),
+                defer_none: p.defer_nones[k],
             });
         }
         // the builder's own maps, sized from the plan so they don't grow step by step (none of

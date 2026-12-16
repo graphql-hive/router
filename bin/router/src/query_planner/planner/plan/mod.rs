@@ -758,6 +758,9 @@ pub struct Plan<'s, 'o> {
     /// What `SelectionKind::NoneOf(k)` waits on: on unless all of `nones[k]` hold. The router works
     /// each one out per request and sends it as the `Boolean!` variable `cond::none_name(k)`
     pub nones: Vec<Vec<cond::Atom<'o>>>,
+    /// Per `nones` entry: made by `@defer(if:)`, where a null variable reads as true (its
+    /// default), not like `@include`/`@skip`'s
+    pub defer_nones: Vec<bool>,
     /// planner-added fields with arguments: (name, arguments as written)
     /// (name, arguments, tag) of each `SelectionKind::Req`, see `req_alias`
     pub reqf: Vec<(u32, String, u32)>,
@@ -926,6 +929,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             renames: Vec::new(),
             unit_objs: FxMap::default(),
             nones: Vec::new(),
+            defer_nones: Vec::new(),
             alias_bits: alias_bits(s, op),
             defer_ifs: false,
             max_wave: 0,

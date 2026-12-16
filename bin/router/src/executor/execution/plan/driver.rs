@@ -38,6 +38,8 @@ pub(crate) struct RunOptions<'a, 'g, 'p> {
     pub progress: Option<&'a mut Progress<'g, 'p>>,
     /// Merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
     pub dedupe: bool,
+    /// The response has errors from before the run (start hooks, authorization)
+    pub errors_before: bool,
     /// The root fields the router answers itself, see `OperationRun::answer_root`
     pub local: Option<Bytes>,
 }
@@ -61,6 +63,7 @@ pub(crate) async fn run_query_plan<'p>(
         mut event,
         mut progress,
         dedupe,
+        errors_before,
         local,
     } = options;
     // a plugin can turn dedupe off, never on for a mutation: two of them are two side effects
@@ -70,6 +73,7 @@ pub(crate) async fn run_query_plan<'p>(
     // errors are masked after the telemetry recorded them, and after the plugins' hooks saw
     // them: by the caller, the run keeps them as found
     let mut run = OperationRun::new(program, fast.schema(), variables);
+    run.buffers.errors_before = errors_before;
     if let Some(local) = local {
         run.answer_root(local);
     }

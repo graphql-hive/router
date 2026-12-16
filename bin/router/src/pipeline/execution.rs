@@ -372,6 +372,13 @@ pub async fn execute_plan<'exec>(
                         .map_or(!planned_request.program.mutation, |(start, _)| {
                             start.dedupe_subgraph_requests
                         }),
+                    errors_before: match &plugins {
+                        Some((start, _)) => !start.errors.is_empty(),
+                        None => planned_request
+                            .rejected
+                            .as_ref()
+                            .is_some_and(|(_, errors)| !errors.is_empty()),
+                    },
                     local: planned_request.introspection_data.clone(),
                     ..Default::default()
                 },

@@ -5,10 +5,8 @@ use super::*;
 /// The objects in `cell`, lists flattened, into `out`
 #[inline]
 /// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`): the
-/// `@defer` variables sent as null. Only the router's own conditions read them as true, the
-/// ones `@defer(if:)` makes: `@include(if: $d)` still reads null as not true.
-// ponytail: a mutation's root `@skip`/`@include` conditions are the router's own too, and read
-// a null `$d` as true when `$d` is also a `@defer(if:)`'s; split them if that ever matters
+/// `@defer` variables sent as null. Only the conditions `@defer(if:)` makes read them as true:
+/// `@include(if: $d)` and `@skip(if: $d)` still read null as not true.
 #[cold]
 fn defer_nulls(
     blocks: &[crate::fast_exec::program::DeferBlock],
@@ -72,7 +70,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 let holds = |&(a, want): &(u16, bool)| {
                     s.values
                         .get(a as usize)
-                        .is_some_and(|&x| (x || nulls.contains(&a)) == want)
+                        .is_some_and(|&x| (x || v.defer_none && nulls.contains(&a)) == want)
                 };
                 s.values[i] = !atoms.iter().all(holds);
             }

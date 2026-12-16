@@ -8,11 +8,15 @@ impl<'a> Incremental<'a> {
         !self.pending.is_empty()
     }
 
-    /// `errors` as they go out: recorded as they are, then masked
-    pub(super) fn going_out(&self, errors: &mut [GraphQLError]) {
+    /// `errors` on the span and in the metrics, as found: before the plugins' hooks
+    pub(super) fn record_found(&self, errors: &[GraphQLError]) {
         if let Some(record) = self.record.filter(|_| !errors.is_empty()) {
             record(errors);
         }
+    }
+
+    /// Masking, the last thing before `errors` go out
+    pub(super) fn mask(&self, errors: &mut [GraphQLError]) {
         if let Some(masking) = self.masking {
             errors.iter_mut().for_each(|error| masking.apply(error));
         }
@@ -38,8 +42,21 @@ impl<'a> Incremental<'a> {
         array.push(b'[');
         array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
         array.push(b']');
-        let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
+        let mut list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
         let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
+        // a deferred part's errors cut to what its fragment selects now, while the run is here:
+        // `later` does the same, and a timeout (`fail_pending`) has no run to do it with
+        if part != NONE {
+            for error in &mut list {
+                let best = (self.pending.iter())
+                    .filter(|p| p.at.block == part)
+                    .filter_map(|p| Self::matched(run, &p.at, error))
+                    .max();
+                if let Some(matched) = best {
+                    truncate_path(error, matched);
+                }
+            }
+        }
         self.errors[slot(part)].extend(list);
     }
 
@@ -169,6 +186,7 @@ impl<'a> Incremental<'a> {
             errors.append(&mut self.orphans(run));
             let mut errors = self.route(run, errors);
             errors.extend(nulls);
+            self.record_found(&errors);
             return Some(self.finish_primary(run, body, errors, &extensions));
         };
         // the hooks run before the part is written, so what they change in the data is
@@ -177,7 +195,7 @@ impl<'a> Incremental<'a> {
         let (later, own): (Vec<_>, Vec<_>) = errors
             .into_iter()
             .partition(|error| Self::later_part_has(run, error));
-        let own = own
+        let own: Vec<GraphQLError> = own
             .into_iter()
             .map(|mut error| {
                 let floor = error_path(&error).map_or(0, |path| {
@@ -198,6 +216,8 @@ impl<'a> Incremental<'a> {
             .iter()
             .enumerate()
             .any(|(b, &e)| e == b as u32);
+        // recorded as found, before the hooks change them
+        self.record_found(&own);
         let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
@@ -210,6 +230,7 @@ impl<'a> Incremental<'a> {
         let mut left = self.route(run, later);
         left.extend(nulls);
         if !left.is_empty() {
+            self.record_found(&left);
             errors.extend((hooks.errors)(left));
         }
         extensions.clear();
@@ -220,7 +241,7 @@ impl<'a> Incremental<'a> {
         Some(self.finish_primary(run, body, errors, &extensions))
     }
 
-    /// The primary part's payload after its `data`
+    /// The primary part's payload after its `data`, its `errors` recorded already
     pub(super) fn finish_primary(
         &mut self,
         run: &OperationRun,
@@ -228,7 +249,7 @@ impl<'a> Incremental<'a> {
         mut errors: Vec<GraphQLError>,
         extensions: &[u8],
     ) -> Vec<u8> {
-        self.going_out(&mut errors);
+        self.mask(&mut errors);
         write_errors(&mut body, &errors);
         self.error_count += errors.len();
         body.extend_from_slice(extensions);
@@ -321,13 +342,16 @@ impl<'a> Incremental<'a> {
                 p.errors.push(error);
             }
         }
+        for (p, _) in delivered.iter() {
+            self.record_found(&p.errors);
+        }
         if let Some(hooks) = hooks {
             for (p, _) in delivered.iter_mut().filter(|(p, _)| !p.errors.is_empty()) {
                 p.errors = (hooks.errors)(std::mem::take(&mut p.errors));
             }
         }
         for (p, data) in delivered.iter_mut() {
-            self.going_out(&mut p.errors);
+            self.mask(&mut p.errors);
             // a part that went null without an error of its own gets the generic one
             if let Some(record) = self
                 .record
@@ -419,10 +443,9 @@ impl<'a> Incremental<'a> {
     /// The payload that ends the response early (it timed out): every announced part fails
     /// with `error`, a JSON object, after the errors already in for it. Each goes with the
     /// part of its fragment with the most of its path (the first part when its fragment has
-    /// none), its path kept when it's under that part, else cut to what they share.
-    /// `on_error` is the plugins' `on_graphql_error`, before masking.
-    // ponytail: the run is gone, so a path under the part isn't matched to the selection;
-    // keep the run for the timeout if a path ever names a field the client didn't select
+    /// none), its path kept when it's under that part (`take_errors` cut it to the
+    /// selection), else cut to what they share. `on_error` is the plugins'
+    /// `on_graphql_error`, before masking.
     pub(crate) fn fail_pending(
         &mut self,
         program: &ExecutionProgram,
@@ -456,10 +479,11 @@ impl<'a> Incremental<'a> {
             }
         }
         for p in &mut pending {
+            self.record_found(&p.errors);
             if !p.errors.is_empty() {
                 p.errors = on_error(std::mem::take(&mut p.errors));
             }
-            self.going_out(&mut p.errors);
+            self.mask(&mut p.errors);
         }
         let mut body = b"{".to_vec();
         match self.format {
