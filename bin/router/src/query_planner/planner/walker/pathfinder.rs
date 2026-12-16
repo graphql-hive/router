@@ -1302,8 +1302,23 @@ impl<'graph> RequirementCoverage<'graph> {
             .is_some_and(|object_types| object_types.contains(self.current_type_name))
     }
 
-    fn same_field_identity(requirement: &FieldSelection, target: &FieldSelection) -> bool {
-        target.name == requirement.name && target.arguments_hash() == requirement.arguments_hash()
+    fn field_covers(&self, requirement: &FieldSelection, target: &FieldSelection) -> bool {
+        if target.name != requirement.name
+            || target.arguments_hash() != requirement.arguments_hash()
+        {
+            return false;
+        }
+        if target.selections.is_empty() {
+            return true;
+        }
+        let Some(output) = self
+            .supergraph
+            .field_return_type_name(self.current_type_name, &target.name)
+        else {
+            return false;
+        };
+        Self::new(self.supergraph, output)
+            .selection_set_covers(&requirement.selections, &target.selections)
     }
 
     fn requirement_item_covers_target_field(
@@ -1312,12 +1327,7 @@ impl<'graph> RequirementCoverage<'graph> {
         target_field: &FieldSelection,
     ) -> bool {
         match requirement {
-            SelectionItem::Field(requirement_field)
-                if Self::same_field_identity(requirement_field, target_field) =>
-            {
-                self.selection_set_covers(&requirement_field.selections, &target_field.selections)
-            }
-            SelectionItem::Field(_) => false,
+            SelectionItem::Field(field) => self.field_covers(field, target_field),
             SelectionItem::InlineFragment(fragment) => {
                 if !self.type_condition_matches(&fragment.type_condition) {
                     return false;
@@ -1333,6 +1343,15 @@ impl<'graph> RequirementCoverage<'graph> {
 
     fn selection_set_covers(&self, requirement: &SelectionSet, target: &SelectionSet) -> bool {
         target.items.iter().all(|target_item| {
+            // only objects have a fixed typename. an interface object can hide the concrete type.
+            if matches!(target_item, SelectionItem::Field(field) if field.is_typename())
+                && matches!(
+                    self.supergraph.definitions.get(self.current_type_name),
+                    Some(SupergraphDefinition::Object(_))
+                )
+            {
+                return true;
+            }
             requirement
                 .items
                 .iter()
@@ -1344,9 +1363,7 @@ impl<'graph> RequirementCoverage<'graph> {
         use SelectionItem::*;
 
         match (target, requirement) {
-            (Field(t), Field(r)) if Self::same_field_identity(t, r) => {
-                return self.selection_set_covers(&r.selections, &t.selections);
-            }
+            (Field(t), Field(r)) => return self.field_covers(r, t),
             (Field(_), InlineFragment(r)) if self.type_condition_matches(&r.type_condition) => {
                 return r
                     .selections
@@ -1372,5 +1389,29 @@ impl<'graph> RequirementCoverage<'graph> {
         }
 
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_key_covers_typename_only_on_objects() {
+        use crate::query_planner::{
+            federation_spec::FederationRules, utils::parsing::parse_schema,
+        };
+
+        let supergraph = SupergraphState::new(&parse_schema(
+            "type Query { user: User } type User { org: Org node: Node }
+             interface Node { id: ID! } type Org implements Node { id: ID! }",
+        ));
+        let coverage = RequirementCoverage::new(&supergraph, "User");
+        let fields = |s| FederationRules::parse_field_set(s).unwrap().into();
+        assert!(
+            coverage.selection_set_covers(&fields("org { id }"), &fields("org { __typename id }"))
+        );
+        assert!(!coverage
+            .selection_set_covers(&fields("node { id }"), &fields("node { __typename id }")));
     }
 }
