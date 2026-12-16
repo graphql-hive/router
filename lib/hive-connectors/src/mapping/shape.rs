@@ -60,7 +60,7 @@ impl Selection {
     /// Analyzes selected output fields, list methods, and distinct `->match` branches.
     /// Returns [`OutputShape::Unknown`] if the analysis exceeds its node or depth budget.
     pub fn output_shape(&self) -> OutputShape {
-        self.shape_with_variables(Vec::new(), false)
+        self.shape_with_variables(Vec::new(), false).0
     }
 
     /// Collects the paths that this selection may read from its external variables.
@@ -90,24 +90,26 @@ impl Selection {
         &self,
         variables: Vec<(String, OutputShape)>,
         early: bool,
-    ) -> OutputShape {
+    ) -> (OutputShape, Option<&'static str>) {
         // v0.1 and v0.2 do not infer method results
         if early
             && matches!(&self.0, Expr::Path(_, steps, None) if steps.iter().any(|s| matches!(s, Step::Method(..))))
         {
-            return Unknown;
+            return (Unknown, None);
         }
         let mut state = Shapes {
+            invalid_method: None,
             bindings: variables,
             remaining: 10_000,
             selection_depth: 0,
         };
         let result = shape(&self.0, &Unknown, &Unknown, &mut state);
-        if state.remaining == 0 {
+        let output = if state.remaining == 0 {
             Unknown
         } else {
             result
-        }
+        };
+        (output, state.invalid_method)
     }
 
     pub(crate) fn maps_from_variable(&self, path: &[String]) -> bool {
@@ -222,6 +224,7 @@ const EXTERNAL_VARIABLES: &[&str] = &[
 ];
 
 struct Shapes {
+    invalid_method: Option<&'static str>,
     bindings: Vec<(String, OutputShape)>,
     remaining: usize,
     selection_depth: usize,
@@ -517,6 +520,10 @@ fn method_shape(
             ("key".into(), Text),
             ("value".into(), Unknown),
         ])))),
+        Eq | Ne | Gt | Gte | Lt | Lte | In | Contains if !method.accepts(Some(args)) => {
+            locals.invalid_method.get_or_insert(method.into());
+            Missing
+        }
         Eq | Ne | Gt | Gte | Lt | Lte | Not | And | Or | In | Contains => Boolean,
         Add | Sub | Mul | Mod
             if at == Integer
@@ -586,7 +593,8 @@ impl Method {
                 Some([Expr::Path(..) | Expr::Coalesce(..)]) => true,
                 _ => false,
             },
-            Slice => n <= 2,
+            Echo | Map => n > 0,
+            Slice => true,
             Split => {
                 (1..=2).contains(&n)
                     && !matches!(args.and_then(|a| a.first()), Some(Expr::Literal(value)) if !value.is_string())
