@@ -282,11 +282,11 @@ fn batch_key<'a>(value: &'a Value, paths: &[(Vec<String>, bool)]) -> Option<Vec<
             let value = path
                 .iter()
                 .try_fold(value, |value, field| value.get(field))?;
-            Some(if *is_id {
-                output_id(value).unwrap_or(Cow::Borrowed(value))
+            if *is_id && value.is_number() {
+                output_id(value)
             } else {
-                Cow::Borrowed(value)
-            })
+                Some(Cow::Borrowed(value))
+            }
         })
         .collect()
 }
@@ -335,6 +335,17 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn matches_integral_float_batch_ids_to_strings() {
+        let key = [(vec!["code".into()], true)];
+        assert_eq!(
+            batch_key(&json!({"code": 42.0}), &key).unwrap(),
+            batch_key(&json!({"code": "42"}), &key).unwrap()
+        );
+        assert!(batch_key(&json!({"code": 42.5}), &key).is_none());
+        assert!(batch_key(&json!({"code": 9_007_199_254_740_992.0}), &key).is_none());
+    }
+
+    #[test]
     fn normalizes_representation_ids_before_deduplication() {
         let schema = ConsumerSchema::from(Arc::new(parse_schema(
             r#"
@@ -347,7 +358,7 @@ mod tests {
         .schema_metadata();
         let numeric = json!({
             "__typename": "Parcel", "code": 1,
-            "depot": {"region": -2, "count": 3, "zones": [4, "5"]}, "payload": {"id": 6}
+            "depot": {"region": -2, "count": 3, "zones": [4.0, "5"]}, "payload": {"id": 6}
         });
         let canonical = json!({
             "__typename": "Parcel", "code": "1",
