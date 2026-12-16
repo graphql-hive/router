@@ -20,4 +20,6 @@ websocket:
 
 Closing ends every operation on the connection, and clients resubscribe all of them. It is off by default, failures are still sent as the operation's result.
 
-For Rust API users: a subscription's body stream now yields a `Result`, its last item is a `SubscriptionFailure` when the subscription failed, and `SubscriptionEvent` has a `Failed` variant for it. The WebSocket client errors and `SubgraphExecutorError::WebSocketHandshakeFailure` carry the subgraph's close code.
+The subgraph circuit breaker now reads the status in a failed subscription setup the same way it reads a response on the execute path: it counts the failure only when `error_status_codes` lists that status, and a `graphql-transport-ws` close code stands for the status it encodes (`4403` is `403`). With the default list, a subgraph refusing credentials with `401`, `403`, `4401` or `4403` no longer opens the breaker, so a few clients with bad tokens can't make the router reject every other client's subscriptions. Failures without a status, like an unreachable subgraph, still count. Add `401` or `403` to `error_status_codes` to count refusals again.
+
+For Rust API users: a subscription's body stream now yields a `Result`, its last item is a `SubscriptionFailure` when the subscription failed, and `SubscriptionEvent` has a `Failed` variant for it. The WebSocket client errors and `SubgraphExecutorError::WebSocketHandshakeFailure` carry the subgraph's close code, and `SubgraphExecutorError::subgraph_status` returns the status a failure carries.

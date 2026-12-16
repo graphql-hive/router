@@ -165,6 +165,22 @@ impl SubgraphExecutorError {
         }
     }
 
+    /// The HTTP status the subgraph refused or failed the operation with, when it gave one. A
+    /// `graphql-transport-ws` close code from `4400` to `4599` stands for the HTTP status it
+    /// encodes (`4403` is `403`), the convention that protocol's close codes follow.
+    pub fn subgraph_status(&self) -> Option<StatusCode> {
+        match self {
+            Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
+                Some(*status)
+            }
+            Self::WebSocketHandshakeFailure(_, _, Some(code))
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(code))) => {
+                status_from_close_code(*code)
+            }
+            _ => None,
+        }
+    }
+
     pub fn response_headers(&self) -> Option<&http::HeaderMap> {
         match self {
             Self::InternalServerError(response) => response.headers.as_deref(),
@@ -177,6 +193,13 @@ impl SubgraphExecutorError {
             _ => None,
         }
     }
+}
+
+fn status_from_close_code(code: u16) -> Option<StatusCode> {
+    if !(4400..=4599).contains(&code) {
+        return None;
+    }
+    StatusCode::from_u16(code - 4000).ok()
 }
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -260,6 +283,56 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn subgraph_status_reads_the_status_a_close_code_encodes() {
+        assert_eq!(
+            handshake_failure(Some(4401)).subgraph_status(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            handshake_failure(Some(4403)).subgraph_status(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(
+                4503
+            )))
+            .subgraph_status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn subgraph_status_is_none_without_a_status() {
+        for error in [
+            handshake_failure(None),
+            handshake_failure(Some(1001)),
+            handshake_failure(Some(1011)),
+            handshake_failure(Some(4000)),
+            handshake_failure(Some(4600)),
+            SubgraphExecutorError::WebSocketConnectFailure(
+                "ws://subgraph".into(),
+                "refused".into(),
+            ),
+            SubgraphExecutorError::CircuitBreakerRejected,
+        ] {
+            assert_eq!(error.subgraph_status(), None, "{error}");
+        }
+    }
+
+    #[test]
+    fn subgraph_status_reads_the_http_status() {
+        assert_eq!(
+            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::FORBIDDEN).subgraph_status(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            SubgraphExecutorError::HttpCallbackStatusCodeNotOk(StatusCode::BAD_GATEWAY)
+                .subgraph_status(),
+            Some(StatusCode::BAD_GATEWAY)
+        );
     }
 
     #[test]
