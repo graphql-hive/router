@@ -144,7 +144,7 @@ impl Eval<'_> {
             },
             Slice => {
                 let length = match data {
-                    Value::String(text) => text.len(),
+                    Value::String(text) => text.chars().count(),
                     Value::Array(items) => items.len(),
                     _ => return fail(self),
                 } as i64;
@@ -158,17 +158,16 @@ impl Eval<'_> {
                 let start = bound(0, 0);
                 let end = bound(1, length).max(start);
                 match data {
-                    Value::String(text) if start == end => Some(Value::from("")),
-                    Value::String(text) => {
-                        text.get(start..end).map(Value::from).or_else(|| fail(self))
-                    }
+                    Value::String(text) => Some(Value::String(
+                        text.chars().skip(start).take(end - start).collect(),
+                    )),
                     Value::Array(items) => Some(Value::Array(items[start..end].to_vec())),
                     _ => unreachable!(),
                 }
             }
             Size => Some(Value::from(match data {
                 Value::Array(items) => items.len(),
-                Value::String(text) => text.len(),
+                Value::String(text) => text.chars().count(),
                 Value::Object(fields) => fields.len(),
                 _ => return fail(self),
             })),
@@ -195,9 +194,9 @@ impl Eval<'_> {
                     Value::Array(values) => {
                         index(values.len()).and_then(|i| values.get(i)).cloned()
                     }
-                    Value::String(text) => index(text.len())
-                        .and_then(|i| text.get(i..=i))
-                        .map(Value::from),
+                    Value::String(text) => index(text.chars().count())
+                        .and_then(|i| text.chars().nth(i))
+                        .map(|ch| Value::String(ch.to_string())),
                     Value::Object(fields) => key.as_str().and_then(|key| fields.get(key)).cloned(),
                     _ => return fail(self),
                 };
