@@ -54,7 +54,7 @@ use thread_local::ThreadLocal;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, trace, warn};
 
-use crate::executor::executors::common::{sha256_hex, SubgraphExecutionRequest};
+use crate::executor::executors::common::{sha256_hex, FetchVariable, SubgraphExecutionRequest};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::utils::consts::CLOSE_BRACE;
 use crate::executor::utils::consts::COLON;
@@ -353,7 +353,14 @@ pub fn build_request_body_with_apq(
                 .raw_variable_values
                 .iter()
                 .flatten()
-                .map(|(name, value)| name.len() + value.len() + 4)
+                .map(|(name, value)| {
+                    name.len()
+                        + 4
+                        + match value {
+                            FetchVariable::Json(bytes) => bytes.len(),
+                            _ => 0,
+                        }
+                })
                 .sum::<usize>()
         }
         _ => 4096,
@@ -417,7 +424,12 @@ pub fn build_request_body_with_apq(
             body.put(variable_name.as_bytes());
             body.put(QUOTE);
             body.put(COLON);
-            body.extend_from_slice(variable_value);
+            let FetchVariable::Json(bytes) = variable_value else {
+                return Err(SubgraphExecutorError::ConnectorInvalidOperation(
+                    "expected a serialized GraphQL variable",
+                ));
+            };
+            body.extend_from_slice(bytes);
         }
     }
     // "first_variable" should be still true if there are no variables

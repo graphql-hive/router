@@ -8,7 +8,7 @@ use graphql_tools::static_graphql::{query as gql, schema::InputValue};
 use serde_json::{Map, Value};
 
 use crate::executor::{
-    executors::common::SubgraphExecutionRequest,
+    executors::common::{FetchVariable, SubgraphExecutionRequest},
     introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
     response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
 };
@@ -124,52 +124,59 @@ impl ConnectorExecutor {
 
 pub(super) struct Operation<'a> {
     document: &'a gql::Document,
-    variables: Map<String, Value>,
+    inputs: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
+    variables: HashMap<&'a str, Value>,
 }
 
 impl<'doc> Operation<'doc> {
     pub(super) fn new(
         document: &'doc gql::Document,
-        request: &SubgraphExecutionRequest<'_>,
+        request: &mut SubgraphExecutionRequest<'doc>,
     ) -> Result<Self, ConnectorFailure> {
-        let mut variables = Map::new();
-        if let Some(values) = &request.variables {
-            for (&name, value) in values {
-                let value = serde_json::to_value(value).map_err(|_| ConnectorFailure::Request)?;
-                variables.insert(name.to_owned(), value);
-            }
-        }
-        if let Some(values) = &request.raw_variable_values {
-            for (name, value) in values {
-                variables.insert(
-                    (*name).to_owned(),
-                    serde_json::from_slice(value).map_err(|_| ConnectorFailure::Request)?,
-                );
-            }
+        let mut variables = HashMap::new();
+        for (name, variable) in request.raw_variable_values.take().into_iter().flatten() {
+            let FetchVariable::Value(value) = variable else {
+                return Err(ConnectorFailure::Request);
+            };
+            variables.insert(name, *value);
         }
         let mut operation = Self {
             document,
+            inputs: request.variables.take(),
             variables,
         };
         let (_, _, definitions) = operation.root()?;
-        let defaults = definitions
-            .iter()
-            .filter_map(|def| {
-                Some((
-                    def.name.clone(),
-                    operation.value(def.default_value.as_ref()?)?,
-                ))
-            })
-            .collect::<Vec<_>>();
-        for (key, value) in defaults {
-            operation.variables.entry(key).or_insert(value);
+        for def in definitions {
+            let name = def.name.as_str();
+            if operation.variables.contains_key(name)
+                || operation
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.contains_key(name))
+            {
+                continue;
+            }
+            if let Some(value) = def
+                .default_value
+                .as_ref()
+                .and_then(|value| operation.value(value))
+            {
+                operation.variables.insert(name, value);
+            }
         }
         Ok(operation)
     }
 
     pub(super) fn root(
         &self,
-    ) -> Result<(bool, &gql::SelectionSet, &[gql::VariableDefinition]), ConnectorFailure> {
+    ) -> Result<
+        (
+            bool,
+            &'doc gql::SelectionSet,
+            &'doc [gql::VariableDefinition],
+        ),
+        ConnectorFailure,
+    > {
         let operation = self
             .document
             .definitions
@@ -200,7 +207,12 @@ impl<'doc> Operation<'doc> {
     fn value(&self, value: &gql::Value) -> Option<Value> {
         use gql::Value as G;
         Some(match value {
-            G::Variable(name) => return self.variable(name).cloned(),
+            G::Variable(name) => {
+                return self.variable(name).cloned().or_else(|| {
+                    let value = self.inputs.as_ref()?.get(name.as_str())?;
+                    sonic_rs::from_value(value).ok()
+                })
+            }
             G::Null => Value::Null,
             G::Boolean(value) => Value::Bool(*value),
             G::Int(value) => Value::from(value.as_i64()?),
@@ -636,7 +648,8 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            variables: Map::from_iter([("hide".into(), Value::Bool(true))]),
+            inputs: None,
+            variables: HashMap::from([("hide", Value::Bool(true))]),
         };
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
@@ -677,7 +690,8 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            variables: Map::new(),
+            inputs: None,
+            variables: HashMap::new(),
         };
         let selection = Selection::parse(
             r#"
@@ -745,7 +759,8 @@ mod tests {
             .into_static();
         let operation = Operation {
             document: &document,
-            variables: Map::new(),
+            inputs: None,
+            variables: HashMap::new(),
         };
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
@@ -804,7 +819,8 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            variables: Map::new(),
+            inputs: None,
+            variables: HashMap::new(),
         };
         let (_, root, _) = operation.root().unwrap();
         for (input, expected) in [
@@ -866,7 +882,8 @@ mod tests {
             document: &parse_query::<String>("{ search(filter: { name: null }) }")
                 .unwrap()
                 .into_static(),
-            variables: Map::new(),
+            inputs: None,
+            variables: HashMap::new(),
         };
         let schema = parse_schema(
             r#"
