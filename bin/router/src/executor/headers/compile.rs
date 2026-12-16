@@ -164,12 +164,6 @@ impl HeaderRuleCompiler<Vec<ResponseHeaderRule>> for config::ResponseHeaderRule 
 
 pub fn compile_headers_plan(
     cfg: &config::HeadersConfig,
-) -> Result<HeaderRulesPlan, HeaderRuleCompileError> {
-    compile_headers_plan_for_supergraph(cfg, None)
-}
-
-pub(crate) fn compile_headers_plan_for_supergraph(
-    cfg: &config::HeadersConfig,
     planner: Option<&Planner>,
 ) -> Result<HeaderRulesPlan, HeaderRuleCompileError> {
     let mut request_plan = RequestHeaderRules::default();
@@ -380,10 +374,7 @@ mod tests {
     use http::HeaderName;
 
     use crate::executor::headers::{
-        compile::{
-            build_header_value, compile_headers_plan, compile_headers_plan_for_supergraph,
-            HeaderRuleCompiler,
-        },
+        compile::{build_header_value, compile_headers_plan, HeaderRuleCompiler},
         errors::HeaderRuleCompileError,
         plan::{HeaderAggregationStrategy, RequestHeaderRule, ResponseHeaderRule},
     };
@@ -406,10 +397,10 @@ mod tests {
             }))
             .unwrap();
             assert!(matches!(
-                compile_headers_plan(&cfg),
+                compile_headers_plan(&cfg, None),
                 Err(HeaderRuleCompileError::RegexBuild(_))
             ));
-            let result = compile_headers_plan_for_supergraph(&cfg, Some(&planner));
+            let result = compile_headers_plan(&cfg, Some(&planner));
             if should_skip {
                 let plan = result.unwrap();
                 assert!(!plan.request.by_subgraph.contains_key(name));
