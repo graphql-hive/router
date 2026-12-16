@@ -18,7 +18,9 @@ pub type FetchId = u64;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// After this long the copy is revalidated with the CDN on the next read.
+    /// After this long the copy is revalidated with the CDN on the next read. Also
+    /// the most replicas can disagree while the CDN works: lower means replicas
+    /// pick up a publish sooner, at one CDN request per key per replica per window.
     pub fresh: Millis,
     /// A copy nobody read for this long is dropped from memory.
     pub idle: Millis,
