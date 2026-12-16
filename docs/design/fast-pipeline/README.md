@@ -454,6 +454,7 @@ Spec over parity:
 
 - A document with several operations and no `operationName` is a 400.
 - `@skip(if: $s)` with an explicit null writes the field (the spec skips only on true).
+- `@include(if: null)` leaves the field out everywhere (the spec includes only on true).
 - An unknown `__bar` field is a validation error.
 - A null in a non-null field gets a `NON_NULL_VIOLATION` error with its path.
 - Unknown or inaccessible enum values become a field error and a null, per list item too (the

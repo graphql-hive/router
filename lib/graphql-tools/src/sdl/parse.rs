@@ -57,6 +57,8 @@ impl<'a> P<'a> {
         let raw = self.raw();
         if !raw.starts_with("\"\"\"") {
             check_string(raw).map_err(|e| self.lx.err(&e))?;
+        } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
+            return Err(self.lx.err("unterminated block string"));
         }
         self.lx.bump();
         Ok(raw)
@@ -297,5 +299,14 @@ impl<'a> P<'a> {
             }
             _ => Err(self.lx.err("expected a value")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unterminated_block_string_is_an_error() {
+        assert!(super::parse("type Query{x(a:String=\"\"\"").is_err());
+        assert!(super::parse("type Query @a(b: \"\"\"ab").is_err());
     }
 }

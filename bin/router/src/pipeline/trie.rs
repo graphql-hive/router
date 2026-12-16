@@ -84,7 +84,54 @@ impl<'p> Trie<'p> {
         for path in paths {
             trie.add_path(path.iter().copied());
         }
+        trie.copy_fields_into_fragments();
         trie
+    }
+
+    // readers check a field under both the plain node and its `Fragment(T)` child, and the
+    // typed hit wins. so the typed subtree has to hold everything the plain one does, or
+    // a rejection under the plain path gets lost when both have the same field.
+    // parents always sit before their children in `nodes`, so walking by index top-down
+    // sees every copy before it has to pass it further down.
+    fn copy_fields_into_fragments(&mut self) {
+        let mut i = 0;
+        while i < self.nodes.len() {
+            let fragments: Vec<PathIndex> = self.nodes[i]
+                .children
+                .iter()
+                .filter(|(segment, _)| matches!(segment, PathSegment::Fragment(_)))
+                .map(|(_, child)| *child)
+                .collect();
+            for fragment in fragments {
+                self.copy_children(PathIndex::new(i), fragment, true);
+            }
+            i += 1;
+        }
+    }
+
+    // `to` is never inside `from`'s copied children (fields only at the top), so no loops
+    fn copy_children(&mut self, from: PathIndex, to: PathIndex, fields_only: bool) {
+        let children: Vec<(PathSegment<'p>, PathIndex)> = self.nodes[from.get()]
+            .children
+            .iter()
+            .filter(|(segment, _)| !fields_only || matches!(segment, PathSegment::Field(_)))
+            .map(|(segment, child)| (*segment, *child))
+            .collect();
+        for (segment, child) in children {
+            let target = match self.nodes[to.get()].children.get(&segment) {
+                Some(target) => *target,
+                None => {
+                    let target = PathIndex::new(self.nodes.len());
+                    self.nodes.push(PathNode::default());
+                    self.nodes[to.get()].children.insert(segment, target);
+                    target
+                }
+            };
+            if self.nodes[child.get()].marked {
+                self.nodes[target.get()].marked = true;
+            }
+            self.copy_children(child, target, false);
+        }
     }
 
     pub(crate) fn add_path(&mut self, segments: impl Iterator<Item = PathSegment<'p>>) {
@@ -126,5 +173,46 @@ impl<'p> Trie<'p> {
         let child_path_position = parent_node.children.get(&segment).copied()?;
         let child_node = &self.nodes[child_path_position.get()];
         Some((child_path_position, child_node.marked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PathSegment::{Field, Fragment};
+
+    // `{ node { profile { email } ... on User { profile { ssn } } } }`: both rejections
+    // have to show up under the typed `profile`, readers pick that one over the plain one
+    #[test]
+    fn typed_subtree_keeps_plain_rejections() {
+        let trie = Trie::from_paths(&[
+            vec![Field("node"), Field("profile"), Field("email")],
+            vec![
+                Field("node"),
+                Fragment("User"),
+                Field("profile"),
+                Field("ssn"),
+            ],
+        ]);
+        let (node, _) = trie
+            .find_segment_at_position(PathIndex::root(), Field("node"))
+            .unwrap();
+        let (user, _) = trie
+            .find_segment_at_position(node, Fragment("User"))
+            .unwrap();
+        let (profile, marked) = trie
+            .find_segment_at_position(user, Field("profile"))
+            .unwrap();
+        assert!(!marked);
+        assert_eq!(
+            trie.find_segment_at_position(profile, Field("email"))
+                .map(|(_, m)| m),
+            Some(true)
+        );
+        assert_eq!(
+            trie.find_segment_at_position(profile, Field("ssn"))
+                .map(|(_, m)| m),
+            Some(true)
+        );
     }
 }

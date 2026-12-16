@@ -291,16 +291,8 @@ mod tests {
     use crate::query_planner::planner::doc::parse;
     use hive_console_sdk::agent::utils::normalize_operation;
 
-    /// The SDK's normalized text, the way the hash was taken of it before: the SDK used to
-    /// hand graphql-tools' printer its document and minify that, which prints a float literal
-    /// as `0` and an anonymous subscription without its variables
     fn sdk_normalized(text: &str) -> String {
-        let normalized = normalize_operation(&parse(text).unwrap()).replace("0.0", "0");
-        let Some(rest) = normalized.strip_prefix("subscription(") else {
-            return normalized;
-        };
-        let end = rest.find(')').unwrap();
-        format!("subscription{}", &rest[end + 1..])
+        normalize_operation(&parse(text).unwrap())
     }
 
     fn same(text: &str) {

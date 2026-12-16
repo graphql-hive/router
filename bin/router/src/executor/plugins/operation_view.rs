@@ -650,7 +650,7 @@ impl<'a> Ctx<'a> {
             };
             match directive.name {
                 "skip" => condition() != Some(true),
-                "include" => condition() != Some(false),
+                "include" => condition() == Some(true),
                 _ => true,
             }
         })
@@ -690,6 +690,20 @@ mod tests {
             .schema_metadata();
         let doc = crate::query_planner::planner::doc::parse("subscription { tick }").unwrap();
         assert!(OperationView::parsed(&doc, None, &schema, None, true).is_none());
+    }
+
+    // `@include(if: null)` leaves the field out, same as when it runs
+    #[test]
+    fn include_with_a_null_condition_is_off() {
+        with_operation(
+            "query($i: Boolean) { node(id: 1) @include(if: $i) { id } }",
+            r#"{"i": null}"#,
+            |operation| {
+                let mut included = Vec::new();
+                operation.walk_fields(|field| included.push(field.is_included()));
+                assert!(!included[0]);
+            },
+        );
     }
 
     #[test]

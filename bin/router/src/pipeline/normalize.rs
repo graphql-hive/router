@@ -409,10 +409,12 @@ impl<'d> SelectionWalker<'d> {
     }
 
     /// `@skip(if: true)` and `@include(if: false)` written as literals turn a selection off for
-    /// every request; a variable may turn it on
+    /// every request; a variable may turn it on. With the variables in hand an `@include` that
+    /// isn't true (null and unbound too) is off
     fn may_execute(&self, dirs: &[Dir<'_>]) -> bool {
         dirs.iter().all(|dir| match dir.name {
             "skip" => self.if_value(dir) != Some(true),
+            "include" if self.vars.is_some() => self.if_value(dir) == Some(true),
             "include" => self.if_value(dir) != Some(false),
             _ => true,
         })

@@ -332,7 +332,8 @@ impl DemandControlRuntime {
         if let RequestKind::Entities(aliases) = &request.kind {
             if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
                 let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
-                    when_cost(program, &alias.when, cost(std::slice::from_ref(item)))
+                    let expr = router_vars(program, cost(std::slice::from_ref(item)));
+                    when_cost(program, &alias.when, expr)
                 });
                 return CostExpr::Add(costs.collect());
             }

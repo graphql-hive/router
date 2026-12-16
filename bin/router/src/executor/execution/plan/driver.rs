@@ -42,6 +42,8 @@ pub(crate) struct RunOptions<'a, 'g, 'p> {
     pub errors_before: bool,
     /// The root fields the router answers itself, see `OperationRun::answer_root`
     pub local: Option<Bytes>,
+    /// The fields authorization or a plugin nulls: a mutation stops when they null `data`
+    pub rejected: Option<&'a crate::pipeline::trie::Trie<'a>>,
 }
 
 /// Runs the plan: sends the subgraph requests and merges what they answer
@@ -65,6 +67,7 @@ pub(crate) async fn run_query_plan<'p>(
         dedupe,
         errors_before,
         local,
+        rejected,
     } = options;
     // a plugin can turn dedupe off, never on for a mutation: two of them are two side effects
     let dedupe = dedupe && !program.mutation;
@@ -89,7 +92,7 @@ pub(crate) async fn run_query_plan<'p>(
     let mut last = None;
     let mut stop = false;
     loop {
-        run.prepare_ready_requests(&mut outgoing);
+        run.prepare_ready_requests_with(&mut outgoing, rejected);
         for PreparedRequest {
             ticket: request,
             mut body,

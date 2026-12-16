@@ -1570,6 +1570,116 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             |p: super::QueryPlan<super::Planning>| p.into_executable().schedule().fetch_count();
         assert_eq!(count(flat), count(plain));
     }
+
+    /// `run_with`, planned with entity reuse on or off
+    fn run_reusing(
+        sdl: &str,
+        query: &str,
+        reuse: bool,
+        answer: impl Fn(&str) -> &'static str,
+    ) -> (String, Vec<String>) {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let parsed = parse(query);
+        let mut planning = input(&parsed, &[], false);
+        planning.reuse = reuse;
+        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let reply = answer(&body);
+                sent.push(body);
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        (String::from_utf8(run.finish().0).unwrap(), sent)
+    }
+
+    // the same selection under two keys is two `_entities` lists: one shared alias sends
+    // only the first fetch's representations
+    #[test]
+    fn same_selection_under_two_keys_sends_both_representations() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) {
+  fromA: Product @join__field(graph: A)
+  fromC: Product @join__field(graph: C)
+}
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: B, key: "sku") @join__type(graph: C, key: "sku") {
+  id: ID! @join__field(graph: A) @join__field(graph: B)
+  sku: ID! @join__field(graph: B) @join__field(graph: C)
+  price: Int @join__field(graph: B)
+}
+"#;
+        let (_, sent) = run_reusing(SDL, "{ fromA { price } fromC { price } }", false, |body| {
+            if body.contains("_entities") {
+                r#"{"data":{}}"#
+            } else if body.contains("fromA") {
+                r#"{"data":{"fromA":{"__typename":"Product","id":"1"}}}"#
+            } else {
+                r#"{"data":{"fromC":{"__typename":"Product","sku":"s1"}}}"#
+            }
+        });
+        let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+        assert!(
+            entities.iter().any(|b| b.contains(r#""id":"1""#)),
+            "{sent:#?}"
+        );
+        assert!(
+            entities.iter().any(|b| b.contains(r#""sku":"s1""#)),
+            "{sent:#?}"
+        );
+    }
+
+    // with entity reuse, a subtype fragment's fields under an interface position are there
+    // for that subtype only: `... on User { name }` doesn't make a Product's `name` reusable
+    #[test]
+    fn reuse_skips_fields_of_a_narrower_fragment() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) {
+  nodes: [Node] @join__field(graph: A)
+  featured: Product @join__field(graph: B)
+}
+interface Node @join__type(graph: A) { id: ID! name: String }
+type User implements Node @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Node") { id: ID! name: String }
+type Product implements Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__implements(graph: A, interface: "Node") {
+  id: ID!
+  name: String @join__field(graph: A)
+  title: String @join__field(graph: A)
+}
+"#;
+        for query in [
+            "{ nodes { __typename id ...U ...P } featured { id name } } fragment U on User { name } fragment P on Product { name: title }",
+            "{ nodes { __typename id ... on User { name } ... on Product { name: title } } featured { id name } }",
+        ] {
+            let (response, _) = run_reusing(SDL, query, true, |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"name":"THE NAME"}]}}"#
+                } else if body.contains("nodes") {
+                    r#"{"data":{"nodes":[{"__typename":"Product","id":"1","name":"THE TITLE"}]}}"#
+                } else {
+                    r#"{"data":{"featured":{"__typename":"Product","id":"1"}}}"#
+                }
+            });
+            assert!(
+                response.contains(r#""featured":{"id":"1","name":"THE NAME"}"#),
+                "{query}: {response}"
+            );
+        }
+    }
 }
 
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as

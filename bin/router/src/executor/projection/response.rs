@@ -445,8 +445,12 @@ pub(crate) fn valid_enum(run: &OperationRun, e: &FieldLayout, cell: Cell) -> boo
 
 /// Whether the root's fields `done` picks make `data` null. Only for mutations, between their
 /// fields, so writing them out once more is fine.
-pub fn root_is_null(run: &OperationRun, done: impl Fn(u16) -> bool) -> bool {
-    let mut w = Writer::new(run, None);
+pub(crate) fn root_is_null(
+    run: &OperationRun,
+    rejected: Option<&Trie>,
+    done: impl Fn(u16) -> bool,
+) -> bool {
+    let mut w = Writer::new(run, rejected);
     let l = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
     for e in l.entries.iter() {
@@ -461,8 +465,18 @@ pub fn root_is_null(run: &OperationRun, done: impl Fn(u16) -> bool) -> bool {
             Cell::Object { first, .. } => run.arena.cells[(first + e.cell_index as u32) as usize],
             _ => Cell::Missing,
         };
+        // a root field authorization nulled, or one with nulled fields under it
+        let found = rejected.and_then(|trie| {
+            trie.find_segment_at_position(PathIndex::root(), PathSegment::Field(entry_key(e)))
+        });
+        let at = match found {
+            Some((_, true)) if e.non_null_mask & 1 != 0 => return true,
+            Some((_, true)) => continue,
+            Some((child, false)) => Some(child),
+            None => None,
+        };
         scratch.clear();
-        if w.value::<false>(e, cell, 0, None, None, 0, &mut scratch) == W::Null {
+        if w.value::<false>(e, cell, 0, at, None, 0, &mut scratch) == W::Null {
             return true;
         }
     }

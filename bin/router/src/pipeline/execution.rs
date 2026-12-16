@@ -380,6 +380,7 @@ pub async fn execute_plan<'exec>(
                             .is_some_and(|(_, errors)| !errors.is_empty()),
                     },
                     local: planned_request.introspection_data.clone(),
+                    rejected: rejected.as_ref(),
                     ..Default::default()
                 },
             )

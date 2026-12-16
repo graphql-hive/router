@@ -217,6 +217,7 @@ pub(crate) async fn defer_query_plan(
                 dedupe,
                 errors_before,
                 local: d.local.clone(),
+                rejected: trie.as_ref(),
                 ..Default::default()
             },
         );

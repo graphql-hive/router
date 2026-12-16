@@ -838,6 +838,46 @@ mod repeated_mutation_field_e2e_tests {
         assert_eq!(cost, Some(32));
     }
 
+    /// Entity fetches whose `@defer` conditions are off are still costed: their guarded
+    /// fields cost on the router's own `$__none_k`, that the client doesn't send
+    #[ntex::test]
+    async fn entity_aliases_with_conditions_are_costed_with_router_vars() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph-cost-weight.graphql
+                  defer:
+                    enabled: true
+                  demand_control:
+                    enabled: true
+                    operation_cost:
+                      max: 100000
+                      mode: measure
+                      expose_headers:
+                        estimated: true
+                    subgraphs_budget:
+                      mode: measure
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let plain_query = "{ topProducts { upc inStock reviews { body } } }";
+        let deferred_query = "query($d1: Boolean!, $d2: Boolean!) { topProducts { upc ... @defer(if: $d1) { inStock } ... @defer(if: $d2) { reviews { body } } } }";
+        let plain = router.send_graphql_request(plain_query, None, None).await;
+        let vars = Some(sonic_rs::json!({ "d1": false, "d2": false }));
+        let deferred = router
+            .send_graphql_request(deferred_query, vars, None)
+            .await;
+        let plain = plain.cost_header("x-cost-estimated");
+        assert!(plain.unwrap() >= 100, "weight is part of the plain cost");
+        assert_eq!(deferred.cost_header("x-cost-estimated"), plain);
+    }
+
     /// Both earlier `create`s are off: the last one goes on its own, and the router tells `a`
     /// that each earlier one is off (`$__none_k`)
     #[ntex::test]

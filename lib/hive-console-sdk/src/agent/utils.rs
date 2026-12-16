@@ -526,6 +526,10 @@ impl<'d, 'a> Minified<'d, 'a> {
             self.word(name);
         }
         let mut vars: Vec<_> = self.doc.vars(op.vars).iter().collect();
+        // an anonymous subscription goes out without its variables, like it always did
+        if op.name.is_none() && matches!(op.kind, OpKind::Subscription) {
+            vars.clear();
+        }
         vars.sort_unstable_by(|a, b| a.name.cmp(b.name));
         if !vars.is_empty() {
             self.punct("(");
@@ -666,7 +670,7 @@ impl<'d, 'a> Minified<'d, 'a> {
                 self.word(name);
             }
             Value::Int(_) => self.word("0"),
-            Value::Float(_) => self.word("0.0"),
+            Value::Float(_) => self.word("0"),
             Value::Str(_) => self.word("\"\""),
             Value::Bool(b) => self.word(if *b { "true" } else { "false" }),
             Value::Null => self.word("null"),
@@ -2569,7 +2573,7 @@ mod normalize_tests {
         assert_eq!(
             normalize_operation(&doc::parse(text).unwrap()),
             "query A($a:[String!]=[\"\"]$b:Int=0)@d(a:\"\" z:0){...F@s(z:0 a:0)\
-             ...on T@i(a:null b:true){y z}hello(x:0 y:0.0)}\
+             ...on T@i(a:null b:true){y z}hello(x:0 y:0)}\
              fragment F on T@a@b(z:0 a:0){x y}"
         );
     }

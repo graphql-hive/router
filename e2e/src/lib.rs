@@ -9,6 +9,8 @@ mod authorization_directives_reject;
 #[cfg(test)]
 mod authorization_plugin_authentication;
 #[cfg(test)]
+mod authorization_rejected_paths;
+#[cfg(test)]
 mod body_limit;
 #[cfg(test)]
 mod cache;

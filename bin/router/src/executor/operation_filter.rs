@@ -130,8 +130,8 @@ pub fn filter_doc<'exec>(
         out: vec![false; doc.fields.len()],
         kept: vec![false; doc.fields.len()],
         empty: Vec::new(),
-        left_at: ahash::HashSet::default(),
-        known_left: ahash::HashSet::default(),
+        left_at: HashMap::default(),
+        known_left: HashMap::default(),
         collect_left: false,
         kept_typed: ahash::HashSet::default(),
         abstract_out: Vec::new(),
@@ -146,7 +146,7 @@ pub fn filter_doc<'exec>(
         ctx.collect_left = true;
         ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
         ctx.collect_left = false;
-        if empty.iter().any(|at| ctx.left_at.contains(at)) {
+        if empty.iter().any(|at| covered(&ctx.left_at, at)) {
             ctx.known_left = std::mem::take(&mut ctx.left_at);
             ctx.restart();
             ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
@@ -174,10 +174,11 @@ struct DocContext<'exec> {
     out: Vec<bool>,
     kept: Vec<bool>,
     /// Where a field with a selection set had nothing left, and where one kept something
-    empty: Vec<u64>,
-    left_at: ahash::HashSet<u64>,
+    /// (keyed by the path's field names only, see `covered`)
+    empty: Vec<Vec<PathSegment<'exec>>>,
+    left_at: HashMap<u64, Vec<Vec<PathSegment<'exec>>>>,
     /// `left_at` of an earlier walk
-    known_left: ahash::HashSet<u64>,
+    known_left: HashMap<u64, Vec<Vec<PathSegment<'exec>>>>,
     collect_left: bool,
     /// Kept fields right under an object type's fragment: `nodes|Img.label`
     kept_typed: ahash::HashSet<u64>,
@@ -394,8 +395,7 @@ impl<'exec> DocContext<'exec> {
                     // nothing left here, but `{ user { email } user { name } }` still has
                     // `user`: a later walk knows that and leaves it be
                     if self.written_twice(i) {
-                        let at = self.path_key();
-                        if self.known_left.contains(&at) {
+                        if covered(&self.known_left, &self.path) {
                             self.path.pop();
                             self.out[i as usize] = true;
                             return Ok(Walked {
@@ -403,12 +403,14 @@ impl<'exec> DocContext<'exec> {
                                 left: false,
                             });
                         }
-                        self.empty.push(at);
+                        self.empty.push(self.path.clone());
                     }
                     self.reject_here();
                 } else if self.collect_left {
-                    let at = self.path_key();
-                    self.left_at.insert(at);
+                    self.left_at
+                        .entry(fields_key(&self.path))
+                        .or_default()
+                        .push(self.path.clone());
                 }
                 w.null.is_propagate() || !w.left
             }
@@ -599,6 +601,44 @@ impl<'exec> DocContext<'exec> {
             Some(_) => true,
         }
     }
+}
+
+/// Is something left at `at`, or at a less specific path that hits the same object? Leaving out
+/// a fragment segment only widens a path: `node.profile` covers `node|User.profile`, but
+/// `node|Doc.profile` doesn't, and `node|User.profile` doesn't cover `node.profile` either
+/// (a Doc there would have nothing).
+fn covered(left: &HashMap<u64, Vec<Vec<PathSegment<'_>>>>, at: &[PathSegment<'_>]) -> bool {
+    let Some(paths) = left.get(&fields_key(at)) else {
+        return false;
+    };
+    paths.iter().any(|p| widens(p, at))
+}
+
+/// `at` with some fragment segments dropped is `wide`
+fn widens(wide: &[PathSegment<'_>], at: &[PathSegment<'_>]) -> bool {
+    let mut wide = wide.iter().peekable();
+    for segment in at {
+        if wide.peek() == Some(&segment) {
+            wide.next();
+            continue;
+        }
+        if !matches!(segment, PathSegment::Fragment(_)) {
+            return false;
+        }
+    }
+    wide.next().is_none()
+}
+
+/// A path's hash with its fragment segments left out
+fn fields_key(path: &[PathSegment<'_>]) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
+    for segment in path {
+        if let PathSegment::Field(name) = segment {
+            name.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn hash_path(path: &[PathSegment<'_>]) -> u64 {

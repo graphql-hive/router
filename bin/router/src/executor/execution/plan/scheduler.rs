@@ -33,6 +33,15 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// The requests that can go now, with their bodies. Requests with nothing to send are
     /// finished on the spot (and may make more ready).
     pub fn prepare_ready_requests(&mut self, out: &mut Vec<PreparedRequest>) {
+        self.prepare_ready_requests_with(out, None)
+    }
+
+    /// Same, with the fields authorization or a plugin nulls, for where a mutation stops
+    pub(crate) fn prepare_ready_requests_with(
+        &mut self,
+        out: &mut Vec<PreparedRequest>,
+        rejected: Option<&crate::pipeline::trie::Trie>,
+    ) {
         let mut i = 0;
         while i < self.buffers.state.len() {
             if self.buffers.state[i] != RequestState::Waiting || self.buffers.waiting_on[i] != 0 {
@@ -49,7 +58,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                     i += 1;
                     continue;
                 }
-                if self.data_is_null() {
+                if self.data_is_null(rejected) {
                     tracing::debug!(
                         target: crate::telemetry::logging::targets::GRAPHQL_EXECUTION,
                         "a mutation field made `data` null, the fields after it don't run",
@@ -116,7 +125,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     }
 
     /// Whether the mutation fields done so far make `data` null
-    pub(super) fn data_is_null(&self) -> bool {
+    pub(super) fn data_is_null(&self, rejected: Option<&crate::pipeline::trie::Trie>) -> bool {
         // a null with no error is a subgraph breaking its schema, not a failed field: the
         // fields after it still run. `failed`, not `errors`: `@defer` takes the errors as it
         // sends them, before the next mutation field is ready
@@ -128,7 +137,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 self.buffers.state[j] == RequestState::Done && r.root_cells.contains(&cell)
             })
         };
-        crate::executor::projection::response::root_is_null(self, done)
+        crate::executor::projection::response::root_is_null(self, rejected, done)
     }
 
     pub(super) fn finish_request(&mut self, i: u32) {

@@ -600,7 +600,7 @@ fn runs(dirs: &[Dir<'_>], doc: &Doc<'_>, ctx: &IntrospectionContext) -> bool {
         };
         match dir.name {
             "skip" => condition() != Some(true),
-            "include" => condition() != Some(false),
+            "include" => condition() == Some(true),
             _ => true,
         }
     })

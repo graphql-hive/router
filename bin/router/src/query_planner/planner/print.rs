@@ -78,9 +78,14 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
         // takes it whatever the cap, else the last one with room
         let group = out.iter().rev().take_while(|r| batch(r)).count();
         let at = out.len() - group;
+        // same body and same representations: a fetch keyed or requiring differently needs its
+        // own list, the alias builds the representations of its first fetch only
+        let same_alias = |a: &Alias| {
+            a.body == body && x.ctx.is_empty() && p.fetches[a.fetches[0] as usize].reps == x.reps
+        };
         let shared = out[at..]
             .iter()
-            .position(|r| x.ctx.is_empty() && r.aliases.iter().any(|a| a.body == body));
+            .position(|r| r.aliases.iter().any(same_alias));
         let room =
             (group > 0 && out[out.len() - 1].aliases.len() < max_aliases(x.sg)).then(|| group - 1);
         let same = shared.or(room).map(|i| &mut out[at + i]);
@@ -101,11 +106,7 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
             }
         };
         // each @fromContext fetch keeps its own alias: its own variables
-        match req
-            .aliases
-            .iter_mut()
-            .find(|a| a.body == body && x.ctx.is_empty())
-        {
+        match req.aliases.iter_mut().find(|a| same_alias(a)) {
             Some(a) => a.fetches.push(f),
             None => req.aliases.push(Alias {
                 fetches: vec![f],

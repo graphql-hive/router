@@ -221,7 +221,7 @@ pub struct Defer {
     pub parent: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct RepresentationPlan {
     pub ty: TypeId,
     /// key index in the schema
