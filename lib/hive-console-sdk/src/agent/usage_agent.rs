@@ -433,7 +433,13 @@ impl UsageAgentExt for UsageAgent {
         }
 
         if let AddStatus::Full { drained } = inner.buffer.add(execution_report).await {
-            inner.handle_drained(drained).await?;
+            // sent in the background, so the request that filled the buffer never waits on Hive
+            let agent = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(e) = agent.inner().handle_drained(drained).await {
+                    tracing::error!(target: USAGE_REPORTING_TARGET, error = ?e, "Failed to send usage reports");
+                }
+            });
         }
 
         Ok(())
@@ -1348,6 +1354,43 @@ mod tests {
             .build();
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_buffer_does_not_wait_for_a_hanging_endpoint(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // takes the connection, never answers: a Hive that hangs
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let usage_agent = UsageAgent::builder()
+            .token("Token".into())
+            .endpoint(format!("http://{address}/usage"))
+            .buffer_size(1)
+            .build()?;
+
+        // every report fills the buffer and starts a send that never finishes
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..10 {
+                usage_agent
+                    .add_report_with_request(
+                        make_simple_report(Some("Q"), OperationType::Query),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("adding a report must not wait for the send");
+
+        Ok(())
     }
 }
 
