@@ -1,0 +1,79 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@cost", "@listSize"]) {
+  query: Query
+}
+
+scalar link__Import
+directive @link(url: String!, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+enum link__Purpose { EXECUTION SECURITY }
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!) repeatable on OBJECT | INPUT_OBJECT | ENUM | SCALAR
+directive @join__field(graph: join__Graph!) repeatable on FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @cost(weight: Int!) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | ENUM | SCALAR
+directive @listSize(
+  assumedSize: Int
+  requireOneSlicingArgument: Boolean = true
+  slicingArguments: [String!]
+  sizedFields: [String!]
+) on FIELD_DEFINITION
+
+enum join__Graph {
+  PRESS @join__graph(name: "press", url: "http://0.0.0.0:4200/press")
+  GALLERY @join__graph(name: "gallery", url: "http://0.0.0.0:4200/gallery")
+}
+
+type Query @join__type(graph: PRESS) @join__type(graph: GALLERY) {
+  proof(spec: PrintSpec! @cost(weight: 3)): Proof! @cost(weight: 2) @join__field(graph: PRESS)
+  portfolio(window: Window!): Portfolio! @join__field(graph: GALLERY)
+    @listSize(
+      slicingArguments: ["window.range.limit"]
+      sizedFields: ["featured", "archive { prints }"]
+      requireOneSlicingArgument: true
+    )
+  reprints(codes: [ID!]!): [Print!]! @join__field(graph: GALLERY)
+    @listSize(slicingArguments: ["codes"])
+  samples(count: Int): [Print!]! @join__field(graph: GALLERY)
+    @listSize(assumedSize: 4, slicingArguments: ["count"], requireOneSlicingArgument: false)
+}
+
+input PrintSpec @join__type(graph: PRESS) {
+  dpi: Int! @cost(weight: 5)
+}
+
+type Proof @join__type(graph: PRESS) @cost(weight: 7) {
+  finish: Finish!
+  ink: Milliliters!
+}
+
+enum Finish @join__type(graph: PRESS) @cost(weight: 11) {
+  MATTE @join__enumValue(graph: PRESS)
+  GLOSS @join__enumValue(graph: PRESS)
+}
+
+scalar Milliliters @join__type(graph: PRESS) @cost(weight: 13)
+
+input Window @join__type(graph: GALLERY) {
+  range: PrintRange!
+}
+
+input PrintRange @join__type(graph: GALLERY) {
+  limit: Int!
+}
+
+type Portfolio @join__type(graph: GALLERY) {
+  featured: [Print!]!
+  archive: Archive!
+}
+
+type Archive @join__type(graph: GALLERY) {
+  prints: [Print!]!
+}
+
+type Print @join__type(graph: GALLERY) {
+  caption: String!
+  colors: [String!]! @listSize(assumedSize: 6, requireOneSlicingArgument: false)
+}

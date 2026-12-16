@@ -1,0 +1,3 @@
+mutation ArchiveEpisode {
+  archiveEpisode(recording: "night-shift-42")
+}

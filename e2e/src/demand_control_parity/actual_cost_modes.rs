@@ -31,60 +31,60 @@ actual_cost_mode: {mode}
         assert_call_counts(&outcome, &label, expected_call_counts(&fixture));
     }
 
-    // basic_fragments: est=12, act=2; products(est=12, act=2 / null)
+    // radio returned two clips instead of ten
     #[ntex::test]
-    async fn basic_fragments_by_subgraph() {
-        run_case(basic_fragments(), "by_subgraph", 12.0, 2.0).await
+    async fn radio_highlights_by_subgraph() {
+        run_case(radio_highlights(), "by_subgraph", 13.0, 5.0).await
     }
     #[ntex::test]
-    async fn basic_fragments_by_response_shape() {
-        run_case(basic_fragments(), "by_response_shape", 12.0, 2.0).await
-    }
-
-    // basic_mutation: est=10, act=0; products(est=10, act=0 / null)
-    #[ntex::test]
-    async fn basic_mutation_by_subgraph() {
-        run_case(basic_mutation(), "by_subgraph", 10.0, 0.0).await
-    }
-    #[ntex::test]
-    async fn basic_mutation_by_response_shape() {
-        run_case(basic_mutation(), "by_response_shape", 10.0, 0.0).await
+    async fn radio_highlights_by_response_shape() {
+        run_case(radio_highlights(), "by_response_shape", 13.0, 5.0).await
     }
 
-    // federated_ships_required:
-    // by_subgraph        : est=140, act=15, users(est=110,act=6), vehicles(est=30,act=9)
-    // by_response_shape  : est=140, act=3,  est_by_sg same, act_by_sg null
+    // the mutation surcharge only applies to the estimate
     #[ntex::test]
-    async fn federated_ships_required_by_subgraph() {
-        run_case(federated_ships_required(), "by_subgraph", 140.0, 15.0).await
+    async fn archive_episode_by_subgraph() {
+        run_case(archive_episode(), "by_subgraph", 10.0, 0.0).await
     }
     #[ntex::test]
-    async fn federated_ships_required_by_response_shape() {
-        run_case(federated_ships_required(), "by_response_shape", 140.0, 3.0).await
+    async fn archive_episode_by_response_shape() {
+        run_case(archive_episode(), "by_response_shape", 10.0, 0.0).await
     }
 
-    // federated_ships_fragment:
-    // by_subgraph        : est=40, act=15, users(est=20,act=5), vehicles(est=20,act=10)
-    // by_response_shape  : est=40, act=12, est_by_sg same, act_by_sg null
+    // hike_effort:
+    // trips returns two hikes with routes, then two hikes with effort (4 + 4)
+    // terrain adds two trails and three segments, but only hikes and effort reach the client
     #[ntex::test]
-    async fn federated_ships_fragment_by_subgraph() {
-        run_case(federated_ships_fragment(), "by_subgraph", 40.0, 15.0).await
+    async fn hike_effort_by_subgraph() {
+        run_case(hike_effort(), "by_subgraph", 150.0, 13.0).await
     }
     #[ntex::test]
-    async fn federated_ships_fragment_by_response_shape() {
-        run_case(federated_ships_fragment(), "by_response_shape", 40.0, 12.0).await
+    async fn hike_effort_by_response_shape() {
+        run_case(hike_effort(), "by_response_shape", 150.0, 4.0).await
     }
 
-    // custom_costs:
-    // by_subgraph        : est=127, act=124,
-    //                      subgraphWithCost(121,121), subgraphWithListSize(6,3)
-    // by_response_shape  : est=127, act=124, est_by_sg same, act_by_sg null
+    // trail_maps:
+    // trips returns three hike/route pairs, terrain returns one nearby and two unique trail/map pairs
+    // the response repeats the lake map but doesn't count the entity wrappers
     #[ntex::test]
-    async fn custom_costs_by_subgraph() {
-        run_case(custom_costs(), "by_subgraph", 127.0, 124.0).await
+    async fn trail_maps_by_subgraph() {
+        run_case(trail_maps(), "by_subgraph", 60.0, 12.0).await
     }
     #[ntex::test]
-    async fn custom_costs_by_response_shape() {
-        run_case(custom_costs(), "by_response_shape", 127.0, 124.0).await
+    async fn trail_maps_by_response_shape() {
+        run_case(trail_maps(), "by_response_shape", 60.0, 11.0).await
+    }
+
+    // print_preview:
+    // press costs 42 in both modes
+    // gallery returns seven prints instead of twelve, plus two inputs and two containers
+    // there are no entity fetches, so the two actual costs agree
+    #[ntex::test]
+    async fn print_preview_by_subgraph() {
+        run_case(print_preview(), "by_subgraph", 58.0, 53.0).await
+    }
+    #[ntex::test]
+    async fn print_preview_by_response_shape() {
+        run_case(print_preview(), "by_response_shape", 58.0, 53.0).await
     }
 }

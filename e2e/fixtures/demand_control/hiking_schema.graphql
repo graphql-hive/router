@@ -1,0 +1,46 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
+  query: Query
+}
+
+directive @link(url: String!, for: link__Purpose) repeatable on SCHEMA
+enum link__Purpose { EXECUTION SECURITY }
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+scalar join__FieldSet
+directive @join__type(graph: join__Graph!, key: join__FieldSet) repeatable on OBJECT
+directive @join__field(graph: join__Graph!, external: Boolean, requires: join__FieldSet) repeatable on FIELD_DEFINITION
+
+enum join__Graph {
+  TRIPS @join__graph(name: "trips", url: "http://0.0.0.0:4200/trips")
+  TERRAIN @join__graph(name: "terrain", url: "http://0.0.0.0:4200/terrain")
+}
+
+type Query @join__type(graph: TRIPS) @join__type(graph: TERRAIN) {
+  hikes(day: String!): [Hike!]! @join__field(graph: TRIPS)
+  nearbyTrails(region: String!): [Trail!]! @join__field(graph: TERRAIN)
+}
+
+type Hike @join__type(graph: TRIPS, key: "code") {
+  code: ID!
+  route: Trail!
+  effort: Effort @join__field(graph: TRIPS, requires: "route { segments { climb } }")
+}
+
+type Effort @join__type(graph: TRIPS) {
+  minutes: Int!
+}
+
+type Trail @join__type(graph: TERRAIN, key: "slug") @join__type(graph: TRIPS, key: "slug") {
+  slug: ID!
+  map: TrailMap! @join__field(graph: TERRAIN)
+  segments: [Segment!]! @join__field(graph: TERRAIN) @join__field(graph: TRIPS, external: true)
+}
+
+type Segment @join__type(graph: TERRAIN) @join__type(graph: TRIPS) {
+  climb: Int! @join__field(graph: TERRAIN) @join__field(graph: TRIPS, external: true)
+}
+
+type TrailMap @join__type(graph: TERRAIN) {
+  scale: Int!
+}
