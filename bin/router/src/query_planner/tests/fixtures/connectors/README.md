@@ -1,6 +1,6 @@
 # Connector supergraphs
 
-Each `supergraph.yaml` lists the subgraphs for Rover 2.14.1 (`supergraph.graphql`) and Hive (`supergraph.hive.graphql`). To regenerate the Hive files, run this from the router root with a checkout of [federation-composition-rs](https://github.com/graphql-hive/federation-composition-rs) that supports connectors (revision `e7049fc`):
+Each `supergraph.yaml` lists the subgraphs for Rover 2.14.1 (`supergraph.graphql`) and Hive (`supergraph.hive.graphql`). To regenerate the Hive files, run this from the router root with a checkout of [federation-composition-rs](https://github.com/graphql-hive/federation-composition-rs) that supports connectors:
 
 ```sh
 HIVE_COMPOSITION=/path/to/federation-composition-rs bin/router/src/query_planner/tests/fixtures/connectors/compose-hive.sh
