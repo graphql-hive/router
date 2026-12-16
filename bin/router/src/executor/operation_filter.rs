@@ -102,8 +102,7 @@ impl<'exec> OperationFilterOutput<'exec> {
 /// Walks the parse stage's document with `visitor` deciding on each field and fragment: spreads
 /// are followed into their fragments, a fragment on the type it's already in is see-through, nested fragments fold into the most specific type, and a field reached twice
 /// gets one error. A rejected path names concrete types only, the ones the writer checks objects
-/// against, so a fragment on an interface or union stands for each of its object types. A field
-/// with nothing left under it is a rejected path too (without an error).
+/// against, so a fragment on an interface or union stands for each of its object types.
 pub fn filter_doc<'exec>(
     schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
@@ -129,29 +128,10 @@ pub fn filter_doc<'exec>(
         result: OperationFilterOutput::default(),
         out: vec![false; doc.fields.len()],
         kept: vec![false; doc.fields.len()],
-        empty: Vec::new(),
-        left_at: HashMap::default(),
-        known_left: HashMap::default(),
-        collect_left: false,
         kept_typed: ahash::HashSet::default(),
         abstract_out: Vec::new(),
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
-    // a field with nothing left may be written again where something is: that one walk finds
-    // where things are left, and if it's so, another one leaves those fields be. A request
-    // without an empty field walks once and hashes nothing.
-    if !ctx.empty.is_empty() {
-        let empty = std::mem::take(&mut ctx.empty);
-        ctx.restart();
-        ctx.collect_left = true;
-        ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
-        ctx.collect_left = false;
-        if empty.iter().any(|at| covered(&ctx.left_at, at)) {
-            ctx.known_left = std::mem::take(&mut ctx.left_at);
-            ctx.restart();
-            ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
-        }
-    }
     ctx.keep_typed_ones();
     // a field out at one place and in at another (a fragment spread twice) stays in the
     // requests, the writer nulls it where it's out
@@ -173,25 +153,11 @@ struct DocContext<'exec> {
     /// Per written field: rejected at some place, kept at some place
     out: Vec<bool>,
     kept: Vec<bool>,
-    /// Where a field with a selection set had nothing left, and where one kept something
-    /// (keyed by the path's field names only, see `covered`)
-    empty: Vec<Vec<PathSegment<'exec>>>,
-    left_at: HashMap<u64, Vec<Vec<PathSegment<'exec>>>>,
-    /// `left_at` of an earlier walk
-    known_left: HashMap<u64, Vec<Vec<PathSegment<'exec>>>>,
-    collect_left: bool,
     /// Kept fields right under an object type's fragment: `nodes|Img.label`
     kept_typed: ahash::HashSet<u64>,
     /// Fields denied on an interface or union, with that type: `... on Img { label }` next to
     /// a denied `Node.label` still gets Img's
     abstract_out: Vec<(Vec<PathSegment<'exec>>, &'exec str)>,
-}
-
-/// What a walk of a selection set found: whether a null has to go up, and whether anything of
-/// it is left
-struct Walked {
-    null: NullPropagation,
-    left: bool,
 }
 
 impl<'exec> DocContext<'exec> {
@@ -200,24 +166,17 @@ impl<'exec> DocContext<'exec> {
         sels: &'exec [DocSel],
         parent: &'exec str,
         visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
-    ) -> Result<Walked, OperationFilterError> {
+    ) -> Result<NullPropagation, OperationFilterError> {
         let doc = self.doc;
-        let mut out = Walked {
-            null: NullPropagation::None,
-            left: false,
-        };
+        let mut out = NullPropagation::None;
         for &sel in sels {
             let dirs = doc.sel_dirs(sel);
             if self.is_ignored(dirs) {
-                // still counts as left, like it does for the normalized walk
-                out.left = true;
                 continue;
             }
             let (cond, inner) = match sel {
                 DocSel::Field(i) => {
-                    let w = self.field(i, parent, visitor)?;
-                    out.null = out.null.or(w.null);
-                    out.left |= w.left;
+                    out = out.or(self.field(i, parent, visitor)?);
                     continue;
                 }
                 DocSel::Inline(i) => {
@@ -233,9 +192,7 @@ impl<'exec> DocContext<'exec> {
                 }
             };
             let deferred = self.is_deferred(dirs);
-            let w = self.fragment(cond, doc.set(inner), parent, deferred, visitor)?;
-            out.null = out.null.or(w.null);
-            out.left |= w.left;
+            out = out.or(self.fragment(cond, doc.set(inner), parent, deferred, visitor)?);
         }
         Ok(out)
     }
@@ -247,7 +204,7 @@ impl<'exec> DocContext<'exec> {
         parent: &'exec str,
         deferred: bool,
         visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
-    ) -> Result<Walked, OperationFilterError> {
+    ) -> Result<NullPropagation, OperationFilterError> {
         // the type the walk is narrowed to already, by a fragment right above
         let narrowed = match self.path.last() {
             Some(PathSegment::Fragment(t)) => Some(*t),
@@ -279,14 +236,9 @@ impl<'exec> DocContext<'exec> {
                 .collect();
             if !objects.is_empty() {
                 objects.sort_unstable();
-                let mut out = Walked {
-                    null: NullPropagation::None,
-                    left: false,
-                };
+                let mut out = NullPropagation::None;
                 for t in objects {
-                    let w = self.fragment(Some(t), sels, parent, deferred, visitor)?;
-                    out.null = out.null.or(w.null);
-                    out.left |= w.left;
+                    out = out.or(self.fragment(Some(t), sels, parent, deferred, visitor)?);
                 }
                 return Ok(out);
             }
@@ -312,10 +264,7 @@ impl<'exec> DocContext<'exec> {
             FilterDecision::Reject { error } => {
                 self.error(error);
                 self.reject_all(sels);
-                Walked {
-                    null: NullPropagation::None,
-                    left: false,
-                }
+                NullPropagation::None
             }
         };
         self.path.pop();
@@ -326,12 +275,9 @@ impl<'exec> DocContext<'exec> {
     }
 
     /// a null stops at a deferred fragment: the deferred part fails, the data around it stays
-    fn stop_at_defer(&self, w: Walked, deferred: bool) -> Walked {
+    fn stop_at_defer(&self, w: NullPropagation, deferred: bool) -> NullPropagation {
         if deferred {
-            Walked {
-                null: NullPropagation::None,
-                left: w.left,
-            }
+            NullPropagation::None
         } else {
             w
         }
@@ -342,17 +288,14 @@ impl<'exec> DocContext<'exec> {
         i: u32,
         parent: &'exec str,
         visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
-    ) -> Result<Walked, OperationFilterError> {
+    ) -> Result<NullPropagation, OperationFilterError> {
         let field = &self.doc.fields[i as usize];
         let field_name = field.name;
         let response_key = field.alias.unwrap_or(field_name);
         // introspection fields are answered by the router, not planned
         if field_name == "__typename" || field_name == "__schema" || field_name == "__type" {
             self.kept[i as usize] = true;
-            return Ok(Walked {
-                null: NullPropagation::None,
-                left: true,
-            });
+            return Ok(NullPropagation::None);
         }
         let info = self
             .schema_metadata
@@ -388,31 +331,13 @@ impl<'exec> DocContext<'exec> {
             }
             FilterDecision::Keep if field.set.0 == field.set.1 => false,
             FilterDecision::Keep => {
+                // children that are out get nulled on their own, the field stays an object
+                // around them. Only a non-null child's null takes it down.
                 let w = self.set(self.doc.set(field.set), output_type_name, visitor)?;
-                if w.null.is_propagate() {
+                if w.is_propagate() {
                     self.reject_here();
-                } else if !w.left {
-                    // nothing left here, but `{ user { email } user { name } }` still has
-                    // `user`: a later walk knows that and leaves it be
-                    if self.written_twice(i) {
-                        if covered(&self.known_left, &self.path) {
-                            self.path.pop();
-                            self.out[i as usize] = true;
-                            return Ok(Walked {
-                                null: NullPropagation::None,
-                                left: false,
-                            });
-                        }
-                        self.empty.push(self.path.clone());
-                    }
-                    self.reject_here();
-                } else if self.collect_left {
-                    self.left_at
-                        .entry(fields_key(&self.path))
-                        .or_default()
-                        .push(self.path.clone());
                 }
-                w.null.is_propagate() || !w.left
+                w.is_propagate()
             }
         };
         if !gone && self.path.len() >= 2 {
@@ -428,13 +353,10 @@ impl<'exec> DocContext<'exec> {
         } else {
             self.kept[i as usize] = true;
         }
-        Ok(Walked {
-            null: if gone && is_non_null {
-                NullPropagation::Propagate
-            } else {
-                NullPropagation::None
-            },
-            left: !gone,
+        Ok(if gone && is_non_null {
+            NullPropagation::Propagate
+        } else {
+            NullPropagation::None
         })
     }
 
@@ -467,17 +389,6 @@ impl<'exec> DocContext<'exec> {
     }
 
     /// The current path as rejected, once per object type its fragment segments stand for
-    /// Is there another written field with `i`'s response key and a selection set?
-    fn written_twice(&self, i: u32) -> bool {
-        let fields = &self.doc.fields;
-        let f = &fields[i as usize];
-        let key = f.alias.unwrap_or(f.name);
-        fields
-            .iter()
-            .enumerate()
-            .any(|(j, g)| j != i as usize && g.set.0 != g.set.1 && g.alias.unwrap_or(g.name) == key)
-    }
-
     /// A field denied on an interface but kept under one of its object types' fragments at the
     /// same key: out for the other types only, the kept one shows
     fn keep_typed_ones(&mut self) {
@@ -505,16 +416,6 @@ impl<'exec> DocContext<'exec> {
             self.result.rejected_paths.retain(|p| *p != path);
             self.result.rejected_paths.extend(out);
         }
-    }
-
-    fn restart(&mut self) {
-        self.kept_typed.clear();
-        self.abstract_out.clear();
-        self.seen.clear();
-        self.empty.clear();
-        self.result = OperationFilterOutput::default();
-        self.out.fill(false);
-        self.kept.fill(false);
     }
 
     fn path_key(&self) -> u64 {
@@ -601,44 +502,6 @@ impl<'exec> DocContext<'exec> {
             Some(_) => true,
         }
     }
-}
-
-/// Is something left at `at`, or at a less specific path that hits the same object? Leaving out
-/// a fragment segment only widens a path: `node.profile` covers `node|User.profile`, but
-/// `node|Doc.profile` doesn't, and `node|User.profile` doesn't cover `node.profile` either
-/// (a Doc there would have nothing).
-fn covered(left: &HashMap<u64, Vec<Vec<PathSegment<'_>>>>, at: &[PathSegment<'_>]) -> bool {
-    let Some(paths) = left.get(&fields_key(at)) else {
-        return false;
-    };
-    paths.iter().any(|p| widens(p, at))
-}
-
-/// `at` with some fragment segments dropped is `wide`
-fn widens(wide: &[PathSegment<'_>], at: &[PathSegment<'_>]) -> bool {
-    let mut wide = wide.iter().peekable();
-    for segment in at {
-        if wide.peek() == Some(&segment) {
-            wide.next();
-            continue;
-        }
-        if !matches!(segment, PathSegment::Fragment(_)) {
-            return false;
-        }
-    }
-    wide.next().is_none()
-}
-
-/// A path's hash with its fragment segments left out
-fn fields_key(path: &[PathSegment<'_>]) -> u64 {
-    use std::hash::{BuildHasher, Hash, Hasher};
-    let mut h = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
-    for segment in path {
-        if let PathSegment::Field(name) = segment {
-            name.hash(&mut h);
-        }
-    }
-    h.finish()
 }
 
 fn hash_path(path: &[PathSegment<'_>]) -> u64 {

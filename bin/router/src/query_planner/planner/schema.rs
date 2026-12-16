@@ -279,7 +279,7 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                 let an = lx.text();
                 lx.bump();
                 lx.bump(); // ':'
-                let (vt, v) = (lx.tk, lx.text());
+                let (vt, v, start) = (lx.tk, lx.text(), lx.start);
                 if an == "contextArguments" && lx.tk == Tk::P(b'[') {
                     let (a, b) = lx.group_span();
                     args.ctx_args = Some(&lx.src[a as usize..b as usize]);
@@ -295,6 +295,17 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                     && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")
                 {
                     return Err(format!("@{name}({an}:) has escapes in its string"));
+                }
+                // a block string keeps its backslashes, but field sets are decoded as escaped
+                // text: refuse them. The args used as they are can't hold a line break either.
+                if vt == Tk::Str
+                    && name.starts_with("join__")
+                    && lx.src[start..].starts_with("\"\"\"")
+                    && (v.contains('\\')
+                        || (v.contains(['\n', '\r'])
+                            && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")))
+                {
+                    return Err(format!("@{name}({an}:) is a block string with a backslash or line break"));
                 }
                 let s = matches!(vt, Tk::Str | Tk::Name).then_some(v);
                 match an {
@@ -1061,6 +1072,10 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
         lx.bump();
         lx.bump(); // ':'
         let v = lx.text();
+        // these print as names and types, an escape can't be decoded there
+        if matches!(an, "context" | "name" | "type") && v.contains('\\') {
+            return Err(format!("contextArguments {an} has escapes in its string"));
+        }
         match an {
             "context" => ctx = v,
             "name" => name = v,
@@ -1270,6 +1285,31 @@ union U @join__unionMember(graph: NOPE, member: "User") = User
         let err = load(&src).err().expect("should reject");
         assert!(err.contains("escapes"), "{err}");
         let src = format!("{TYPES}enum join__Graph {{ A @join__graph(name: \"a\", url: \"\") }} type X @join__implements(graph: A, interface: \"I\\u0041\")");
+        let err = load(&src).err().expect("should reject");
+        assert!(err.contains("escapes"), "{err}");
+    }
+
+    #[test]
+    fn block_string_with_backslash_or_newline_is_rejected() {
+        let g = "enum join__Graph { A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\", url: \"\") }";
+        let with = |key: &str| format!("{}{g}", TYPES.replace("key: \"id\"", &format!("key: {key}")));
+        let err = load(&with("\"\"\"i\\u0064\"\"\"")).err().expect("should reject");
+        assert!(err.contains("block string"), "{err}");
+        // a line break is fine in a field set, not in an override label
+        assert!(load(&with("\"\"\"\n  id\n\"\"\"")).is_ok());
+        let label = "\"\"\"\n  percent(100)\n\"\"\"";
+        let src = format!("{TYPES}{g} type Y @join__type(graph: A) {{ f: Int @join__field(graph: A, overrideLabel: {label}) }}");
+        let err = load(&src).err().expect("should reject");
+        assert!(err.contains("block string"), "{err}");
+        assert!(load(&with("\"\"\"id\"\"\"")).is_ok());
+    }
+
+    #[test]
+    fn escaped_context_argument_name_is_rejected() {
+        let g = "enum join__Graph { A @join__graph(name: \"a\", url: \"\") }";
+        let src = format!(
+            r#"{TYPES}{g} type X @join__type(graph: A) {{ f(a: Int): Int @join__field(graph: A, contextArguments: [{{context: "c", name: "a\u0062", type: "T", selection: "{{ f }}"}}]) }}"#
+        );
         let err = load(&src).err().expect("should reject");
         assert!(err.contains("escapes"), "{err}");
     }

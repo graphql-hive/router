@@ -20,6 +20,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if reps.len() != 1 || (from.is_empty() && earlier.is_empty()) {
             return None;
         }
+        // a @fromContext fetch asks with values from where it sits, copied ones could be wrong
+        if fetches
+            .iter()
+            .any(|&f| !p.fetches[f as usize].ctx.is_empty())
+        {
+            return None;
+        }
         let mut wanted: Vec<Leaf<'a>> = Vec::new();
         let mut nodes = Vec::new();
         for &f in fetches {

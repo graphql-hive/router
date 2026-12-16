@@ -330,7 +330,9 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
           "data": {
-            "me": null
+            "me": {
+              "birthday": null
+            }
           },
           "errors": [
             {
@@ -1061,9 +1063,9 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         "#);
     }
 
-    /// Tests that unauthorized access to a non-nullable field causes null to bubble up
+    /// `body` is nullable: its null stays on it, the reviews and products around it stay
     #[ntex::test]
-    async fn unauthorized_access_to_non_nullable_field_bubbles_up() {
+    async fn unauthorized_nullable_field_nulls_only_itself() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
@@ -1084,7 +1086,24 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
           "data": {
-            "topProducts": null
+            "topProducts": [
+              {
+                "reviews": [
+                  {
+                    "body": null
+                  },
+                  {
+                    "body": null
+                  },
+                  {
+                    "body": null
+                  },
+                  {
+                    "body": null
+                  }
+                ]
+              }
+            ]
           },
           "errors": [
             {

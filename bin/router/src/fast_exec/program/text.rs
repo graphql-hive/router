@@ -23,15 +23,7 @@ pub(super) fn ctx_template(
     let (defs, rest) = (&rest[..close], rest[close + 1..].strip_prefix('{')?);
     let close = matching(rest, b'{', b'}')?;
     let (fields, frags) = (&rest[..close], &rest[close + 1..]);
-    let frag_names: Vec<&str> = frags
-        .match_indices("fragment ")
-        .map(|(i, _)| {
-            let s = &frags[i + 9..];
-            &s[..s
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(s.len())]
-        })
-        .collect();
+    let frag_names = fragment_names(frags);
     let (mut shared, mut copied) = (Vec::new(), Vec::new());
     for def in split_top(defs, b',') {
         let name = def.strip_prefix('$')?.split(':').next()?;
@@ -210,6 +202,27 @@ pub(super) fn split_top(s: &str, sep: u8) -> Vec<&str> {
     out
 }
 
+/// The names of the fragments defined in `s`, skipping what's inside strings
+fn fragment_names(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'"' {
+            i = skip_string(b, i) + 1;
+            continue;
+        }
+        if b[i] == b'f' && s[i..].starts_with("fragment ") && (i == 0 || b[i - 1] == b' ') {
+            let rest = &s[i + 9..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            out.push(&rest[..end]);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// `s` with each `$v` of `grouped` and each fragment of `frags` (spread or defined) given
 /// the wave mark
 pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String {
@@ -371,6 +384,19 @@ pub fn json_string(out: &mut Vec<u8>, s: &str) {
 
 #[cfg(test)]
 mod tests {
+    // `fragment on` inside a string isn't a fragment named `on`: `...on` keeps its name
+    #[test]
+    fn fragment_words_in_strings_are_no_fragments() {
+        let frags = r#"fragment F on T{p(a:"fragment on")}"#;
+        assert_eq!(super::fragment_names(frags), ["F"]);
+        let text = format!(
+            "query($r:[_Any!]!){{_entities(representations:$r){{...on T{{...F}}}}}}{frags}"
+        );
+        let (_, _, fields, frags) = super::ctx_template(&text, &["r".to_string()]).unwrap();
+        assert!(fields.contains("...on T{...F_\u{1}}"), "{fields}");
+        assert!(frags.contains("fragment F_\u{1} on T"), "{frags}");
+    }
+
     // in a block string the only escape is \""", so a lone backslash doesn't eat the next byte
     #[test]
     fn skip_string_block_escapes() {

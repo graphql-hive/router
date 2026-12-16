@@ -347,6 +347,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return;
         };
         let alias = self.intern_key(&typed_alias(
+            &self.op.keys,
             &self.key_names[k as usize].clone(),
             self.s.type_name(t),
         ));

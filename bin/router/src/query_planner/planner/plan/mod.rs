@@ -7,7 +7,7 @@
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
 use super::cond;
-use super::lex::{Fx, FxMap};
+use super::lex::{Fx, FxMap, Interner};
 use super::op::{Op, Sel, Span};
 use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
 use crate::fast_exec::program::SPREAD;
@@ -146,8 +146,28 @@ fn key_count(op: &Op, set: u32, key: u32, frags: &mut Vec<u32>) -> usize {
     n
 }
 
-pub fn typed_alias(key: &str, ty: &str) -> String {
-    format!("{key}__{ty}")
+/// `key__Type`: the response key of a field a subgraph types its own way, planned under a
+/// concrete type. If the operation writes that key itself, `_2`, `_3`… goes on until it's free
+pub fn typed_alias(keys: &Interner, key: &str, ty: &str) -> String {
+    let mut out = String::new();
+    push_typed_alias(&mut out, keys, key, ty);
+    out
+}
+
+/// `typed_alias` written onto `out`
+pub fn push_typed_alias(out: &mut String, keys: &Interner, key: &str, ty: &str) {
+    use std::fmt::Write;
+    let start = out.len();
+    out.push_str(key);
+    out.push_str("__");
+    out.push_str(ty);
+    let base = out.len();
+    let mut n = 2u32;
+    while keys.get(&out[start..]).is_some() {
+        out.truncate(base);
+        let _ = write!(out, "_{n}");
+        n += 1;
+    }
 }
 
 /// `req_alias` written onto `out` with hash seed `seed`. `tag`: which type a field typed
@@ -182,48 +202,120 @@ pub fn same_arg_text(a: &str, b: &str) -> bool {
     arg_bytes(a).eq(arg_bytes(b))
 }
 
-/// Same arguments in any order: `(a: 1, b: 2)` and `(b:2 a:1)` are the same.
+/// Same arguments in any order: `(a: 1, b: 2)` and `(b:2 a:1)` are the same, and so are
+/// the fields of input objects at any depth.
 pub fn same_arg_set(a: &str, b: &str) -> bool {
     if same_arg_text(a, b) {
         return true;
     }
-    let (a, b) = (arg_pieces(a), arg_pieces(b));
-    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+    match (sorted_args(a), sorted_args(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
-/// Each `name:value` of written arguments, from `bare_args`.
-fn arg_pieces(args: &str) -> Vec<Vec<u8>> {
-    let mut bytes = arg_bytes(args);
-    let mut v = Vec::new();
-    // where each top-level `:` is
-    let mut colons = Vec::new();
-    let mut depth = 0u32;
-    while let Some(c) = bytes.next() {
-        v.push(c);
-        if bytes.quote != 0 {
-            continue; // in a string (or its opening quote)
+/// `bare_args` with the arguments and every object's fields sorted by name, `None` if it
+/// can't read them
+fn sorted_args(args: &str) -> Option<Vec<u8>> {
+    let v: Vec<u8> = arg_bytes(args).collect();
+    let (mut i, mut out) = (0, Vec::with_capacity(v.len()));
+    sorted_value(&v, &mut i, &mut out)?;
+    Some(out)
+}
+
+/// One value of `bare_args` bytes from `v[*i]` onto `out`, `(…)` and `{…}` sorted
+fn sorted_value(v: &[u8], i: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+    skip_space(v, i);
+    let open = *v.get(*i)?;
+    *i += 1;
+    match open {
+        b'(' | b'{' => {
+            let close = if open == b'(' { b')' } else { b'}' };
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            loop {
+                skip_space(v, i);
+                if *v.get(*i)? == close {
+                    *i += 1;
+                    break;
+                }
+                let mut item = Vec::new();
+                while v.get(*i).is_some_and(|&b| is_word(b)) {
+                    item.push(v[*i]);
+                    *i += 1;
+                }
+                skip_space(v, i);
+                if item.is_empty() || *v.get(*i)? != b':' {
+                    return None;
+                }
+                *i += 1;
+                item.push(b':');
+                sorted_value(v, i, &mut item)?;
+                items.push(item);
+            }
+            items.sort_unstable();
+            out.push(open);
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(item);
+            }
+            out.push(close);
         }
-        match c {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b':' if depth == 1 => colons.push(v.len() - 1),
-            _ => {}
+        b'[' => {
+            out.push(open);
+            let mut first = true;
+            loop {
+                skip_space(v, i);
+                if *v.get(*i)? == b']' {
+                    *i += 1;
+                    break;
+                }
+                if !first {
+                    out.push(b' ');
+                }
+                first = false;
+                sorted_value(v, i, out)?;
+            }
+            out.push(b']');
+        }
+        b'"' => {
+            // copied as written, up to the closing quote(s)
+            let block = v[*i..].starts_with(b"\"\"");
+            let (start, mut j) = (*i - 1, *i + if block { 2 } else { 0 });
+            loop {
+                let rest = v.get(j..)?;
+                match rest {
+                    [] => return None,
+                    [b'\\', b'"', b'"', b'"', ..] if block => j += 4,
+                    [b'"', b'"', b'"', ..] if block => break j += 3,
+                    [b'\\', _, ..] if !block => j += 2,
+                    [b'"', ..] if !block => break j += 1,
+                    _ => j += 1,
+                }
+            }
+            out.extend_from_slice(&v[start..j]);
+            *i = j;
+        }
+        _ => {
+            // a variable, number, enum value or `true`/`false`/`null`
+            if !(open == b'$' || is_word(open)) {
+                return None;
+            }
+            out.push(open);
+            while v.get(*i).is_some_and(|&b| is_word(b)) {
+                out.push(v[*i]);
+                *i += 1;
+            }
         }
     }
-    // a piece starts at its name, right before its colon
-    let starts: Vec<usize> = colons
-        .iter()
-        .map(|&c| c - v[..c].iter().rev().take_while(|&&b| is_word(b)).count())
-        .collect();
-    let mut out = Vec::with_capacity(starts.len());
-    for (i, &st) in starts.iter().enumerate() {
-        let mut end = starts.get(i + 1).copied().unwrap_or(v.len() - 1);
-        if v[end - 1] == b' ' {
-            end -= 1;
-        }
-        out.push(v[st..end].to_vec());
+    Some(())
+}
+
+fn skip_space(v: &[u8], i: &mut usize) {
+    while v.get(*i) == Some(&b' ') {
+        *i += 1;
     }
-    out
 }
 
 fn is_word(b: u8) -> bool {
@@ -609,6 +701,17 @@ fn argument_text_compares_by_meaning() {
         r#"(b: [1], a: "x: y")"#
     ));
     assert!(!same_arg_set("(first: 2, offset: 0)", "(offset:2 first:0)"));
+    // input objects at any depth
+    assert!(same_arg_set(
+        "(filter: {a: $n, b: {c: 1, d: [{e: 2, f: 3}]}})",
+        "(filter:{b:{d:[{f:3 e:2}] c:1} a:$n})"
+    ));
+    assert!(!same_arg_set("(f: {a: 1, b: 2})", "(f: {a: 2, b: 1})"));
+    assert!(!same_arg_set("(f: [1, 2])", "(f: [2, 1])"));
+    assert!(same_arg_set(
+        r#"(f: {a: """x"" }""", b: "y\" }"})"#,
+        r#"(f: {b: "y\" }", a: """x"" }"""})"#
+    ));
 }
 
 #[cfg(test)]

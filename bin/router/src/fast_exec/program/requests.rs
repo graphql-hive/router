@@ -74,8 +74,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // what the request's dependencies fetch, the same for every alias, and some
                 // fetches of earlier-wave requests (below): copying from one of those makes the
                 // request wait for it too, which can't make it later than its wave
+                // a @fromContext fetch's values depend on where it was asked from, never copy them
                 let sources: Vec<u32> = (0..p.fetches.len() as u32)
                     .filter(|&f| self.reuse && closure[owner(f) as usize])
+                    .filter(|&f| p.fetches[f as usize].ctx.is_empty())
                     .collect();
                 // as `reuse` takes them: a fetch, or `n + fetch` for an entity fetch's own path
                 let n = p.fetches.len() as u32;
@@ -89,6 +91,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     // objects at their own path: see `reuse`
                     for &f in e.aliases.iter().flat_map(|a| &a.fetches) {
                         let x = &p.fetches[f as usize];
+                        if !x.ctx.is_empty() {
+                            continue;
+                        }
                         if !x.is_entity() {
                             earlier.push(f);
                         } else if x.sg == first.sg && !p.fetches[x.parent as usize].is_entity() {

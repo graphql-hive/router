@@ -616,7 +616,7 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Rejected: ["media.id", "media.title", "media"]
+            Rejected: ["media.id", "media.title"]
             Errors:   ["Unauthorized field or type @ media.id", "Unauthorized field or type @ media.title"]
             "#);
         }
@@ -802,7 +802,7 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Rejected: ["media.<Book>.title", "media.<Movie>.title", "media"]
+            Rejected: ["media.<Book>.title", "media.<Movie>.title"]
             Errors:   ["Unauthorized field or type @ media", "Unauthorized field or type @ media"]
             "#);
         }
@@ -928,11 +928,11 @@ mod type_authorization {
                     "{query}"
                 );
             }
-            // nothing left in either: `user` goes
+            // nothing left in either: `user` stays, `email` is null
             let decision = supergraph_data.decide(None, "{ user { email } user { email } }");
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Rejected: ["user.email", "user", "user.email", "user"]
+            Rejected: ["user.email", "user.email"]
             Errors:   ["Unauthorized field or type @ user.email"]
             "#);
         }
@@ -3188,8 +3188,8 @@ fn walk_over_parse_dedupes_folds_and_expands_fragments() {
         .collect();
     paths.sort();
     paths.dedup();
-    // `node` has nothing left once the Book fragment's only field is out
-    assert_eq!(paths, ["media.title", "node", "node.<Book>.title"]);
+    // `node` keeps going with nothing left in it, only `title` is null
+    assert_eq!(paths, ["media.title", "node.<Book>.title"]);
 }
 
 #[test]

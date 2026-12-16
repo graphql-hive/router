@@ -1758,6 +1758,187 @@ type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 }
 "#;
 
+    /// The request texts the planner prints for `query`, deferred blocks too
+    fn request_texts(sdl: &str, query: &str) -> Vec<String> {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let op = super::op::parse(query, fast.schema()).unwrap();
+        let p = super::plan::plan(fast.schema(), &op);
+        super::print::requests(&p)
+            .into_iter()
+            .map(|r| r.text)
+            .collect()
+    }
+
+    const SHARED_LIST: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+input Filter { a: Int b: Int c: Inner }
+input Inner { x: Int y: Int }
+type Query @join__type(graph: A) {
+  me: User @join__field(graph: A)
+  topProducts(first: Int): [Product] @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  reviews(filter: Filter): [Review] @join__field(graph: B)
+}
+type Review @join__type(graph: B, key: "id") {
+  id: ID!
+  body: String @join__field(graph: B)
+}
+type Product @join__type(graph: A, key: "upc") @join__type(graph: B, key: "upc") {
+  upc: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+
+    /// How many requests read `field`, and does one fetch Reviews by key
+    fn list_reads(query: &str, field: &str) -> (usize, bool) {
+        let texts = request_texts(SHARED_LIST, query);
+        let reads = texts.iter().filter(|t| t.contains(field)).count();
+        (reads, texts.iter().any(|t| t.contains("...on Review")))
+    }
+
+    // `@defer(if: $d)` on the reader doesn't make it read the list again: only the owner has
+    // to be unconditional, the bodies still come by the reviews' key
+    #[test]
+    fn conditional_defer_reads_a_shared_list_once() {
+        let q = "query Q($d: Boolean!) { me { id reviews { id } ... @defer(if: $d) { reviews { body } } } }";
+        assert_eq!(
+            list_reads(q, "reviews"),
+            (1, true),
+            "{:#?}",
+            request_texts(SHARED_LIST, q)
+        );
+        let q = "query Q($d: Boolean!, $i: Boolean!) { me { id reviews { id } ... @include(if: $i) @defer { reviews { body } } } }";
+        assert_eq!(
+            list_reads(q, "reviews"),
+            (1, true),
+            "{:#?}",
+            request_texts(SHARED_LIST, q)
+        );
+    }
+
+    // a space in a root field's arguments is still the primary part's field: the list is read
+    // once and the deferred names come by key
+    #[test]
+    fn deferred_root_field_with_other_spacing_reads_once() {
+        let q = "query Q($n: Int!) { topProducts(first:$n) { upc } ... @defer { topProducts(first: $n) { name } } }";
+        let texts = request_texts(SHARED_LIST, q);
+        let reads: usize = texts.iter().map(|t| t.matches("topProducts").count()).sum();
+        assert_eq!(reads, 1, "{texts:#?}");
+    }
+
+    // input object fields in another order, at any depth, are the same argument
+    #[test]
+    fn deferred_list_with_reordered_object_fields_reads_once() {
+        for q in [
+            "query Q($n: Int!) { me { id reviews(filter: {a: $n, b: 2}) { id } ... @defer { reviews(filter: {b: 2, a: $n}) { body } } } }",
+            "query Q($n: Int!) { me { id reviews(filter: {a: $n, c: {x: 1, y: $n}}) { id } ... @defer { reviews(filter: {c: {y: $n, x: 1}, a: $n}) { body } } } }",
+        ] {
+            assert_eq!(list_reads(q, "reviews"), (1, true), "{:#?}", request_texts(SHARED_LIST, q));
+        }
+    }
+
+    // the alias of a field a subgraph types its own way skips response keys the operation
+    // writes, and the value still lands under the client's key
+    #[test]
+    fn typed_alias_skips_written_keys() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { search: [Search] @join__field(graph: A) }
+union Search @join__type(graph: A) @join__unionMember(graph: A, member: "Book") @join__unionMember(graph: A, member: "Film") = Book | Film
+type Book @join__type(graph: A) {
+  title: String @join__field(graph: A, type: "String!")
+  subtitle: String
+}
+type Film @join__type(graph: A) { title: String }
+"#;
+        let (response, sent) = run_with(
+            SDL,
+            "{ search { ... on Book { title title__Book: subtitle } } }",
+            |_| r#"{"data":{"search":[{"__typename":"Book","title__Book_2":"T","title__Book":"S"}]}}"#,
+        );
+        assert_eq!(sent[0].matches("title__Book:").count(), 1, "{sent:#?}");
+        assert!(sent[0].contains("title__Book_2:title"), "{sent:#?}");
+        assert!(
+            response.contains(r#""title":"T","title__Book":"S""#),
+            "{response}"
+        );
+    }
+
+    // two `@provides` variants of one fragment in one request are two fragment definitions
+    // with two names
+    #[test]
+    fn provides_variants_of_a_fragment_get_their_own_names() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) {
+  featured: Product @join__field(graph: A, provides: "name")
+  regular: Product @join__field(graph: A)
+}
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A, external: true) @join__field(graph: B)
+}
+"#;
+        let q = "{ a: featured { x: id ...F } b: featured { y: id ...F } c: regular { z: id ...F } d: regular { w: id ...F } } fragment F on Product { id name }";
+        let texts = request_texts(SDL, q);
+        let root = texts.iter().find(|t| t.contains("featured")).unwrap();
+        let mut names: Vec<&str> = root
+            .split(" fragment ")
+            .skip(1)
+            .map(|d| d.split(' ').next().unwrap())
+            .collect();
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all, "{root}");
+        // every spread has its definition
+        for spread in root.split("...").skip(1) {
+            let name: String = spread
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if name != "on" {
+                assert!(names.contains(&name.as_str()), "{name}: {root}");
+            }
+        }
+    }
+
+    // the guard of a repeated mutation field flips by its name, however the directive is
+    // spelled: spaces and comments after `@` too
+    #[test]
+    fn repeated_mutation_guard_flips_with_spaces_after_at() {
+        const SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { ping: Int }
+type Mutation @join__type(graph: A) { create: Int count: Int }
+"#;
+        for query in [
+            "mutation M($b: Boolean!) { create @ include(if: $b) count create }",
+            "mutation M($b: Boolean!) { create @#\u{1F600}\n include(if: $b) count create }",
+            "mutation M($b: Boolean!) { create @ skip(if: $b) count create }",
+        ] {
+            let text = request_texts(SDL, query).concat();
+            let flipped = if query.contains("include") {
+                "@skip(if:$b)"
+            } else {
+                "@include(if:$b)"
+            };
+            assert!(text.contains(flipped), "{query}\n{text}");
+        }
+    }
+
     // a written key that looks like our generated alias doesn't get a second field under it
     #[test]
     fn generated_alias_skips_written_keys() {

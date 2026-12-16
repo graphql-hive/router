@@ -662,7 +662,8 @@ struct Printer<'a, 'p> {
     uses: FxMap<u32, u32>,
     /// fragments to define: (root, type, name)
     defs: Vec<(u32, TypeId, String)>,
-    defined: FxMap<u32, ()>,
+    /// root -> its place in `defs`
+    defined: FxMap<u32, u32>,
     /// subgraph of the request (for @fromContext arguments)
     sg: SubgraphId,
     /// fetches whose @fromContext variable names go into what's printed
@@ -719,6 +720,24 @@ impl<'a, 'p> Printer<'a, 'p> {
             ctx: Vec::new(),
             keys: Vec::new(),
         }
+    }
+
+    /// The place in `defs` of piece `root`, added when it's new. Two pieces can get one
+    /// name (two `@provides` variants of a fragment): the later one gets `_2`, `_3`…
+    fn define(&mut self, root: u32, ty: TypeId, kind: SelectionKind) -> usize {
+        if let Some(&at) = self.defined.get(&root) {
+            return at as usize;
+        }
+        let base = piece_name(self.p, kind);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.defs.iter().any(|d| d.2 == name) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        self.defined.insert(root, self.defs.len() as u32);
+        self.defs.push((root, ty, name));
+        self.defs.len() - 1
     }
 
     fn count(&mut self, n: u32) {
@@ -936,15 +955,12 @@ impl<'a, 'p> Printer<'a, 'p> {
                 }
                 let named = self.uses.get(&root).copied().unwrap_or(0) > 1;
                 if named {
-                    let name = piece_name(p, name);
+                    let at = self.define(root, fty, name);
                     self.sep(first);
                     self.out.push_str("...");
-                    self.out.push_str(&name);
+                    self.out.push_str(&self.defs[at].2);
                     self.dirs(dirs);
                     self.keys.push(KeyStep::Piece(root));
-                    if self.defined.insert(root, ()).is_none() {
-                        self.defs.push((root, fty, name));
-                    }
                 } else if dirs.0 == dirs.1 && fty == ty {
                     self.items(root, ty, seen, first);
                 } else {
@@ -972,10 +988,12 @@ impl<'a, 'p> Printer<'a, 'p> {
                         SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
                             let f = &op.fields[fid as usize];
                             if let SelectionKind::Typed(_, t) = kind {
-                                // `typed_alias`
-                                head.push_str(op.keys.name(f.key));
-                                head.push_str("__");
-                                head.push_str(s.type_name(t));
+                                super::plan::push_typed_alias(
+                                    head,
+                                    &op.keys,
+                                    op.keys.name(f.key),
+                                    s.type_name(t),
+                                );
                                 head.push(':');
                             } else if let Some(a) = f.alias {
                                 head.push_str(op.text(a));
@@ -1082,11 +1100,17 @@ impl<'a, 'p> Printer<'a, 'p> {
                 }
                 SelectionKind::Not(span) => {
                     self.sep(first);
+                    // read the name with the lexer: `@`, the name and the args can have
+                    // spaces and comments between them
                     let t = self.p.op.text(span);
-                    let (to, rest) = match t.strip_prefix("@include") {
-                        Some(r) => (" @skip", r),
-                        None => (" @include", &t["@skip".len()..]),
+                    let mut lx = graphql_tools::lex::Lex::new(t);
+                    lx.bump(); // past `@`
+                    let to = if lx.is("include") {
+                        " @skip"
+                    } else {
+                        " @include"
                     };
+                    let rest = &t[lx.end..];
                     self.out.push_str("...");
                     self.on(ty);
                     self.out.push_str(to);

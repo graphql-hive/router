@@ -347,7 +347,7 @@ pub fn push_min(out: &mut String, text: &str) {
             i + text[i..].chars().next().map_or(1, char::len_utf8)
         };
         if space
-            && !out.ends_with(['(', '[', '{', ':', ' '])
+            && !out.ends_with(['(', '[', '{', ':', '$', ' '])
             && !matches!(c, b')' | b']' | b'}' | b':')
         {
             out.push(' ');
@@ -391,6 +391,13 @@ mod tests {
         // `\\"""` is a backslash and an escaped `"""`, the string goes on to `y`
         let doc = crate::doc::parse(r#"{ f(a: """x\\""" y""") g }"#).unwrap();
         assert_eq!(doc.fields.len(), 2);
+    }
+
+    #[test]
+    fn push_min_glues_dollar_to_its_name() {
+        let mut out = String::new();
+        super::push_min(&mut out, "(a: $ x)");
+        assert_eq!(out, "(a:$x)");
     }
 
     #[test]

@@ -112,7 +112,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
         let b = self.defer_walk.cur;
-        if let Some(f) = self.primary_with(fid) {
+        if let Some((f, n)) = self.primary_with(fid) {
+            // spelled another way: still that field, its selection goes in there
+            let root = self.plan.fetches[f as usize].root;
+            let sig = self.op.fields[fid as usize].field_signature;
+            self.same_field.entry((root, sig)).or_insert(n);
             return (f, true);
         }
         let owners = self.s.owners(fd);
@@ -132,16 +136,17 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// The primary part's root fetch with root field `fid` (same alias, name, arguments and
-    /// directives) right at its root
-    fn primary_with(&self, fid: u32) -> Option<u32> {
-        let sig = self.op.fields[fid as usize].field_signature;
-        self.root_memo.values().copied().find(|&f| {
+    /// directives) right at its root, and that field's node. Compared as written, not by
+    /// source text: a space in the arguments is still the same field
+    fn primary_with(&self, fid: u32) -> Option<(u32, u32)> {
+        self.root_memo.values().find_map(|&f| {
             self.plan
                 .children(self.plan.fetches[f as usize].root)
-                .any(|n| {
+                .find(|&n| {
                     matches!(self.plan.nodes[n as usize].kind,
-                    SelectionKind::Field(x) if self.op.fields[x as usize].field_signature == sig)
+                    SelectionKind::Field(x) if self.same_written(x, fid))
                 })
+                .map(|n| (f, n))
         })
     }
 
@@ -312,7 +317,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn defer_in_primary(&mut self, c: SelectionContext, e: &Escape) -> bool {
-        if e.req || e.hop || e.multi || e.conds != NONE {
+        // only the owner has to be unconditional: the reader's conditions (`@defer(if: $v)`
+        // too) go along with what's planned below the owner's field
+        if e.req || e.hop || e.multi {
             return false;
         }
         let ItemKind::Field(fid) = e.field.kind() else {
@@ -347,6 +354,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .or_insert(field);
         let dc = SelectionContext {
             defer: e.defer,
+            conds: e.conds,
             ..SelectionContext::new(e.sg, pf, node, e.ty, e.rel)
         };
         let mark = self.pending.len();
@@ -412,7 +420,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
-        if e.req || e.hop || e.multi || e.conds != NONE {
+        // the part has it unconditionally: a condition on the deferred copy changes nothing
+        if e.req || e.hop || e.multi {
             return false;
         }
         let path = self.fetch_path(e.rel);

@@ -1137,6 +1137,33 @@ mod tests {
     }
 
     #[test]
+    fn from_context_fetches_take_no_part_in_reuse() {
+        use crate::query_planner::planner::{op, plan, print, schema};
+        let sdl = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixture/tests/context-entity-reuse.supergraph.graphql"
+        ))
+        .unwrap();
+        let s = schema::load(Box::leak(sdl.into_boxed_str())).unwrap();
+        // `related` reads the store's currency, so what's under it is only good for that store:
+        // `target.name` never copies the `name`s it fetched
+        let q = "{ store { featured { related { id name link { target { id name } } } } } }";
+        let o = op::parse(q, &s).unwrap();
+        let p = plan::plan_with(&s, &o, true);
+        let reqs = print::requests(&p);
+        let program = super::build_with_reuse(&s, &p, &reqs);
+        let mut entity_requests = 0;
+        for r in program.requests.iter() {
+            let super::RequestKind::Entities(aliases) = &r.kind else {
+                continue;
+            };
+            entity_requests += 1;
+            assert!(aliases.iter().all(|a| a.reuse.is_none()), "{}", r.sg_name);
+        }
+        assert!(entity_requests >= 2, "{entity_requests}");
+    }
+
+    #[test]
     fn defer_args_read_by_token() {
         use super::{bare_defer, defer_dir};
         let d =

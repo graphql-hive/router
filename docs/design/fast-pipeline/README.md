@@ -223,7 +223,8 @@ story.
   `... on A`/`... on B` get one fetch each, sent as aliases of one request. (ed56ca510, 4c7a8571a)
 - **Planner-added fields are aliased only where a written field could share an object with
   them.** Added fields under sibling types with clashing return types get `name_<hash>_<tag>`;
-  same-named leaves typed differently go out as `key__Type`; when a client aliases a field
+  same-named leaves typed differently go out as `key__Type` (with `_2`, `_3`… when the
+  operation writes that key itself); when a client aliases a field
   `__typename`, the planner's own goes under another key. The subgraph never gets an operation
   it must reject. Aliased planner copies in the corpus went 65 → 7. (09d25a114, 0ebf83f2f,
   d91a987bd, a56a8b289, 6170a84a4, fc17e07eb)
@@ -467,6 +468,9 @@ Spec over parity:
 - `max_tokens` counts string, float and block-string literals, and exactly n passes.
 - A supergraph field of an undefined type refuses to load.
 - No `@skip`/`@include` on a subscription root field.
+- When authorization takes out every child of a field, the field stays an object with the
+  rejected children null, each with its error. A null goes up only from a rejected non-null
+  field, by the spec's field-error rule.
 
 Other choices:
 

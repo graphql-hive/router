@@ -122,16 +122,21 @@ mod authorization_rejected_paths_e2e_tests {
     }
 
     #[ntex::test]
-    /// `profile` with fields left under `... on Doc` says nothing about a User: its emptied
-    /// `profile` still goes, `ssn` never shows
-    async fn emptied_typed_field_not_kept_by_other_type() {
+    /// The User's `profile` has nothing left once `ssn` is out: it stays an object with `ssn`
+    /// null, `publicName` from the Doc fragment never shows on a User
+    async fn emptied_typed_field_stays_an_object() {
         let (_subgraphs, router) = start_profiles(profiles).await;
         let query =
             "{ node { ... on User { profile { ssn } } ... on Doc { profile { publicName } } } }";
         let response = send(&router, query).await;
         assert_eq!(
-            response["data"]["node"]["profile"],
-            Value::Null,
+            response["data"]["node"],
+            json!({ "profile": { "ssn": null } }),
+            "{query}: {response}"
+        );
+        assert_eq!(
+            response["errors"][0]["extensions"]["affectedPath"],
+            json!("node.profile.ssn"),
             "{query}: {response}"
         );
     }
@@ -179,5 +184,61 @@ mod authorization_rejected_paths_e2e_tests {
             .filter(|request| body_of(request).contains("charge"))
             .count();
         assert_eq!(charged, 0, "{response}");
+    }
+
+    // a `User` with only the fields the query asks for, like a real subgraph would answer
+    fn non_null_profile(request: RequestLike) -> Option<ResponseLike> {
+        let body = body_of(&request);
+        let mut profile = json!({});
+        if body.contains("publicName") {
+            profile["publicName"] = json!("Ann");
+        }
+        if body.contains("email") {
+            profile["email"] = json!("ann@example.com");
+        }
+        let mut node = json!({ "__typename": "User", "id": "1" });
+        if body.contains("profile") {
+            node["profile"] = profile;
+        }
+        json_response(json!({ "data": { "node": node } }))
+    }
+
+    #[ntex::test]
+    /// `email` is out and nullable: its null stops there. `profile` is non-null but still an
+    /// object, it doesn't take `node` down with it, and the typed `publicName` still shows.
+    async fn emptied_non_null_field_stays_an_object() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(non_null_profile)
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                "supergraph:\n  source: file\n  path: ../bin/router/fixture/tests/authz-non-null-emptied.supergraph.graphql\n{JWT}"
+            ))
+            .build()
+            .start()
+            .await;
+
+        for (query, expected) in [
+            (
+                "{ node { id profile { email } } }",
+                json!({ "id": "1", "profile": { "email": null } }),
+            ),
+            (
+                "{ node { id profile { email } ... on User { profile { publicName } } } }",
+                json!({ "id": "1", "profile": { "email": null, "publicName": "Ann" } }),
+            ),
+        ] {
+            let response = send(&router, query).await;
+            assert_eq!(response["data"]["node"], expected, "{query}: {response}");
+            assert!(response["errors"].is_array(), "{query}: {response}");
+        }
+        // the subgraph never sees an empty selection set
+        for request in subgraphs.get_requests_log("a").unwrap_or_default() {
+            let body = body_of(&request).replace(' ', "");
+            assert!(!body.contains("{}"), "{body}");
+        }
     }
 }
