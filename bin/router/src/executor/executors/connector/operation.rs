@@ -12,8 +12,58 @@ use crate::executor::{
     introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
     response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
 };
+use crate::query_planner::connectors::mapping::{FieldSet, Selection};
 
 use super::{ConnectorExecutor, ConnectorFailure, InputObjects, Invocation};
+
+// aliases can share an entity call. collect their union by schema name, including
+// every type condition and directive branch that could be active at execution.
+fn response_fields(document: &gql::Document, entity_field: bool) -> Option<FieldSet> {
+    let mut fragments = HashMap::new();
+    let mut root = None;
+    for definition in &document.definitions {
+        match definition {
+            gql::Definition::Fragment(fragment) => {
+                fragments.insert(&fragment.name, &fragment.selection_set);
+            }
+            gql::Definition::Operation(operation) => root = Some(operation.selection_set()),
+        }
+    }
+    let mut fields = FieldSet::default();
+    let mut path = Vec::new();
+    let mut pending = vec![(0, root?.items.iter())];
+    // a small document can expand to a huge tree through repeated fragment spreads
+    let mut remaining = 10_000usize;
+    while let Some((depth, items)) = pending.last_mut() {
+        let Some(item) = items.next() else {
+            pending.pop();
+            continue;
+        };
+        remaining = remaining.checked_sub(1)?;
+        path.truncate(*depth);
+        let children = match item {
+            gql::Selection::Field(field) => {
+                path.push(field.name.as_str());
+                if field.selection_set.items.is_empty() || path.len() == 128 {
+                    // a field connector on an entity maps the value under _entities.field,
+                    // whereas type and entity: true connectors map the entity itself.
+                    let skip = if path[0] == "_entities" && entity_field {
+                        2
+                    } else {
+                        1
+                    };
+                    fields.select(path.get(skip..)?);
+                    continue;
+                }
+                &field.selection_set
+            }
+            gql::Selection::InlineFragment(fragment) => &fragment.selection_set,
+            gql::Selection::FragmentSpread(spread) => *fragments.get(&spread.fragment_name)?,
+        };
+        pending.push((path.len(), children.items.iter()));
+    }
+    Some(fields)
+}
 
 /// Collects the objects of an abstract type in a connector result that the operation needs
 /// the concrete type of (it selects `__typename`), but whose `__typename` the connector
@@ -36,6 +86,21 @@ impl<'a> Untyped<'a> {
 }
 
 impl ConnectorExecutor {
+    pub(in crate::executor::executors) fn response_selection(
+        &self,
+        document: &gql::Document,
+    ) -> Selection {
+        let connector = &self.connector;
+        let entity_field = connector.position.field_name.is_some() && !connector.entity;
+        let Some(mut fields) = response_fields(document, entity_field) else {
+            return connector.selection.clone();
+        };
+        for (path, _) in &self.batch_key {
+            fields.select(path);
+        }
+        connector.selection.prune(&fields)
+    }
+
     pub(super) fn push_untyped_errors(
         &self,
         errors: &mut Vec<GraphQLError>,
@@ -524,6 +589,35 @@ mod tests {
     use graphql_tools::parser::parse_query;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn combines_entity_field_aliases_across_fragments_before_pruning() {
+        let document = parse_query::<String>(
+            r#"query($show: Boolean!) {
+                batch: _entities {
+                    ... on Product {
+                        first: details { label: name }
+                        second: details { ...More @include(if: $show) }
+                    }
+                }
+            }
+            fragment More on Details { ... on Book { pages } ... on Film { length } }
+            "#,
+        )
+        .unwrap()
+        .into_static();
+        let parse = |source| Selection::parse(source, ConnectVersion::V0_4).unwrap();
+        let fields = response_fields(&document, true).unwrap();
+        assert_eq!(
+            parse("name: title pages length extra").prune(&fields),
+            parse("name: title pages length")
+        );
+        let fields = response_fields(&document, false).unwrap();
+        assert_eq!(
+            parse("details { name pages length extra } unused").prune(&fields),
+            parse("details { name pages length }")
+        );
+    }
 
     #[test]
     fn skips_root_fields_and_nested_fragments() {
