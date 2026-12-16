@@ -2,12 +2,16 @@
 //! (<https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html>).
 //! It doesn't normalize paths, and double-encodes them as every service but S3.
 
+use aws_credential_types::Credentials;
 #[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::{digest, hmac};
+use chrono::NaiveDateTime;
 use http::Request;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 #[cfg(not(feature = "aws-lc-rs"))]
 use ring::{digest, hmac};
+
+use crate::config::traffic_shaping::AwsSigV4PayloadSigning;
 
 const AWS_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -16,7 +20,13 @@ const AWS_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 const AWS_PATH: &AsciiSet = &AWS_UNRESERVED.remove(b'/');
 
-pub fn verify(request: &Request<impl AsRef<[u8]>>, secret_access_key: &str) -> Result<(), String> {
+pub fn verify(
+    request: &Request<impl AsRef<[u8]>>,
+    credentials: &Credentials,
+    region: &str,
+    service: &str,
+    payload: AwsSigV4PayloadSigning,
+) -> Result<(), String> {
     let authorization = header_text(request, "authorization")?;
     let rest = authorization
         .strip_prefix("AWS4-HMAC-SHA256 Credential=")
@@ -25,37 +35,73 @@ pub fn verify(request: &Request<impl AsRef<[u8]>>, secret_access_key: &str) -> R
         .split_once(", SignedHeaders=")
         .ok_or("no SignedHeaders")?;
     let (signed_headers, signature) = rest.split_once(", Signature=").ok_or("no Signature")?;
-    let (_access_key_id, scope) = credential.split_once('/').ok_or("no credential scope")?;
-    let date = scope.split('/').next().ok_or("no date in scope")?;
-    let amz_date = header_text(request, "x-amz-date")?;
-    if !amz_date.starts_with(date) {
-        return Err(format!("x-amz-date {amz_date} outside the scope {scope}"));
+    let (access_key_id, scope) = credential.split_once('/').ok_or("no credential scope")?;
+    if access_key_id.is_empty() || access_key_id != credentials.access_key_id() {
+        return Err("unexpected access key ID".into());
     }
-
-    let body_hash = sha256_hex(request.body().as_ref());
-    let payload_hash = match request.headers().get("x-amz-content-sha256") {
-        Some(value) => {
-            let value = value.to_str().map_err(|error| error.to_string())?;
-            if value != "UNSIGNED-PAYLOAD" && value != body_hash {
-                return Err("x-amz-content-sha256 does not match the body".into());
+    let amz_date = header_text(request, "x-amz-date")?;
+    if amz_date.len() != 16
+        || !amz_date.is_ascii()
+        || NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ").is_err()
+    {
+        return Err("invalid x-amz-date".into());
+    }
+    let date = &amz_date[..8];
+    if scope != format!("{date}/{region}/{service}/aws4_request") {
+        return Err("unexpected credential scope".into());
+    }
+    let headers = request.headers();
+    let token = headers
+        .get("x-amz-security-token")
+        .map(|_| header_text(request, "x-amz-security-token"))
+        .transpose()?;
+    if token != credentials.session_token() {
+        return Err("unexpected session token".into());
+    }
+    let payload_hash = match payload {
+        AwsSigV4PayloadSigning::Signed => {
+            if headers.contains_key("x-amz-content-sha256") {
+                return Err("unexpected payload header".into());
             }
-            value.to_owned()
+            sha256_hex(request.body().as_ref())
         }
-        None => body_hash,
+        AwsSigV4PayloadSigning::Unsigned => {
+            if header_text(request, "x-amz-content-sha256")? != "UNSIGNED-PAYLOAD" {
+                return Err("expected unsigned payload".into());
+            }
+            "UNSIGNED-PAYLOAD".to_owned()
+        }
     };
 
+    let names: Vec<_> = signed_headers.split(';').collect();
+    if !names.windows(2).all(|pair| pair[0] < pair[1])
+        || !names.contains(&"host")
+        || headers.keys().any(|name| {
+            (name == "content-type" || name.as_str().starts_with("x-amz-"))
+                && !names.contains(&name.as_str())
+        })
+    {
+        return Err("invalid or incomplete SignedHeaders".into());
+    }
     let mut canonical_headers = String::new();
-    for name in signed_headers.split(';') {
+    for name in names {
         let values = request.headers().get_all(name);
-        let value = if name == "host" && values.iter().next().is_none() {
-            // not on the request: the client sends the URI authority
-            request.uri().authority().ok_or("no host")?.to_string()
+        let value = if name == "host" {
+            // HTTP/1 sends Host, HTTP/2 sends :authority. Before dispatch only the URI is set.
+            if headers.contains_key("host") {
+                header_text(request, "host")?.to_owned()
+            } else {
+                request.uri().authority().ok_or("no host")?.to_string()
+            }
         } else {
+            if !headers.contains_key(name) {
+                return Err("missing signed header".into());
+            }
             values
                 .iter()
                 .map(|value| {
                     let value = std::str::from_utf8(value.as_bytes())
-                        .map_err(|_| format!("{name} is not UTF-8 but is signed"))?;
+                        .map_err(|_| "signed header is not UTF-8".to_owned())?;
                     Ok(value.split_whitespace().collect::<Vec<_>>().join(" "))
                 })
                 .collect::<Result<Vec<_>, String>>()?
@@ -78,34 +124,26 @@ pub fn verify(request: &Request<impl AsRef<[u8]>>, secret_access_key: &str) -> R
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let mut parts = scope.split('/');
-    let mut key = format!("AWS4{secret_access_key}").into_bytes();
-    for part in [
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        Some("aws4_request"),
-    ] {
-        key = hmac_sha256(&key, part.ok_or("incomplete scope")?.as_bytes());
+    let mut key = format!("AWS4{}", credentials.secret_access_key()).into_bytes();
+    for part in [date, region, service, "aws4_request"] {
+        key = hmac_sha256(&key, part.as_bytes());
     }
     let expected = hex(&hmac_sha256(&key, string_to_sign.as_bytes()));
 
     if expected == signature {
         Ok(())
     } else {
-        Err(format!(
-            "signature mismatch, canonical request:\n{canonical_request}"
-        ))
+        Err("signature mismatch".into())
     }
 }
 
 fn header_text<'a>(request: &'a Request<impl AsRef<[u8]>>, name: &str) -> Result<&'a str, String> {
-    request
-        .headers()
-        .get(name)
-        .ok_or(format!("missing {name}"))?
-        .to_str()
-        .map_err(|error| error.to_string())
+    let mut values = request.headers().get_all(name).iter();
+    let value = values.next().ok_or_else(|| format!("missing {name}"))?;
+    if values.next().is_some() {
+        return Err(format!("duplicate {name}"));
+    }
+    value.to_str().map_err(|_| format!("invalid {name}"))
 }
 
 fn canonical_query(query: &str) -> Result<String, String> {

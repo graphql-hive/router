@@ -143,9 +143,7 @@ impl AwsSigV4Signer {
             Some("http") if self.allow_http => {}
             _ => return Err(AwsSigV4Error::HttpNotAllowed),
         }
-        if let Some(uri) = without_default_port(request.uri()) {
-            *request.uri_mut() = uri;
-        }
+        canonicalize_authority(request.uri_mut())?;
         // the transport sends the URI authority, so a `host` naming another one would be signed
         // but not sent, and one naming the same is left to the transport
         let mut hosts = request.headers().get_all(HOST).iter();
@@ -210,36 +208,44 @@ impl AwsSigV4Signer {
     }
 }
 
-/// The signature leaves out a default port, but HTTP/2 sends the authority as written.
-fn without_default_port(uri: &Uri) -> Option<Uri> {
-    let port = uri.port()?;
-    let default = match uri.scheme_str()? {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    if port.as_u16() != default {
-        return None;
+/// HTTP/1 formats the port as a number, HTTP/2 sends the authority as written,
+/// and SigV4 omits default ports. Give all three the same authority.
+fn canonicalize_authority(uri: &mut Uri) -> Result<(), AwsSigV4Error> {
+    let authority = uri.authority().ok_or(AwsSigV4Error::MissingHost)?;
+    let host = authority.host();
+    if authority.as_str() == host {
+        return Ok(());
     }
-    let authority = uri
-        .authority()?
-        .as_str()
-        .strip_suffix(port.as_str())?
-        .strip_suffix(':')?;
+    if authority.as_str().contains('@') {
+        return Err(AwsSigV4Error::Signing);
+    }
+    let port = authority.port().ok_or(AwsSigV4Error::Signing)?;
+    let canonical = if port.as_u16() == default_port(uri) {
+        Authority::try_from(host)
+    } else if port.as_str().starts_with(['0', '+']) {
+        Authority::try_from(format!("{host}:{port}"))
+    } else {
+        return Ok(());
+    };
     let mut parts = uri.clone().into_parts();
-    parts.authority = Some(authority.parse().ok()?);
-    Uri::from_parts(parts).ok()
+    parts.authority = Some(canonical.map_err(|_| AwsSigV4Error::Signing)?);
+    *uri = Uri::from_parts(parts).map_err(|_| AwsSigV4Error::Signing)?;
+    Ok(())
+}
+
+fn default_port(uri: &Uri) -> u16 {
+    if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    }
 }
 
 fn names_uri_authority(host: &HeaderValue, uri: &Uri) -> bool {
     let Ok(authority) = Authority::try_from(host.as_bytes()) else {
         return false;
     };
-    let default_port = if uri.scheme_str() == Some("https") {
-        443
-    } else {
-        80
-    };
+    let default_port = default_port(uri);
     uri.host()
         .is_some_and(|uri_host| authority.host().eq_ignore_ascii_case(uri_host))
         && authority.port_u16().unwrap_or(default_port) == uri.port_u16().unwrap_or(default_port)

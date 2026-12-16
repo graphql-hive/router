@@ -6,6 +6,7 @@ mod aws_sigv4_e2e_tests {
 
     use flate2::read::GzDecoder;
     use futures::stream::{FuturesUnordered, StreamExt};
+    use hive_router::config::traffic_shaping::AwsSigV4PayloadSigning;
     use hive_router::executor::executors::aws_sigv4::{verifier::verify, Credentials};
     use hive_router::plugins::hooks::on_subgraph_http_request::{
         OnSubgraphHttpRequestHookPayload, OnSubgraphHttpRequestHookResult,
@@ -53,14 +54,35 @@ mod aws_sigv4_e2e_tests {
         router(subgraphs, config).build().start().await
     }
 
-    fn verify_received(subgraphs: &TestSubgraphs<Started>, received: &RequestLike) {
+    fn received_request(
+        subgraphs: &TestSubgraphs<Started>,
+        received: &RequestLike,
+    ) -> Request<bytes::Bytes> {
+        let endpoint = subgraphs.url().parse::<http::Uri>().unwrap();
+        let authority = if received.http_version == http::Version::HTTP_2 {
+            received.uri.authority().unwrap().as_str()
+        } else {
+            header(received, "host").unwrap()
+        };
+        assert_eq!(authority, endpoint.authority().unwrap().as_str());
         let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("{}{}", subgraphs.url(), received.path))
+            .method(received.method.clone())
+            .uri(received.uri.clone())
             .body(received.body.clone().unwrap_or_default())
             .unwrap();
         *request.headers_mut() = received.headers.clone();
-        verify(&request, SECRET_ACCESS_KEY).unwrap();
+        request
+    }
+
+    fn verify_received(subgraphs: &TestSubgraphs<Started>, received: &RequestLike) {
+        verify(
+            &received_request(subgraphs, received),
+            &credentials(),
+            "eu-west-1",
+            "execute-api",
+            AwsSigV4PayloadSigning::Signed,
+        )
+        .unwrap();
     }
 
     fn header<'a>(received: &'a RequestLike, name: &str) -> Option<&'a str> {
@@ -103,15 +125,14 @@ mod aws_sigv4_e2e_tests {
         assert_eq!(accounts.len(), 1);
         let signed = &accounts[0];
         assert_eq!(signed.http_version, http::Version::HTTP_11);
-        assert!(header(signed, "authorization")
-            .unwrap()
-            .starts_with("AWS4-HMAC-SHA256 Credential=AKIDE2ETEST/"));
-        assert_eq!(header(signed, "x-amz-security-token"), Some(SESSION_TOKEN));
-        assert_eq!(
-            header(signed, "x-amz-content-sha256"),
-            Some("UNSIGNED-PAYLOAD")
-        );
-        verify_received(&subgraphs, signed);
+        verify(
+            &received_request(&subgraphs, signed),
+            &credentials(),
+            "eu-west-1",
+            "vpc-lattice-svcs",
+            AwsSigV4PayloadSigning::Unsigned,
+        )
+        .unwrap();
 
         let products = subgraphs.get_requests_log("products").unwrap();
         assert_eq!(
@@ -119,6 +140,41 @@ mod aws_sigv4_e2e_tests {
             Some("Bearer client-token")
         );
         assert_eq!(header(&products[0], "x-amz-date"), None);
+    }
+
+    #[ntex::test]
+    async fn signs_the_host_sent_for_a_zero_padded_port() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let url = subgraphs.url();
+        let (base, port) = url.rsplit_once(':').unwrap();
+        let router = start_router(
+            &subgraphs,
+            &format!(
+                r#"
+            override_subgraph_urls:
+              subgraphs:
+                accounts:
+                  url: "{base}:0{port}/accounts?z=2&a=1&a=0"
+            traffic_shaping:
+              all:
+                aws_sigv4: {{ region: eu-west-1, service: execute-api, payload: signed, allow_http: true }}
+            "#,
+            ),
+        )
+        .await;
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+        let body = res.json_body_string_pretty().await;
+        assert!(body.contains("users") && !body.contains("errors"), "{body}");
+        let accounts = subgraphs.get_requests_log("accounts").unwrap();
+        assert_eq!(accounts.len(), 1);
+        let received = &accounts[0];
+        assert_eq!(received.http_version, http::Version::HTTP_11);
+        assert_eq!(received.method, Method::POST);
+        assert_eq!(received.uri, "/accounts?z=2&a=1&a=0");
+        verify_received(&subgraphs, received);
     }
 
     #[ntex::test]
@@ -587,10 +643,6 @@ mod aws_sigv4_e2e_tests {
 
         assert!(body.contains("users") && !body.contains("errors"), "{body}");
         let accounts = subgraphs.get_requests_log("accounts").unwrap();
-        assert_eq!(
-            header(&accounts[0], "x-amz-security-token"),
-            Some(SESSION_TOKEN)
-        );
         verify_received(&subgraphs, &accounts[0]);
     }
 }

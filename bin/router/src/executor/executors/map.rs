@@ -1311,7 +1311,8 @@ mod tests {
     use super::{call_unless_slot_timeout, HttpCallbackRuntimeConfig, SubgraphExecutorMap};
     use crate::background_tasks::{BackgroundTask, CancellationToken};
     use crate::config::{
-        subscriptions::SubscriptionsConfig, traffic_shaping::TrafficShapingConfig,
+        subscriptions::SubscriptionsConfig,
+        traffic_shaping::{AwsSigV4PayloadSigning, TrafficShapingConfig},
     };
     use crate::executor::execution::client_request_details::{
         ClientRequestDetails, JwtRequestDetails, OperationDetails,
@@ -1331,7 +1332,7 @@ mod tests {
     enum Outcome {
         Ok,
         Failed,
-        SlotTimeout,
+        Skipped,
         Rejected,
     }
 
@@ -1350,7 +1351,7 @@ mod tests {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
-            Err(_) => Outcome::SlotTimeout,
+            Err(_) => Outcome::Skipped,
         }
     }
 
@@ -1365,53 +1366,50 @@ mod tests {
         Err(SubgraphExecutorError::RequestSlotTimeout)
     }
 
+    fn signing_failure() -> Result<(), SubgraphExecutorError> {
+        Err(SubgraphExecutorError::AwsSigV4(
+            AwsSigV4Error::CredentialsNotLoaded,
+        ))
+    }
+
     #[tokio::test]
-    async fn slot_timeouts_dont_affect_the_failure_rate() {
-        // Slot timeouts alone must not open the breaker. They must not count as successes
-        // either: alternating successes with real failures would keep the rate below 75%.
-        let b = breaker(0.75, 4, 1);
-        for _ in 0..6 {
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
-        }
-        for _ in 0..4 {
+    async fn slot_timeouts_and_aws_sigv4_failures_dont_affect_the_failure_rate() {
+        for skipped in [slot_timeout, signing_failure] {
+            // Counting these as failures would open the breaker immediately. Counting
+            // them as successes would keep the alternating failure rate below 75%.
+            let b = breaker(0.75, 4, 1);
+            for _ in 0..6 {
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
+            for _ in 0..4 {
+                assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
             assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
         }
-        assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
     }
 
     #[tokio::test]
-    async fn aws_sigv4_failures_dont_affect_the_failure_rate() {
-        let b = breaker(0.5, 2, 1);
-        for _ in 0..6 {
-            let not_signed = Err(SubgraphExecutorError::AwsSigV4(
-                AwsSigV4Error::CredentialsNotLoaded,
-            ));
-            assert_eq!(call(&b, not_signed).await, Outcome::SlotTimeout);
-        }
-        assert_eq!(call(&b, Ok(())).await, Outcome::Ok);
-    }
+    async fn slot_timeouts_and_aws_sigv4_failures_dont_count_as_half_open_probes() {
+        for skipped in [slot_timeout, signing_failure] {
+            // a closed sample of 5, a half-open sample of 1
+            let b = breaker(0.5, 5, 1);
+            for _ in 0..8 {
+                call(&b, upstream_error()).await;
+            }
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
 
-    #[tokio::test]
-    async fn slot_timeouts_dont_count_as_half_open_probes() {
-        // a closed sample of 5, a half-open sample of 1
-        let b = breaker(0.5, 5, 1);
-        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Two failed probes reopen the breaker. Counting skipped calls as successes
+            // would close it instead, and two failures wouldn't fill its closed sample.
+            for _ in 0..3 {
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
             call(&b, upstream_error()).await;
+            call(&b, upstream_error()).await;
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
         }
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
-
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        // half-open now, so two failed probes open it again. If these slot timeouts counted
-        // as successful probes, the breaker would close instead, and two failures wouldn't
-        // fill its closed sample of 5.
-        for _ in 0..3 {
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
-        }
-        call(&b, upstream_error()).await;
-        call(&b, upstream_error()).await;
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
     }
 
     #[test]
@@ -1594,13 +1592,14 @@ mod tests {
     }
 
     fn assert_signed_with(request: &http::Request<Bytes>, credentials: &Credentials) {
-        let authorization = request.headers()["authorization"].to_str().unwrap();
-        assert!(authorization.contains(&format!("Credential={}/", credentials.access_key_id())));
-        assert!(authorization.contains("x-amz-security-token"));
-        let mut tokens = request.headers().get_all("x-amz-security-token").iter();
-        assert_eq!(tokens.next().unwrap(), credentials.session_token().unwrap());
-        assert!(tokens.next().is_none());
-        verify(request, credentials.secret_access_key()).unwrap();
+        verify(
+            request,
+            credentials,
+            "eu-west-1",
+            "execute-api",
+            AwsSigV4PayloadSigning::Signed,
+        )
+        .unwrap();
     }
 
     // Let Tokio advance to the provider's response without advancing the wall clock
@@ -1860,7 +1859,22 @@ mod tests {
                 .unwrap();
             let request = requests.try_recv().unwrap();
             assert_signed_with(&request, &b);
-            assert!(verify(&request, a.secret_access_key()).is_err());
+            // Keep the new identity and token so only the signing key differs.
+            let stale = Credentials::new(
+                b.access_key_id(),
+                a.secret_access_key(),
+                b.session_token().map(str::to_owned),
+                None,
+                "test",
+            );
+            assert!(verify(
+                &request,
+                &stale,
+                "eu-west-1",
+                "execute-api",
+                AwsSigV4PayloadSigning::Signed
+            )
+            .is_err());
         }
 
         assert!(requests.is_empty());
@@ -2053,7 +2067,7 @@ mod tests {
             ))
         ));
         let logs = logs.output();
-        assert!(logs.contains("not logged for AWS SigV4 requests"), "{logs}");
-        assert!(!logs.contains("token-not-to-be-logged"), "{logs}");
+        assert!(logs.contains("not logged for AWS SigV4 requests"));
+        assert!(!logs.contains("token-not-to-be-logged"));
     }
 }

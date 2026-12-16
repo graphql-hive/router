@@ -659,11 +659,7 @@ mod tests {
         assert_eq!(calls(&provider_calls), 6);
         assert_eq!(ready_key(&credentials).await.unwrap(), "B");
         let logs = buffer.output();
-        assert_eq!(
-            logs.matches("using_previous_credentials=true").count(),
-            4,
-            "{logs}"
-        );
+        assert_eq!(logs.matches("using_previous_credentials=true").count(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -800,8 +796,10 @@ mod tests {
 
         token.cancel();
 
-        let stopped = tokio::time::timeout(Duration::from_secs(1), task).await;
-        assert!(stopped.is_ok());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("credential task did not stop")
+            .expect("credential task failed");
         let released = tokio::time::timeout(Duration::from_secs(1), caller).await;
         assert_eq!(
             released.unwrap().unwrap().unwrap_err(),
@@ -818,8 +816,10 @@ mod tests {
 
         token.cancel();
 
-        let stopped = tokio::time::timeout(Duration::from_secs(1), task).await;
-        assert!(stopped.is_ok());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("credential task did not stop")
+            .expect("credential task failed");
         assert_eq!(ready_key(&credentials).await.unwrap(), "A");
         assert_eq!(calls(&provider_calls), 1);
     }

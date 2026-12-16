@@ -39,6 +39,16 @@ fn suite_credentials(session_token: Option<&str>) -> Credentials {
     )
 }
 
+fn verify_api_gateway(request: &Request<Bytes>, token: Option<&str>) -> Result<(), String> {
+    verify(
+        request,
+        &suite_credentials(token),
+        "eu-west-1",
+        "execute-api",
+        AwsSigV4PayloadSigning::Signed,
+    )
+}
+
 fn signer(region: &str, service: &str, payload: AwsSigV4PayloadSigning) -> AwsSigV4Signer {
     let (credentials, _) = AwsCredentialsTask::with_provider(suite_credentials(None));
     signer_with(&config(region, service, payload), credentials)
@@ -324,8 +334,14 @@ fn produces_the_signatures_of_the_aws_test_suite() {
             "{}",
             vector.name
         );
-        verify(&signed, SECRET_ACCESS_KEY)
-            .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
+        verify(
+            &signed,
+            &suite_credentials(vector.session_token),
+            "us-east-1",
+            "service",
+            AwsSigV4PayloadSigning::Signed,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
     }
 }
 
@@ -348,14 +364,21 @@ fn double_encodes_the_path_like_api_gateway_expects() {
     );
 
     let signed = signer("us-east-1", "service", AwsSigV4PayloadSigning::Signed)
-        .sign_with(request, credentials, suite_time())
+        .sign_with(request, credentials.clone(), suite_time())
         .unwrap();
 
     assert_eq!(
         header(&signed, "authorization"),
         Some("AWS4-HMAC-SHA256 Credential=ANOTREAL/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=57d157672191bac40bae387e48bbe14b15303c001fdbb01f4abf295dccb09705")
     );
-    verify(&signed, "notrealrnrELgWzOk3IfjzDKtFBhDby").unwrap();
+    verify(
+        &signed,
+        &credentials,
+        "us-east-1",
+        "service",
+        AwsSigV4PayloadSigning::Signed,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -374,10 +397,66 @@ fn signs_the_payload_hash() {
     assert_eq!(signed.body().as_ref(), br#"{"query":"{ me { id } }"}"#);
     assert_eq!(header(&signed, "x-amz-content-sha256"), None);
     assert_eq!(signed_headers(&signed), "content-type;host;x-amz-date");
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, None).unwrap();
 
     let tampered = signed.map(|_| Bytes::from_static(br#"{"query":"{ admin }"}"#));
-    assert!(verify(&tampered, SECRET_ACCESS_KEY).is_err());
+    assert!(verify_api_gateway(&tampered, None).is_err());
+}
+
+#[test]
+fn verifier_checks_the_expected_identity_scope_and_request() {
+    use AwsSigV4PayloadSigning::{Signed, Unsigned};
+
+    let credentials = suite_credentials(Some(SESSION_TOKEN));
+    let signed = signer("eu-west-1", "execute-api", Signed)
+        .sign_with(
+            request(
+                Method::POST,
+                "https://example.com/graphql?a=1",
+                &[("x-api-key", "private-value")],
+                "{}",
+            ),
+            credentials.clone(),
+            suite_time(),
+        )
+        .unwrap();
+    let check = |request: &Request<Bytes>| {
+        verify(request, &credentials, "eu-west-1", "execute-api", Signed)
+    };
+    check(&signed).unwrap();
+    for (region, service, payload) in [
+        ("us-east-1", "execute-api", Signed),
+        ("eu-west-1", "other", Signed),
+        ("eu-west-1", "execute-api", Unsigned),
+    ] {
+        assert!(verify(&signed, &credentials, region, service, payload).is_err());
+    }
+    assert!(verify_api_gateway(&signed, Some("another-token")).is_err());
+
+    // The access key ID itself is outside the HMAC.
+    let authorization = header(&signed, "authorization").unwrap();
+    for id in ["", "OTHER"] {
+        let mut changed = signed.clone();
+        changed.headers_mut().insert(
+            "authorization",
+            authorization.replace(ACCESS_KEY_ID, id).parse().unwrap(),
+        );
+        assert!(check(&changed).is_err());
+    }
+    let mut changed = signed.clone();
+    changed
+        .headers_mut()
+        .append("x-amz-security-token", SESSION_TOKEN.parse().unwrap());
+    assert!(check(&changed).is_err());
+    let mut changed = signed.clone();
+    changed
+        .headers_mut()
+        .insert("x-amz-extra", HeaderValue::from_static("unsigned"));
+    assert!(check(&changed).is_err());
+    let mut changed = signed.clone();
+    *changed.method_mut() = Method::GET;
+    let error = check(&changed).unwrap_err();
+    assert!(!error.contains(SESSION_TOKEN) && !error.contains("private-value"));
 }
 
 #[test]
@@ -409,10 +488,24 @@ fn leaves_the_payload_unsigned_for_vpc_lattice() {
     assert!(header(&signed, "authorization")
         .unwrap()
         .contains("/eu-west-1/vpc-lattice-svcs/aws4_request"));
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify(
+        &signed,
+        &suite_credentials(None),
+        "eu-west-1",
+        "vpc-lattice-svcs",
+        AwsSigV4PayloadSigning::Unsigned,
+    )
+    .unwrap();
 
     let other_body = signed.map(|_| Bytes::from_static(b"{}"));
-    verify(&other_body, SECRET_ACCESS_KEY).unwrap();
+    verify(
+        &other_body,
+        &suite_credentials(None),
+        "eu-west-1",
+        "vpc-lattice-svcs",
+        AwsSigV4PayloadSigning::Unsigned,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -444,7 +537,7 @@ fn signs_the_session_token_of_temporary_credentials() {
         signed_headers(&signed),
         "host;x-amz-date;x-amz-security-token"
     );
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, Some(SESSION_TOKEN)).unwrap();
 }
 
 #[test]
@@ -477,7 +570,7 @@ fn replaces_signature_headers_already_on_the_request() {
     assert_eq!(header(&signed, "x-amz-security-token"), None);
     assert_eq!(header(&signed, "x-amz-content-sha256"), None);
     assert_eq!(signed_headers(&signed), "host;x-amz-date");
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, None).unwrap();
 }
 
 #[test]
@@ -530,11 +623,11 @@ fn removes_the_connection_specific_headers_that_http2_drops() {
         signed_headers(&signed),
         "content-type;host;x-amz-date;x-amz-security-token"
     );
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, Some(SESSION_TOKEN)).unwrap();
 }
 
 #[test]
-fn drops_a_default_port_that_http2_would_send() {
+fn canonicalizes_ports_for_http1_and_http2() {
     for (uri, expected) in [
         (
             "https://example.amazonaws.com:443/graphql?a=1",
@@ -542,6 +635,11 @@ fn drops_a_default_port_that_http2_would_send() {
         ),
         ("http://127.0.0.1:80/graphql", "http://127.0.0.1/graphql"),
         ("http://[::1]:80/graphql", "http://[::1]/graphql"),
+        ("https://[::1]:0443/graphql", "https://[::1]/graphql"),
+        (
+            "https://[::1]:08443/graphql?a=1",
+            "https://[::1]:8443/graphql?a=1",
+        ),
         (
             "https://example.amazonaws.com:8443/graphql",
             "https://example.amazonaws.com:8443/graphql",
@@ -556,7 +654,22 @@ fn drops_a_default_port_that_http2_would_send() {
             .unwrap();
 
         assert_eq!(signed.uri(), expected);
-        verify(&signed, SECRET_ACCESS_KEY).unwrap();
+        verify_api_gateway(&signed, None).unwrap();
+    }
+}
+
+#[test]
+fn rejects_authorities_that_the_transport_would_change() {
+    for uri in [
+        "https://user@example.com/graphql",
+        "https://example.com:99999/graphql",
+    ] {
+        let result = signer_allowing_http().sign_with(
+            request(Method::POST, uri, &[], "{}"),
+            suite_credentials(None),
+            suite_time(),
+        );
+        assert!(matches!(result, Err(AwsSigV4Error::Signing)));
     }
 }
 
@@ -592,7 +705,7 @@ fn sends_header_values_that_are_not_utf8_outside_the_signature() {
         [&zurich, &opaque, &HeaderValue::from_static("Paris")]
     );
     assert_eq!(signed.headers().get("x-binary"), Some(&opaque));
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, None).unwrap();
 }
 
 #[test]
@@ -639,7 +752,7 @@ fn signs_non_trivial_paths_and_query_strings() {
         "https://abc123.execute-api.eu-west-1.amazonaws.com:8443/prod/caf%C3%A9/a%20b/v1:batch\
          ?b=2&a=z&a=y&q=hello%20world%21&empty=&flag&sym=%2F%3D%26&tilde=~x"
     );
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, None).unwrap();
 
     let (mut parts, body) = signed.into_parts();
     parts.uri =
@@ -648,7 +761,7 @@ fn signs_non_trivial_paths_and_query_strings() {
             .parse()
             .unwrap();
     let tampered = Request::from_parts(parts, body);
-    assert!(verify(&tampered, SECRET_ACCESS_KEY).is_err());
+    assert!(verify_api_gateway(&tampered, None).is_err());
 }
 
 #[test]
@@ -664,7 +777,7 @@ fn distinguishes_encoded_plus_from_spaces_in_query_strings() {
             )
             .unwrap();
         assert_eq!(signed.uri().to_string(), uri);
-        verify(&signed, SECRET_ACCESS_KEY).unwrap();
+        verify_api_gateway(&signed, None).unwrap();
         header(&signed, "authorization").unwrap().to_owned()
     };
 
@@ -773,9 +886,14 @@ async fn signers_share_the_credentials_across_regions() {
                     "{}",
                 ))
                 .unwrap();
-            let scope = format!("/{region}/execute-api/aws4_request");
-            assert!(header(&signed, "authorization").unwrap().contains(&scope));
-            verify(&signed, SECRET_ACCESS_KEY).unwrap();
+            verify(
+                &signed,
+                &suite_credentials(Some(SESSION_TOKEN)),
+                region,
+                "execute-api",
+                AwsSigV4PayloadSigning::Signed,
+            )
+            .unwrap();
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -817,7 +935,7 @@ fn signs_http_requests_only_when_allowed() {
         "http://example.amazonaws.com/graphql",
     )
     .unwrap();
-    verify(&signed, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signed, None).unwrap();
 }
 
 #[test]
@@ -856,7 +974,7 @@ fn leaves_a_host_header_naming_the_uri_authority_to_the_transport() {
         let signed = sign(uri, &[host]).unwrap();
         assert_eq!(signed.headers().get("host"), None, "{uri} {host}");
         assert_eq!(signed_headers(&signed), "host;x-amz-date");
-        verify(&signed, SECRET_ACCESS_KEY).unwrap();
+        verify_api_gateway(&signed, None).unwrap();
     }
     for (uri, hosts) in [
         (
@@ -946,7 +1064,7 @@ fn sends_tracing_and_forwarding_headers_outside_the_signature() {
         HeaderValue::from_static("proxy=1,vendor=value"),
     );
     headers.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
-    verify(&updated_by_a_proxy, SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&updated_by_a_proxy, None).unwrap();
 }
 
 #[tokio::test]
@@ -993,7 +1111,7 @@ async fn signing_does_not_wait_for_credentials() {
         AwsSigV4Error::CredentialsNotLoaded
     );
     signer.wait_for_credentials().await.unwrap();
-    verify(&signer.sign(request()).unwrap(), SECRET_ACCESS_KEY).unwrap();
+    verify_api_gateway(&signer.sign(request()).unwrap(), None).unwrap();
 }
 
 #[tokio::test]
@@ -1095,7 +1213,7 @@ fn redacts_signing_logs_and_sensitive_headers() {
             "token-not-to-be-logged",
             "api-key-not-to-be-logged",
         ] {
-            assert!(!output.contains(secret), "{secret} leaked in {output}");
+            assert!(!output.contains(secret), "sensitive signing data leaked");
         }
     }
 }

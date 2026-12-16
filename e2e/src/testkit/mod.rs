@@ -202,6 +202,8 @@ pub struct Started;
 
 #[derive(Clone)]
 pub struct RequestLike {
+    pub method: http::Method,
+    pub uri: http::Uri,
     #[allow(unused)]
     pub path: String,
     pub headers: http::HeaderMap,
@@ -362,6 +364,8 @@ async fn record_requests(
     let header_map = parts.headers.clone();
     let http_version = parts.version;
     let record = RequestLike {
+        method: parts.method.clone(),
+        uri: parts.uri.clone(),
         path,
         headers: header_map,
         body: if body_bytes.is_empty() {
@@ -388,6 +392,8 @@ async fn handle_on_request(
     let body_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
 
     let req = RequestLike {
+        method: parts.method.clone(),
+        uri: parts.uri.clone(),
         path: path.clone(),
         headers: parts.headers.clone(),
         body: if body_bytes.is_empty() {
