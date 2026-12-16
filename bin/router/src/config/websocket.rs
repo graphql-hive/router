@@ -39,6 +39,26 @@ pub struct WebSocketConfig {
     /// By default, the extension is not accepted.
     #[serde(default)]
     pub permessage_deflate: bool,
+
+    /// Closes the connection with a code clients reconnect after when an operation fails in a
+    /// way that reconnecting can fix, instead of sending the failure as the operation's result.
+    ///
+    /// `graphql-ws` and most other clients resubscribe their operations once they reconnect, but
+    /// treat an `error` message, or a `next` message carrying the failure, as final. Enabling
+    /// this makes such failures recoverable without client code:
+    ///
+    /// - `4503` when the subgraph WebSocket connection drops or can't be established, the
+    ///   subgraph can't be reached, or the subscription is ended by a supergraph reload.
+    /// - `4403` when the subgraph refuses the connection with `4401` or `4403`, or a subgraph,
+    ///   plugin or coprocessor answers `401` or `403`.
+    /// - `1001` when the subgraph closes its connection with `1001`.
+    /// - `4503` when a subgraph, plugin or coprocessor answers `429` or a `5xx` status.
+    ///
+    /// Closing ends every operation on the connection, and clients resubscribe all of them.
+    ///
+    /// By default, failures are sent as the operation's result and the connection stays open.
+    #[serde(default)]
+    pub close_on_retryable_error: bool,
 }
 
 #[derive(Default, Deserialize, Serialize, JsonSchema, Debug)]
@@ -159,5 +179,20 @@ impl WebSocketHeadersConfig {
             self.source,
             WebSocketHeadersSource::Operation | WebSocketHeadersSource::Both
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WebSocketConfig;
+
+    #[test]
+    fn close_on_retryable_error_is_off_by_default() {
+        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.close_on_retryable_error);
+
+        let config: WebSocketConfig =
+            serde_json::from_str(r#"{ "close_on_retryable_error": true }"#).unwrap();
+        assert!(config.close_on_retryable_error);
     }
 }

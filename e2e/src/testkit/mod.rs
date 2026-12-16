@@ -3,6 +3,7 @@ pub mod mock_subgraphs;
 pub mod otel;
 pub mod s3_mock;
 pub mod stdout;
+pub mod websocket;
 
 use axum_server::{tls_rustls::RustlsConfig, Handle};
 use bytes::Bytes;

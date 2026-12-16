@@ -6,7 +6,8 @@ use rustls::server::VerifierBuilderError;
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::websocket_client::WsClientError, response::subgraph_response::SubgraphResponse,
+    executors::{graphql_transport_ws::RetryableClose, websocket_client::WsClientError},
+    response::subgraph_response::SubgraphResponse,
 };
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -88,9 +89,10 @@ pub enum SubgraphExecutorError {
     #[error("Failed to connect WebSocket to '{0}': {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_CONNECT_FAILURE")]
     WebSocketConnectFailure(String, String),
+    /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket protocol handshake with '{0}' failed: {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE")]
-    WebSocketHandshakeFailure(String, String),
+    WebSocketHandshakeFailure(String, String, Option<u16>),
     #[error("WebSocket subscription stream at '{0}' closed before sending any response")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_STREAM_CLOSED_EMPTY")]
     WebSocketStreamClosedEmpty(String),
@@ -136,6 +138,33 @@ impl SubgraphExecutorError {
         self.into()
     }
 
+    /// How to close a client WebSocket whose operation failed with this error, when reconnecting
+    /// can fix it: the subgraph's connection was refused, lost or timed out, or the subgraph
+    /// answered with an authentication or availability status. `None` for every other error.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        match self {
+            Self::WebSocketHandshakeFailure(_, _, code)
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
+                Some(RetryableClose::from_subgraph_close(*code))
+            }
+            Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
+                RetryableClose::from_status(*status)
+            }
+            Self::WebSocketConnectFailure(..)
+            | Self::WebSocketClientFailure(
+                WsClientError::MessageDispatcherClosed | WsClientError::SendFailed(_),
+            )
+            | Self::CircuitBreakerRejected
+            | Self::RequestFailure(_)
+            | Self::ResponseFailure(_)
+            | Self::RequestTimeout(_)
+            | Self::RequestSlotTimeout
+            | Self::SseStreamError(_)
+            | Self::MultipartStreamError(_) => Some(RetryableClose::ServiceUnavailable),
+            _ => None,
+        }
+    }
+
     pub fn response_headers(&self) -> Option<&http::HeaderMap> {
         match self {
             Self::InternalServerError(response) => response.headers.as_deref(),
@@ -162,4 +191,86 @@ pub enum TlsCertificatesError {
     TlsConfigFailure(#[from] rustls::Error),
     #[error("Failed to build TLS verifier: {0}")]
     TlsVerifierFailure(#[from] VerifierBuilderError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handshake_failure(code: Option<u16>) -> SubgraphExecutorError {
+        SubgraphExecutorError::WebSocketHandshakeFailure(
+            "ws://subgraph".into(),
+            "closed".into(),
+            code,
+        )
+    }
+
+    #[test]
+    fn retryable_close_follows_the_subgraph_close_code() {
+        assert_eq!(
+            handshake_failure(Some(4403)).retryable_close(),
+            Some(RetryableClose::Forbidden)
+        );
+        assert_eq!(
+            handshake_failure(None).retryable_close(),
+            Some(RetryableClose::ServiceUnavailable)
+        );
+        assert_eq!(
+            SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(
+                1001
+            )))
+            .retryable_close(),
+            Some(RetryableClose::GoingAway)
+        );
+    }
+
+    #[test]
+    fn retryable_close_follows_the_subgraph_status() {
+        assert_eq!(
+            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::UNAUTHORIZED)
+                .retryable_close(),
+            Some(RetryableClose::Forbidden)
+        );
+        assert_eq!(
+            SubgraphExecutorError::HttpCallbackStatusCodeNotOk(StatusCode::BAD_GATEWAY)
+                .retryable_close(),
+            Some(RetryableClose::ServiceUnavailable)
+        );
+        assert_eq!(
+            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::BAD_REQUEST).retryable_close(),
+            None
+        );
+    }
+
+    #[test]
+    fn retryable_close_for_an_unreachable_subgraph() {
+        for error in [
+            SubgraphExecutorError::WebSocketConnectFailure(
+                "ws://subgraph".into(),
+                "refused".into(),
+            ),
+            SubgraphExecutorError::WebSocketClientFailure(WsClientError::MessageDispatcherClosed),
+            SubgraphExecutorError::CircuitBreakerRejected,
+            SubgraphExecutorError::RequestSlotTimeout,
+            SubgraphExecutorError::SseStreamError("reset".into()),
+        ] {
+            assert_eq!(
+                error.retryable_close(),
+                Some(RetryableClose::ServiceUnavailable),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_retryable_close_when_reconnecting_does_not_help() {
+        for error in [
+            SubgraphExecutorError::CostEstimatedTooExpensive,
+            SubgraphExecutorError::MalformedResponse(None),
+            SubgraphExecutorError::UnsupportedContentTypeError("text/html".into()),
+            SubgraphExecutorError::HttpCallbackNoSingle,
+        ] {
+            assert_eq!(error.retryable_close(), None, "{error}");
+        }
+    }
 }

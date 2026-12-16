@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::executor::execution::plan::SubscriptionFailure;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::telemetry::logging::targets;
 use bytes::Bytes;
@@ -20,6 +22,23 @@ pub enum SubscriptionEvent {
     /// An error pushed externally (e.g. supergraph reload, shutdown).
     /// Consumers should yield this as the final event and then stop.
     Error(Vec<GraphQLError>),
+    /// The upstream failed, already serialized. The last event of the subscription.
+    Failed {
+        payload: Bytes,
+        retryable_close: Option<RetryableClose>,
+    },
+}
+
+impl From<Result<Vec<u8>, SubscriptionFailure>> for SubscriptionEvent {
+    fn from(chunk: Result<Vec<u8>, SubscriptionFailure>) -> Self {
+        match chunk {
+            Ok(data) => Self::Raw(data.into()),
+            Err(failure) => Self::Failed {
+                payload: failure.payload.into(),
+                retryable_close: failure.retryable_close,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -95,5 +114,33 @@ impl Drop for ProducerHandle {
     fn drop(&mut self) {
         self.map.remove(&self.id);
         trace!(target: targets::SUBSCRIPTIONS, subscription_id = %self.id, "producer dropped, upstream closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_chunk_keeps_its_retryable_close() {
+        let event = SubscriptionEvent::from(Err(SubscriptionFailure {
+            payload: b"failure".to_vec(),
+            retryable_close: Some(RetryableClose::GoingAway),
+        }));
+        let SubscriptionEvent::Failed {
+            payload,
+            retryable_close,
+        } = event
+        else {
+            panic!("expected a failed event, got {event:?}");
+        };
+        assert_eq!(payload, Bytes::from_static(b"failure"));
+        assert_eq!(retryable_close, Some(RetryableClose::GoingAway));
+    }
+
+    #[test]
+    fn an_event_chunk_is_raw() {
+        let event = SubscriptionEvent::from(Ok(b"event".to_vec()));
+        assert!(matches!(event, SubscriptionEvent::Raw(data) if data == "event"));
     }
 }

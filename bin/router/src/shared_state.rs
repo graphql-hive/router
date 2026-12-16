@@ -351,7 +351,8 @@ impl SharedRouterStreamResponse {
             let _long_lived_client_guard = long_lived_client_guard;
             loop {
                 match receiver.recv().await {
-                    Ok(SubscriptionEvent::Raw(data)) => {
+                    // the failure payload is the last event, and the stream ends after it
+                    Ok(SubscriptionEvent::Raw(data) | SubscriptionEvent::Failed { payload: data, .. }) => {
                         yield data.to_vec();
                         metrics.subscriptions.record_client_sent(transport);
                     }

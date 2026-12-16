@@ -50,6 +50,7 @@ use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::executors::common::ConnectionFingerprint;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::headers::cache_control;
 use crate::executor::{
     execution::{
@@ -186,8 +187,29 @@ impl DeferExecution {
 }
 
 pub struct PlanSubscriptionOutput {
-    pub body: BoxStream<'static, Vec<u8>>,
+    /// The serialized events. A failure is the last item.
+    pub body: BoxStream<'static, Result<Vec<u8>, SubscriptionFailure>>,
     pub error_count: usize,
+}
+
+/// The last item of a subscription that failed.
+pub struct SubscriptionFailure {
+    /// The failure, serialized like an event.
+    pub payload: Vec<u8>,
+    /// How to close a WebSocket client, when reconnecting can fix the failure.
+    pub retryable_close: Option<RetryableClose>,
+}
+
+impl SubscriptionFailure {
+    fn new(
+        error: &PlanExecutionError,
+        error_masking_runtime: &Option<ErrorMaskingRuntime>,
+    ) -> Self {
+        Self {
+            payload: serialize_masked_failure(error.into(), error_masking_runtime),
+            retryable_close: error.retryable_close(),
+        }
+    }
 }
 
 pub enum QueryPlanExecutionResult {
@@ -425,7 +447,7 @@ pub async fn execute_query_plan<'exec>(
                         // we cannot guarantee that the subgraph will recover and clients might
                         // simply ignore errors wasting the router's resources
                         log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                        yield Err(SubscriptionFailure::new(err, error_masking_runtime.as_ref()));
                         return;
                     }
                 };
@@ -471,11 +493,11 @@ pub async fn execute_query_plan<'exec>(
                     defer: None,
                 };
                 match execute_query_plan_with_data(response.data, opts).await {
-                    Ok(result) => yield result.body,
+                    Ok(result) => yield Ok(result.body),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                        yield Err(SubscriptionFailure::new(err, error_masking_runtime.as_ref()));
                         return;
                     }
                 }

@@ -6,6 +6,7 @@ use crate::executor::{
     execution::{
         error::PlanExecutionError, jwt_forward::JwtForwardingError, plan::FailedExecutionResult,
     },
+    executors::graphql_transport_ws::RetryableClose,
     headers::errors::HeaderRuleRuntimeError,
     hooks::on_graphql_error::handle_graphql_errors_with_plugins,
     operation_filter::OperationFilterError,
@@ -461,6 +462,14 @@ impl InternalPipelineError {
         }
     }
 
+    fn retryable_close(&self) -> Option<RetryableClose> {
+        match self {
+            Self::PlanExecutionError(err) => err.retryable_close(),
+            Self::NoSupergraphAvailable { .. } => Some(RetryableClose::ServiceUnavailable),
+            _ => None,
+        }
+    }
+
     fn default_status_code(&self, prefer_ok: bool) -> StatusCode {
         match self {
             Self::NoSupergraphAvailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -484,6 +493,15 @@ impl PipelineError {
             Self::Client(err) => err.graphql_error_code(),
             Self::Internal(err) => err.graphql_error_code(),
         }
+    }
+
+    /// How to close a WebSocket client when reconnecting can fix this error.
+    /// A client error fails the same way on every attempt.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        let Self::Internal(err) = self else {
+            return None;
+        };
+        err.retryable_close()
     }
 
     /// The message returned to the client.
@@ -665,5 +683,27 @@ pub(crate) fn pipeline_error_response(
                 "Laboratory can not be a response mode because Laboratory requests can not execute operations"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod retryable_close_tests {
+    use super::*;
+
+    #[test]
+    fn closes_with_4503_without_a_supergraph() {
+        let error = PipelineError::Internal(InternalPipelineError::NoSupergraphAvailable {
+            response_headers: Vec::new(),
+        });
+        assert_eq!(
+            error.retryable_close(),
+            Some(RetryableClose::ServiceUnavailable)
+        );
+    }
+
+    #[test]
+    fn no_retryable_close_for_a_client_error() {
+        let error = PipelineError::Client(ClientPipelineError::SubscriptionsTransportNotSupported);
+        assert_eq!(error.retryable_close(), None);
     }
 }

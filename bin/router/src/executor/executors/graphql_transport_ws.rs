@@ -77,6 +77,65 @@ impl From<CloseCode> for ws::Message {
     }
 }
 
+/// A close that tells the client to reconnect, for failures a new connection can fix.
+///
+/// `graphql-ws` and most other GraphQL over WebSocket clients reconnect after these codes, and
+/// resubscribe their operations once the new connection is acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryableClose {
+    /// `4403`, the credentials were refused. The client can reconnect with new ones.
+    Forbidden,
+    /// `1001`, the subgraph is going away, like on a restart.
+    GoingAway,
+    /// `4503`, the subgraph, or the router, can't serve the operation right now.
+    ServiceUnavailable,
+}
+
+impl RetryableClose {
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Forbidden => 4403,
+            Self::GoingAway => 1001,
+            Self::ServiceUnavailable => 4503,
+        }
+    }
+
+    /// The close for a client whose operation lost its subgraph WebSocket connection, given the
+    /// code the subgraph closed it with. Codes about the router's own connection to the subgraph
+    /// mean nothing to the client, so they all become [`Self::ServiceUnavailable`].
+    pub fn from_subgraph_close(code: Option<u16>) -> Self {
+        match code {
+            Some(4401 | 4403) => Self::Forbidden,
+            Some(1001) => Self::GoingAway,
+            _ => Self::ServiceUnavailable,
+        }
+    }
+
+    /// The close for a client whose operation got this HTTP status, from a subgraph or from a
+    /// plugin or coprocessor that ended it. `None` for statuses reconnecting doesn't fix.
+    pub fn from_status(status: http::StatusCode) -> Option<Self> {
+        match status.as_u16() {
+            401 | 403 => Some(Self::Forbidden),
+            429 | 500..=599 => Some(Self::ServiceUnavailable),
+            _ => None,
+        }
+    }
+}
+
+impl From<RetryableClose> for ws::Message {
+    fn from(close: RetryableClose) -> Self {
+        let description = match close {
+            RetryableClose::Forbidden => "Forbidden",
+            RetryableClose::GoingAway => "Going away",
+            RetryableClose::ServiceUnavailable => "Service unavailable",
+        };
+        ws::Message::Close(Some(ws::CloseReason {
+            code: ws::CloseCode::from(close.code()),
+            description: Some(description.into()),
+        }))
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribePayload {
@@ -524,5 +583,77 @@ mod tests {
             SubscribePayload::try_from(request),
             Err(SubgraphExecutorError::VariablesSerializationFailure(name, _)) if name == "id"
         ));
+    }
+
+    #[test]
+    fn retryable_close_codes() {
+        assert_eq!(RetryableClose::Forbidden.code(), 4403);
+        assert_eq!(RetryableClose::GoingAway.code(), 1001);
+        assert_eq!(RetryableClose::ServiceUnavailable.code(), 4503);
+    }
+
+    #[test]
+    fn retryable_close_is_a_close_frame_with_its_code() {
+        let ws::Message::Close(Some(reason)) = RetryableClose::ServiceUnavailable.into() else {
+            panic!("expected a close frame with a reason");
+        };
+        assert_eq!(u16::from(reason.code), 4503);
+    }
+
+    #[test]
+    fn retryable_close_from_subgraph_close() {
+        for code in [4401, 4403] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(Some(code)),
+                RetryableClose::Forbidden,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            RetryableClose::from_subgraph_close(Some(1001)),
+            RetryableClose::GoingAway
+        );
+        // codes about the router's own connection mean nothing to the client
+        for code in [
+            None,
+            Some(1000),
+            Some(1002),
+            Some(1011),
+            Some(4400),
+            Some(4408),
+            Some(4500),
+        ] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(code),
+                RetryableClose::ServiceUnavailable,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retryable_close_from_status() {
+        for status in [401, 403] {
+            assert_eq!(
+                RetryableClose::from_status(http::StatusCode::from_u16(status).unwrap()),
+                Some(RetryableClose::Forbidden),
+                "{status}"
+            );
+        }
+        for status in [429, 500, 502, 503, 504] {
+            assert_eq!(
+                RetryableClose::from_status(http::StatusCode::from_u16(status).unwrap()),
+                Some(RetryableClose::ServiceUnavailable),
+                "{status}"
+            );
+        }
+        // the same request fails the same way after reconnecting
+        for status in [200, 400, 404, 413] {
+            assert_eq!(
+                RetryableClose::from_status(http::StatusCode::from_u16(status).unwrap()),
+                None,
+                "{status}"
+            );
+        }
     }
 }
