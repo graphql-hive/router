@@ -68,7 +68,7 @@ pub enum TemplateMode {
     Header,
 }
 
-/// A template expression evaluated to a value that cannot be rendered as a string.
+/// A template expression could not be evaluated or rendered as a string.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{reason} in template expression at byte {offset}")]
 pub struct RenderError {
@@ -336,13 +336,13 @@ impl StringTemplate {
             let (text, encoding) = match part {
                 Part::Text(text) => (text, CONSTANT),
                 Part::Expression { start, selection } => {
-                    let value = selection.apply(&Value::Null, variables, problems);
-                    rendered = scalar_string(value.as_ref().unwrap_or(&Value::Null)).map_err(
-                        |reason| RenderError {
+                    rendered = selection
+                        .apply(&Value::Null, variables, problems)
+                        .and_then(|value| scalar_string(value.as_ref().unwrap_or(&Value::Null)))
+                        .map_err(|reason| RenderError {
                             offset: *start,
                             reason,
-                        },
-                    )?;
+                        })?;
                     (&rendered, URL_COMPONENT)
                 }
             };

@@ -1219,7 +1219,8 @@ fn check_library(fixture: &str) {
     assert_eq!(
         virtual_connector
             .selection
-            .apply(&json!(null), &Variables::default(), &mut 0),
+            .apply(&json!(null), &Variables::default(), &mut 0)
+            .unwrap(),
         Some(json!("v1"))
     );
     let search = &connectors.graphs["SEARCH"];
@@ -1253,7 +1254,8 @@ fn check_library(fixture: &str) {
         assert_eq!(
             connector
                 .selection
-                .apply(&input, &Variables::default(), &mut 0),
+                .apply(&input, &Variables::default(), &mut 0)
+                .unwrap(),
             Some(expected)
         );
     }
