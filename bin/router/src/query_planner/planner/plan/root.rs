@@ -648,7 +648,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if j != i
                 && owners
                     .iter()
-                    .any(|&g| self.fetch_memo.contains_key(&(g, path, c.fetch)))
+                    .any(|&g| self.fetch_memo.contains_key(&(g, path, c.fetch, 0)))
             {
                 continue;
             }
@@ -710,7 +710,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let path = self.fetch_path(path);
         let here = owners
             .iter()
-            .find(|(g, _)| self.fetch_memo.contains_key(&(*g, path, c.fetch)));
+            .find(|(g, _)| self.fetch_memo.contains_key(&(*g, path, c.fetch, 0)));
         let depth = self.depth(c.fetch) + 1;
         let same_wave = || {
             owners.iter().find(|(g, _)| {

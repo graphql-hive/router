@@ -1004,10 +1004,15 @@ impl<'s, 'o> Planner<'s, 'o> {
         scope: u32,
     ) -> (u32, (u32, u32)) {
         let on = NONE;
-        let ctx = !self.ctx_sets.is_empty() && self.ctx_sets[set as usize];
+        let ctx = if self.ctx_sets.is_empty() {
+            0
+        } else {
+            self.ctx_sets[set as usize]
+        };
         // the same written content can be a context position in one place and not another
         let key = PieceKey {
-            content: self.op.set_sig[set as usize] | (ctx as u32) << 31,
+            content: self.op.set_sig[set as usize],
+            ctx,
             sg,
             ty,
             prov,
@@ -1027,8 +1032,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             ..SelectionContext::new(sg, NONE, root, ty, 0)
         };
         self.walk_set(c, set);
-        if ctx {
-            self.ctx_select(root, ty, sg);
+        if ctx != 0 {
+            self.ctx_select(root, ty, sg, ctx);
         }
         // whoever reads the response needs the object type at an abstract position
         if self.plan.nodes[root as usize].first_child == NONE || !self.s.is_object(ty) {
@@ -1111,8 +1116,10 @@ pub(super) struct ReplayKey {
 /// comes back from `piece_memo` as (root node, escapes)
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PieceKey {
-    /// what's written in it, with the top bit set where it's a context position
+    /// what's written in it
     content: u32,
+    /// the context selections that go in, see `ctx_sets`
+    ctx: u32,
     sg: SubgraphId,
     ty: TypeId,
     prov: u32,

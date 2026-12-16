@@ -318,8 +318,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn defer_in_primary(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // only the owner has to be unconditional: the reader's conditions (`@defer(if: $v)`
-        // too) go along with what's planned below the owner's field
-        if e.req || e.hop || e.multi {
+        // too) go along with what's planned below the owner's field. A list with `@requires`
+        // too: the owner's fetch got what it needs
+        if e.hop || e.multi {
             return false;
         }
         let ItemKind::Field(fid) = e.field.kind() else {
@@ -372,11 +373,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         path: u32,
         fid: u32,
     ) -> Option<(u32, u32, u32)> {
+        // the list is in the parent's own fetch already
+        if e.sg == c.sg {
+            if let Some(found) = self.local_list(c, fid) {
+                return Some(found);
+            }
+        }
         let part = self.plan.fetches[c.fetch as usize].defer;
-        let primary = self.fetch_memo.get(&(e.sg, path, c.fetch)).copied();
-        if let Some(found) = primary
+        if let Some(found) = self
+            .part_fetches(e.sg, path, c.fetch)
             .filter(|&f| self.plan.fetches[f as usize].defer == part)
-            .and_then(|f| self.primary_parent(f, e.ty, fid))
+            .find_map(|f| self.primary_parent(f, e.ty, fid))
         {
             return Some(found);
         }
@@ -386,6 +393,46 @@ impl<'s, 'o> Planner<'s, 'o> {
             .filter_map(|b| self.defer_walk.memo.get(&(b, e.sg, path, 0)).copied())
             .filter(|&f| self.plan.fetches[f as usize].parent == c.fetch)
             .find_map(|f| self.primary_parent(f, e.ty, fid))
+    }
+
+    /// The entity fetches of `sg` at `path` below `parent` outside any block: the plain one,
+    /// then the ones for `@requires` fields (see `req_fetch`)
+    fn part_fetches(
+        &self,
+        sg: SubgraphId,
+        path: u32,
+        parent: u32,
+    ) -> impl Iterator<Item = u32> + '_ {
+        let plain = self.fetch_memo.get(&(sg, path, parent, 0)).copied();
+        let req = (0..).map_while(move |v| {
+            self.fetch_memo
+                .get(&(sg, path, parent | 1 << 31, v))
+                .copied()
+        });
+        plain.into_iter().chain(req)
+    }
+
+    /// (fetch, node, field node) of `fid`'s list right in `c`'s selection (or a shared
+    /// piece of it), unconditionally
+    fn local_list(&self, c: SelectionContext, fid: u32) -> Option<(u32, u32, u32)> {
+        let pieces =
+            self.plan
+                .children(c.node)
+                .filter_map(|n| match self.plan.nodes[n as usize].kind {
+                    SelectionKind::Shared(r, _) => Some(r),
+                    _ => None,
+                });
+        std::iter::once(c.node).chain(pieces).find_map(|n| {
+            self.plan
+                .children(n)
+                .find(|&x| match self.plan.nodes[x as usize].kind {
+                    SelectionKind::Field(y) | SelectionKind::Typed(y, _) => {
+                        self.same_written(y, fid)
+                    }
+                    _ => false,
+                })
+                .map(|x| (c.fetch, n, x))
+        })
     }
 
     /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)
@@ -421,26 +468,26 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // the part has it unconditionally: a condition on the deferred copy changes nothing
-        if e.req || e.hop || e.multi {
+        if e.hop || e.multi {
             return false;
         }
         let path = self.fetch_path(e.rel);
-        let Some(&f) = self.fetch_memo.get(&(e.sg, path, c.fetch)) else {
-            return false;
-        };
-        if self.plan.fetches[f as usize].defer != self.plan.fetches[c.fetch as usize].defer {
+        let part = self.plan.fetches[c.fetch as usize].defer;
+        let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
+        if !self.part_fetches(e.sg, path, c.fetch).any(|f| in_part(&f)) {
             return false;
         }
         let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
-        let mut n = self.plan.nodes[self.plan.fetches[f as usize].root as usize].first_child;
-        while n != NONE {
-            let node = &self.plan.nodes[n as usize];
-            if matches!(node.kind, SelectionKind::On(t) if t == e.ty) {
-                return self.same_field.contains_key(&(n, unit | 1 << 30));
-            }
-            n = node.next_sibling;
-        }
-        false
+        let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
+        self.part_fetches(e.sg, path, c.fetch)
+            .filter(in_part)
+            .any(|f| {
+                let root = self.plan.fetches[f as usize].root;
+                self.plan
+                    .children(root)
+                    .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))
+                    .is_some_and(|n| self.same_field.contains_key(&(n, unit | 1 << 30)))
+            })
     }
 
     /// `entity_fetch_v` in the current deferred block, from a fetch outside it.

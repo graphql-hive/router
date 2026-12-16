@@ -185,7 +185,7 @@ fn push_seeded_alias(out: &mut String, name: &str, args: &str, tag: u32, seed: u
 }
 
 /// Might `key` be one of our generated aliases (`_` and 8 hex digits in it)?
-fn looks_generated(key: &str) -> bool {
+pub(crate) fn looks_generated(key: &str) -> bool {
     key.as_bytes()
         .windows(9)
         .any(|w| w[0] == b'_' && w[1..].iter().all(u8::is_ascii_hexdigit))
@@ -199,7 +199,7 @@ pub fn bare_args(args: &str) -> String {
 
 /// Same arguments as written, in the same order, however they're spaced.
 pub fn same_arg_text(a: &str, b: &str) -> bool {
-    arg_bytes(a).eq(arg_bytes(b))
+    a == b || arg_bytes(a).eq(arg_bytes(b))
 }
 
 /// Same arguments in any order: `(a: 1, b: 2)` and `(b:2 a:1)` are the same, and so are
@@ -280,22 +280,10 @@ fn sorted_value(v: &[u8], i: &mut usize, out: &mut Vec<u8>) -> Option<()> {
             out.push(b']');
         }
         b'"' => {
-            // copied as written, up to the closing quote(s)
-            let block = v[*i..].starts_with(b"\"\"");
-            let (start, mut j) = (*i - 1, *i + if block { 2 } else { 0 });
-            loop {
-                let rest = v.get(j..)?;
-                match rest {
-                    [] => return None,
-                    [b'\\', b'"', b'"', b'"', ..] if block => j += 4,
-                    [b'"', b'"', b'"', ..] if block => break j += 3,
-                    [b'\\', _, ..] if !block => j += 2,
-                    [b'"', ..] if !block => break j += 1,
-                    _ => j += 1,
-                }
-            }
-            out.extend_from_slice(&v[start..j]);
-            *i = j;
+            // copied as written, up to the closing quote
+            let len = string_len(&v[*i..], false)?;
+            out.extend_from_slice(&v[*i - 1..*i + len + 1]);
+            *i += len + 1;
         }
         _ => {
             // a variable, number, enum value or `true`/`false`/`null`
@@ -322,30 +310,34 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.') || b >= 0x80
 }
 
-/// The bytes of written arguments without whitespace and commas outside strings, but with one
-/// space where two names or numbers would run together. So `(a: [1, 2])` and `(a:[1 2])` are
-/// the same, while `[1,2]` and `[12]`, or `"U SD"` and `"USD"`, aren't.
+/// The bytes of written arguments without whitespace, commas and comments outside strings,
+/// but with one space where two names, numbers or strings would run together. Strings are
+/// written by what they stand for: escapes decoded, block strings as plain ones. So
+/// `(a: [1, 2])` and `(a:[1 2])` are the same, and so are `"A"`, `"\u0041"` and `"""A"""`,
+/// while `[1,2]` and `[12]`, `"U SD"` and `"USD"`, or `["",""]` and `[""""]`, aren't.
 pub fn arg_bytes(args: &str) -> ArgBytes<'_> {
     ArgBytes {
-        b: args.as_bytes(),
+        s: args,
         i: 0,
-        quote: 0,
         raw: 0,
+        pend: Vec::new(),
+        pi: 0,
         gap: false,
         word: false,
     }
 }
 
 pub struct ArgBytes<'a> {
-    b: &'a [u8],
+    s: &'a str,
     i: usize,
-    /// in a string: 1 for `"`, 3 for `"""`
-    quote: u8,
-    /// bytes to pass on as they are (an escaped char, the rest of a `"""`)
-    raw: u8,
-    /// skipped whitespace or commas right after a word byte
+    /// bytes to pass on as they are (the rest of a string with no escapes)
+    raw: usize,
+    /// a string that had escapes or was a block string, written again (see `push_string`)
+    pend: Vec<u8>,
+    pi: usize,
+    /// skipped something right after a word or string
     gap: bool,
-    /// the last byte out was a word byte (outside strings)
+    /// the last token out was a word or a string
     word: bool,
 }
 
@@ -353,51 +345,133 @@ impl Iterator for ArgBytes<'_> {
     type Item = u8;
 
     fn next(&mut self) -> Option<u8> {
-        let b = self.b;
-        let c = *b.get(self.i)?;
+        if let Some(&c) = self.pend.get(self.pi) {
+            self.pi += 1;
+            return Some(c);
+        }
+        let b = self.s.as_bytes();
         if self.raw > 0 {
             self.raw -= 1;
             self.i += 1;
-            return Some(c);
+            return Some(b[self.i - 1]);
         }
-        if self.quote != 0 {
-            self.i += 1;
-            let rest = &b[self.i..];
-            match c {
-                b'\\' if self.quote == 1 => self.raw = 1,
-                // `\"""` in a block string
-                b'\\' if rest.starts_with(b"\"\"\"") => self.raw = 3,
-                b'"' if self.quote == 1 => self.quote = 0,
-                b'"' if rest.starts_with(b"\"\"") => {
-                    self.quote = 0;
-                    self.raw = 2;
+        loop {
+            let c = *b.get(self.i)?;
+            if c.is_ascii_whitespace() || c == b',' {
+                self.i += 1;
+            } else if c == b'#' {
+                while b.get(self.i).is_some_and(|&c| c != b'\n' && c != b'\r') {
+                    self.i += 1;
                 }
-                _ => {}
+            } else if b[self.i..].starts_with("\u{feff}".as_bytes()) {
+                self.i += 3;
+            } else {
+                break;
             }
-            return Some(c);
-        }
-        let mut c = c;
-        while c.is_ascii_whitespace() || c == b',' {
             self.gap |= self.word;
-            self.i += 1;
-            c = *b.get(self.i)?;
         }
-        if std::mem::take(&mut self.gap) && is_word(c) {
+        let c = b[self.i];
+        if std::mem::take(&mut self.gap) && (is_word(c) || c == b'"') {
             self.word = false;
             return Some(b' ');
         }
+        if c == b'"' {
+            self.string();
+            return Some(b'"');
+        }
         self.i += 1;
         self.word = is_word(c);
-        if c == b'"' {
-            if b[self.i..].starts_with(b"\"\"") {
-                self.quote = 3;
-                self.raw = 2;
-            } else {
-                self.quote = 1;
-            }
-        }
         Some(c)
     }
+}
+
+impl ArgBytes<'_> {
+    /// At a string's opening quote: passes it on as written when it has no escapes, else
+    /// queues what it stands for
+    fn string(&mut self) {
+        let (s, start) = (self.s, self.i);
+        self.word = true;
+        let block = s[start..].starts_with("\"\"\"");
+        let q = if block { 3 } else { 1 };
+        let Some(len) = string_len(&s.as_bytes()[start + q..], block) else {
+            // not closed: the rest as it is
+            self.i = start + 1;
+            self.raw = s.len() - self.i;
+            return;
+        };
+        let inner = &s[start + q..start + q + len];
+        if !block && !inner.contains('\\') {
+            self.i = start + 1;
+            self.raw = len + 1;
+            return;
+        }
+        let value = if block {
+            Some(block_value(inner))
+        } else {
+            super::schema::unescape(inner)
+        };
+        let Some(value) = value else {
+            // a bad escape: compared as written
+            self.i = start + 1;
+            self.raw = len + q;
+            return;
+        };
+        self.pend.clear();
+        self.pi = 0;
+        for &x in value.as_bytes() {
+            if x == b'"' || x == b'\\' {
+                self.pend.push(b'\\');
+            }
+            self.pend.push(x);
+        }
+        self.pend.push(b'"');
+        self.i = start + q + len + q;
+    }
+}
+
+/// Length of a string's inside, `b` starting right after the opening quote(s), `None` if
+/// it's never closed
+fn string_len(b: &[u8], block: bool) -> Option<usize> {
+    let mut j = 0;
+    loop {
+        match b.get(j..)? {
+            [] => return None,
+            [b'\\', b'"', b'"', b'"', ..] if block => j += 4,
+            [b'"', b'"', b'"', ..] if block => return Some(j),
+            [b'\\', _, ..] if !block => j += 2,
+            [b'"', ..] if !block => return Some(j),
+            _ => j += 1,
+        }
+    }
+}
+
+/// What a block string's inside stands for: `\"""` is `"""`, the common indent and the
+/// blank first and last lines go
+fn block_value(raw: &str) -> String {
+    let raw = raw
+        .replace("\\\"\"\"", "\"\"\"")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let common = lines[1..]
+        .iter()
+        .filter(|l| indent(l) < l.len())
+        .map(|l| indent(l))
+        .min()
+        .unwrap_or(0);
+    let lines: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .map(|(n, l)| if n == 0 { l } else { &l[common.min(l.len())..] })
+        .collect();
+    let blank = |l: &&str| l.trim_matches([' ', '\t']).is_empty();
+    let first = lines.iter().position(|l| !blank(l)).unwrap_or(lines.len());
+    let last = lines
+        .iter()
+        .rposition(|l| !blank(l))
+        .map_or(first, |n| n + 1);
+    lines[first..last].join("\n")
 }
 
 #[derive(Clone, Copy)]
@@ -693,8 +767,26 @@ fn argument_text_compares_by_meaning() {
     assert_eq!(bare(r#"(c: "a, \" b")"#), r#"(c:"a, \" b")"#);
     assert_eq!(
         bare(r#"(c: """x \""" , y""" d: 1)"#),
-        r#"(c:"""x \""" , y"""d:1)"#
+        r#"(c:"x \"\"\" , y" d:1)"#
     );
+    // escapes, block strings, comments and a BOM mean the same as the plain spelling
+    assert!(same_arg_text(r#"(t:"A")"#, r#"(t:"\u0041")"#));
+    assert!(same_arg_text(r#"(t:"A\\/")"#, r#"(t:"\u0041\\\/")"#));
+    assert!(same_arg_text("(t:\"A\")", "(t: # c\n \"A\")"));
+    assert!(same_arg_text("(t:\"A\")", "(t:\u{feff}\"A\")"));
+    assert!(same_arg_text(r#"(t:"A")"#, r#"(t:"""A""")"#));
+    assert!(same_arg_text(
+        "(t:\"a\\nb\")",
+        "(t:\"\"\"\n   a\n   b\n\"\"\")"
+    ));
+    assert!(same_arg_set(r#"(a:"\u0041" b:1)"#, r#"(b:1 a:"A")"#));
+    // quoted items keep apart
+    assert!(!same_arg_text(r#"(t:["", "", ""])"#, r#"(t:[""""""])"#));
+    assert!(!same_arg_text(r#"(t:["a", "b"])"#, r#"(t:["ab"])"#));
+    assert!(!same_arg_set(
+        r#"(t:["", "", ""] u:1)"#,
+        r#"(u:1 t:[""""""])"#
+    ));
     assert!(same_arg_set("(first: 2, offset: 0)", "(offset:0 first:2)"));
     assert!(same_arg_set(
         r#"(a: "x: y" b: [1])"#,
@@ -757,13 +849,17 @@ enum Apply {
     Split(Vec<TypeId>),
 }
 
-/// Same field name with other arguments, at any depth.
+/// Same field name with other arguments, at any depth. A representation flattens
+/// `... on T { }` parts, so their fields count as if they were right here
 fn sels_clash(a: &KeySel, b: &KeySel) -> bool {
-    a.fields.iter().enumerate().any(|(i, (n, sa))| {
+    let fields = a.fields.iter().enumerate().any(|(i, (n, sa))| {
         b.fields.iter().enumerate().any(|(j, (m, sb))| {
             n == m && (!same_arg_text(&a.fargs[i], &b.fargs[j]) || sels_clash(sa, sb))
         })
-    })
+    });
+    fields
+        || a.on.iter().any(|(_, x)| sels_clash(x, b))
+        || b.on.iter().any(|(_, y)| sels_clash(a, y))
 }
 
 /// Every field of `want` (nested) is in `have`.
@@ -1082,7 +1178,8 @@ struct Planner<'s, 'o> {
     branch_memo: FxMap<u32, bool>,
     provs: Vec<&'s KeySel>,
     prov_ids: FxMap<usize, u32>,
-    fetch_memo: FxMap<(SubgraphId, u32, u32), u32>,
+    /// (subgraph, path, parent with bit 31 for requires fetches, variant)
+    fetch_memo: FxMap<(SubgraphId, u32, u32, u32), u32>,
     root_memo: FxMap<SubgraphId, u32>,
     /// Subgraphs a root field can only come from: a root field with a choice goes to one
     root_need: Vec<SubgraphId>,
@@ -1107,9 +1204,13 @@ struct Planner<'s, 'o> {
     /// (context, selection) of the @fromContext arguments the operation may
     /// use: selected wherever a type sets that context
     ctx_sels: Vec<(u32, &'s KeySel)>,
-    /// by op selection set: a @fromContext reader below reads its context here (the nearest
-    /// position that sets it), so `ctx_select` goes in. Empty without `ctx_sels`
-    ctx_sets: Vec<bool>,
+    /// by op selection set: which `ctx_sels` a @fromContext reader below reads here (the
+    /// nearest position that sets its context), so `ctx_select` adds just those. 0 for none,
+    /// else `m` for the bits at `ctx_masks[(m - 1) * ctx_words..]`. Empty without `ctx_sels`
+    ctx_sets: Vec<u32>,
+    /// the distinct sets of `ctx_sels` bits `ctx_sets` points at, `ctx_words` words each
+    ctx_masks: Vec<u64>,
+    ctx_words: usize,
     /// by field: it has @include/@skip and its response key is written elsewhere too
     cond_twins: Vec<bool>,
     /// where planner-added fields went whose names some sibling types type differently: see
@@ -1206,6 +1307,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 ctx_sels(s, op)
             },
             ctx_sets: Vec::new(),
+            ctx_masks: Vec::new(),
+            ctx_words: 0,
             unit_at: Vec::new(),
             unsplit: FxSet::default(),
             cur_unit: NONE,

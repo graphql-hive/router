@@ -1,6 +1,7 @@
 //! @fromContext: where a context value comes from and what has to be selected for it.
 
 use super::*;
+use crate::query_planner::planner::schema::CtxArg;
 
 /// Fragment spreads `mark_ctx_in` walked: (set, position, its type, read as, contexts above)
 type Walked = FxMap<(u32, u32, TypeId, TypeId, Box<[u32]>), ()>;
@@ -19,7 +20,10 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn mark_ctx_sets(&mut self) {
-        self.ctx_sets = vec![false; self.op.sets.len()];
+        let words = self.ctx_sels.len().div_ceil(64);
+        self.ctx_words = words;
+        // bits by set while marking, folded into `ctx_sets` / `ctx_masks` after
+        self.ctx_masks = vec![0; self.op.sets.len() * words];
         let mut cxs: Vec<u32> = self.ctx_sels.iter().map(|x| x.0).collect();
         cxs.sort_unstable();
         cxs.dedup();
@@ -35,6 +39,33 @@ impl<'s, 'o> Planner<'s, 'o> {
             &above,
             &mut walked,
         );
+        let bits = std::mem::take(&mut self.ctx_masks);
+        let mut ids: FxMap<&[u64], u32> = FxMap::default();
+        self.ctx_sets = bits
+            .chunks_exact(words)
+            .map(|m| {
+                if m.iter().all(|&w| w == 0) {
+                    return 0;
+                }
+                let next = ids.len() as u32 + 1;
+                *ids.entry(m).or_insert_with(|| {
+                    self.ctx_masks.extend_from_slice(m);
+                    next
+                })
+            })
+            .collect();
+    }
+
+    /// Marks `ctx_sels`' entry for `a` as read at `set`
+    fn mark_ctx(&mut self, set: u32, a: &CtxArg) {
+        let Some(i) = self
+            .ctx_sels
+            .iter()
+            .position(|&(c, sel)| c == a.ctx && std::ptr::eq(sel, &a.sel))
+        else {
+            return;
+        };
+        self.ctx_masks[set as usize * self.ctx_words + i / 64] |= 1 << (i % 64);
     }
 
     /// `set` is (part of) position `pos` of type `pos_ty`, read as `ty`; `above` has, per
@@ -79,7 +110,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                                 continue;
                             };
                             if above[k] != NONE {
-                                self.ctx_sets[above[k] as usize] = true;
+                                self.mark_ctx(above[k], a);
                             }
                         }
                     }
@@ -129,7 +160,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         continue;
                     };
                     if at[k] != NONE {
-                        self.ctx_sets[at[k] as usize] = true;
+                        self.mark_ctx(at[k], a);
                     }
                 }
             }
@@ -146,12 +177,13 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// A type that sets a context the operation reads: its selection goes
     /// right here (what this subgraph has, keys of whoever has the rest).
+    /// `mask`: which `ctx_sels` go in, see `ctx_sets`
     #[cold]
     #[inline(never)]
-    pub(super) fn ctx_select(&mut self, root: u32, ty: TypeId, sg: SubgraphId) {
+    pub(super) fn ctx_select(&mut self, root: u32, ty: TypeId, sg: SubgraphId, mask: u32) {
         let s = self.s;
         if s.is_object(ty) || s.ctx_of.contains_key(&ty) {
-            return self.ctx_select_at(root, ty, sg);
+            return self.ctx_select_at(root, ty, sg, mask);
         }
         // abstract: the objects here that set it, each under its own condition
         let (a, b) = self.possible_in(ty, sg);
@@ -163,14 +195,18 @@ impl<'s, 'o> Planner<'s, 'o> {
         for o in objs {
             self.ensure(root, s.typename, &KeySel::default());
             let node = self.get_or_append_child(root, SelectionKind::On(o));
-            self.ctx_select_at(node, o, sg);
+            self.ctx_select_at(node, o, sg, mask);
         }
     }
 
-    fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId) {
+    fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId, mask: u32) {
         let s = self.s;
         let Some(cs) = s.ctx_of.get(&ty) else { return };
+        let at = (mask as usize - 1) * self.ctx_words;
         for i in 0..self.ctx_sels.len() {
+            if self.ctx_masks[at + i / 64] & 1 << (i % 64) == 0 {
+                continue;
+            }
             let (cx, sel) = self.ctx_sels[i];
             if !cs.contains(&cx) {
                 continue;

@@ -409,8 +409,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut seed = 0;
         loop {
             push_seeded_alias(out, name, args, tag, seed);
-            // the operation wrote that key itself: try another hash
-            if !self.keys_like_ours || self.op.keys.get(&out[start..]).is_none() {
+            // the operation wrote that key itself, or it's a field name the planner may
+            // select right beside it: try another hash
+            let key = &out[start..];
+            let written = self.keys_like_ours && self.op.keys.get(key).is_some();
+            let schema = self.s.names_like_ours && self.s.names.get(key).is_some();
+            if !written && !schema {
                 return;
             }
             out.truncate(start);

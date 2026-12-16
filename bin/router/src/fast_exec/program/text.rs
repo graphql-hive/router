@@ -202,16 +202,27 @@ pub(super) fn split_top(s: &str, sep: u8) -> Vec<&str> {
     out
 }
 
+/// `fragment ` at `i` starts a definition: only outside every selection set, since inside
+/// one it's just a field named `fragment`
+fn defines_fragment(s: &str, i: usize, depth: i32) -> bool {
+    depth == 0 && s[i..].starts_with("fragment ") && (i == 0 || s.as_bytes()[i - 1] == b' ')
+}
+
 /// The names of the fragments defined in `s`, skipping what's inside strings
 fn fragment_names(s: &str) -> Vec<&str> {
     let b = s.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
+    let (mut out, mut i, mut depth) = (Vec::new(), 0, 0i32);
     while i < b.len() {
-        if b[i] == b'"' {
-            i = skip_string(b, i) + 1;
-            continue;
+        match b[i] {
+            b'"' => {
+                i = skip_string(b, i) + 1;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
         }
-        if b[i] == b'f' && s[i..].starts_with("fragment ") && (i == 0 || b[i - 1] == b' ') {
+        if b[i] == b'f' && defines_fragment(s, i, depth) {
             let rest = &s[i + 9..];
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -228,7 +239,7 @@ fn fragment_names(s: &str) -> Vec<&str> {
 pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 16);
-    let (mut i, mut copied) = (0, 0);
+    let (mut i, mut copied, mut depth) = (0, 0, 0i32);
     let name_at = |j: usize| {
         let end = s[j..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -249,7 +260,11 @@ pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String 
                 let (n, end) = name_at(i + 3);
                 frags.contains(&n).then_some(end)
             }
-            b'f' if s[i..].starts_with("fragment ") && (i == 0 || b[i - 1] == b' ') => {
+            b'{' | b'}' => {
+                depth += if b[i] == b'{' { 1 } else { -1 };
+                None
+            }
+            b'f' if defines_fragment(s, i, depth) => {
                 let (n, end) = name_at(i + 9);
                 frags.contains(&n).then_some(end)
             }
@@ -395,6 +410,23 @@ mod tests {
         let (_, _, fields, frags) = super::ctx_template(&text, &["r".to_string()]).unwrap();
         assert!(fields.contains("...on T{...F_\u{1}}"), "{fields}");
         assert!(frags.contains("fragment F_\u{1} on T"), "{frags}");
+    }
+
+    // a field named `fragment` next to a field `on` is no fragment named `on`: `...on` stays
+    #[test]
+    fn fragment_field_is_no_fragment() {
+        let frags = "fragment F on T{tag fragment on} fragment G on T{x}";
+        assert_eq!(super::fragment_names(frags), ["F", "G"]);
+        let names = super::fragment_names(frags);
+        let out = super::wave_names(
+            "{...on T{...F}} fragment F on T{tag fragment on}",
+            &[],
+            &names,
+        );
+        assert_eq!(
+            out,
+            "{...on T{...F_\u{1}}} fragment F_\u{1} on T{tag fragment on}"
+        );
     }
 
     // in a block string the only escape is \""", so a lone backslash doesn't eat the next byte

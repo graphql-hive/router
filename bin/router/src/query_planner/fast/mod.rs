@@ -1950,6 +1950,58 @@ type Mutation @join__type(graph: A) { create: Int count: Int }
         assert_eq!(sent[0].matches("id_811c9dc5:").count(), 1, "{sent:#?}");
     }
 
+    // a field named like our generated alias, part of a compound key, doesn't share its
+    // response key with the aliased `id` next to it
+    #[test]
+    fn generated_alias_skips_schema_field_names() {
+        let sdl = ALIASED_KEY
+            .replace(
+                "key: \"id\") @join__type(graph: B, key: \"id\")",
+                "key: \"id\") @join__type(graph: B, key: \"id id_811c9dc5\")",
+            )
+            .replace("  sku: String", "  id_811c9dc5: String\n  sku: String");
+        let text = request_texts(&sdl, "{ product { id: sku price } }").concat();
+        assert_eq!(text.matches("id_811c9dc5").count(), 1, "{text}");
+        assert!(text.contains(":id "), "{text}");
+    }
+
+    // two paths under one context each read their own field of it: neither asks for the other's
+    #[test]
+    fn context_inputs_stay_with_their_reader() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { shop(id: Int): Shop @join__field(graph: A) }
+type Shop @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  locale: String @join__field(graph: A)
+  item: Item @join__field(graph: A)
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+  caption: String @join__field(graph: B, contextArguments: [{context: "c", name: "loc", type: "String", selection: "{ locale }"}])
+}
+"#;
+        let text = request_texts(
+            SDL,
+            "{ a:shop(id:1){item{price}} b:shop(id:2){item{caption}} }",
+        );
+        let first = &text[0];
+        assert_eq!(first.matches("currency").count(), 1, "{text:#?}");
+        assert_eq!(first.matches("locale").count(), 1, "{text:#?}");
+        let a = first.find("a:shop").unwrap();
+        let b = first.find("b:shop").unwrap();
+        assert!(
+            first[a..b].contains("currency") && first[b..].contains("locale"),
+            "{text:#?}"
+        );
+    }
+
     // `id: id` is just `id`: the planner's own key merges with it
     #[test]
     fn identity_alias_on_the_key_plans() {
@@ -1964,6 +2016,162 @@ type Mutation @join__type(graph: A) { create: Int count: Int }
             response.contains(r#""product":{"id":"1","price":5}"#),
             "{response}"
         );
+    }
+
+    // every requirement that clashes with all before it gets its own fetch, past 32 of them too
+    #[test]
+    fn many_clashing_requirements_plan() {
+        let fields: String = (1..=34)
+            .map(|i| format!("  p{i}: Int @join__field(graph: B, requires: \"price(n: {i})\")\n"))
+            .collect();
+        let sdl = format!(
+            r#"
+schema {{ query: Query }}
+enum join__Graph {{
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}}
+type Query @join__type(graph: A) {{ orders: [Order] @join__field(graph: A) }}
+type Order @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {{
+  id: ID!
+  price(n: Int!): Int @join__field(graph: A) @join__field(graph: B, external: true)
+{fields}}}
+"#
+        );
+        let all: String = (1..=34).map(|i| format!(" p{i}")).collect();
+        let texts = request_texts(&sdl, &format!("{{ orders {{{all} }} }}"));
+        // batched into one request: each fetch is its own `_entities`
+        let entities: usize = texts.iter().map(|t| t.matches("_entities(").count()).sum();
+        assert_eq!(entities, 34, "{texts:#?}");
+    }
+
+    // a list the parent's own fetch selects is read once, also when everything is in one
+    // subgraph: the deferred bodies come by the reviews' key
+    #[test]
+    fn deferred_children_of_a_local_list_read_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User }
+type User @join__type(graph: A, key: "id") { id: ID! reviews: [Review] }
+type Review @join__type(graph: A, key: "id") { id: ID! body: String }
+"#;
+        for q in [
+            "{ me { id reviews { id } ... @defer { reviews { body } } } }",
+            "{ me { id ... @defer { reviews { id } } ... @defer { reviews { body } } } }",
+        ] {
+            let texts = request_texts(SDL, q);
+            let reads = texts.iter().filter(|t| t.contains("reviews")).count();
+            assert_eq!(reads, 1, "{q}\n{texts:#?}");
+            assert!(
+                texts.iter().any(|t| t.contains("...on Review")),
+                "{q}\n{texts:#?}"
+            );
+        }
+    }
+
+    // a list with `@requires` is still one list: its deferred children come by key
+    #[test]
+    fn deferred_children_of_a_required_list_read_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  region: String @join__field(graph: A) @join__field(graph: B, external: true)
+  reviews: [Review] @join__field(graph: B, requires: "region")
+}
+type Review @join__type(graph: B, key: "id") {
+  id: ID!
+  body: String @join__field(graph: B)
+}
+"#;
+        let q = "{ me { id reviews { id } ... @defer { reviews { body } } } }";
+        let texts = request_texts(SDL, q);
+        let reads = texts.iter().filter(|t| t.contains("reviews")).count();
+        assert_eq!(reads, 1, "{texts:#?}");
+        assert!(
+            texts.iter().any(|t| t.contains("...on Review")),
+            "{texts:#?}"
+        );
+    }
+
+    // an escaped char or a comment in a string argument is still the same argument: the
+    // deferred copy reads the primary part's list
+    #[test]
+    fn deferred_root_field_with_escapes_or_comments_reads_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { products(tag: String): [Product] @join__field(graph: A) }
+type Product @join__type(graph: A, key: "upc") @join__type(graph: B, key: "upc") {
+  upc: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        for q in [
+            r#"{ products(tag:"A") { upc } ... @defer { products(tag:"A") { name } } }"#,
+            "{ products(tag:\"A\") { upc } ... @defer { products(tag: # c\n \"A\") { name } } }",
+            r#"{ products(tag:"A") { upc } ... @defer { products(tag:"""A""") { name } } }"#,
+        ] {
+            let texts = request_texts(SDL, q);
+            let reads: usize = texts.iter().map(|t| t.matches("products").count()).sum();
+            assert_eq!(reads, 1, "{q}\n{texts:#?}");
+        }
+    }
+
+    const ORDER_REQUIRES: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { orders: [Order] @join__field(graph: A) }
+type Order @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price(c: String, tags: [String]): Int @join__field(graph: A) @join__field(graph: B, external: true)
+  first: Int @join__field(graph: B, requires: "FIRST")
+  second: Int @join__field(graph: B, requires: "SECOND")
+}
+"#;
+
+    /// `ORDER_REQUIRES` with `first` and `second` requiring these field sets (SDL-escaped)
+    fn order_requires(first: &str, second: &str) -> String {
+        ORDER_REQUIRES
+            .replace("FIRST", first)
+            .replace("SECOND", second)
+    }
+
+    // a fragment on the requiring type is flattened into the representation: its price with
+    // other arguments clashes like a plain one
+    #[test]
+    fn same_type_fragment_in_requires_clashes() {
+        let sdl = order_requires(
+            r#"price(c: \"USD\")"#,
+            r#"... on Order { price(c: \"EUR\") }"#,
+        );
+        let texts = request_texts(&sdl, "{ orders { first second } }");
+        // batched into one request: each fetch is its own `_entities`
+        let entities: usize = texts.iter().map(|t| t.matches("_entities(").count()).sum();
+        assert_eq!(entities, 2, "{texts:#?}");
+    }
+
+    // three empty strings aren't one empty block string: two prices
+    #[test]
+    fn empty_strings_in_requires_stay_apart() {
+        let sdl = order_requires(
+            r#"price(tags: [\"\", \"\", \"\"])"#,
+            r#"price(tags: [\"\"\"\"\"\"])"#,
+        );
+        let texts = request_texts(&sdl, "{ orders { first second } }");
+        assert_eq!(texts[0].matches("price(").count(), 2, "{texts:#?}");
     }
 }
 

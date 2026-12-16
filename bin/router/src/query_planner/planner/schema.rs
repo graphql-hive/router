@@ -114,6 +114,8 @@ pub struct Schema<'a> {
     pub mutation: TypeId,
     pub subscription: TypeId,
     pub typename: u32,
+    /// some name here looks like one of our generated aliases, see `push_req_alias`
+    pub names_like_ours: bool,
     /// (field, subgraph) -> its @fromContext arguments
     pub ctx_args: FxMap<(u32, SubgraphId), Vec<CtxArg<'a>>>,
     /// type -> names of the contexts it sets (interned)
@@ -288,9 +290,11 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                 } else {
                     lx.bump();
                 }
-                // values borrow the source, so an escape can't be decoded: say so, never misread it
+                // values borrow the source, so an escape can't be decoded: say so, never misread it.
+                // @context(name:) is matched as written too, so it gets the same checks
+                let checked = name.starts_with("join__") || name == "context";
                 if vt == Tk::Str
-                    && name.starts_with("join__")
+                    && checked
                     && v.contains('\\')
                     && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")
                 {
@@ -299,7 +303,7 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                 // a block string keeps its backslashes, but field sets are decoded as escaped
                 // text: refuse them. The args used as they are can't hold a line break either.
                 if vt == Tk::Str
-                    && name.starts_with("join__")
+                    && checked
                     && lx.src[start..].starts_with("\"\"\"")
                     && (v.contains('\\')
                         || (v.contains(['\n', '\r'])
@@ -374,6 +378,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         mutation: NONE,
         subscription: NONE,
         typename: 0,
+        names_like_ours: false,
         ctx_args: FxMap::default(),
         ctx_of: FxMap::default(),
         enums: FxMap::default(),
@@ -575,6 +580,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     mark_typed_apart(&mut s);
 
     s.override_labels.sort_unstable();
+    s.names_like_ours = s.names.names.iter().any(|n| super::plan::looks_generated(n));
     Ok(s)
 }
 
@@ -1052,16 +1058,11 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
     let (mut ctx, mut name, mut ty, mut sel) = ("", "", "", "");
     while lx.tk != Tk::Eof {
         if lx.tk == Tk::P(b'}') {
-            let t = sel.trim();
-            let t = t
-                .strip_prefix('{')
-                .and_then(|t| t.strip_suffix('}'))
-                .unwrap_or(t);
             out.push(CtxArg {
                 ctx: s.names.intern(ctx),
                 name,
                 ty,
-                sel: parse_field_set(s, t)?,
+                sel: parse_field_set(s, sel, true)?,
             });
         }
         if lx.tk != Tk::Name {
@@ -1089,7 +1090,7 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
 }
 
 fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
-    let mut sel = parse_field_set(s, text)?;
+    let mut sel = parse_field_set(s, text, false)?;
     // representations always carry __typename: `key: "__typename"` is an empty key
     let tn = s.names.intern("__typename");
     if let Some(i) = sel.fields.iter().position(|(n, _)| *n == tn) {
@@ -1099,8 +1100,9 @@ fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
     Ok(sel)
 }
 
-/// A field set as written: a @fromContext selection can be just `{ __typename }`
-fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
+/// A field set as written: a @fromContext selection can be just `{ __typename }`.
+/// `braced` lets the whole set sit in one pair of braces, read after escapes are undone
+fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str, braced: bool) -> Result<KeySel, String> {
     // field sets are strings: undo the escapes before reading them. The decoded text is
     // local, so names are looked up (they're all in the interner by now), never borrowed
     if text.contains('\\') {
@@ -1109,13 +1111,13 @@ fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, Stri
         let look = |i: &mut Interner<'a>, n: &str| {
             i.get(n).ok_or_else(|| format!("field set names {n} which isn't there"))
         };
-        return read_field_set(s, &text, look);
+        return read_field_set(s, &text, braced, look);
     }
-    read_field_set(s, text, |i, n| Ok(i.intern(n)))
+    read_field_set(s, text, braced, |i, n| Ok(i.intern(n)))
 }
 
 /// The text a string token's inside stands for (`\n`, `\t`, `\uXXXX`, surrogate pairs...)
-fn unescape(raw: &str) -> Option<String> {
+pub(crate) fn unescape(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     let mut hi: Option<u32> = None;
@@ -1163,10 +1165,18 @@ fn unescape(raw: &str) -> Option<String> {
 fn read_field_set<'l, 'a>(
     s: &mut Schema<'a>,
     text: &'l str,
+    braced: bool,
     mut name_of: impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>,
 ) -> Result<KeySel, String> {
     let mut lx = Lex::new(text);
+    let wrapped = braced && lx.tk == Tk::P(b'{');
+    if wrapped {
+        lx.bump();
+    }
     let sel = parse_key_sel(s, &mut lx, &mut name_of)?;
+    if wrapped {
+        lx.expect(b'}')?;
+    }
     // anything left is a field set we can't read: refused, not cut short
     if lx.tk != Tk::Eof {
         return Err(format!("malformed field set \"{text}\""));
@@ -1312,6 +1322,46 @@ union U @join__unionMember(graph: NOPE, member: "User") = User
         );
         let err = load(&src).err().expect("should reject");
         assert!(err.contains("escapes"), "{err}");
+    }
+
+    const CTX: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: NAME) {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: SEL}])
+}
+"#;
+
+    // a provider name is matched as written: an escape or a multiline block string there would
+    // quietly be a different name, so it's refused like the join ones
+    #[test]
+    fn escaped_context_name_is_rejected() {
+        let ctx = |name: &str| CTX.replace("NAME", name).replace("SEL", r#""{ currency }""#);
+        assert!(load(&ctx(r#""c""#)).is_ok());
+        let err = load(&ctx(r#""\u0063""#)).err().expect("should reject");
+        assert!(err.contains("escapes"), "{err}");
+        let err = load(&ctx("\"\"\"\nc\n\"\"\"")).err().expect("should reject");
+        assert!(err.contains("block string"), "{err}");
+    }
+
+    // escaped whitespace or braces around a context selection are undone before the braces go
+    #[test]
+    fn escaped_text_around_context_selection() {
+        for sel in [r#""\n{ currency }\n""#, r#""\u007b currency \u007d""#, r#""{ currency }""#] {
+            let src = CTX.replace("NAME", r#""c""#).replace("SEL", sel);
+            let s = load(&src).unwrap_or_else(|er| panic!("{er}: {sel}"));
+            let args = s.ctx_args.values().next().expect("ctx args");
+            let cur = s.names.get("currency").unwrap();
+            assert_eq!(args[0].sel.fields.len(), 1, "{sel}");
+            assert_eq!(args[0].sel.fields[0].0, cur, "{sel}");
+        }
     }
 
     // composition prints tab / CRLF indented field sets as `\t` / `\r\n`: they load and plan

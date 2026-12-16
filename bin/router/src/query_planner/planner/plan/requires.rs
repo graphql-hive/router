@@ -116,7 +116,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     ) -> (SubgraphId, u32) {
         let s = self.s;
         let path = self.fetch_path(rel);
-        if self.fetch_memo.contains_key(&(p.0, path, c.fetch)) {
+        if self.fetch_memo.contains_key(&(p.0, path, c.fetch, 0)) {
             return p;
         }
         let Some(f) = s.field(o, n) else { return p };
@@ -134,7 +134,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .filter(|&&h| {
                 h != p.0
                     && !self.plan.has_req(f, h)
-                    && self.fetch_memo.contains_key(&(h, path, c.fetch))
+                    && self.fetch_memo.contains_key(&(h, path, c.fetch, 0))
                     && below(h)
             })
             .find_map(|&h| self.key_for(o, h, c.sg).map(|k| (h, k)))

@@ -341,6 +341,12 @@ pub fn push_min(out: &mut String, text: &str) {
             i += 1;
             continue;
         }
+        // a BOM is ignored like whitespace, so `$<BOM>x` is `$x`
+        if b[i..].starts_with(b"\xEF\xBB\xBF") {
+            space = true;
+            i += 3;
+            continue;
+        }
         let end = if c == b'"' {
             string_end(b, i)
         } else {
@@ -391,6 +397,16 @@ mod tests {
         // `\\"""` is a backslash and an escaped `"""`, the string goes on to `y`
         let doc = crate::doc::parse(r#"{ f(a: """x\\""" y""") g }"#).unwrap();
         assert_eq!(doc.fields.len(), 2);
+    }
+
+    #[test]
+    fn push_min_drops_a_bom() {
+        let mut out = String::new();
+        super::push_min(
+            &mut out,
+            "($BOMx: Int, a:BOM b)".replace("BOM", "\u{FEFF}").as_str(),
+        );
+        assert_eq!(out, "($x:Int a:b)");
     }
 
     #[test]
