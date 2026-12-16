@@ -4,7 +4,6 @@ use crate::executor::{
     executors::{error::SubgraphExecutorError, graphql_transport_ws::RetryableClose},
     headers::errors::HeaderRuleRuntimeError,
     projection::error::ProjectionError,
-    request_context::RequestContextError,
     response::graphql_error::GraphQLError,
 };
 
@@ -23,27 +22,6 @@ pub enum PlanExecutionErrorKind {
     SubgraphExecutor(#[from] SubgraphExecutorError),
 }
 
-#[derive(thiserror::Error, Debug, IntoStaticStr)]
-pub(in crate::executor) enum ExecutionFailure {
-    #[error(transparent)]
-    Plan(#[from] PlanExecutionErrorKind),
-    #[error("Invalid Apollo Connectors operation: {0}")]
-    #[strum(serialize = "CONNECTOR_INVALID_OPERATION")]
-    ConnectorInvalidOperation(&'static str),
-    #[error("Apollo Connectors request context is unavailable: {0}")]
-    #[strum(serialize = "CONNECTOR_REQUEST_CONTEXT_UNAVAILABLE")]
-    ConnectorRequestContextUnavailable(#[from] RequestContextError),
-    #[error("Apollo Connectors do not support subscriptions")]
-    #[strum(serialize = "CONNECTOR_SUBSCRIPTION_UNSUPPORTED")]
-    ConnectorSubscriptionUnsupported,
-}
-
-impl From<SubgraphExecutorError> for ExecutionFailure {
-    fn from(error: SubgraphExecutorError) -> Self {
-        Self::Plan(PlanExecutionErrorKind::SubgraphExecutor(error))
-    }
-}
-
 /// The central error type for all query plan execution failures.
 ///
 /// This struct combines a specific `PlanExecutionErrorKind` with a
@@ -53,7 +31,7 @@ impl From<SubgraphExecutorError> for ExecutionFailure {
 #[error("{kind}")]
 pub struct PlanExecutionError {
     #[source]
-    kind: ExecutionFailure,
+    kind: PlanExecutionErrorKind,
     context: PlanExecutionErrorContext,
 }
 
@@ -69,8 +47,8 @@ pub struct LazyPlanContext<SN, AP> {
 }
 
 impl PlanExecutionError {
-    pub(in crate::executor) fn new<SN, AP>(
-        kind: impl Into<ExecutionFailure>,
+    pub(crate) fn new<SN, AP>(
+        kind: PlanExecutionErrorKind,
         lazy_context: LazyPlanContext<SN, AP>,
     ) -> Self
     where
@@ -78,7 +56,7 @@ impl PlanExecutionError {
         AP: FnOnce() -> Option<String>,
     {
         Self {
-            kind: kind.into(),
+            kind,
             context: PlanExecutionErrorContext {
                 subgraph_name: (lazy_context.subgraph_name)(),
                 affected_path: (lazy_context.affected_path)(),
@@ -87,13 +65,10 @@ impl PlanExecutionError {
     }
 
     pub fn error_code(&self) -> &'static str {
-        match &self.kind {
-            ExecutionFailure::Plan(PlanExecutionErrorKind::SubgraphExecutor(error)) => {
-                error.error_code()
-            }
-            ExecutionFailure::Plan(kind) => kind.into(),
-            other => other.into(),
+        if let PlanExecutionErrorKind::SubgraphExecutor(subgraph_error) = &self.kind {
+            return subgraph_error.error_code();
         }
+        (&self.kind).into()
     }
 
     pub fn subgraph_name(&self) -> &Option<String> {
@@ -108,7 +83,7 @@ impl PlanExecutionError {
     /// Only subgraph failures qualify, a projection or header rule failure
     /// fails the same way on every attempt.
     pub fn retryable_close(&self) -> Option<RetryableClose> {
-        let ExecutionFailure::Plan(PlanExecutionErrorKind::SubgraphExecutor(subgraph_error)) = &self.kind else {
+        let PlanExecutionErrorKind::SubgraphExecutor(subgraph_error) = &self.kind else {
             return None;
         };
         subgraph_error.retryable_close()
@@ -116,7 +91,7 @@ impl PlanExecutionError {
 
     pub fn subgraph_response_headers(&self) -> Option<&http::HeaderMap> {
         match &self.kind {
-            ExecutionFailure::Plan(PlanExecutionErrorKind::SubgraphExecutor(subgraph_error)) => {
+            PlanExecutionErrorKind::SubgraphExecutor(subgraph_error) => {
                 subgraph_error.response_headers()
             }
             _ => None,
@@ -193,19 +168,6 @@ impl<T> IntoPlanExecutionError<T> for Result<T, HeaderRuleRuntimeError> {
             let kind = PlanExecutionErrorKind::HeaderPropagation(source);
             PlanExecutionError::new(kind, context)
         })
-    }
-}
-
-impl<T> IntoPlanExecutionError<T> for Result<T, ExecutionFailure> {
-    fn with_plan_context<SN, AP>(
-        self,
-        context: LazyPlanContext<SN, AP>,
-    ) -> Result<T, PlanExecutionError>
-    where
-        SN: FnOnce() -> Option<String>,
-        AP: FnOnce() -> Option<String>,
-    {
-        self.map_err(|error| PlanExecutionError::new(error, context))
     }
 }
 

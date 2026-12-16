@@ -58,8 +58,7 @@ use crate::executor::{
     execution::{
         client_request_details::ClientRequestDetails,
         error::{
-            ExecutionFailure, IntoPlanExecutionError, LazyPlanContext, PlanExecutionError,
-            PlanExecutionErrorKind,
+            IntoPlanExecutionError, LazyPlanContext, PlanExecutionError, PlanExecutionErrorKind,
         },
         jwt_forward::JwtAuthForwardingPlan,
         rewrites::FetchRewriteExt,
@@ -456,15 +455,6 @@ pub async fn execute_query_plan<'exec>(
             );
         }
 
-        if opts.executors.is_connector(&fetch_node.service_name) {
-            return Err(PlanExecutionError::new(
-                ExecutionFailure::ConnectorSubscriptionUnsupported,
-                LazyPlanContext {
-                    subgraph_name: || Some(fetch_node.service_name.to_string()),
-                    affected_path: || None,
-                },
-            ));
-        }
         let subscription = opts
             .executors
             .subscribe(
@@ -561,7 +551,7 @@ pub async fn execute_query_plan<'exec>(
                                 // just to be on the safe side and avoid infinite error streaming because
                                 // we cannot guarantee that the subgraph will recover and clients might
                                 // simply ignore errors wasting the router's resources
-                                let err = PlanExecutionError::new(err, LazyPlanContext {
+                                let err = PlanExecutionError::new(err.into(), LazyPlanContext {
                                     subgraph_name: || Some(subgraph_name.to_string()),
                                     affected_path: || None,
                                 });
@@ -2981,7 +2971,7 @@ impl<'exec> Executor<'exec> {
 
             let mut response = self
                 .executors
-                .execute_with_connectors(
+                .execute(
                     opts.subgraph_name,
                     subgraph_request,
                     self.client_request,

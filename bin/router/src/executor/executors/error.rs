@@ -12,6 +12,7 @@ use crate::executor::{
         multipart_subscribe, sse,
         websocket_client::WsClientError,
     },
+    request_context::RequestContextError,
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -141,6 +142,15 @@ pub enum SubgraphExecutorError {
     )]
     #[strum(serialize = "SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive,
+    #[error("Invalid Apollo Connectors operation: {0}")]
+    #[strum(serialize = "CONNECTOR_INVALID_OPERATION")]
+    ConnectorInvalidOperation(&'static str),
+    #[error("Apollo Connectors request context is unavailable: {0}")]
+    #[strum(serialize = "CONNECTOR_REQUEST_CONTEXT_UNAVAILABLE")]
+    ConnectorRequestContextUnavailable(RequestContextError),
+    #[error("Apollo Connectors do not support subscriptions")]
+    #[strum(serialize = "CONNECTOR_SUBSCRIPTION_UNSUPPORTED")]
+    ConnectorSubscriptionUnsupported,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -231,7 +241,11 @@ impl SubgraphExecutorError {
             | Self::HttpCallbackFailure(CallbackFailure::Operation(_))
             | Self::HttpCallbackNoSingle
             | Self::HttpCallbackNotConfigured
-            | Self::CostEstimatedTooExpensive => None,
+            | Self::CostEstimatedTooExpensive
+            // reconnecting can't fix the connector definition or its execution context
+            | Self::ConnectorInvalidOperation(_)
+            | Self::ConnectorRequestContextUnavailable(_)
+            | Self::ConnectorSubscriptionUnsupported => None,
         }
     }
 
