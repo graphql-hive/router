@@ -3,7 +3,7 @@ use graphql_tools::parser::Pos;
 use graphql_tools::validation::utils::ValidationError;
 use http::StatusCode;
 use serde::{de, Deserialize, Deserializer, Serialize};
-use sonic_rs::{json, Value};
+use sonic_rs::{json, JsonValueTrait, Value};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -334,13 +334,23 @@ impl<'de> Deserialize<'de> for GraphQLErrorExtensions {
                             if code.is_some() {
                                 return Err(de::Error::duplicate_field("code"));
                             }
-                            code = Some(map.next_value()?);
+                            match map.next_value::<Value>()? {
+                                v if v.is_str() => code = v.as_str().map(String::from),
+                                v => {
+                                    extensions.insert(key, v);
+                                }
+                            }
                         }
                         "service" => {
                             if service_name.is_some() {
                                 return Err(de::Error::duplicate_field("service"));
                             }
-                            service_name = Some(map.next_value()?);
+                            match map.next_value::<Value>()? {
+                                v if v.is_str() => service_name = v.as_str().map(String::from),
+                                v => {
+                                    extensions.insert(key, v);
+                                }
+                            }
                         }
                         "affectedPath" => {
                             if affected_path.is_some() {
@@ -403,5 +413,25 @@ impl GraphQLErrorExtensions {
             && self.service_name.is_none()
             && self.affected_path.is_none()
             && self.extensions.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GraphQLError;
+
+    #[test]
+    fn non_string_code_is_kept_as_is() {
+        let input = r#"{"message":"Not authenticated","extensions":{"code":3002,"httpCode":401}}"#;
+        let error: GraphQLError = sonic_rs::from_str(input).unwrap();
+        assert_eq!(error.extensions.code, None);
+        assert_eq!(sonic_rs::to_string(&error).unwrap(), input);
+    }
+
+    #[test]
+    fn string_code_still_goes_to_code() {
+        let error: GraphQLError =
+            sonic_rs::from_str(r#"{"message":"x","extensions":{"code":"FOO"}}"#).unwrap();
+        assert_eq!(error.extensions.code.as_deref(), Some("FOO"));
     }
 }
