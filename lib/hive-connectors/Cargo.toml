@@ -12,6 +12,7 @@ homepage = "https://github.com/graphql-hive/router"
 authors = ["The Guild"]
 
 [dependencies]
+base64 = "0.23"
 heck = "0.5"
 http = { workspace = true }
 indexmap = "2"
