@@ -99,6 +99,85 @@ fn literal_and_key_contexts() {
 }
 
 #[test]
+fn pruning_preserves_projected_values() {
+    fn project(value: &mut Value, fields: &FieldSet) {
+        if fields.0.is_empty() {
+            return;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    project(item, fields);
+                }
+            }
+            Value::Object(object) => object.retain(|name, child| {
+                if let Some(nested) = fields.0.get(name) {
+                    project(child, nested);
+                    true
+                } else {
+                    name == "__typename"
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    let vars = Variables::from([
+        ("args".into(), json!({"label": "requested"})),
+        ("this".into(), json!({"id": "parent"})),
+    ]);
+    let row = json!({"sku": 1, "title": "fern", "kind": "Plant", "extra": 2});
+    let rows = json!([row, {"kind": "Pot", "sku": 2}, null, 3]);
+    let mut fields = FieldSet::default();
+    fields.select(&["id"]);
+    fields.select(&["items", "id"]);
+    fields.select(&["items", "label"]);
+    for source in [
+        "id: sku items: rows { id: sku label: title extra } extra",
+        "$.rows { id: sku __typename: kind extra }",
+        "items: rows->first { id: sku extra } extra",
+        "items: rows->map({id: @.sku, label: @.title, extra: @.extra}) extra",
+        "items: rows->map({code: @.sku})->first { id: code } extra",
+        "id: $this.id items: { label: $args.label extra } extra",
+        "items: rows { ... kind->match(['Plant', {__typename: 'Plant', label: title}], [@, {__typename: 'Pot', id: sku}]) extra }",
+        "id: sku ...nested extra",
+        "id: sku nested { id: sku extra } extra",
+        "id: sku fallback: 'present even on null'",
+        "{id: sku, extra: $args.label}",
+    ] {
+        let full = Selection::parse(source, V0_4).unwrap();
+        let pruned = full.prune(&fields);
+        for input in [json!({"rows": rows, "nested": row, "sku": 7, "extra": 2}), rows.clone(), Value::Null] {
+            let apply = |mapping: &Selection| {
+                mapping.apply(&input, &vars, &mut 0).unwrap().map(|mut value| {
+                    project(&mut value, &fields);
+                    value
+                })
+            };
+            assert_eq!(apply(&pruned), apply(&full), "{source} on {input}");
+        }
+    }
+}
+
+#[test]
+fn pruning_skips_unselected_work_and_keeps_whole_leaf_values() {
+    let selection = Selection::parse(
+        "$.rows { id: sku nested { id title } payload { id title } unused: values->map(@) }",
+        V0_4,
+    )
+    .unwrap();
+    let mut fields = FieldSet::default();
+    fields.select(&["nested", "title"]);
+    fields.select(&["payload", "id"]);
+    fields.select(&["payload"]);
+    fields.select(&["payload", "title"]);
+    assert_eq!(
+        selection.prune(&fields),
+        Selection::parse("$.rows { nested { title } payload { id title } }", V0_4).unwrap()
+    );
+}
+
+#[test]
 fn large_lists_are_charged_once_even_inside_an_object() {
     let row = json!({"id": 1, "name": "fern", "price": 12});
     let mut input = json!({});

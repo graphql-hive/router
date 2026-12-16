@@ -3,6 +3,7 @@
 mod eval;
 mod methods;
 mod parser;
+mod prune;
 mod shape;
 mod template;
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod tests;
 
 use serde_json::Value;
 
+pub use super::expand::FieldSet;
 use super::ConnectVersion;
 pub use eval::Variables;
 pub use methods::scalar_string;
