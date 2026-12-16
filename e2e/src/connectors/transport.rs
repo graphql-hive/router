@@ -308,6 +308,72 @@ async fn should_dedupe_connector_queries_until_each_joiners_deadline() {
 }
 
 #[ntex::test]
+async fn should_take_over_when_the_connector_leader_times_out() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
+            error_masking:
+              all: { enabled: false }
+            traffic_shaping:
+              all:
+                request_timeout:
+                  expression: '.request.headers."x-upstream-timeout"'
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let gate = Gate::default();
+    let wait = gate.waiter();
+    let upstream = server
+        .mock("GET", "/plain/takeover")
+        .with_chunked_body(move |writer| {
+            writer.write_all(b" ")?;
+            wait("takeover");
+            writer.write_all(br#""ok""#)
+        })
+        .expect(2)
+        .create_async()
+        .await;
+    let send = async |timeout: &str| {
+        router
+            .send_graphql_request(
+                r#"{ plain(id: "takeover") }"#,
+                None,
+                some_header_map!("x-upstream-timeout" => timeout),
+            )
+            .await
+            .json_body()
+            .await
+    };
+    let (leader, joiner) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                let response = send("500ms").await;
+                gate.release();
+                gate.release();
+                response
+            },
+            async {
+                gate.arrivals(1).await;
+                send("30s").await
+            }
+        )
+    })
+    .await
+    .expect("the joiner did not take over");
+    assert_eq!(leader["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT");
+    assert_eq!(leader["errors"][0]["extensions"]["http"]["status"], 200);
+    assert_eq!(joiner, sonic_rs::json!({"data":{"plain":"ok"}}));
+    upstream.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_not_dedupe_different_connector_headers_mutations_or_disabled_queries() {
     for (method, path, query, enabled, second_header) in [
         (
