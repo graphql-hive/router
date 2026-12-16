@@ -70,14 +70,17 @@ headers:
 - `connectors.max_requests_per_operation_per_source` and `connectors.sources.*.max_requests_per_operation`: cap on HTTP requests one operation may make to a source. Not capped by default. Requests over the cap fail with `REQUEST_LIMIT_EXCEEDED`.
 - `traffic_shaping.connector.sources.*.request_timeout`: a duration or a VRL expression. Defaults to `traffic_shaping.all.request_timeout`.
 - `traffic_shaping.connector.sources.*.tls`: TLS settings for the source, including client certificates.
-- `limits.connector.{all,sources.*}.http_max_response_size`: largest response body accepted, after decompression. Not capped by default, so set it for APIs you do not control.
+- `limits.connector.{all,sources.*}.http_max_response_size`: largest response body accepted. It applies to the body as received and again after decompression. Not capped by default, so set it for APIs you do not control.
 - `headers.connector.{all,sources.*}.request`: `propagate`, `insert` and `remove` rules for requests to the REST API. They run after the headers declared in the schema and take precedence over them.
 
-Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forwarding, subgraph TLS and URL overrides are not inherited. A GraphQL-only setting that names a connector subgraph logs a warning and is ignored. Only `traffic_shaping.all` (timeout, circuit breaker, connection pool, request deduplication) and `traffic_shaping.max_connections_per_host` are shared.
+Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forwarding, subgraph TLS and URL overrides are not inherited. A GraphQL-only setting that names a connector subgraph logs a warning and is ignored. Only `traffic_shaping.all` (timeout, circuit breaker, connection pool, request deduplication) and `traffic_shaping.max_connections_per_host` are shared. There is no connector-wide `traffic_shaping.connector.all` or TLS setting, so configure the timeout and TLS of each source that needs them.
+
+Coming from Apollo Router: its `router.yaml` does not load as is. Write `{ from_env: NAME }` instead of `${env.NAME}`, and move header rules for REST APIs from `headers.all` to `headers.connector`. Apollo Router v2 applies `headers.all` to connector sources; Hive Router never does. The Apollo keys `debug_extensions`, `expose_sources_in_context`, `preview_connect_v0_*` and `connectors.subgraphs` are rejected.
 
 ## Behavior
 
-- An `ID` field always returns a string, as the GraphQL spec requires: `1` from the REST API becomes `"1"`. Integer `ID` arguments reach `$args` as strings too. Apollo Router passes the numbers through.
+- An `ID` field always returns a string, as the GraphQL spec requires: `1` from the REST API becomes `"1"`. Integer `ID` values reach mappings as strings too: in `$args`, and in `$this` and `$batch` for entity connectors. A request body built from them sends `"1"`, not `1`. Apollo Router passes the numbers to the REST API unchanged.
+- Fields from `@requires` on a connector field are fetched before the connector runs, even when its mappings do not read them.
 - A value that does not fit its declared type (`String`, `Int`, `Float`, `Boolean`, an unknown enum value, a non-list where a list is declared) becomes `null`. Custom scalars pass through unchanged.
 - An empty response body maps to `null`. So does a body whose content type is neither JSON nor text.
 - A connector that returns an interface or union must map `__typename` in its `selection` when the operation needs the concrete type. Otherwise the object is `null` and the error names the connector and the possible types.
@@ -107,7 +110,7 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
 
 ## Telemetry
 
-- Traces: each connector fetch is a `graphql.connector.operation` span with `connector.source.name` and `connector.coordinate`. Its HTTP requests are `http.client` spans with `connector.url.template`. Full URLs and header values are never recorded.
+- Traces: each connector fetch is a `graphql.connector.operation` span with `connector.source.name` and `connector.coordinate`. Its HTTP requests are `http.client` spans with `connector.url.template`. Full URLs and header values are never recorded. Error messages an `errors` mapping builds from the response are recorded on spans before error masking, like errors from GraphQL subgraphs.
 - Metrics: the `http.client.*` metrics of connector requests carry the `connector.source.name` label. Drop it with `attributes: { connector.source.name: false }` on the instrument.
 - Metrics, logs and Hive Console traces use the name of the subgraph that declares the connector.
 - Logs carry `subgraph`, `connector_source` and `coordinate`:
