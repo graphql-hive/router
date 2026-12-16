@@ -426,7 +426,7 @@ impl RouterSupergraphRuntime {
             .subgraph_endpoint_map
             .iter()
             .filter(|(name, _)| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name)));
-        let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoints(
+        let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoint_map(
             endpoints,
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),

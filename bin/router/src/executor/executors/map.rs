@@ -335,28 +335,8 @@ impl SubgraphExecutorMap {
         })
     }
 
-    pub fn from_http_endpoint_map(
-        subgraph_endpoint_map: &HashMap<SubgraphName, String>,
-        traffic_shaping: SupergraphTrafficShapingConfig,
-        override_subgraph_urls: OverrideSubgraphUrlsConfig,
-        subscriptions: SupergraphSubscriptionsConfig,
-        callback: Option<HttpCallbackRuntimeConfig>,
-        telemetry_context: Arc<TelemetryContext>,
-        active_callback_subscriptions: CallbackSubscriptionsMap,
-    ) -> Result<Self, SubgraphExecutorError> {
-        Self::from_http_endpoints(
-            subgraph_endpoint_map.iter(),
-            traffic_shaping,
-            override_subgraph_urls,
-            subscriptions,
-            callback,
-            telemetry_context,
-            active_callback_subscriptions,
-        )
-    }
-
-    pub(crate) fn from_http_endpoints<'a>(
-        endpoints: impl Iterator<Item = (&'a SubgraphName, &'a String)>,
+    pub fn from_http_endpoint_map<'a>(
+        endpoints: impl IntoIterator<Item = (&'a SubgraphName, &'a String)>,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
