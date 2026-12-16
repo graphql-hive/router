@@ -434,21 +434,31 @@ impl<'s, 'o> Planner<'s, 'o> {
         // fields with @requires, and keys whose fields come from other
         // subgraphs, go last: their providers can then ride along with
         // fetches the plain fields made (`provider_here`)
-        let late = |e: &Escape| (e.req || e.hop) && e.field != Item::LIST;
-        let mut reqs = false;
+        // and `... @defer` ones after the primary's: a deferred field the primary has too finds
+        // it there, wherever it's written (`defer_in_primary`)
+        let rank = |e: &Escape| {
+            (e.defer != NONE) as u8 * 2 + ((e.req || e.hop) && e.field != Item::LIST) as u8
+        };
+        let mut later = 0u8;
         for i in a..b {
-            if late(&self.escapes[i as usize]) {
-                reqs = true;
+            let r = rank(&self.escapes[i as usize]);
+            if r != 0 {
+                later |= 1 << r;
                 continue;
             }
             self.replay_at(c, i, base, conds, from, on);
         }
-        if !reqs {
+        if later == 0 {
             return;
         }
-        for i in a..b {
-            if late(&self.escapes[i as usize]) {
-                self.replay_at(c, i, base, conds, from, on);
+        for r in 1..4 {
+            if later & 1 << r == 0 {
+                continue;
+            }
+            for i in a..b {
+                if rank(&self.escapes[i as usize]) == r {
+                    self.replay_at(c, i, base, conds, from, on);
+                }
             }
         }
     }

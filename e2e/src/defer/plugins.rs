@@ -618,3 +618,101 @@ async fn timeout_masks_the_errors_of_the_deferred_parts_with_plugins() {
     assert!(raw.contains("Unexpected error"), "{raw}");
     assert!(!raw.contains("secret"), "{raw}");
 }
+
+/// Tags each error with the status its hook got, then sets 418
+#[derive(Default)]
+struct SeenStatusPlugin;
+
+#[hive_router::async_trait]
+impl RouterPlugin for SeenStatusPlugin {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "test_seen_status"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin_with_defaults()
+    }
+
+    fn on_graphql_error<'req>(
+        &self,
+        mut payload: OnGraphQLErrorHookPayload<'req>,
+    ) -> OnGraphQLErrorHookResult<'req> {
+        let seen = payload.status_code.as_u16();
+        (payload.error.extensions.extensions).insert("seen".into(), sonic_rs::json!(seen));
+        payload.status_code = http::StatusCode::IM_A_TEAPOT;
+        payload.proceed()
+    }
+}
+
+/// A timeout runs `on_graphql_error` once for the whole batch: the parts' errors first, the
+/// timeout error last, the status one hook sets carried to the next
+#[ntex::test]
+async fn timeout_runs_the_error_hooks_in_one_batch() {
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/reviews").then(|| {
+                crate::testkit::ResponseLike::new(
+                    http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"reviews":null}]},"errors":[{"message":"failed","path":["_entities",0,"reviews"]}]}"#
+                            .to_string(),
+                    ),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .with_path_delay("/inventory", std::time::Duration::from_millis(3000))
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            traffic_shaping:
+                router:
+                    request_timeout: 1s
+            plugins:
+                test_seen_status:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<SeenStatusPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let raw = setup
+        .raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock reviews { body } } } }",
+            None,
+            Some("multipart/mixed"),
+        )
+        .await;
+    let parts = super::multipart_parts(&raw);
+    let last = parts.last().expect("parts");
+    let errors = &last["completed"][0]["errors"];
+    let seen: Vec<_> = (errors.as_array().expect("errors").iter())
+        .map(|e| {
+            (
+                e["extensions"]["code"].clone(),
+                e["extensions"]["seen"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("DOWNSTREAM_SERVICE_ERROR".into(), 200.into()),
+            ("GATEWAY_TIMEOUT".into(), 418.into()),
+        ],
+        "{raw}"
+    );
+}

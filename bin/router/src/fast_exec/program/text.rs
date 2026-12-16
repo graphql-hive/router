@@ -129,7 +129,8 @@ pub(super) fn uses_var(text: &str, name: &str) -> bool {
         match b[i] {
             b'"' => i = skip_string(b, i),
             b'$' => {
-                let rest = &text[i + 1..];
+                // `$ x` is legal too
+                let rest = text[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',']);
                 if rest.strip_prefix(name).is_some_and(|after| {
                     !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 }) {
@@ -372,5 +373,11 @@ mod tests {
         assert!(super::ctx_template(text, &grouped).is_some());
         let clash = text.replace("$s", "$representations_0");
         assert!(super::ctx_template(&clash, &grouped).is_none(), "{clash}");
+    }
+
+    #[test]
+    fn uses_var_with_space_after_dollar() {
+        assert!(super::uses_var("{f(a:$ x)}", "x"));
+        assert!(!super::uses_var("{f(a:$ xy)}", "x"));
     }
 }

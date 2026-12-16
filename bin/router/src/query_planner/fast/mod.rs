@@ -1048,10 +1048,32 @@ type Review @join__type(graph: B, key: "id") {
 }
 "#;
         let fast = PlannerSchemas::new(SDL).unwrap();
-        let query = "{ me { id reviews { id } ... @defer { reviews { body } } } }";
+        // whichever comes first, however it's spelled, or a sibling `... @defer` has it
+        for query in [
+            "{ me { id reviews { id } ... @defer { reviews { body } } } }",
+            "{ me { id ... @defer { reviews { body } } reviews { id } } }",
+            "{ me { id reviews { id } ... @defer { reviews: reviews { body } } } }",
+            "{ me { id reviews: reviews { id } ... @defer { reviews { body } } } }",
+            "{ me { id ... @defer { reviews { id } } ... @defer { reviews { body } } } }",
+        ] {
+            shared_list_by_key(&fast, query);
+        }
+    }
+
+    fn shared_list_by_key(fast: &PlannerSchemas, query: &str) {
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
+        // a block reading its sibling's list waits for that request too
+        let pairs = &program.block_requests;
+        if query.matches("@defer").count() == 2 {
+            assert!(
+                pairs
+                    .iter()
+                    .any(|a| pairs.iter().any(|b| a.0 == b.0 && a.1 != b.1)),
+                "{pairs:?}"
+            );
+        }
         let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
@@ -1092,7 +1114,7 @@ type Review @join__type(graph: B, key: "id") {
         let all = parts.concat();
         assert!(
             all.contains(r#""reviews":[{"body":"b1"},{"body":"b2"}]"#),
-            "{parts:#?}\n{sent:#?}"
+            "{query}\n{parts:#?}\n{sent:#?}"
         );
     }
 

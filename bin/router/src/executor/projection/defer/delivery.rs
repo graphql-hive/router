@@ -3,11 +3,6 @@
 use super::*;
 
 impl<'a> Incremental<'a> {
-    /// Are parts still to come?
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
     /// `errors` on the span and in the metrics, as found: before the plugins' hooks
     pub(super) fn record_found(&self, errors: &[GraphQLError]) {
         if let Some(record) = self.record.filter(|_| !errors.is_empty()) {
@@ -47,17 +42,23 @@ impl<'a> Incremental<'a> {
         // a deferred part's errors cut to what its fragment selects now, while the run is here:
         // `later` does the same, and a timeout (`fail_pending`) has no run to do it with
         if part != NONE {
-            for error in &mut list {
-                let best = (self.pending.iter())
-                    .filter(|p| p.at.block == part)
-                    .filter_map(|p| Self::matched(run, &p.at, error))
-                    .max();
-                if let Some(matched) = best {
-                    truncate_path(error, matched);
-                }
-            }
+            self.cut_to_fragment(run, part, &mut list);
         }
         self.errors[slot(part)].extend(list);
+    }
+
+    /// Cuts part `part`'s errors to what its fragment selects, by the pending part with most
+    /// of the path. Errors no pending part has stay as they are
+    fn cut_to_fragment(&self, run: &OperationRun, part: u32, errors: &mut [GraphQLError]) {
+        for error in errors {
+            let best = (self.pending.iter())
+                .filter(|p| p.at.block == part)
+                .filter_map(|p| Self::matched(run, &p.at, error))
+                .max();
+            if let Some(matched) = best {
+                truncate_path(error, matched);
+            }
+        }
     }
 
     /// Takes the bodies with `extensions` the run has since the last call, they came with
@@ -157,8 +158,9 @@ impl<'a> Incremental<'a> {
     }
 
     /// Gives the parts one written part found their ids, a fragment's objects together
-    pub(super) fn announce(&mut self, mut found: Vec<DeferInstance>) {
+    pub(super) fn announce(&mut self, run: &OperationRun, mut found: Vec<DeferInstance>) {
         found.sort_by_key(|i| i.block);
+        let from = self.pending.len();
         for at in found {
             self.pending.push(Pending {
                 id: self.next_id,
@@ -166,6 +168,17 @@ impl<'a> Incremental<'a> {
                 errors: Vec::new(),
             });
             self.next_id += 1;
+        }
+        // errors that came in before these parts were known didn't get cut in `take_errors`
+        for n in from..self.pending.len() {
+            let b = self.pending[n].at.block;
+            let seen = n > from && self.pending[n - 1].at.block == b;
+            if seen || self.errors[slot(b)].is_empty() {
+                continue;
+            }
+            let mut errors = std::mem::take(&mut self.errors[slot(b)]);
+            self.cut_to_fragment(run, b, &mut errors);
+            self.errors[slot(b)] = errors;
         }
     }
 
@@ -181,7 +194,7 @@ impl<'a> Incremental<'a> {
         let Some(hooks) = hooks else {
             let written = primary(run, self.rejected, None, &mut body);
             let nulls = self.null_errors(run, written.nulls, &[&errors]);
-            self.announce(written.announced_parts);
+            self.announce(run, written.announced_parts);
             let mut errors = errors;
             errors.append(&mut self.orphans(run));
             let mut errors = self.route(run, errors);
@@ -222,7 +235,7 @@ impl<'a> Incremental<'a> {
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
         let nulls = self.null_errors(run, written.nulls, &[&errors, &later]);
-        self.announce(written.announced_parts);
+        self.announce(run, written.announced_parts);
         // a later part's error whose object a plugin nulled stays here, like errors under a
         // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
         let mut later = later;
@@ -312,7 +325,7 @@ impl<'a> Incremental<'a> {
                     let nulls = self.null_errors(run, written.nulls, &[&p.errors]);
                     p.errors.extend(nulls);
                     let first_child = self.pending.len();
-                    self.announce(written.announced_parts);
+                    self.announce(run, written.announced_parts);
                     // errors on what a nested part delivers go with that part
                     let mut kept = Vec::new();
                     for mut error in std::mem::take(&mut p.errors) {
@@ -445,11 +458,11 @@ impl<'a> Incremental<'a> {
     /// part of its fragment with the most of its path (the first part when its fragment has
     /// none), its path kept when it's under that part (`take_errors` cut it to the
     /// selection), else cut to what they share. `on_error` is the plugins'
-    /// `on_graphql_error`, before masking.
+    /// `on_graphql_error`, before masking: one call for all of it, `error` last.
     pub(crate) fn fail_pending(
         &mut self,
         program: &ExecutionProgram,
-        error: &str,
+        error: GraphQLError,
         on_error: &mut dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError>,
     ) -> Option<Vec<u8>> {
         if self.pending.is_empty() {
@@ -478,13 +491,26 @@ impl<'a> Incremental<'a> {
                 pending[n].errors.push(e);
             }
         }
+        // one batch through the hooks, so the status one sets carries to the next
+        let mut batch = Vec::new();
+        let mut counts = Vec::with_capacity(pending.len());
         for p in &mut pending {
             self.record_found(&p.errors);
-            if !p.errors.is_empty() {
-                p.errors = on_error(std::mem::take(&mut p.errors));
-            }
+            counts.push(p.errors.len());
+            batch.append(&mut p.errors);
+        }
+        self.record_found(std::slice::from_ref(&error));
+        batch.push(error.clone());
+        // the hooks give one error back per error
+        let mut batch = on_error(batch).into_iter();
+        for (p, count) in pending.iter_mut().zip(counts) {
+            p.errors = batch.by_ref().take(count).collect();
             self.mask(&mut p.errors);
         }
+        let mut error = batch.next().unwrap_or(error);
+        self.mask(std::slice::from_mut(&mut error));
+        let error = sonic_rs::to_string(&error).unwrap_or_default();
+        let error = error.as_str();
         let mut body = b"{".to_vec();
         match self.format {
             IncrementalFormat::Spec => {

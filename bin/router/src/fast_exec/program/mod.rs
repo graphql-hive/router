@@ -654,6 +654,21 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
             }
         }
     }
+    // a block that reads a sibling's list waits for its request too, after the sibling's own
+    // pairs: the request's errors stay with the sibling
+    for &(d, f) in &p.defer_reads {
+        let Some(i) = requests
+            .iter()
+            .position(|r| r.aliases.iter().any(|a| a.fetches.contains(&f)))
+        else {
+            continue;
+        };
+        for b in 0..blocks.len() as u32 {
+            if matches(p, blocks, b, d) && !out.contains(&(i as u32, b)) {
+                out.push((i as u32, b));
+            }
+        }
+    }
     out.into()
 }
 

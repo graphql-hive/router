@@ -233,7 +233,7 @@ pub(crate) async fn defer_query_plan(
                     let error = crate::pipeline::error::PipelineError::from(
                         crate::pipeline::error::ClientPipelineError::TimeoutError,
                     );
-                    let mut error = GraphQLError::from_message_and_code(
+                    let error = GraphQLError::from_message_and_code(
                         error.graphql_error_message(),
                         error.graphql_error_code(),
                     );
@@ -244,18 +244,7 @@ pub(crate) async fn defer_query_plan(
                         }
                         None => errors,
                     };
-                    if incremental.has_pending() {
-                        record(std::slice::from_ref(&error));
-                        if let Some(hooked) = on_error(vec![error.clone()]).into_iter().next() {
-                            error = hooked;
-                        }
-                    }
-                    if let Some(masking) = masking {
-                        masking.apply(&mut error);
-                    }
-                    let error = sonic_rs::to_string(&error).unwrap_or_default();
-                    if let Some(body) = incremental.fail_pending(&d.program, &error, &mut on_error)
-                    {
+                    if let Some(body) = incremental.fail_pending(&d.program, error, &mut on_error) {
                         counted.store(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,

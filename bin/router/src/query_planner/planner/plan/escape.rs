@@ -1383,6 +1383,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         ) else {
             return true;
         };
+        self.same_args(x, y)
+    }
+
+    /// Written fields `x` and `y`: same name and arguments
+    fn same_args(&self, x: u32, y: u32) -> bool {
         let (op, fx, fy) = (
             self.op,
             &self.op.fields[x as usize],
@@ -1393,6 +1398,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let bare = |t: &'o str| t.chars().filter(|c| !c.is_whitespace() && *c != ',');
         fx.name == fy.name && bare(op.text(fx.args)).eq(bare(op.text(fy.args)))
+    }
+
+    /// Written fields `x` and `y` are one field in a response: same response key, name,
+    /// arguments and directives, however they're spelled
+    pub(super) fn same_written(&self, x: u32, y: u32) -> bool {
+        let (op, fx, fy) = (
+            self.op,
+            &self.op.fields[x as usize],
+            &self.op.fields[y as usize],
+        );
+        fx.key == fy.key && op.text(fx.dirs) == op.text(fy.dirs) && self.same_args(x, y)
     }
 
     /// Keyed by the field's whole written content, so the same field escaping

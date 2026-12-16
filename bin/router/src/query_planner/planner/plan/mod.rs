@@ -775,6 +775,9 @@ pub struct Plan<'s, 'o> {
     /// conditions to hold (see `cond::any_of_for`).
     pub unit_objs: FxMap<(u32, u32), Vec<TypeId>>,
     pub defers: Vec<Defer>,
+    /// (block, fetch): the block reads a list a sibling block's fetch gets, so it waits for that
+    /// fetch too (`defer_in_primary`)
+    pub defer_reads: Vec<(u32, u32)>,
     /// the last wave a fetch runs in
     pub max_wave: u32,
     /// names the operation uses as a response key for something else:
@@ -916,6 +919,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             s,
             op,
             defers: Vec::new(),
+            defer_reads: Vec::new(),
             nodes: Vec::with_capacity(op.fields.len() * 16),
             fetches: Vec::new(),
             variants: Vec::new(),

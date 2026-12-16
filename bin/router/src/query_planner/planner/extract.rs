@@ -2,15 +2,16 @@
 //! `{ user(id: "2") }` both plan as `query($_v0: ID!) { user(id: $_v0) }` and share one plan.
 //! See `query_planner.arguments_to_variables` in the config.
 //!
-//! Works on the client's text: each field's `(...)` is written again with the literals swapped
-//! for variables, and the new variables go into the operation's header. Only field arguments are
-//! touched; directive arguments stay, the planner reads `@skip`/`@include`/`@defer` as written.
+//! Works on the client's text: each extracted literal is swapped for its variable, everything
+//! else stays as the client wrote it, and the new variables go into the operation's header.
+//! Only field arguments are touched; directive arguments stay, the planner reads
+//! `@skip`/`@include`/`@defer` as written.
 
 use sonic_rs::Value as Json;
 
 use super::doc::{Doc, Op, OpKind, Range, Sel, Ty, Value};
 use super::lex::{Lex, Tk};
-use crate::pipeline::validation::fast::fmt::{value as print_value, vars_in};
+use crate::pipeline::validation::fast::fmt::{same_value, vars_in};
 use crate::query_planner::state::supergraph_state::SupergraphState;
 
 /// A hard-coded argument value turned into a variable
@@ -95,11 +96,11 @@ pub fn extract(
     Some(Extracted { text, arguments })
 }
 
-struct Found<'d> {
+struct Found<'d, 'a> {
     name: String,
     ty: &'d Ty<'d>,
-    /// the literal as printed, with `ty` what makes two of them share a variable
-    printed: String,
+    /// the literal, with `ty` what makes two of them share a variable
+    literal: &'d Value<'a>,
     value: Json,
     argument: String,
 }
@@ -109,7 +110,7 @@ struct Extractor<'d, 'a> {
     supergraph: &'d SupergraphState<'d>,
     client_variables: Vec<&'a str>,
     next_index: usize,
-    found: Vec<Found<'d>>,
+    found: Vec<Found<'d, 'a>>,
     /// (start, end, replacement) byte ranges of the text
     edits: Vec<(usize, usize, String)>,
     /// fragments already rewritten, a fragment's text is the same wherever it's spread
@@ -152,33 +153,26 @@ impl<'d, 'a> Extractor<'d, 'a> {
             return;
         };
         let args = doc.args(field.args);
-        let mut printed = String::from("(");
-        let mut changed = false;
+        // only the extracted values are written again, the rest is copied as the client wrote it
+        let mut spans = None;
         for (n, arg) in args.iter().enumerate() {
-            if n > 0 {
-                printed.push_str(", ");
-            }
-            printed.push_str(arg.name);
-            printed.push_str(": ");
-            let mut vars = Vec::new();
-            vars_in(&arg.value, &mut vars);
-            let ty = definition.argument_type(arg.name);
+            let Some(ty) = definition.argument_type(arg.name) else {
+                continue;
+            };
             // `{ id: $id, name: "a" }` stays as it is, pulling out the literal parts one by one
             // isn't worth it
-            let (Some(ty), true) = (ty, vars.is_empty()) else {
-                print_value(&arg.value, &mut printed);
+            let mut vars = Vec::new();
+            vars_in(&arg.value, &mut vars);
+            if !vars.is_empty() {
+                continue;
+            }
+            let spans = spans.get_or_insert_with(|| value_spans(doc.src, field.args_span));
+            let Some(&(start, end)) = spans.get(n) else {
                 continue;
             };
             let argument = || format!("{parent_type}.{}({}:)", field.name, arg.name);
             let name = self.variable_for(ty, &arg.value, argument);
-            printed.push('$');
-            printed.push_str(&name);
-            changed = true;
-        }
-        printed.push(')');
-        if changed {
-            let (start, end) = field.args_span;
-            self.edits.push((start as usize, end as usize, printed));
+            self.edits.push((start, end, format!("${name}")));
         }
         if field.set.0 != field.set.1 {
             self.set(field.set, definition.field_type.inner());
@@ -190,15 +184,15 @@ impl<'d, 'a> Extractor<'d, 'a> {
     fn variable_for(
         &mut self,
         ty: &'d Ty<'d>,
-        value: &Value<'_>,
+        value: &'d Value<'a>,
         argument: impl FnOnce() -> String,
     ) -> String {
-        let mut printed = String::new();
-        print_value(value, &mut printed);
+        // by what they stand for, not how they're written: `"a"` and `"""a"""` are one value,
+        // `{a: 1, b: 2}` and `{b: 2, a: 1}` too, `"a\n"` and `"a"` aren't
         if let Some(found) = self
             .found
             .iter()
-            .find(|f| f.ty == ty && f.printed == printed)
+            .find(|f| f.ty == ty && same_value(f.literal, value))
         {
             return found.name.clone();
         }
@@ -212,12 +206,38 @@ impl<'d, 'a> Extractor<'d, 'a> {
         self.found.push(Found {
             name: name.clone(),
             ty,
-            printed,
+            literal: value,
             value: json(self.doc, value),
             argument: argument(),
         });
         name
     }
+}
+
+/// Where each argument's value is, in the text of a field's `(...)`
+fn value_spans(src: &str, (start, end): Range) -> Vec<(usize, usize)> {
+    let at = start as usize;
+    let mut lx = Lex::new(&src[at..end as usize]);
+    let mut spans = Vec::new();
+    // the `(`
+    lx.bump();
+    while lx.tk == Tk::Name {
+        // the name and the `:`
+        lx.bump();
+        lx.bump();
+        let from = at + lx.start;
+        match lx.tk {
+            Tk::P(b'[') | Tk::P(b'{') => lx.skip_group(),
+            // `$ x` is legal
+            Tk::P(b'$') => {
+                lx.bump();
+                lx.bump();
+            }
+            _ => lx.bump(),
+        }
+        spans.push((from, at + lx.prev_end()));
+    }
+    spans
 }
 
 /// Where the new variable definitions go: into the operation's `(...)`, or a new one after its
@@ -376,6 +396,40 @@ mod tests {
         assert_eq!(
             run("query # c\n{ user(id: \"1\") { id } }"),
             "query($_v0: ID!) # c\n{ user(id: $_v0) { id } }\n_v0 = \"1\" at Query.user(id:)"
+        );
+    }
+
+    // strings by their value: a trailing newline makes another value
+    #[test]
+    fn strings_differing_by_a_trailing_newline() {
+        assert_eq!(
+            run(r#"{ a: user(id: "x\ny") { id } b: user(id: "x\ny\n") { id } }"#),
+            "query($_v0: ID!, $_v1: ID!){ a: user(id: $_v0) { id } b: user(id: $_v1) { id } }\n\
+             _v0 = \"x\\ny\" at Query.user(id:)\n_v1 = \"x\\ny\\n\" at Query.user(id:)"
+        );
+    }
+
+    // objects in any key order are one value, so the two fields still read as one
+    #[test]
+    fn objects_in_any_key_order_share_a_variable() {
+        let out = run(
+            r#"{ a: users(ids: [], filter: { status: ACTIVE, tags: ["t"] }) { id } b: users(ids: [], filter: { tags: ["t"], status: ACTIVE }) { id } }"#,
+        );
+        assert!(
+            out.contains("a: users(ids: $_v0, filter: $_v1)")
+                && out.contains("b: users(ids: $_v0, filter: $_v1)"),
+            "{out}"
+        );
+    }
+
+    // what isn't extracted is copied as written, never printed again
+    #[test]
+    fn arguments_left_inline_stay_as_written() {
+        let query = "query($s: Status) { user(id: \"1\") { friends(first: 1, filter: { status: $s, tags: [\"\u{1F600}\", \"\"\"\n a\r\n\"\"\"] }) { id } } }";
+        let out = run(query);
+        assert!(
+            out.contains("friends(first: $_v1, filter: { status: $s, tags: [\"\u{1F600}\", \"\"\"\n a\r\n\"\"\"] })"),
+            "{out}"
         );
     }
 

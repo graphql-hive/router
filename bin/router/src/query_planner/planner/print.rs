@@ -179,11 +179,10 @@ fn print_request(
         for (i, a) in r.aliases.iter().enumerate() {
             pr.out.clear();
             let f = a.fetches[0];
+            pr.ctx.clear();
+            pr.ctx.push(f);
             pr.set(p.fetches[f as usize].root, NONE);
             keys.push(std::mem::take(&mut pr.keys));
-            if !p.fetches[f as usize].ctx.is_empty() {
-                pr.out = ctx_rename(p, f, &pr.out);
-            }
             if i > 0 {
                 body.push(' ');
             }
@@ -207,6 +206,14 @@ fn print_request(
     }
     let mut frag_text = String::new();
     let mut pieces = Vec::new();
+    // a fragment has a @fromContext fetch's names only when it's the request's one
+    pr.ctx.clear();
+    pr.ctx.extend(
+        r.aliases
+            .iter()
+            .map(|a| a.fetches[0])
+            .filter(|&f| !p.fetches[f as usize].ctx.is_empty()),
+    );
     let mut i = 0;
     while i < pr.defs.len() {
         let (root, ty, ref name) = pr.defs[i].clone();
@@ -219,12 +226,6 @@ fn print_request(
             pr.out
         ));
         i += 1;
-    }
-    // a fragment has a @fromContext fetch's names only when it's the request's one
-    for a in &r.aliases {
-        if !p.fetches[a.fetches[0] as usize].ctx.is_empty() {
-            frag_text = ctx_rename(p, a.fetches[0], &frag_text);
-        }
     }
     let mut vars: Vec<String> = Vec::new();
     if r.entity && r.aliases.len() == 1 {
@@ -321,8 +322,6 @@ pub(crate) fn no_defer(text: &str) -> String {
     out
 }
 
-/// Name of the variable that carries @fromContext argument `j` of field `fd` while printing;
-/// `ctx_rename` swaps it for the plan's `__context_<n>` after.
 /// Same return type, list shape and nullability
 fn same_type(s: &super::schema::Schema, a: u32, b: u32) -> bool {
     let (a, b) = (&s.fields[a as usize], &s.fields[b as usize]);
@@ -381,35 +380,25 @@ fn top_fields(sel: &str) -> Vec<&str> {
     out
 }
 
-fn ctx_var(fd: u32, j: usize) -> String {
-    format!("contextualArgument_{fd}_{j}")
-}
-
-/// `text` with each `$contextualArgument_<fd>_<j>` of fetch `f` named by `Plan::ctx_name`.
-#[cold]
-fn ctx_rename(p: &Plan, f: u32, text: &str) -> String {
-    let mut out = text.to_string();
-    for (k, &(fd, j, _)) in p.fetches[f as usize].ctx.iter().enumerate() {
-        let from = format!("${}", ctx_var(fd, j as usize));
-        let to = format!("${}", p.ctx_name(f, k));
-        let mut next = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(i) = rest.find(&from) {
-            let end = i + from.len();
-            let whole = !rest[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-            next.push_str(&rest[..i]);
-            next.push_str(if whole { &to } else { &from });
-            rest = &rest[end..];
-        }
-        next.push_str(rest);
-        out = next;
-    }
-    out
+/// The variable for @fromContext argument `j` of field `fd`: the plan's `__context_<n>` of the
+/// first fetch in `fetches` that reads it. Written straight away, never swapped in later by
+/// text, so a client's own `$contextualArgument_...` or a string holding it stays as it is.
+fn ctx_var(p: &Plan, fetches: &[u32], fd: u32, j: usize) -> String {
+    fetches
+        .iter()
+        .find_map(|&f| {
+            let k = p.fetches[f as usize]
+                .ctx
+                .iter()
+                .position(|&(d, jj, _)| d == fd && jj as usize == j)?;
+            Some(p.ctx_name(f, k))
+        })
+        .unwrap_or_else(|| format!("contextualArgument_{fd}_{j}"))
 }
 
 /// Adds a field's @fromContext arguments (as variables) to what's written.
 #[cold]
-fn ctx_args(p: &Plan, sg: SubgraphId, ty: TypeId, name: u32, head: &mut String) {
+fn ctx_args(p: &Plan, sg: SubgraphId, fetches: &[u32], ty: TypeId, name: u32, head: &mut String) {
     let Some(fd) = p.s.field(ty, name) else {
         return;
     };
@@ -419,7 +408,7 @@ fn ctx_args(p: &Plan, sg: SubgraphId, ty: TypeId, name: u32, head: &mut String) 
     let mut more: Vec<String> = args
         .iter()
         .enumerate()
-        .map(|(j, a)| format!("{}:${}", a.name, ctx_var(fd, j)))
+        .map(|(j, a)| format!("{}:${}", a.name, ctx_var(p, fetches, fd, j)))
         .collect();
     if head.ends_with(')') {
         head.pop();
@@ -480,7 +469,8 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
             match bytes[i] {
                 b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
                 b'$' => {
-                    let rest = &t[i + 1..];
+                    // `$ x` is legal too
+                    let rest = t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',']);
                     let end = rest
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .unwrap_or(rest.len());
@@ -673,6 +663,8 @@ struct Printer<'a, 'p> {
     defined: FxMap<u32, ()>,
     /// subgraph of the request (for @fromContext arguments)
     sg: SubgraphId,
+    /// fetches whose @fromContext variable names go into what's printed
+    ctx: Vec<u32>,
     /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
 }
@@ -722,6 +714,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             defs: Vec::new(),
             defined: FxMap::default(),
             sg: 0,
+            ctx: Vec::new(),
             keys: Vec::new(),
         }
     }
@@ -989,7 +982,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                             head.push_str(op.text(f.name_span));
                             push_min(head, op.text(f.args));
                             if !s.ctx_args.is_empty() && ty != NONE {
-                                ctx_args(p, self.sg, ty, f.name, head);
+                                ctx_args(p, self.sg, &self.ctx, ty, f.name, head);
                             }
                             if f.dirs.0 != f.dirs.1 {
                                 head.push(' ');
@@ -1000,7 +993,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         SelectionKind::Added(nm) => {
                             head.push_str(s.names.name(nm));
                             if !s.ctx_args.is_empty() && ty != NONE {
-                                ctx_args(p, self.sg, ty, nm, head);
+                                ctx_args(p, self.sg, &self.ctx, ty, nm, head);
                             }
                             nm
                         }
@@ -1452,5 +1445,85 @@ mod tests {
             super::top_fields(r#"id a:name(x:"b c") ...on T{z} nested{inner} __typename"#),
             ["id", "name", "nested", "__typename"]
         );
+    }
+
+    const CTX_SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { stores: [Store] @join__field(graph: A) }
+type Store @join__type(graph: A, key: "id") @context(name: "s") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  product: Product @join__field(graph: A)
+}
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  offer: Offer @join__field(graph: B)
+}
+type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price(display: String): Int @join__field(graph: C, contextArguments: [{context: "s", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+
+    /// The body sent for `Offer.price` when `query` runs against `CTX_SDL`
+    fn price_request(query: &str) -> String {
+        use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
+        let fast = PlannerSchemas::new(CTX_SDL).unwrap();
+        let parsed = crate::query_planner::planner::doc::Parsed::new(query.into()).unwrap();
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer: false,
+        };
+        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                if body.contains("price") {
+                    return body;
+                }
+                let reply = if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"offer":{"__typename":"Offer","id":"7"}}]}}"#
+                } else {
+                    r#"{"data":{"stores":[{"__typename":"Store","id":"s1","currency":"USD","product":{"__typename":"Product","id":"1"}}]}}"#
+                };
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        panic!("no request for price");
+    }
+
+    // a client variable named like the router's @fromContext ones is left alone
+    #[test]
+    fn client_variable_named_like_a_context_one() {
+        let body = price_request(
+            "query($contextualArgument_7_0:String){ stores { product { offer { price(display:$contextualArgument_7_0) } } } }",
+        );
+        assert!(
+            body.contains("price(display:$contextualArgument_7_0,cur:$__context_0)")
+                && body.contains("$contextualArgument_7_0:String"),
+            "{body}"
+        );
+    }
+
+    // `$ x` is a use of `x`, so it's declared and sent
+    #[test]
+    fn space_after_dollar() {
+        let body = price_request(
+            "query($x:String){ stores { product { offer { price(display:$ x) } } } }",
+        );
+        assert!(body.contains("$x:String"), "{body}");
     }
 }

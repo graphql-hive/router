@@ -482,6 +482,45 @@ async fn request_timeout_keeps_the_errors_of_the_deferred_parts() {
     "#);
 }
 
+/// A deferred part's error that came in before the primary part went out is cut to what the
+/// fragment selects when the timeout ends the part: `notSelected` isn't in the operation
+#[ntex::test]
+async fn request_timeout_cuts_early_errors_of_the_deferred_parts() {
+    let setup = start_on(
+        "supergraph.graphql",
+        TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/reviews" {
+                    return None;
+                }
+                respond(serde_json::json!({
+                    "data": { "_entities": [{ "reviews": [] }] },
+                    "errors": [{ "message": "odd", "path": ["_entities", 0, "notSelected"] }]
+                }))
+            })
+            // the primary part waits for `me`, `reviews` answers before it goes out
+            .with_path_delay("/accounts", std::time::Duration::from_millis(400))
+            .with_path_delay("/inventory", std::time::Duration::from_millis(3000)),
+        "traffic_shaping:\n  router:\n    request_timeout: 1s\n",
+    )
+    .await;
+    let (_, body) = setup
+        .send_raw(
+            r#"{ me { id } topProducts(first: 1) { upc ... @defer(label: "slow") { inStock reviews { body } } } }"#,
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    let out: Vec<String> = multipart_parts(&body)
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    assert_snapshot!(out.join("\n"), @r#"
+    {"data":{"me":{"id":"1"},"topProducts":[{"upc":"1"}]},"pending":[{"id":"0","path":["topProducts",0],"label":"slow"}],"hasNext":true}
+    {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["topProducts",0],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
+    "#);
+}
+
 /// A timeout before the primary part is out is the request's timeout error, as without
 /// `@defer`
 #[ntex::test]

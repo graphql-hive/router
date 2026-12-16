@@ -220,7 +220,7 @@ fn multiple_non_nested_defer_plus_label_handling() -> Result<(), Box<dyn Error>>
 
     [1] Subgraph1   after [0]
       defer
-        [0] at t
+        [1] at t
       merge
         t
       in
@@ -230,7 +230,7 @@ fn multiple_non_nested_defer_plus_label_handling() -> Result<(), Box<dyn Error>>
 
     [2] Subgraph2   after [0]
       defer
-        [1] at t
+        [2] at t
       merge
         t
       in
@@ -248,7 +248,7 @@ fn multiple_non_nested_defer_plus_label_handling() -> Result<(), Box<dyn Error>>
 
     [4] Subgraph3   after [3]
       defer
-        [2] at t.v3
+        [0] at t.v3
       merge
         t.v3
       in
@@ -698,8 +698,8 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
     fetches
       fetch               after
       [0] Subgraph1       -
-      [1] Subgraph2       [0]
-      [2] Subgraph3       [0]
+      [1] Subgraph3       [0]
+      [2] Subgraph2       [0]
       [3] Subgraph1       [0]
       [4] Subgraph2       [0]
       [5] Subgraph3       [0]
@@ -721,29 +721,29 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
           }
         }
 
-    [1] Subgraph2   after [0]
+    [1] Subgraph3   after [0]
       defer
-        [0] at t
-      merge
-        t
-      in
-        ... on T { __typename id }
-      out
-        ... on T { ... on T @include(if: $__none_1) { y } }
-
-    [2] Subgraph3   after [0]
-      defer
-        [1] at t.u
+        [0] at t.u
       merge
         t.u
       in
         ... on U { __typename id }
       out
         ... on U {
-          ... on U @include(if: $__none_2) { ... on U { ... on U @include(if: $__none_1) { ..._u38 } } }
-          ... on U @include(if: $__none_3) { ... on U @include(if: $__none_1) { ..._u38 } }
+          ... on U @include(if: $__none_2) { ... on U { ... on U @include(if: $__none_1) { ..._u32 } } }
+          ... on U @include(if: $__none_3) { ... on U @include(if: $__none_1) { ..._u32 } }
         }
-        fragment _u38 on U { b }
+        fragment _u32 on U { b }
+
+    [2] Subgraph2   after [0]
+      defer
+        [1] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { ... on T @include(if: $__none_1) { y } }
 
     [3] Subgraph1   after [0]
       defer

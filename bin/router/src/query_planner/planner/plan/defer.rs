@@ -302,13 +302,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         b
     }
 
-    /// A deferred field the part's entity fetch at `e`'s place selects already (same alias,
-    /// name, arguments and directives) with items the subgraph can key: the field is planned
-    /// in there as `field { … }` and the deferred stuff below it goes to the block by the items'
-    /// key. A second copy of a list would be laid over the first by position, and the
-    /// subgraph doesn't have to send the items in the same order twice.
-    // ponytail: only when the primary's field was planned before the fragment's; one after it
-    // still gets a block fetch of the parent
+    /// A deferred field another part's entity fetch at `e`'s place selects already (same
+    /// response key, name, arguments and directives) with items the subgraph can key: the
+    /// field is planned in there as `field { … }` and the deferred stuff below it goes to the
+    /// block by the items' key. A second copy of a list would be laid over the first by
+    /// position, and the subgraph doesn't have to send the items in the same order twice.
+    /// That fetch is the primary part's, else the first sibling `... @defer`'s that has it
+    /// (the block then waits for it too, see `Plan::defer_reads`)
     #[cold]
     #[inline(never)]
     pub(super) fn defer_in_primary(&mut self, c: SelectionContext, e: &Escape) -> bool {
@@ -331,19 +331,20 @@ impl<'s, 'o> Planner<'s, 'o> {
             return false;
         }
         let path = self.fetch_path(e.rel);
-        let Some(&pf) = self.fetch_memo.get(&(e.sg, path, c.fetch)) else {
-            return false;
-        };
-        if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
-            return false;
-        }
-        let Some(node) = self.primary_parent(pf, e.ty, f.field_signature) else {
+        let Some((pf, node, field)) = self.list_owner(c, e, path, fid) else {
             return false;
         };
         // the block sits where the `... @defer` is, not at the items
-        self.block(c, e);
+        let b = self.block(c, e);
+        if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
+            self.plan.defer_reads.push((b, pf));
+        }
         // what's below the field now reads the items this fetch got, it mustn't move
         self.unsplit.insert(pf);
+        // spelled another way (an alias the same as the name): still that field
+        self.same_field
+            .entry((node, f.field_signature))
+            .or_insert(field);
         let dc = SelectionContext {
             defer: e.defer,
             ..SelectionContext::new(e.sg, pf, node, e.ty, e.rel)
@@ -354,22 +355,56 @@ impl<'s, 'o> Planner<'s, 'o> {
         true
     }
 
-    /// The node in fetch `f` under `...on ty` (or a unit placed there) that holds a field
-    /// with signature `sig`
-    fn primary_parent(&self, f: u32, ty: TypeId, sig: u32) -> Option<u32> {
+    /// (fetch, node, field node) of `fid`'s list at `e`'s place: in the part's entity fetch,
+    /// else in the first sibling block's that has it
+    fn list_owner(
+        &self,
+        c: SelectionContext,
+        e: &Escape,
+        path: u32,
+        fid: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let part = self.plan.fetches[c.fetch as usize].defer;
+        let primary = self.fetch_memo.get(&(e.sg, path, c.fetch)).copied();
+        if let Some(found) = primary
+            .filter(|&f| self.plan.fetches[f as usize].defer == part)
+            .and_then(|f| self.primary_parent(f, e.ty, fid))
+        {
+            return Some(found);
+        }
+        let own = self.defer_walk.ids.get(&(e.defer, 0)).copied();
+        (0..self.plan.defers.len() as u32)
+            .filter(|&b| Some(b) != own && self.plan.defers[b as usize].parent == part)
+            .filter_map(|b| self.defer_walk.memo.get(&(b, e.sg, path, 0)).copied())
+            .filter(|&f| self.plan.fetches[f as usize].parent == c.fetch)
+            .find_map(|f| self.primary_parent(f, e.ty, fid))
+    }
+
+    /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)
+    /// that holds the same field as `fid`, unconditionally
+    fn primary_parent(&self, f: u32, ty: TypeId, fid: u32) -> Option<(u32, u32, u32)> {
         let root = self.plan.fetches[f as usize].root;
         let on = self.plan.children(root).find(
             |&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == ty),
         )?;
-        if self.same_field.contains_key(&(on, sig)) {
-            return Some(on);
-        }
-        self.plan
+        let units = self
+            .plan
             .children(on)
-            .find_map(|n| match self.plan.nodes[n as usize].kind {
-                SelectionKind::Unit(u, _) if self.same_field.contains_key(&(u, sig)) => Some(u),
+            .filter_map(|n| match self.plan.nodes[n as usize].kind {
+                SelectionKind::Unit(u, _) => Some(u),
                 _ => None,
-            })
+            });
+        std::iter::once(on).chain(units).find_map(|n| {
+            self.plan
+                .children(n)
+                .find(|&x| match self.plan.nodes[x as usize].kind {
+                    SelectionKind::Field(y) | SelectionKind::Typed(y, _) => {
+                        self.same_written(y, fid)
+                    }
+                    _ => false,
+                })
+                .map(|x| (f, n, x))
+        })
     }
 
     /// Does the entity fetch of `c`'s part at `e`'s place have `e`'s field already (written

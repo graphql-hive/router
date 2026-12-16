@@ -631,7 +631,8 @@ async fn deferred_fields_of_a_shared_list_read_its_items() {
 }
 
 #[ntex::test]
-/// Sibling deferred fragments that both ask for `reviews` share one call of it.
+/// Sibling deferred fragments that both ask for `reviews` share one call of it: the first one
+/// owns the list, the second reads its items and gets `body` by their key.
 async fn sibling_defers_share_a_list_below_the_root() {
     let parts = demo()
         .await
@@ -646,7 +647,7 @@ async fn sibling_defers_share_a_list_below_the_root() {
     {"incremental":[{"id":"1","data":{"reviews":[{"body":"Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum."},{"body":"Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugi"}]}}],"completed":[{"id":"1"}]}
     {"incremental":[{"id":"0","data":{"reviews":[{"id":"1"},{"id":"2"}]}}],"completed":[{"id":"0"}]}
     accounts: {me{id __typename}}
-    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}} {"representations":[{"__typename":"User","id":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Review{body}}} {"representations":[{"__typename":"Review","id":"1"},{"__typename":"Review","id":"2"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id __typename}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }

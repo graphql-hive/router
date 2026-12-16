@@ -266,7 +266,7 @@ struct Dir<'a> {
     args: DirArgs<'a>,
 }
 
-fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) {
+fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String> {
     out.clear();
     while lx.tk == Tk::P(b'@') {
         lx.bump();
@@ -287,6 +287,14 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) {
                     lx.skip_group();
                 } else {
                     lx.bump();
+                }
+                // values borrow the source, so an escape can't be decoded: say so, never misread it
+                if vt == Tk::Str
+                    && name.starts_with("join__")
+                    && v.contains('\\')
+                    && matches!(an, "graph" | "name" | "member" | "overrideLabel")
+                {
+                    return Err(format!("@{name}({an}:) has escapes in its string"));
                 }
                 let s = matches!(vt, Tk::Str | Tk::Name).then_some(v);
                 match an {
@@ -311,6 +319,7 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) {
         }
         out.push(Dir { name, args });
     }
+    Ok(())
 }
 
 struct Pending<'a> {
@@ -371,13 +380,25 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     let mut graph_ids: FxMap<&str, SubgraphId> = FxMap::default();
     // the graph enum first: types printed before it already name graphs
     let mut dirs = Vec::new();
-    if let Some(at) = src.find("enum join__Graph") {
-        let mut lx = Lex::new(&src[at + "enum join__Graph".len()..]);
-        parse_dirs(&mut lx, &mut dirs);
+    let mut lx = Lex::new(src);
+    let mut at_graph_enum = false;
+    while lx.tk != Tk::Eof && !at_graph_enum {
+        let was_enum = lx.is("enum");
+        lx.bump();
+        at_graph_enum = was_enum && lx.is("join__Graph");
+    }
+    if at_graph_enum {
+        lx.bump();
+        parse_dirs(&mut lx, &mut dirs)?;
         lx.expect(b'{')?;
-        while lx.tk == Tk::Name {
+        while matches!(lx.tk, Tk::Name | Tk::Str) {
+            // a description on the value
+            if lx.tk == Tk::Str {
+                lx.bump();
+                continue;
+            }
             let v = lx.name()?;
-            parse_dirs(&mut lx, &mut dirs);
+            parse_dirs(&mut lx, &mut dirs)?;
             // every graph says where it is: one without is a broken supergraph
             if !dirs.iter().any(|d| d.name == "join__graph") {
                 return Err(format!("graph {v} has no @join__graph"));
@@ -409,7 +430,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                 lx.bump();
                 match kw {
                     "schema" => {
-                        parse_dirs(&mut lx, &mut dirs);
+                        parse_dirs(&mut lx, &mut dirs)?;
                         lx.expect(b'{')?;
                         while lx.tk == Tk::Name {
                             let op = lx.name()?;
@@ -463,7 +484,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                                 lx.name()?;
                             }
                         }
-                        parse_dirs(&mut lx, &mut dirs);
+                        parse_dirs(&mut lx, &mut dirs)?;
                         let tid = add_type(&mut s, name, kind);
                         s.types[tid as usize].hidden =
                             dirs.iter().any(|d| d.name == "inaccessible");
@@ -479,7 +500,9 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                             "union" => {
                                 for d in &dirs {
                                     if d.name == "join__unionMember" {
-                                        let g = graph_ids[d.args.graph.unwrap_or("")];
+                                        let Some(&g) = graph_ids.get(d.args.graph.unwrap_or("")) else {
+                                            continue;
+                                        };
                                         p.members.push((d.args.member.unwrap_or(""), tid, g));
                                     }
                                 }
@@ -733,7 +756,7 @@ fn enum_values<'a>(lx: &mut Lex<'a>, dirs: &mut Vec<Dir<'a>>) -> Result<Vec<&'a 
             break;
         }
         let v = lx.name()?;
-        parse_dirs(lx, dirs);
+        parse_dirs(lx, dirs)?;
         // clients never see an inaccessible value, so the run nulls it like any unknown one
         if !dirs.iter().any(|d| d.name == "inaccessible") {
             values.push(v);
@@ -849,7 +872,7 @@ fn parse_fields<'a>(
             written.push(if lx.tk == Tk::P(b'!') { '!' } else { ']' });
             lx.bump();
         }
-        parse_dirs(lx, dirs);
+        parse_dirs(lx, dirs)?;
         let non_null = non_null_bits(&written, depth);
         let fid = s.fields.len() as u32;
         let name = s.names.intern(fname);
@@ -1151,4 +1174,44 @@ fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, Str
         out.fields.push((n, sub));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_planner::planner::{op, plan};
+
+    const TYPES: &str = r#"
+schema { query: Query }
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! name: String @join__field(graph: B) }
+union U @join__unionMember(graph: NOPE, member: "User") = User
+"#;
+
+    // odd but valid ways to write the graph enum all still load and plan across both graphs
+    #[test]
+    fn graph_enum_written_oddly() {
+        let enums = [
+            "enum  join__Graph { A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\", url: \"\") }",
+            "enum # hi\n join__Graph { A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\", url: \"\") }",
+            "\"enum join__Graph is a thing\" scalar X\nenum join__Graph { \"the a one\" A @join__graph(name: \"a\", url: \"\") \"\"\"the b\"\"\" B @join__graph(name: \"b\", url: \"\") }",
+        ];
+        for e in enums {
+            let src = format!("{TYPES}{e}");
+            let s = load(&src).unwrap_or_else(|er| panic!("{er}: {e}"));
+            assert_eq!(s.sg_names, ["a", "b"], "{e}");
+            let o = op::parse("{ me { name } }", &s).unwrap();
+            assert_eq!(plan::plan(&s, &o).fetches.len(), 2, "{e}");
+        }
+    }
+
+    // an escape in a graph-name style string is an error, not a silently different value
+    #[test]
+    fn escaped_directive_string_is_rejected() {
+        let src = format!(
+            "{TYPES}enum join__Graph {{ A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\\u0021\", url: \"\") }}"
+        );
+        let err = load(&src).err().expect("should reject");
+        assert!(err.contains("escapes"), "{err}");
+    }
 }

@@ -237,7 +237,7 @@ pub struct TestSubgraphsBuilder {
     on_request: Option<Arc<OnRequest>>,
     rustls_config: Option<RustlsConfig>,
     delay: Option<Duration>,
-    path_delay: Option<(String, Duration)>,
+    path_delay: Vec<(String, Duration)>,
     http2_only: bool,
 }
 
@@ -247,7 +247,7 @@ impl TestSubgraphsBuilder {
             on_request: None,
             rustls_config: None,
             delay: None,
-            path_delay: None,
+            path_delay: Vec::new(),
             subscriptions_protocol: HTTPStreamingSubscriptionProtocol::default(),
             http2_only: false,
         }
@@ -289,9 +289,10 @@ impl TestSubgraphsBuilder {
     ///
     /// Use this instead of sleeping inside `with_on_request`, whose synchronous callback would
     /// block the shared Tokio runtime and could stall unrelated requests or parallel tests. This
-    /// delay yields to the runtime and leaves requests for every other path unaffected.
+    /// delay yields to the runtime and leaves requests for every other path unaffected. Call it
+    /// again for more paths.
     pub fn with_path_delay(mut self, path: impl Into<String>, delay: Duration) -> Self {
-        self.path_delay = Some((path.into(), delay));
+        self.path_delay.push((path.into(), delay));
         self
     }
 
@@ -335,7 +336,7 @@ pub struct TestSubgraphs<State> {
     on_request: Option<Arc<OnRequest>>,
     rustls_config: Option<RustlsConfig>,
     delay: Option<Duration>,
-    path_delay: Option<(String, Duration)>,
+    path_delay: Vec<(String, Duration)>,
     http2_only: bool,
     handle: Option<TestSubgraphsHandle>,
     _state: PhantomData<State>,
@@ -467,12 +468,16 @@ impl TestSubgraphs<Built> {
                 },
             ));
         }
-        if let Some((path, delay)) = self.path_delay.clone() {
+        if !self.path_delay.is_empty() {
+            let delays = self.path_delay.clone();
             app = app.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
-                    let path = path.clone();
+                    let delay = delays
+                        .iter()
+                        .find(|(p, _)| req.uri().path() == p)
+                        .map(|d| d.1);
                     async move {
-                        if req.uri().path() == path {
+                        if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;
                         }
                         next.run(req).await
