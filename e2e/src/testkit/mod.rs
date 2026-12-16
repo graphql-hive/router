@@ -85,17 +85,13 @@ pub fn supergraph_with_subgraphs(supergraph: &str, subgraphs: &str) -> String {
     supergraph.replace(DEFAULT_SUBGRAPH_ORIGIN, subgraphs)
 }
 
-const DEFAULT_SUBGRAPH_ORIGIN: &str = "http://0.0.0.0:4200";
+pub const DEFAULT_SUBGRAPH_ORIGIN: &str = "http://0.0.0.0:4200";
 
 /// Creates a temporary supergraph file with the content of the given file but with the subgraphs
-/// address replaced with the test subgraphs address.
+/// addresses at the given origins replaced with the test subgraphs address.
 ///
 /// The temp file will be automatically deleted when the returned TempPath is dropped.
-pub fn supergraph_temp_file_with_subgraphs(supergraph_file: &str, subgraphs: &str) -> TempPath {
-    supergraph_temp_file_with_origins(supergraph_file, subgraphs, &[DEFAULT_SUBGRAPH_ORIGIN])
-}
-
-fn supergraph_temp_file_with_origins(
+pub fn supergraph_temp_file_with_subgraphs(
     supergraph_file: &str,
     subgraphs: &str,
     origins: &[&str],
@@ -617,7 +613,8 @@ pub struct TestRouterBuilder {
     wait_for_ready_on_start: bool,
     config: Option<HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
-    subgraphs_url: Option<(String, &'static [&'static str])>,
+    subgraphs_url: Option<String>,
+    subgraph_origins: &'static [&'static str],
     port: u16,
     listener: Option<std::net::TcpListener>,
     real_http_server: bool,
@@ -632,6 +629,7 @@ impl TestRouterBuilder {
             config: None,
             plugins: vec![],
             subgraphs_url: None,
+            subgraph_origins: &[DEFAULT_SUBGRAPH_ORIGIN],
             port: 0,
             listener: None,
             real_http_server: false,
@@ -664,16 +662,14 @@ impl TestRouterBuilder {
         self.with_subgraphs_url(subgraphs.url())
     }
 
-    pub fn with_subgraphs_url(self, subgraphs_url: String) -> Self {
-        self.with_subgraphs_url_for_origins(subgraphs_url, &[DEFAULT_SUBGRAPH_ORIGIN])
+    pub fn with_subgraphs_url(mut self, subgraphs_url: String) -> Self {
+        self.subgraphs_url = Some(subgraphs_url);
+        self
     }
 
-    pub fn with_subgraphs_url_for_origins(
-        mut self,
-        subgraphs_url: String,
-        origins: &'static [&'static str],
-    ) -> Self {
-        self.subgraphs_url = Some((subgraphs_url, origins));
+    /// Sets the subgraph origins in the supergraph that get replaced with the subgraphs url.
+    pub fn with_subgraph_origins(mut self, origins: &'static [&'static str]) -> Self {
+        self.subgraph_origins = origins;
         self
     }
 
@@ -729,15 +725,15 @@ impl TestRouterBuilder {
         let mut _hold_until_drop: Vec<Box<dyn Any>> = vec![];
 
         // change the supergraph to use the test subgraphs address
-        if let Some((subgraphs_url, origins)) = self.subgraphs_url {
+        if let Some(subgraphs_url) = self.subgraphs_url {
             match &config.supergraph {
                 hive_router::config::supergraph::SupergraphSource::File { path, .. } => {
                     let supergraph_path = path.as_ref().expect("supergraph file path is required");
 
-                    let temp_path = supergraph_temp_file_with_origins(
+                    let temp_path = supergraph_temp_file_with_subgraphs(
                         supergraph_path.absolute.as_str(),
                         &subgraphs_url,
-                        origins,
+                        self.subgraph_origins,
                     );
 
                     let supergraph_file_path =

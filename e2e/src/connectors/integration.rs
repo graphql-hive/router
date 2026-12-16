@@ -194,7 +194,8 @@ async fn should_resolve_fields_on_interface_objects() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::LIBRARY_ORIGINS)
         .build()
         .start()
         .await;
@@ -263,7 +264,8 @@ async fn should_route_progressive_overrides_by_request() {
                     - propagate: { named: x-private }
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), &["https://archive.example.com", "http://documents.example.com"])
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(&["https://archive.example.com", "http://documents.example.com"])
         .build()
         .start()
         .await;
