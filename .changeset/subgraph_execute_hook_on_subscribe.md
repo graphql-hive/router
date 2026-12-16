@@ -20,6 +20,8 @@ async fn on_subgraph_execute<'exec>(
 
 The router calls the executor's `subscribe`, and resolves the rest of the plan for each event, as it does for the subgraph's events.
 
+Over WebSocket with `reuse_connections` on (the default), subscriptions share a subgraph connection when their client requests have the same headers, and that key is computed before the hook runs. So header changes the hook makes reach the subgraph, in the connection's `connection_init` payload, only for the subscription that opens the connection; later subscriptions with the same client headers reuse it as it was opened. A plugin that sets different subgraph headers per subscription needs `traffic_shaping.subgraphs.<name>.websocket.reuse_connections: false` for that subgraph. Queries and mutations sent over a WebSocket subgraph connection already behave this way.
+
 A response from `end_with_response` stands in for the subgraph's, as it does for a query: it's the subscription's only event, then the subscription completes. End callbacks run over it. When the subscription goes on to the executor, end callbacks don't run, a callback takes one response and a subscription has many.
 
 Plugins that don't implement `on_subgraph_execute` see no change. One that does now runs for subscriptions too, so check that what it does fits them. The operation's kind, from `payload.request_context.read()`, tells a subscription apart.
