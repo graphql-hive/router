@@ -18,6 +18,9 @@ use crate::executor::{
             OnSubgraphHttpRequestHookPayload, OnSubgraphHttpRequestHookResult,
         },
         on_supergraph_load::{OnSupergraphLoadStartHookPayload, OnSupergraphLoadStartHookResult},
+        on_websocket_connection_init::{
+            OnWebSocketConnectionInitHookPayload, OnWebSocketConnectionInitHookResult,
+        },
     },
     response::graphql_error::GraphQLError,
 };
@@ -464,6 +467,13 @@ pub trait RouterPlugin: Send + Sync + 'static {
         payload.proceed()
     }
     #[inline]
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        _payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitHookResult {
+        OnWebSocketConnectionInitHookResult::Proceed
+    }
+    #[inline]
     async fn on_shutdown<'exec>(&'exec self) {}
 }
 
@@ -513,6 +523,13 @@ pub trait DynRouterPlugin: Send + Sync + 'static {
         &'req self,
         payload: OnGraphQLErrorHookPayload<'req>,
     ) -> OnGraphQLErrorHookResult<'req>;
+    // has a default, so adding it doesn't break code that implements this trait directly
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        _payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitHookResult {
+        OnWebSocketConnectionInitHookResult::Proceed
+    }
     async fn on_shutdown<'exec>(&'exec self);
 }
 
@@ -596,6 +613,13 @@ where
         payload: OnGraphQLErrorHookPayload<'req>,
     ) -> OnGraphQLErrorHookResult<'req> {
         RouterPlugin::on_graphql_error(self, payload)
+    }
+    #[inline]
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitHookResult {
+        RouterPlugin::on_websocket_connection_init(self, payload).await
     }
     #[inline]
     async fn on_shutdown<'exec>(&'exec self) {

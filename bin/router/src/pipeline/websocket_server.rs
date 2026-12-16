@@ -26,7 +26,12 @@ use crate::executor::executors::websocket_common::{
     handshake_timeout, heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
+use crate::executor::hooks::on_websocket_connection_init::{
+    OnWebSocketConnectionInitHookPayload, OnWebSocketConnectionInitHookResult,
+};
 use crate::executor::plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest};
+use crate::executor::plugin_trait::RouterPluginBoxed;
+use crate::executor::plugins::hooks;
 use crate::executor::request_context::{RequestContextExt, SharedRequestContext};
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorExtensions};
 use crate::telemetry::metrics::catalog::values::SubscriptionEndReason;
@@ -337,6 +342,30 @@ async fn handle_text_frame(
                 return Some(CloseCode::TooManyInitialisationRequests.into());
             }
             state.borrow_mut().handshake_received = true;
+
+            // the connection init timeout keeps running while the plugins run
+            let hooks_result = match (shared_state.plugins.as_ref(), plugin_context.as_deref()) {
+                (Some(plugins), Some(plugin_context)) => {
+                    run_connection_init_hooks(
+                        plugins,
+                        plugin_context,
+                        request_context,
+                        &req.into(),
+                        payload,
+                    )
+                    .await
+                }
+                _ => Ok(payload),
+            };
+            let payload = match hooks_result {
+                Ok(payload) => payload,
+                Err(close) => {
+                    // sent through the sink, so it's dropped when the timeout closed it already
+                    let _ = sink.send(close).await;
+                    return None;
+                }
+            };
+
             state.borrow_mut().init_payload = payload;
             state.borrow_mut().complete_handshake();
 
@@ -816,6 +845,60 @@ async fn forward_early_response(
     Some(ServerMessage::complete(id))
 }
 
+/// The longest reason a close frame can carry, its payload is at most 125 bytes with the code.
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// Runs the plugins' `on_websocket_connection_init` hooks in order. Returns the `connection_init`
+/// payload the plugins left, or the close message of the first plugin that closed the connection.
+async fn run_connection_init_hooks(
+    plugins: &[RouterPluginBoxed],
+    plugin_context: &PluginContext,
+    request_context: &SharedRequestContext,
+    router_http_request: &RouterHttpRequest<'_>,
+    connection_init_payload: Option<ConnectionInitPayload>,
+) -> Result<Option<ConnectionInitPayload>, ws::Message> {
+    let mut payload = OnWebSocketConnectionInitHookPayload {
+        router_http_request,
+        context: plugin_context,
+        request_context: request_context.for_plugin::<hooks::OnWebSocketConnectionInit>(),
+        connection_init_payload,
+    };
+
+    for plugin in plugins {
+        let OnWebSocketConnectionInitHookResult::Close { code, reason } =
+            plugin.on_websocket_connection_init(&mut payload).await
+        else {
+            continue;
+        };
+        debug!(target: targets::WEBSOCKET_SERVER, code, "websocket connection closed by a plugin before acknowledgement");
+        return Err(plugin_close_message(code, reason));
+    }
+
+    Ok(payload.connection_init_payload)
+}
+
+/// The close message for a plugin's close code and reason. A code that can't be sent in a close
+/// frame becomes `4500`, and a reason that doesn't fit in one is cut short.
+fn plugin_close_message(code: u16, mut reason: String) -> ws::Message {
+    let code = if is_sendable_close_code(code) {
+        code
+    } else {
+        warn!(target: targets::WEBSOCKET_SERVER, code, "a plugin closed a websocket connection with a code that can't be sent, using 4500 instead");
+        4500
+    };
+    reason.truncate(reason.floor_char_boundary(MAX_CLOSE_REASON_BYTES));
+
+    ws::Message::Close(Some(ws::CloseReason {
+        code: ws::CloseCode::from(code),
+        description: Some(reason),
+    }))
+}
+
+/// Whether a server can send this code in a close frame (RFC 6455, section 7.4).
+fn is_sendable_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1009 | 1011..=1014 | 3000..=4999)
+}
+
 /// Parses headers from a sonic_rs::Object into a HeaderMap. Only stringifiable
 /// values are included; nulls, arrays, objects and other non-primitive values
 /// are ignored.
@@ -848,7 +931,7 @@ fn parse_headers_from_object(headers_obj: &sonic_rs::Object) -> HeaderMap {
     header_map
 }
 
-fn parse_headers_from_connection_init_payload(
+pub(crate) fn parse_headers_from_connection_init_payload(
     payload: Option<&ConnectionInitPayload>,
 ) -> HeaderMap {
     let mut header_map = HeaderMap::new();
@@ -970,4 +1053,241 @@ mod tests {
     }
 
     // TODO: hella tests
+
+    mod connection_init_hooks {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ntex::web::test::TestRequest;
+
+        use super::*;
+        use crate::executor::hooks::on_plugin_init::{OnPluginInitPayload, OnPluginInitResult};
+        use crate::executor::plugin_trait::RouterPlugin;
+
+        /// Adds a `seen` field to the payload, authenticates the connection and stores a value
+        /// in the plugin context.
+        struct ProceedPlugin;
+
+        #[async_trait::async_trait]
+        impl RouterPlugin for ProceedPlugin {
+            type Config = ();
+            fn plugin_name() -> &'static str {
+                "proceed"
+            }
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin(Self)
+            }
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                if let Some(init) = payload.connection_init_payload.as_mut() {
+                    init.fields.insert("seen".to_string(), Value::from(true));
+                }
+                payload
+                    .request_context
+                    .write()
+                    .unwrap()
+                    .authentication()
+                    .set_authenticated(["read"]);
+                payload.context.insert(42_u32);
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+        }
+
+        struct ClosePlugin;
+
+        #[async_trait::async_trait]
+        impl RouterPlugin for ClosePlugin {
+            type Config = ();
+            fn plugin_name() -> &'static str {
+                "close"
+            }
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin(Self)
+            }
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                _payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                OnWebSocketConnectionInitHookResult::close(4403, "Forbidden")
+            }
+        }
+
+        /// Counts how often its hook runs.
+        struct CountingPlugin(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl RouterPlugin for CountingPlugin {
+            type Config = ();
+            fn plugin_name() -> &'static str {
+                "counting"
+            }
+            fn on_plugin_init(_payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                unreachable!("the tests build this plugin themselves")
+            }
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                _payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+        }
+
+        /// A plugin that implements no hook.
+        struct NoHookPlugin;
+
+        #[async_trait::async_trait]
+        impl RouterPlugin for NoHookPlugin {
+            type Config = ();
+            fn plugin_name() -> &'static str {
+                "no_hook"
+            }
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin(Self)
+            }
+        }
+
+        fn init_payload() -> Option<ConnectionInitPayload> {
+            Some(ConnectionInitPayload::new(HashMap::from([(
+                "token".to_string(),
+                Value::from("abc"),
+            )])))
+        }
+
+        async fn run(
+            plugins: &[RouterPluginBoxed],
+            plugin_context: &PluginContext,
+            request_context: &SharedRequestContext,
+        ) -> Result<Option<ConnectionInitPayload>, ws::Message> {
+            let req = TestRequest::with_uri("/graphql").to_http_request();
+            run_connection_init_hooks(
+                plugins,
+                plugin_context,
+                request_context,
+                &(&req).into(),
+                init_payload(),
+            )
+            .await
+        }
+
+        #[ntex::test]
+        async fn keeps_the_payload_and_state_the_plugins_leave() {
+            let plugins: Vec<RouterPluginBoxed> =
+                vec![Box::new(NoHookPlugin), Box::new(ProceedPlugin)];
+            let plugin_context = PluginContext::default();
+            let request_context = SharedRequestContext::default();
+
+            let payload = run(&plugins, &plugin_context, &request_context)
+                .await
+                .expect("no plugin closes the connection")
+                .expect("the client sent a payload");
+
+            assert_eq!(payload.fields.get("token"), Some(&Value::from("abc")));
+            assert_eq!(payload.fields.get("seen"), Some(&Value::from(true)));
+            let context = request_context.snapshot().unwrap();
+            assert_eq!(context.authentication.jwt_status, Some(true));
+            assert!(context.authentication.set_by_extension);
+            assert_eq!(*plugin_context.get_ref::<u32>().unwrap(), 42);
+        }
+
+        #[ntex::test]
+        async fn without_a_hook_the_payload_is_untouched() {
+            let plugins: Vec<RouterPluginBoxed> = vec![Box::new(NoHookPlugin)];
+            let request_context = SharedRequestContext::default();
+
+            let payload = run(&plugins, &PluginContext::default(), &request_context)
+                .await
+                .expect("no plugin closes the connection")
+                .expect("the client sent a payload");
+
+            assert_eq!(payload.fields.len(), 1);
+            assert_eq!(payload.fields.get("token"), Some(&Value::from("abc")));
+            let context = request_context.snapshot().unwrap();
+            assert_eq!(context.authentication.jwt_status, None);
+        }
+
+        #[ntex::test]
+        async fn the_first_close_wins_and_later_plugins_do_not_run() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let plugins: Vec<RouterPluginBoxed> = vec![
+                Box::new(CountingPlugin(calls.clone())),
+                Box::new(ClosePlugin),
+                Box::new(CountingPlugin(calls.clone())),
+            ];
+
+            let close = run(
+                &plugins,
+                &PluginContext::default(),
+                &SharedRequestContext::default(),
+            )
+            .await
+            .expect_err("a plugin closes the connection");
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                close,
+                ws::Message::Close(Some(ws::CloseReason {
+                    code: ws::CloseCode::from(4403),
+                    description: Some("Forbidden".to_string()),
+                }))
+            );
+        }
+
+        #[test]
+        fn the_hook_reads_headers_like_the_router() {
+            let req = TestRequest::with_uri("/graphql").to_http_request();
+            let router_http_request = (&req).into();
+            let plugin_context = PluginContext::default();
+            let mut payload = OnWebSocketConnectionInitHookPayload {
+                router_http_request: &router_http_request,
+                context: &plugin_context,
+                request_context: SharedRequestContext::default()
+                    .for_plugin::<hooks::OnWebSocketConnectionInit>(),
+                connection_init_payload: Some(ConnectionInitPayload::new(HashMap::from([
+                    ("headers".to_string(), sonic_rs::json!({ "x-token": "abc" })),
+                    ("x-ignored".to_string(), Value::from("top-level")),
+                ]))),
+            };
+
+            let headers = payload.connection_init_headers();
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers.get("x-token").unwrap(), "abc");
+
+            payload.connection_init_payload = None;
+            assert!(payload.connection_init_headers().is_empty());
+        }
+
+        #[test]
+        fn close_codes_a_server_can_send() {
+            for code in [1000, 1001, 1008, 1011, 1013, 3000, 4000, 4403, 4999] {
+                assert!(is_sendable_close_code(code), "{code}");
+            }
+            for code in [0, 999, 1004, 1005, 1006, 1010, 1015, 2000, 2999, 5000] {
+                assert!(!is_sendable_close_code(code), "{code}");
+            }
+        }
+
+        #[test]
+        fn a_close_code_that_cannot_be_sent_becomes_4500() {
+            let ws::Message::Close(Some(close)) = plugin_close_message(1006, "gone".to_string())
+            else {
+                panic!("expected a close message");
+            };
+            assert_eq!(close.code, ws::CloseCode::from(4500));
+            assert_eq!(close.description.as_deref(), Some("gone"));
+        }
+
+        #[test]
+        fn a_long_reason_is_cut_on_a_character_boundary() {
+            // 'é' is two bytes, so 123 bytes end in the middle of one
+            let reason = "é".repeat(100);
+            let ws::Message::Close(Some(close)) = plugin_close_message(4403, reason) else {
+                panic!("expected a close message");
+            };
+            let description = close.description.expect("a reason");
+            assert_eq!(description.len(), 122);
+            assert!(description.chars().all(|c| c == 'é'));
+        }
+    }
 }

@@ -1102,4 +1102,501 @@ mod websocket_e2e_tests {
             .expect("expected at least one request to products subgraph");
         assert!(last_products_request.headers.get("x-real-ip").is_none());
     }
+
+    mod connection_init_hook {
+        use super::*;
+        use hive_router::{
+            ntex::ws,
+            plugins::hooks::{
+                on_subgraph_execute::{
+                    OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+                },
+                on_websocket_connection_init::{
+                    OnWebSocketConnectionInitHookPayload, OnWebSocketConnectionInitHookResult,
+                },
+            },
+        };
+        use sonic_rs::JsonValueTrait;
+        use std::time::{Duration, Instant};
+
+        /// Closes connections whose `connection_init` payload has no `token` with `4403`.
+        #[derive(Default)]
+        struct RequireTokenPlugin;
+
+        #[async_trait]
+        impl RouterPlugin for RequireTokenPlugin {
+            type Config = ();
+
+            fn plugin_name() -> &'static str {
+                "test_require_token"
+            }
+
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin_with_defaults()
+            }
+
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                let has_token = payload
+                    .connection_init_payload
+                    .as_ref()
+                    .is_some_and(|init| init.fields.contains_key("token"));
+                if !has_token {
+                    return OnWebSocketConnectionInitHookResult::close(4403, "Forbidden");
+                }
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+        }
+
+        /// The user a connection authenticated as in `connection_init`.
+        struct ConnectionUser(String);
+
+        /// Authenticates a connection from the `user` field of its `connection_init` payload,
+        /// and sends the user to subgraphs in `x-connection-user`.
+        #[derive(Default)]
+        struct ConnectionUserPlugin;
+
+        #[async_trait]
+        impl RouterPlugin for ConnectionUserPlugin {
+            type Config = ();
+
+            fn plugin_name() -> &'static str {
+                "test_connection_user"
+            }
+
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin_with_defaults()
+            }
+
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                let user = payload
+                    .connection_init_payload
+                    .as_ref()
+                    .and_then(|init| init.fields.get("user"))
+                    .and_then(|user| user.as_str())
+                    .map(str::to_string);
+                let Some(user) = user else {
+                    return OnWebSocketConnectionInitHookResult::Proceed;
+                };
+                payload
+                    .request_context
+                    .write()
+                    .expect("request context lock")
+                    .authentication()
+                    .set_authenticated(["read:price"]);
+                payload.context.insert(ConnectionUser(user));
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+
+            async fn on_subgraph_execute<'exec>(
+                &'exec self,
+                mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+            ) -> OnSubgraphExecuteStartHookResult<'exec> {
+                let user = payload
+                    .context
+                    .get_ref::<ConnectionUser>()
+                    .map(|user| http::HeaderValue::from_str(&user.0).expect("valid header"));
+                if let Some(user) = user {
+                    payload
+                        .execution_request
+                        .headers
+                        .insert("x-connection-user", user);
+                }
+                payload.proceed()
+            }
+        }
+
+        /// Takes longer than the connection init timeout before it lets the connection through.
+        #[derive(Default)]
+        struct SlowPlugin;
+
+        #[async_trait]
+        impl RouterPlugin for SlowPlugin {
+            type Config = ();
+
+            fn plugin_name() -> &'static str {
+                "test_slow"
+            }
+
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin_with_defaults()
+            }
+
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                _payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+        }
+
+        /// Replaces the `x-context` field of the `connection_init` payload.
+        #[derive(Default)]
+        struct RewritePayloadPlugin;
+
+        #[async_trait]
+        impl RouterPlugin for RewritePayloadPlugin {
+            type Config = ();
+
+            fn plugin_name() -> &'static str {
+                "test_rewrite_payload"
+            }
+
+            fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                payload.initialize_plugin_with_defaults()
+            }
+
+            async fn on_websocket_connection_init<'exec>(
+                &'exec self,
+                payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
+            ) -> OnWebSocketConnectionInitHookResult {
+                if let Some(init) = payload.connection_init_payload.as_mut() {
+                    init.fields
+                        .insert("x-context".to_string(), json!("set-by-plugin"));
+                }
+                OnWebSocketConnectionInitHookResult::Proceed
+            }
+        }
+
+        fn config(plugin: &str) -> String {
+            format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                plugins:
+                    {plugin}:
+                        enabled: true
+                "#
+            )
+        }
+
+        /// What the router sent after `connection_init`, up to its `connection_ack` or close.
+        #[derive(Debug)]
+        struct InitOutcome {
+            /// Every text frame, `connection_ack` included.
+            texts: Vec<String>,
+            close: Option<ws::CloseReason>,
+        }
+
+        /// Sends `connection_init` with `payload`, then `then` if given, and reads what the
+        /// router sends until it acknowledges or closes the connection. The ntex client answers
+        /// the router's pings, so only the router's own decision ends the wait.
+        async fn connection_init(
+            router: &crate::testkit::TestRouter<crate::testkit::Started>,
+            payload: &str,
+            then: Option<&str>,
+        ) -> InitOutcome {
+            let conn = router.ws().await;
+            let sink = conn.sink();
+            let mut receiver = conn.receiver();
+            let init = format!(r#"{{"type":"connection_init","payload":{payload}}}"#);
+            sink.send(ws::Message::Text(init.into()))
+                .await
+                .expect("failed to send connection_init");
+            if let Some(then) = then {
+                sink.send(ws::Message::Text(then.to_string().into()))
+                    .await
+                    .expect("failed to send a message");
+            }
+
+            let mut texts = Vec::new();
+            loop {
+                match receiver.next().await {
+                    Some(Ok(ws::Frame::Text(text))) => {
+                        let text = String::from_utf8(text.to_vec()).expect("utf-8 text frame");
+                        let acknowledged = text.contains("connection_ack");
+                        texts.push(text);
+                        if acknowledged {
+                            return InitOutcome { texts, close: None };
+                        }
+                    }
+                    Some(Ok(ws::Frame::Close(close))) => return InitOutcome { texts, close },
+                    Some(Ok(_)) => {}
+                    other => panic!("the connection ended without a close frame: {other:?}"),
+                }
+            }
+        }
+
+        fn close_code(outcome: &InitOutcome) -> Option<u16> {
+            outcome.close.as_ref().map(|close| u16::from(close.code))
+        }
+
+        async fn first_response(
+            client: &mut WsClient<hive_router::executor::executors::websocket_client::Initialized>,
+            query: &str,
+        ) -> hive_router::executor::response::subgraph_response::SubgraphResponse<'static> {
+            client
+                .subscribe(
+                    SubscribePayload {
+                        query: query.to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("failed to subscribe")
+                .next()
+                .await
+                .expect("expected a response")
+                .expect("websocket response failed")
+        }
+
+        #[ntex::test]
+        async fn acknowledges_a_connection_the_hook_lets_through() {
+            let subgraphs = TestSubgraphs::builder().build().start().await;
+            let router = TestRouter::builder()
+                .with_subgraphs(&subgraphs)
+                .inline_config(config("test_require_token"))
+                .register_plugin::<RequireTokenPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let mut client = WsClient::new(router.ws().await)
+                .init(Some(ConnectionInitPayload::new(HashMap::from([(
+                    "token".to_string(),
+                    json!("anything"),
+                )]))))
+                .await
+                .expect("the connection should be acknowledged");
+
+            let response = first_response(&mut client, "{ topProducts { name } }").await;
+            assert!(response.errors.is_none(), "{:?}", response.errors);
+            assert!(!response.data.is_null());
+        }
+
+        #[ntex::test]
+        async fn closes_with_the_hook_code_and_reason_without_acknowledging() {
+            let router = TestRouter::builder()
+                .inline_config(config("test_require_token"))
+                .register_plugin::<RequireTokenPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let outcome = connection_init(&router, "{}", None).await;
+
+            assert!(
+                outcome.texts.is_empty(),
+                "nothing before the close: {outcome:?}"
+            );
+            assert_eq!(
+                outcome.close,
+                Some(ws::CloseReason {
+                    code: ws::CloseCode::from(4403),
+                    description: Some("Forbidden".to_string()),
+                })
+            );
+        }
+
+        #[ntex::test]
+        async fn state_set_by_the_hook_reaches_every_operation_of_its_connection_only() {
+            let subgraphs = TestSubgraphs::builder().build().start().await;
+            let router = TestRouter::builder()
+                .with_subgraphs(&subgraphs)
+                .inline_config(
+                    r#"
+                    supergraph:
+                        source: file
+                        path: supergraph-authz.graphql
+                    websocket:
+                        enabled: true
+                    plugins:
+                        test_connection_user:
+                            enabled: true
+                    "#,
+                )
+                .register_plugin::<ConnectionUserPlugin>()
+                .build()
+                .start()
+                .await;
+            const QUERY: &str = "{ me { id } topProducts(first: 1) { upc price } }";
+            let accounts_requests = || subgraphs.get_requests_log("accounts").unwrap_or_default();
+
+            let mut authenticated = WsClient::new(router.ws().await)
+                .init(Some(ConnectionInitPayload::new(HashMap::from([(
+                    "user".to_string(),
+                    json!("user-1"),
+                )]))))
+                .await
+                .expect("the connection should be acknowledged");
+            // every operation of the connection, not only the first one
+            for _ in 0..2 {
+                let response = first_response(&mut authenticated, QUERY).await;
+                assert!(response.errors.is_none(), "{:?}", response.errors);
+            }
+            let requests = accounts_requests();
+            assert_eq!(requests.len(), 2);
+            for request in &requests {
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-connection-user")
+                        .expect("the user from connection_init"),
+                    "user-1"
+                );
+            }
+
+            // a connection the hook didn't authenticate sees none of it
+            let mut anonymous = WsClient::new(router.ws().await)
+                .init(None)
+                .await
+                .expect("the connection should be acknowledged");
+            let response = first_response(&mut anonymous, QUERY).await;
+            let errors = response.errors.expect("me and price are denied");
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert_eq!(accounts_requests().len(), 2, "a denied field isn't fetched");
+            let response =
+                first_response(&mut anonymous, "{ topProducts(first: 1) { upc } }").await;
+            assert!(response.errors.is_none(), "{:?}", response.errors);
+            let products_requests = subgraphs
+                .get_requests_log("products")
+                .expect("products was requested");
+            assert!(products_requests
+                .last()
+                .expect("a products request")
+                .headers
+                .get("x-connection-user")
+                .is_none());
+        }
+
+        #[ntex::test]
+        async fn the_connection_init_timeout_covers_a_slow_hook() {
+            let router = TestRouter::builder()
+                .inline_config(config("test_slow"))
+                .register_plugin::<SlowPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let started = Instant::now();
+            let outcome = connection_init(&router, "{}", None).await;
+
+            assert!(
+                outcome.texts.is_empty(),
+                "nothing before the close: {outcome:?}"
+            );
+            assert_eq!(close_code(&outcome), Some(4408));
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "closed by the timeout, not after the hook, took {:?}",
+                started.elapsed()
+            );
+        }
+
+        #[ntex::test]
+        async fn an_operation_before_the_hook_acknowledges_closes_with_4401() {
+            let router = TestRouter::builder()
+                .inline_config(config("test_slow"))
+                .register_plugin::<SlowPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let outcome = connection_init(
+                &router,
+                "{}",
+                Some(r#"{"type":"subscribe","id":"1","payload":{"query":"{ __typename }"}}"#),
+            )
+            .await;
+
+            assert!(
+                outcome.texts.is_empty(),
+                "nothing before the close: {outcome:?}"
+            );
+            assert_eq!(close_code(&outcome), Some(4401));
+        }
+
+        #[ntex::test]
+        async fn the_hook_can_change_the_connection_init_payload() {
+            let subgraphs = TestSubgraphs::builder().build().start().await;
+            let router = TestRouter::builder()
+                .with_subgraphs(&subgraphs)
+                .inline_config(
+                    r#"
+                    supergraph:
+                        source: file
+                        path: supergraph.graphql
+                    headers:
+                        all:
+                            request:
+                                - propagate:
+                                    named: x-context
+                    websocket:
+                        enabled: true
+                    plugins:
+                        test_rewrite_payload:
+                            enabled: true
+                    "#,
+                )
+                .register_plugin::<RewritePayloadPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let mut client = WsClient::new(router.ws().await)
+                .init(Some(ConnectionInitPayload::new(HashMap::from([(
+                    "x-context".to_string(),
+                    json!("sent-by-client"),
+                )]))))
+                .await
+                .expect("the connection should be acknowledged");
+            first_response(&mut client, "{ topProducts { name } }").await;
+
+            let products_requests = subgraphs
+                .get_requests_log("products")
+                .expect("products was requested");
+            assert_eq!(
+                products_requests
+                    .last()
+                    .expect("a products request")
+                    .headers
+                    .get("x-context")
+                    .expect("the header from connection_init"),
+                "set-by-plugin"
+            );
+        }
+
+        #[ntex::test]
+        async fn the_acknowledgement_is_unchanged_without_the_hook() {
+            let without_plugins = TestRouter::builder()
+                .inline_config(
+                    r#"
+                    supergraph:
+                        source: file
+                        path: supergraph.graphql
+                    websocket:
+                        enabled: true
+                    "#,
+                )
+                .build()
+                .start()
+                .await;
+            // a plugin that only implements other hooks
+            let with_other_hooks = TestRouter::builder()
+                .inline_config(config("test_websocket_graphql_params"))
+                .register_plugin::<TestWebSocketGraphqlParamsPlugin>()
+                .build()
+                .start()
+                .await;
+
+            for router in [&without_plugins, &with_other_hooks] {
+                let outcome = connection_init(router, r#"{"token":"anything"}"#, None).await;
+                assert_eq!(
+                    outcome.texts,
+                    vec![r#"{"type":"connection_ack"}"#.to_string()]
+                );
+                assert!(outcome.close.is_none());
+            }
+        }
+    }
 }
