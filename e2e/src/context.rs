@@ -205,7 +205,10 @@ mod context_e2e_tests {
             .await;
         let response: Value =
             serde_json::from_str(&response.json_body_string_pretty().await).unwrap();
-        assert_eq!(response, json!({"data": {"sunrise": {"localTime": "06:17"}}}));
+        assert_eq!(
+            response,
+            json!({"data": {"sunrise": {"localTime": "06:17"}}})
+        );
         root.assert_async().await;
         consumer.assert_async().await;
     }
