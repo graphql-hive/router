@@ -116,6 +116,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.6.0 (2026-12-16)
+
+### Breaking Changes
+
+#### Plugins see subgraph responses with an empty body
+
+When a subgraph answered with an empty body, the router failed the request before the `on_end` callbacks of `on_subgraph_http_request` ran. Plugins only saw a `SUBGRAPH_RESPONSE_BODY_EMPTY` error, without the HTTP status, so they couldn't tell an empty `400` from an empty `200` or `500`.
+
+Now the body is checked after those callbacks, the same way the content-type and JSON checks already were. `on_end` gets the status, headers and the empty body of every response the subgraph sent, and a plugin can replace the response with `end_with_response`. When no plugin does, the request still fails with `SUBGRAPH_RESPONSE_BODY_EMPTY`.
+
+If your plugin reads the body in `on_end`, it can now be empty.
+
+Other effects:
+
+- With request deduplication on, requests waiting on the same in-flight request now share its empty response. Before, each of them sent the request again, one after another.
+- An empty body with a `Content-Encoding` header is no longer decompressed, so it fails with `SUBGRAPH_RESPONSE_BODY_EMPTY` instead of `SUBGRAPH_RESPONSE_DECOMPRESSION_FAILURE`.
+- A response with an invalid content-type is now recorded on the HTTP client metrics, with `error.type=SUBREQUEST_MALFORMED_RESPONSE`. Before, it was left out.
+
+### Fixes
+
+#### Subgraph errors with a non-string `extensions.code` no longer drop the response
+
+When a subgraph error had a `code` (or `service`) in `extensions` that wasn't a string, like `"code": 3002`, the router failed to read the whole subgraph response and returned `SUBREQUEST_MALFORMED_RESPONSE`, losing the subgraph's `data` and `errors`.
+
+The GraphQL spec puts no limits on what goes in `extensions`, so the router now forwards such a value to the client as-is.
+
 ## 0.5.0 (2026-12-15)
 
 ### Breaking Changes
