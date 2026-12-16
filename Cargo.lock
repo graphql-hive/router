@@ -2783,6 +2783,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-cdn-proxy"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures",
+ "object_store",
+ "reqwest 0.12.28",
+ "s3s",
+ "s3s-fs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "hive-console-sdk"
 version = "0.3.24"
 dependencies = [

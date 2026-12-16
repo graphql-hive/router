@@ -1,0 +1,23 @@
+[package]
+name = "hive-cdn-proxy"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "A pull-through cache in front of the Hive CDN, for router pods in one cluster"
+
+[dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true, features = ["aws"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+s3s = "0.14"
+s3s-fs = "0.14"
+tempfile = "3.23.0"

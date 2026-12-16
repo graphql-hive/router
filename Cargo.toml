@@ -6,6 +6,7 @@ members = [
   "bin/dev-cli",
   "bin/router",
   "bin/differential",
+  "bin/hive-cdn-proxy",
   "e2e",
   "plugin_examples/plugin_template",
   "bench/coprocessor",
