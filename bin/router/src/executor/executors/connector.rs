@@ -219,7 +219,7 @@ impl ConnectorExecutor {
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let parsed;
-        let document = match state.parsed_fetch(request.query) {
+        let document = match state.plan.parsed_fetch(request.query) {
             Some(document) => Some(document),
             None => {
                 parsed = parse_operation(request.query);
