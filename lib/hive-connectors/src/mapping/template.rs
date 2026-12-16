@@ -91,11 +91,22 @@ impl StringTemplate {
                 ));
             }
             let mut braces = 0;
+            let mut quote = None;
+            let mut escaped = false;
+            let mut comment = false;
             let end = source[start..]
                 .bytes()
                 .enumerate()
                 .find_map(|(i, byte)| {
                     match byte {
+                        _ if escaped => escaped = false,
+                        b'\\' if quote.is_some() => escaped = true,
+                        _ if quote == Some(byte) => quote = None,
+                        _ if quote.is_some() => {}
+                        b'"' | b'\'' if !comment => quote = Some(byte),
+                        // comments can contain quotes but still end at the template boundary
+                        b'#' => comment = true,
+                        b'\n' => comment = false,
                         b'{' => braces += 1,
                         b'}' if braces == 0 => return Some(start + i),
                         b'}' => braces -= 1,
