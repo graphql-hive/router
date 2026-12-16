@@ -26,7 +26,6 @@ use crate::vrl::expressions::{
 };
 use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
-use graphql_tools::static_graphql::query as gql;
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{StatusCode, Uri};
 use recloser::AsyncRecloser;
@@ -85,7 +84,7 @@ pub(crate) struct ConnectorBuildContext<'a> {
 
 /// Per-operation state shared by the Apollo Connectors fetches of one query plan run.
 pub struct ConnectorOperationState<'a> {
-    plan: &'a QueryPlan,
+    pub(super) plan: &'a QueryPlan,
     /// Plugins receive client request details in hooks such as `on_graphql_analysis`. They must
     /// access the context through `SharedRequestContext::for_plugin::<Hook>()` so each
     /// hook's read and write limits apply. Exposing `update` and `read_lock` would bypass them.
@@ -99,10 +98,6 @@ pub(super) enum BudgetAdmission {
 }
 
 impl ConnectorOperationState<'_> {
-    pub(super) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
-        self.plan.parsed_fetch(query)
-    }
-
     pub(super) fn admit(&self, key: &BudgetKey, limit: usize) -> BudgetAdmission {
         // a poisoned lock still holds valid counts
         let mut admitted = self
