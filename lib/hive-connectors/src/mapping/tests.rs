@@ -110,7 +110,7 @@ fn repeated_local_copies_are_bounded() {
     let mut problems = 0;
     assert_eq!(
         selection.apply(&Value::Null, &Variables::default(), &mut problems),
-        None
+        Err("Connector mapping evaluation limit exceeded")
     );
     assert!(problems > 0);
 }
@@ -134,7 +134,7 @@ fn flat_paths_and_derived_shapes_are_bounded() {
     assert_eq!(selection.output_shape(), OutputShape::Unknown);
     assert!(selection
         .apply(&Value::Null, &Variables::default(), &mut 0)
-        .is_none());
+        .is_err());
 }
 
 #[test]
@@ -257,11 +257,10 @@ fn selection_values() {
         ),
     ] {
         let mut count = 0;
-        let value = Selection::parse(text, version).unwrap().apply(
-            &input,
-            &Variables::default(),
-            &mut count,
-        );
+        let value = Selection::parse(text, version)
+            .unwrap()
+            .apply(&input, &Variables::default(), &mut count)
+            .unwrap();
         assert_eq!(value, Some(output), "{text}");
         assert_eq!(count, problems, "{text}");
     }
@@ -276,7 +275,8 @@ fn unknown_arrow_method_only_fails_the_evaluated_path() {
             &json!({"name": "fern", "data": {"first": {"id": "one"}}}),
             &Variables::default(),
             &mut problems,
-        );
+        )
+        .unwrap();
     assert_eq!(value, Some(json!({"name": "fern"})));
     assert_eq!(problems, 1);
 }
@@ -352,7 +352,8 @@ fn public_method_examples() {
         let mut problems = 0;
         let actual = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &vars, &mut problems);
+            .apply(&input, &vars, &mut problems)
+            .unwrap();
         assert_eq!(problems, 0, "{text}");
         assert_eq!(actual, Some(expected), "{text}");
     }
@@ -370,7 +371,7 @@ fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
         ("this".into(), json!({"product": {"sku": "fern"}})),
     ]);
     let mut problems = 0;
-    let output = selection.apply(&Value::Null, &vars, &mut problems);
+    let output = selection.apply(&Value::Null, &vars, &mut problems).unwrap();
     assert_eq!(problems, 0);
     assert_eq!(
         output,
@@ -410,7 +411,7 @@ fn method_problems_do_not_replace_successful_results() {
     let value = Selection::parse(
         "out: $(null->withError({message: 'not available' extensions: {code: 'MISSING'}}) ?? label->withWarning({fallback: @}))",
         V0_4,
-    ).unwrap().apply(&input, &Variables::default(), &mut problems);
+    ).unwrap().apply(&input, &Variables::default(), &mut problems).unwrap();
     assert_eq!(value, Some(json!({"out": "plant"})));
     assert_eq!(problems, 1);
 }
@@ -486,11 +487,10 @@ fn public_method_failures() {
         ("1->withWarning()", None, 1),
     ] {
         let mut problems = 0;
-        let value = Selection::parse(text, V0_4).unwrap().apply(
-            &Value::Null,
-            &Variables::default(),
-            &mut problems,
-        );
+        let value = Selection::parse(text, V0_4)
+            .unwrap()
+            .apply(&Value::Null, &Variables::default(), &mut problems)
+            .unwrap();
         assert_eq!(value, expected, "{text}");
         assert_eq!(problems, count, "{text}");
     }
@@ -592,7 +592,9 @@ fn camel_case_key_collisions_have_unknown_shape() {
     );
     let mut problems = 0;
     assert_eq!(
-        selection.apply(&Value::Null, &Variables::default(), &mut problems),
+        selection
+            .apply(&Value::Null, &Variables::default(), &mut problems)
+            .unwrap(),
         Some(json!({"fooBar": {"id": 1}}))
     );
     assert_eq!(problems, 1);
@@ -681,7 +683,9 @@ fn caller_supplies_all_external_namespaces() {
     ]);
     let selection = Selection::parse("product: $args.id user: $this.user.id ids: $batch.id ok: $status->eq(200) client: $request.headers.'x-client'->first rateLimit: $response.headers.'x-rate-limit'->first->parseInt region: $env.REGION account: $context.account enabled: $config.enabled", V0_3).unwrap();
     let mut problems = 0;
-    let output = selection.apply(&json!(null), &variables, &mut problems);
+    let output = selection
+        .apply(&json!(null), &variables, &mut problems)
+        .unwrap();
     assert_eq!(
         output,
         Some(
@@ -689,11 +693,10 @@ fn caller_supplies_all_external_namespaces() {
         )
     );
     assert_eq!(problems, 0);
-    let missing = Selection::parse("$env.NOT_PROVIDED", V0_3).unwrap().apply(
-        &json!(null),
-        &variables,
-        &mut problems,
-    );
+    let missing = Selection::parse("$env.NOT_PROVIDED", V0_3)
+        .unwrap()
+        .apply(&json!(null), &variables, &mut problems)
+        .unwrap();
     assert_eq!(missing, None);
     assert_eq!(problems, 1);
 }
@@ -757,7 +760,8 @@ fn missing_values_inside_paths_count_once() {
         let mut problems = 0;
         let value = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &vars, &mut problems);
+            .apply(&input, &vars, &mut problems)
+            .unwrap();
         assert_eq!(value, expected, "{text}");
         assert_eq!(problems, 1, "{text}");
     }

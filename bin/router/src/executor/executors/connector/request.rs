@@ -55,7 +55,7 @@ pub(super) fn build(
             .ok()
             .and_then(|value| MediaType::parse(value).ok())
             .is_some_and(|media| media.essence() == FORM);
-        match selection.apply(&json!({}), vars, count) {
+        match selection.apply(&json!({}), vars, count)? {
             Some(value) if is_form => form(&value)?.into_bytes(),
             Some(value) => serde_json::to_vec(&value)
                 .map_err(|err| format!("encoding JSON request body: {err}"))?,
@@ -165,7 +165,7 @@ fn path_segments(
     vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.and_then(|sel| sel.apply(&json!({}), vars, count)) {
+    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(&json!({}), vars, count))? {
         for segment in value.as_array().ok_or("http.path must return an array")? {
             if !path.ends_with('/') {
                 path.push('/');
@@ -189,7 +189,7 @@ fn query_params(
     vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.and_then(|sel| sel.apply(&json!({}), vars, count)) {
+    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(&json!({}), vars, count))? {
         for (key, value) in value
             .as_object()
             .ok_or("http.queryParams must return an object")?

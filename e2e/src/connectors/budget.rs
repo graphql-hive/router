@@ -6,6 +6,82 @@ use crate::{
 };
 
 #[ntex::test]
+async fn should_fail_the_field_when_a_mapping_exceeds_its_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql")
+            .replace(r#"body: "id: $args.id""#, r#"body: "id: $args.id->split('')->joinNotNull($args.id)""#)
+            .replace(r#"selection: "$.answer""#, r#"selection: "$.answer->split('')->joinNotNull($.answer)""#)
+            .replace(r#"isSuccess: "$.accepted""#, r#"isSuccess: "$.accepted->split('')->joinNotNull($.accepted)->eq('y')""#),
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {}
+            error_masking:
+              all:
+                enabled: false
+            "#,
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let denied = server
+        .mock("POST", mockito::Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+    let value = "x".repeat(8193);
+    let accepted = server
+        .mock("GET", "/inspection/test")
+        .with_body(json!({"accepted": "y", "answer": value}).to_string())
+        .create_async()
+        .await;
+    let undecided = server
+        .mock("GET", "/inspection/undecided")
+        .with_body(json!({"accepted": value, "answer": "ok"}).to_string())
+        .create_async()
+        .await;
+    for (query, code) in [
+        (
+            format!(r#"mutation {{ result: update(id: "{value}") }}"#),
+            "CONNECTOR_FETCH",
+        ),
+        (
+            r#"{ result: inspection(id: "test") }"#.into(),
+            "CONNECTOR_RESPONSE_INVALID",
+        ),
+        (
+            r#"{ result: inspection(id: "undecided") }"#.into(),
+            "CONNECTOR_RESPONSE_INVALID",
+        ),
+    ] {
+        let response = router
+            .send_graphql_request(&query, None, None)
+            .await
+            .string_body()
+            .await;
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["data"], json!({"result": null}), "{response}");
+        assert_eq!(response["errors"][0]["path"], json!(["result"]));
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], code,
+            "{response}"
+        );
+    }
+    denied.assert_async().await;
+    accepted.assert_async().await;
+    undecided.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_share_source_budget_across_fetches_but_not_operations() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()

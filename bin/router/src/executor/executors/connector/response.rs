@@ -146,7 +146,9 @@ impl ConnectorExecutor {
                     .and_then(|e| e.message.as_ref())
                     .or_else(|| source_errors.and_then(|e| e.message.as_ref()))
                 {
-                    let value = selection.apply(data, vars, count);
+                    let Ok(value) = selection.apply(data, vars, count) else {
+                        return self.failure(ConnectorFailure::Response, response, count);
+                    };
                     error.message = value
                         .as_ref()
                         .and_then(Value::as_str)
@@ -154,11 +156,13 @@ impl ConnectorExecutor {
                         .to_owned();
                 }
                 for settings in source_errors.into_iter().chain(connect_errors) {
-                    if let Some(Value::Object(extensions)) = settings
-                        .extensions
-                        .as_ref()
-                        .and_then(|sel| sel.apply(data, vars, count))
-                    {
+                    let Some(selection) = &settings.extensions else {
+                        continue;
+                    };
+                    let Ok(value) = selection.apply(data, vars, count) else {
+                        return self.failure(ConnectorFailure::Response, response, count);
+                    };
+                    if let Some(Value::Object(extensions)) = value {
                         merge_object(&mut info, extensions);
                     }
                 }
