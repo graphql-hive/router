@@ -308,17 +308,6 @@ fn log_plan_execution_error(error: &PlanExecutionError) {
 }
 
 pub async fn execute_query_plan<'exec>(
-    opts: QueryPlanExecutionOpts<'exec>,
-) -> Result<QueryPlanExecutionResult, PlanExecutionError> {
-    let context = opts
-        .plugin_req_state
-        .as_ref()
-        .map(|state| state.request_context.clone())
-        .unwrap_or_default();
-    execute_query_plan_with_context(context, opts).await
-}
-
-pub(crate) async fn execute_query_plan_with_context<'exec>(
     request_context: SharedRequestContext,
     mut opts: QueryPlanExecutionOpts<'exec>,
 ) -> Result<QueryPlanExecutionResult, PlanExecutionError> {

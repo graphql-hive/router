@@ -66,7 +66,7 @@ use crate::{
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{execute_plan_with_context, PlannedRequest},
+        execution::{execute_plan, PlannedRequest},
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
@@ -827,7 +827,7 @@ pub async fn execute_pipeline<'exec>(
         defer,
     };
 
-    execute_plan_with_context(
+    execute_plan(
         supergraph,
         shared_state,
         planned_request,
