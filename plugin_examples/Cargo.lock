@@ -8140,6 +8140,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "subscription-event-limit-plugin-example"
+version = "0.0.1"
+dependencies = [
+ "e2e",
+ "futures",
+ "hive-router",
+ "serde",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

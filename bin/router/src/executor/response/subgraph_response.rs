@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use serde::{
     de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor},
-    Deserialize,
+    Deserialize, Serialize,
 };
 use sonic_rs::LazyValue;
 
@@ -267,8 +267,47 @@ impl<'de> Visitor<'de> for PathAwareValueVisitor<'_, '_, 'de> {
     }
 }
 
+/// The body of a [`SubgraphResponse`], as a subgraph sends it.
+#[derive(Serialize)]
+struct SubgraphResponseBody<'r, 'a> {
+    data: &'r Value<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: &'r Option<Vec<GraphQLError>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: &'r Option<Value<'a>>,
+}
+
 impl<'a> SubgraphResponse<'a> {
     pub fn deserialize_from_bytes(
+        bytes: Bytes,
+        custom_scalar_paths: Option<&CustomScalarPaths>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        let resp = Self::deserialize_owning_bytes(bytes, custom_scalar_paths)?;
+        if resp.data.is_null() && resp.errors.is_none() {
+            return Err(SubgraphExecutorError::MalformedResponse(None));
+        }
+        Ok(resp)
+    }
+
+    /// Copies the response into one that borrows nothing, for a response that has to outlive
+    /// what it was built from, like a plugin's answer to a subscription.
+    pub fn into_owned(
+        self,
+        custom_scalar_paths: Option<&CustomScalarPaths>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        let body = sonic_rs::to_vec(&SubgraphResponseBody {
+            data: &self.data,
+            errors: &self.errors,
+            extensions: &self.extensions,
+        })
+        .map_err(|e| SubgraphExecutorError::ResponseDeserializationFailure(e, None))?;
+        let mut owned = Self::deserialize_owning_bytes(body.into(), custom_scalar_paths)?;
+        owned.headers = self.headers;
+        owned.status = self.status;
+        Ok(owned)
+    }
+
+    fn deserialize_owning_bytes(
         bytes: Bytes,
         custom_scalar_paths: Option<&CustomScalarPaths>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
@@ -293,11 +332,6 @@ impl<'a> SubgraphResponse<'a> {
                 .end()
                 .map_err(|e| SubgraphExecutorError::ResponseDeserializationFailure(e, None))?;
             resp.bytes = Some(bytes);
-
-            if resp.data.is_null() && resp.errors.is_none() {
-                return Err(SubgraphExecutorError::MalformedResponse(None));
-            }
-
             Ok(resp)
         })
     }
@@ -339,7 +373,7 @@ mod tests {
     };
     use bytes::Bytes;
 
-    use crate::executor::response::value::Value;
+    use crate::executor::response::{graphql_error::GraphQLError, value::Value};
 
     #[test]
     fn deserialize_response_without_data_with_errors_with_extensions() {
@@ -696,6 +730,65 @@ mod tests {
             .as_raw_json()
             .expect("json union branch should deserialize as raw json");
         assert!(union_meta.contains("union.key\\t"));
+    }
+
+    #[test]
+    fn into_owned_keeps_the_whole_response() {
+        let key = String::from("review");
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-from", http::HeaderValue::from_static("plugin"));
+        let response = super::SubgraphResponse {
+            data: Value::Object(vec![(key.as_str(), Value::String("1".into()))]),
+            errors: Some(vec![GraphQLError::from_message_and_code(
+                "failed", "FAILED",
+            )]),
+            extensions: Some(Value::Object(vec![(key.as_str(), Value::Bool(true))])),
+            headers: Some(headers.into()),
+            bytes: None,
+            status: Some(http::StatusCode::ACCEPTED),
+        };
+
+        let owned = response.into_owned(None).unwrap();
+        drop(key);
+
+        assert_eq!(
+            sonic_rs::to_string(&owned.data).unwrap(),
+            r#"{"review":"1"}"#
+        );
+        assert_eq!(
+            sonic_rs::to_string(&owned.extensions).unwrap(),
+            r#"{"review":true}"#
+        );
+        let errors = owned.errors.unwrap();
+        assert_eq!(errors[0].message, "failed");
+        assert_eq!(errors[0].extensions.code.as_deref(), Some("FAILED"));
+        assert_eq!(owned.headers.unwrap().get("x-from").unwrap(), "plugin");
+        assert_eq!(owned.status, Some(http::StatusCode::ACCEPTED));
+    }
+
+    #[test]
+    fn into_owned_keeps_an_empty_response() {
+        let owned = super::SubgraphResponse::default().into_owned(None).unwrap();
+
+        assert!(owned.data.is_null());
+        assert!(owned.errors.is_none());
+        assert!(owned.extensions.is_none());
+    }
+
+    #[test]
+    fn into_owned_keeps_custom_scalars_raw() {
+        let mut paths = CustomScalarPaths::default();
+        paths.insert_path(["labels"]);
+        let response = super::SubgraphResponse::deserialize_from_bytes(
+            Bytes::from_static(br#"{"data":{"labels":{"a":1}}}"#),
+            Some(&paths),
+        )
+        .unwrap();
+
+        let owned = response.into_owned(Some(&paths)).unwrap();
+
+        let data = owned.data.as_object().unwrap();
+        assert!(matches!(data[0].1, Value::RawJson(_)));
     }
 
     fn find_fetch_custom_scalar_paths<'a>(

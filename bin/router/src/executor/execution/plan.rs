@@ -382,6 +382,7 @@ pub async fn execute_query_plan<'exec>(
                 &fetch_node.service_name,
                 subgraph_request,
                 &opts.client_request,
+                opts.plugin_req_state.as_ref(),
             )
             .await
             .with_plan_context(LazyPlanContext {
@@ -460,7 +461,7 @@ pub async fn execute_query_plan<'exec>(
                     jwt_auth_forwarding: opts.jwt_auth_forwarding.clone(),
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
-                    // TODO: plugins for subscriptions are not yet supported
+                    // TODO: plugins don't run for the fetches of a subscription's events yet
                     plugin_req_state: None,
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),

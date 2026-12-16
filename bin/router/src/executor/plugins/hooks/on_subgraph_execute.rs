@@ -11,6 +11,16 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
+/// Runs before the router executes an operation on a subgraph. That's every query and mutation
+/// fetch, and the subscription to the subgraph a subscription starts with, once for the whole
+/// subscription rather than for each of its events.
+///
+/// For a subscription:
+/// - the router calls the executor's `subscribe`, so replacing `executor` replaces where the
+///   events come from.
+/// - a response from `end_with_response` is the subscription's only event, then it completes.
+/// - end callbacks run over such a response, the same way they do for a query. A subscription
+///   that goes on to the executor has many events and a callback takes one, so they don't run.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.
@@ -32,6 +42,7 @@ pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The name of the subgraph for which the execution is happening.
     pub subgraph_name: &'exec str,
     /// The executor instance that will be used to execute the query plan for the incoming GraphQL request.
+    /// For a subscription, it's the subgraph's subscription executor and its `subscribe` is called.
     pub executor: SubgraphExecutorBoxedArc,
 
     /// The execution request object that contains all the details about the execution such as the query plan, variables, etc.
