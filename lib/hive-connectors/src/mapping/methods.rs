@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use base64::{engine::general_purpose as b64, Engine as _};
 use heck::ToLowerCamelCase;
 use serde_json::{json, Map, Number, Value};
 
@@ -19,9 +20,6 @@ impl Eval<'_> {
             eval.problems += 1;
             None
         };
-        if matches!(method, JsonParse | JsonStringify) && !method.accepts(args) {
-            return fail(self);
-        }
         let has_args = args.is_some();
         let args = args.unwrap_or_default();
         let arg = |eval: &mut Self| match args.first() {
@@ -353,11 +351,34 @@ impl Eval<'_> {
                     .map(Value::from)
                     .or_else(|| fail(self))
             }
-            JsonParse => data
-                .as_str()
-                .and_then(|text| serde_json::from_str(text).ok())
-                .or_else(|| fail(self)),
-            JsonStringify => Some(Value::from(data.to_string())),
+            JsonParse | JsonStringify | Encode | Decode => {
+                let name;
+                let codec = match (method, args) {
+                    (JsonParse | JsonStringify, []) => "json",
+                    (Encode | Decode, [expr]) => {
+                        name = self.expr(expr, scope)?;
+                        let Some(codec) = name.as_str() else {
+                            return fail(self);
+                        };
+                        codec
+                    }
+                    _ => return fail(self),
+                };
+                if matches!(method, Encode | JsonStringify) && codec == "json" {
+                    return Some(Value::String(data.to_string()));
+                }
+                let Some(text) = data.as_str() else {
+                    return fail(self);
+                };
+                match (method, codec) {
+                    (JsonParse | Decode, "json") => serde_json::from_str(text).ok(),
+                    (Encode, "base64") => Some(Value::String(b64::STANDARD.encode(text))),
+                    (Encode, "base64url") => Some(Value::String(b64::URL_SAFE_NO_PAD.encode(text))),
+                    (Decode, "base64" | "base64url") => decode_base64(text).map(Value::String),
+                    _ => None,
+                }
+                .or_else(|| fail(self))
+            }
             KeysToCamelCase | KeysToCamelCaseDeep => {
                 if !data.is_object() {
                     return fail(self);
@@ -442,6 +463,20 @@ impl Eval<'_> {
             _ => input.clone(),
         }
     }
+}
+
+fn decode_base64(text: &str) -> Option<String> {
+    let mut input = std::borrow::Cow::Borrowed(text);
+    if text.bytes().any(|b| b.is_ascii_whitespace()) {
+        input.to_mut().retain(|ch| !ch.is_ascii_whitespace());
+    }
+    // both codecs accept either alphabet and optional padding
+    let engine = if input.contains(['-', '_']) {
+        b64::URL_SAFE_PAD_INDIFFERENT
+    } else {
+        b64::STANDARD_PAD_INDIFFERENT
+    };
+    String::from_utf8(engine.decode(input.as_bytes()).ok()?).ok()
 }
 
 fn equal(left: &Value, right: &Value) -> bool {

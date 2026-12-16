@@ -358,11 +358,6 @@ fn shape(expr: &Expr, at: &OutputShape, dollar: &OutputShape, locals: &mut Shape
                         }
                         result
                     }
-                    Step::Method(method @ (Method::JsonParse | Method::JsonStringify), args)
-                        if !method.accepts(args.as_deref()) =>
-                    {
-                        Missing
-                    }
                     Step::Method(method, args) => method_shape(
                         *method,
                         args.as_deref().unwrap_or_default(),
@@ -532,7 +527,12 @@ fn method_shape(
             Integer
         }
         Add | Sub | Mul | Div | Mod => Number,
-        ToString | JsonStringify | Trim | TrimStart | TrimEnd | JoinNotNull => Text,
+        JsonParse | JsonStringify | Encode | Decode if !method.accepts(Some(args)) => Missing,
+        ToString | JsonStringify | Encode | Trim | TrimStart | TrimEnd | JoinNotNull => Text,
+        Decode => match args {
+            [Expr::Literal(Value::String(name))] if name != "json" => Text,
+            _ => Unknown,
+        },
         Split => Array(Box::new(Text)),
         KeysToCamelCase | KeysToCamelCaseDeep => camel_shape(at, method == KeysToCamelCaseDeep),
         JsonParse => Unknown,
@@ -579,6 +579,13 @@ impl Method {
             }
             ParseInt => n <= 1,
             ToString | JsonParse | JsonStringify => n == 0,
+            Encode | Decode => match args {
+                Some([Expr::Literal(value)]) => {
+                    matches!(value.as_str(), Some("base64" | "base64url" | "json"))
+                }
+                Some([Expr::Path(..) | Expr::Coalesce(..)]) => true,
+                _ => false,
+            },
             Slice => n <= 2,
             Split => {
                 (1..=2).contains(&n)
