@@ -952,7 +952,7 @@ fn interface_context() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The client selects `prop` too, so its own fetch from `b` returns what the context needs, and
+/// The client selects `zone` too, so its own fetch from `b` returns what the context needs, and
 /// the fetch made only for the context is dropped. The consumer then reads its context from
 /// the client's fetch, and lists that one as its producer: the merges go by that list.
 #[test]
@@ -972,7 +972,10 @@ fn context_producer_dropped_for_the_clients_fetch_is_replaced() -> Result<(), Bo
     ));
     let state = SupergraphState::new(&schema);
     let graph = Graph::graph_from_supergraph_state(&state)?;
-    for query in ["{ t { u { id field } } }", "{ t { prop u { id field } } }"] {
+    for query in [
+        "{ departure { ticket { number fare { cents } } } }",
+        "{ departure { zone ticket { number fare { cents } } } }",
+    ] {
         let operation = normalize_operation(&state, &parse_operation(query), None)?.operation;
         let overrides = PlannerOverrideContext::default();
         let token = CancellationToken::new();
@@ -1006,49 +1009,51 @@ fn context_producer_dropped_for_the_clients_fetch_is_replaced() -> Result<(), Bo
 fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-remote-producer.supergraph.graphql",
-        parse_operation("{ t { u { id field } } }"),
+        parse_operation("{ departure { ticket { number fare { cents } } } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
         Fetch(service: "a") {
           {
-            t {
+            departure {
               __typename
-              id
-              u {
+              code
+              ticket {
                 __typename
-                id
+                number
               }
             }
           }
         },
-        Flatten(path: "t") {
+        Flatten(path: "departure") {
           Fetch(service: "b") {
             {
-              ... on T {
+              ... on Departure {
                 __typename
-                id
+                code
               }
             } =>
             {
-              ... on T {
-                prop
+              ... on Departure {
+                zone
               }
             }
           },
         },
-        Flatten(path: "t.u") {
+        Flatten(path: "departure.ticket") {
           Fetch(service: "a") {
             {
-              ... on U {
+              ... on Ticket {
                 __typename
-                id
+                number
               }
             } =>
             ($__context_0:String) {
-              ... on U {
-                field(a: $__context_0)
+              ... on Ticket {
+                fare(zone: $__context_0) {
+                  cents
+                }
               }
             }
           },
@@ -1066,24 +1071,24 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
             "kind": "Fetch",
             "serviceName": "a",
             "operationKind": "query",
-            "operation": "{t{__typename id u{__typename id}}}"
+            "operation": "{departure{__typename code ticket{__typename number}}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "departure"
               }
             ],
             "node": {
               "kind": "Fetch",
               "serviceName": "b",
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on T{prop}}}",
+              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Departure{zone}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "T",
+                  "typeCondition": "Departure",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1091,7 +1096,7 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "code"
                     }
                   ]
                 }
@@ -1102,10 +1107,10 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "departure"
               },
               {
-                "Field": "u"
+                "Field": "ticket"
               }
             ],
             "node": {
@@ -1115,11 +1120,11 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on U{field(a: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Ticket{fare(zone: $__context_0){cents}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "U",
+                  "typeCondition": "Ticket",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1127,7 +1132,7 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "number"
                     }
                   ]
                 }
@@ -1141,11 +1146,11 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
                     "Parent",
                     {
                       "TypenameEquals": [
-                        "T"
+                        "Departure"
                       ]
                     },
                     {
-                      "Key": "prop"
+                      "Key": "zone"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1164,72 +1169,74 @@ fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
 fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-multi-hop.supergraph.graphql",
-        parse_operation("{ t { u { field } } }"),
+        parse_operation("{ departure { ticket { fare { cents } } } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
         Fetch(service: "a") {
           {
-            t {
+            departure {
               __typename
-              a {
+              platform {
                 __typename
-                id
+                code
               }
-              u {
+              ticket {
                 __typename
-                id
+                number
               }
             }
           }
         },
-        Flatten(path: "t.a") {
+        Flatten(path: "departure.platform") {
           Fetch(service: "b") {
             {
-              ... on A {
+              ... on Platform {
                 __typename
-                id
+                code
               }
             } =>
             {
-              ... on A {
-                b {
+              ... on Platform {
+                station {
                   __typename
-                  id
+                  slug
                 }
               }
             }
           },
         },
-        Flatten(path: "t.a.b") {
+        Flatten(path: "departure.platform.station") {
           Fetch(service: "a") {
             {
-              ... on B {
+              ... on Station {
                 __typename
-                id
+                slug
               }
             } =>
             {
-              ... on B {
-                c {
-                  prop
+              ... on Station {
+                district {
+                  zone
                 }
               }
             }
           },
         },
-        Flatten(path: "t.u") {
+        Flatten(path: "departure.ticket") {
           Fetch(service: "a") {
             {
-              ... on U {
+              ... on Ticket {
                 __typename
-                id
+                number
               }
             } =>
             ($__context_0:String) {
-              ... on U {
-                field(a: $__context_0)
+              ... on Ticket {
+                fare(zone: $__context_0) {
+                  cents
+                }
               }
             }
           },
@@ -1247,27 +1254,27 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
             "kind": "Fetch",
             "serviceName": "a",
             "operationKind": "query",
-            "operation": "{t{__typename a{__typename id} u{__typename id}}}"
+            "operation": "{departure{__typename platform{__typename code} ticket{__typename number}}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "departure"
               },
               {
-                "Field": "a"
+                "Field": "platform"
               }
             ],
             "node": {
               "kind": "Fetch",
               "serviceName": "b",
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on A{b{__typename id}}}}",
+              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Platform{station{__typename slug}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "A",
+                  "typeCondition": "Platform",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1275,7 +1282,7 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "code"
                     }
                   ]
                 }
@@ -1286,24 +1293,24 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "departure"
               },
               {
-                "Field": "a"
+                "Field": "platform"
               },
               {
-                "Field": "b"
+                "Field": "station"
               }
             ],
             "node": {
               "kind": "Fetch",
               "serviceName": "a",
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on B{c{prop}}}}",
+              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Station{district{zone}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "B",
+                  "typeCondition": "Station",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1311,7 +1318,7 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "slug"
                     }
                   ]
                 }
@@ -1322,10 +1329,10 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "departure"
               },
               {
-                "Field": "u"
+                "Field": "ticket"
               }
             ],
             "node": {
@@ -1335,11 +1342,11 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on U{field(a: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Ticket{fare(zone: $__context_0){cents}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "U",
+                  "typeCondition": "Ticket",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1347,7 +1354,7 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "number"
                     }
                   ]
                 }
@@ -1361,20 +1368,20 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
                     "Parent",
                     {
                       "TypenameEquals": [
-                        "T"
+                        "Departure"
                       ]
                     },
                     {
-                      "Key": "a"
+                      "Key": "platform"
                     },
                     {
-                      "Key": "b"
+                      "Key": "station"
                     },
                     {
-                      "Key": "c"
+                      "Key": "district"
                     },
                     {
-                      "Key": "prop"
+                      "Key": "zone"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1393,7 +1400,7 @@ fn context_selection_crosses_subgraphs_multiple_times() -> Result<(), Box<dyn Er
 fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-query-root.supergraph.graphql",
-        parse_operation("{ product { price } }"),
+        parse_operation("{ sunrise { localTime } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
@@ -1401,26 +1408,28 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
         Fetch(service: "a") {
           {
             __typename
-            me {
-              locale
+            observatory {
+              clock {
+                timeZone
+              }
             }
-            product {
+            sunrise {
               __typename
-              id
+              date
             }
           }
         },
-        Flatten(path: "product") {
+        Flatten(path: "sunrise") {
           Fetch(service: "a") {
             {
-              ... on Product {
+              ... on Sunrise {
                 __typename
-                id
+                date
               }
             } =>
             ($__context_0:String) {
-              ... on Product {
-                price(locale: $__context_0)
+              ... on Sunrise {
+                localTime(tz: $__context_0)
               }
             }
           },
@@ -1438,13 +1447,13 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
             "kind": "Fetch",
             "serviceName": "a",
             "operationKind": "query",
-            "operation": "{__typename me{locale} product{__typename id}}"
+            "operation": "{__typename observatory{clock{timeZone}} sunrise{__typename date}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "product"
+                "Field": "sunrise"
               }
             ],
             "node": {
@@ -1454,11 +1463,11 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Product{price(locale: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Sunrise{localTime(tz: $__context_0)}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "Product",
+                  "typeCondition": "Sunrise",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1466,7 +1475,7 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "date"
                     }
                   ]
                 }
@@ -1484,10 +1493,13 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
                       ]
                     },
                     {
-                      "Key": "me"
+                      "Key": "observatory"
                     },
                     {
-                      "Key": "locale"
+                      "Key": "clock"
+                    },
+                    {
+                      "Key": "timeZone"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1506,36 +1518,38 @@ fn query_root_context_selects_a_sibling_field() -> Result<(), Box<dyn Error>> {
 fn context_is_resolved_before_a_key_transition() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-before-key-transition.supergraph.graphql",
-        parse_operation("{ customer { child { id prop } } }"),
+        parse_operation("{ exhibit { print { edition creditLine } } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
-        Fetch(service: "a") {
+        Fetch(service: "collection") {
           {
-            customer {
+            exhibit {
               __typename
-              identifiers {
-                legacyUserId
+              catalog {
+                rights {
+                  licenseId
+                }
               }
-              child {
+              print {
                 __typename
-                id
+                edition
               }
             }
           }
         },
-        Flatten(path: "customer.child") {
-          Fetch(service: "b") {
+        Flatten(path: "exhibit.print") {
+          Fetch(service: "prints") {
             {
-              ... on Child {
+              ... on Print {
                 __typename
-                id
+                edition
               }
             } =>
             ($__context_0:ID) {
-              ... on Child {
-                prop(legacyUserId: $__context_0)
+              ... on Print {
+                creditLine(license: $__context_0)
               }
             }
           },
@@ -1551,32 +1565,32 @@ fn context_is_resolved_before_a_key_transition() -> Result<(), Box<dyn Error>> {
         "nodes": [
           {
             "kind": "Fetch",
-            "serviceName": "a",
+            "serviceName": "collection",
             "operationKind": "query",
-            "operation": "{customer{__typename identifiers{legacyUserId} child{__typename id}}}"
+            "operation": "{exhibit{__typename catalog{rights{licenseId}} print{__typename edition}}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "customer"
+                "Field": "exhibit"
               },
               {
-                "Field": "child"
+                "Field": "print"
               }
             ],
             "node": {
               "kind": "Fetch",
-              "serviceName": "b",
+              "serviceName": "prints",
               "variableUsages": [
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:ID){_entities(representations: $representations){...on Child{prop(legacyUserId: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:ID){_entities(representations: $representations){...on Print{creditLine(license: $__context_0)}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "Child",
+                  "typeCondition": "Print",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1584,7 +1598,7 @@ fn context_is_resolved_before_a_key_transition() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "edition"
                     }
                   ]
                 }
@@ -1598,14 +1612,17 @@ fn context_is_resolved_before_a_key_transition() -> Result<(), Box<dyn Error>> {
                     "Parent",
                     {
                       "TypenameEquals": [
-                        "Customer"
+                        "Exhibit"
                       ]
                     },
                     {
-                      "Key": "identifiers"
+                      "Key": "catalog"
                     },
                     {
-                      "Key": "legacyUserId"
+                      "Key": "rights"
+                    },
+                    {
+                      "Key": "licenseId"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1624,34 +1641,38 @@ fn context_is_resolved_before_a_key_transition() -> Result<(), Box<dyn Error>> {
 fn context_value_reuses_an_existing_fetch() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-existing-fetch.supergraph.graphql",
-        parse_operation("{ t { u { id field } } }"),
+        parse_operation(
+            r#"{ forecast(units: "metric") { station { code temperature { degrees } } } }"#,
+        ),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
-        Fetch(service: "a") {
+        Fetch(service: "forecasts") {
           {
-            t {
+            forecast(units: "metric") {
               __typename
-              prop
-              u {
+              scale
+              station {
                 __typename
-                id
+                code
               }
             }
           }
         },
-        Flatten(path: "t.u") {
-          Fetch(service: "b") {
+        Flatten(path: "forecast.station") {
+          Fetch(service: "readings") {
             {
-              ... on U {
+              ... on Station {
                 __typename
-                id
+                code
               }
             } =>
             ($__context_0:String) {
-              ... on U {
-                field(a: $__context_0)
+              ... on Station {
+                temperature(unit: $__context_0) {
+                  degrees
+                }
               }
             }
           },
@@ -1667,32 +1688,32 @@ fn context_value_reuses_an_existing_fetch() -> Result<(), Box<dyn Error>> {
         "nodes": [
           {
             "kind": "Fetch",
-            "serviceName": "a",
+            "serviceName": "forecasts",
             "operationKind": "query",
-            "operation": "{t{__typename prop u{__typename id}}}"
+            "operation": "{forecast(units: \"metric\"){__typename scale station{__typename code}}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "forecast"
               },
               {
-                "Field": "u"
+                "Field": "station"
               }
             ],
             "node": {
               "kind": "Fetch",
-              "serviceName": "b",
+              "serviceName": "readings",
               "variableUsages": [
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on U{field(a: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Station{temperature(unit: $__context_0){degrees}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "U",
+                  "typeCondition": "Station",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1700,7 +1721,7 @@ fn context_value_reuses_an_existing_fetch() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "code"
                     }
                   ]
                 }
@@ -1714,11 +1735,11 @@ fn context_value_reuses_an_existing_fetch() -> Result<(), Box<dyn Error>> {
                     "Parent",
                     {
                       "TypenameEquals": [
-                        "T"
+                        "Forecast"
                       ]
                     },
                     {
-                      "Key": "prop"
+                      "Key": "scale"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1737,34 +1758,36 @@ fn context_value_reuses_an_existing_fetch() -> Result<(), Box<dyn Error>> {
 fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-list-argument.supergraph.graphql",
-        parse_operation("{ t { u { field } } }"),
+        parse_operation("{ rehearsal { mixer { openChannels } } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
         Fetch(service: "a") {
           {
-            t {
+            rehearsal {
               __typename
-              prop
-              u {
+              patch {
+                inputs
+              }
+              mixer {
                 __typename
-                id
+                serial
               }
             }
           }
         },
-        Flatten(path: "t.u") {
+        Flatten(path: "rehearsal.mixer") {
           Fetch(service: "a") {
             {
-              ... on U {
+              ... on Mixer {
                 __typename
-                id
+                serial
               }
             } =>
             ($__context_0:[String]) {
-              ... on U {
-                field(a: $__context_0)
+              ... on Mixer {
+                openChannels(sources: $__context_0)
               }
             }
           },
@@ -1782,16 +1805,16 @@ fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
             "kind": "Fetch",
             "serviceName": "a",
             "operationKind": "query",
-            "operation": "{t{__typename prop u{__typename id}}}"
+            "operation": "{rehearsal{__typename patch{inputs} mixer{__typename serial}}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "t"
+                "Field": "rehearsal"
               },
               {
-                "Field": "u"
+                "Field": "mixer"
               }
             ],
             "node": {
@@ -1801,11 +1824,11 @@ fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
                 "__context_0"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:[String]){_entities(representations: $representations){...on U{field(a: $__context_0)}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:[String]){_entities(representations: $representations){...on Mixer{openChannels(sources: $__context_0)}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "U",
+                  "typeCondition": "Mixer",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1813,7 +1836,7 @@ fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "serial"
                     }
                   ]
                 }
@@ -1827,11 +1850,14 @@ fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
                     "Parent",
                     {
                       "TypenameEquals": [
-                        "T"
+                        "Rehearsal"
                       ]
                     },
                     {
-                      "Key": "prop"
+                      "Key": "patch"
+                    },
+                    {
+                      "Key": "inputs"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1850,40 +1876,40 @@ fn list_context_argument_preserves_its_type() -> Result<(), Box<dyn Error>> {
 fn multiple_context_arguments_merge_into_an_ancestor_fetch() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-merged-arguments.supergraph.graphql",
-        parse_operation("{ customer { accounts { foo { id } } } }"),
+        parse_operation("{ expedition { itinerary { lodging { nights } } } }"),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
-        Fetch(service: "b") {
+        Fetch(service: "bookings") {
           {
-            customer {
+            expedition {
               __typename
-              id
-              identifiers {
-                id5
+              ref
+              destination {
+                cityCode
               }
-              mid
+              partyId
             }
           }
         },
-        Flatten(path: "customer") {
-          Fetch(service: "c") {
+        Flatten(path: "expedition") {
+          Fetch(service: "hotels") {
             {
-              ... on Customer {
+              ... on Expedition {
                 __typename
-                id
+                ref
               }
             } =>
             ($__context_0:ID,$__context_1:ID) {
-              ... on Customer {
+              ... on Expedition {
                 __typename
-                id
-                accounts {
+                ref
+                itinerary {
                   __typename
-                  id
-                  foo(ctx_id5: $__context_0, ctx_mid: $__context_1) {
-                    id
+                  routeId
+                  lodging(city: $__context_0, party: $__context_1) {
+                    nights
                   }
                 }
               }
@@ -1901,30 +1927,30 @@ fn multiple_context_arguments_merge_into_an_ancestor_fetch() -> Result<(), Box<d
         "nodes": [
           {
             "kind": "Fetch",
-            "serviceName": "b",
+            "serviceName": "bookings",
             "operationKind": "query",
-            "operation": "{customer{__typename id identifiers{id5} mid}}"
+            "operation": "{expedition{__typename ref destination{cityCode} partyId}}"
           },
           {
             "kind": "Flatten",
             "path": [
               {
-                "Field": "customer"
+                "Field": "expedition"
               }
             ],
             "node": {
               "kind": "Fetch",
-              "serviceName": "c",
+              "serviceName": "hotels",
               "variableUsages": [
                 "__context_0",
                 "__context_1"
               ],
               "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $__context_0:ID, $__context_1:ID){_entities(representations: $representations){...on Customer{__typename id accounts{__typename id foo(ctx_id5: $__context_0, ctx_mid: $__context_1){id}}}}}",
+              "operation": "query($representations:[_Any!]!, $__context_0:ID, $__context_1:ID){_entities(representations: $representations){...on Expedition{__typename ref itinerary{__typename routeId lodging(city: $__context_0, party: $__context_1){nights}}}}}",
               "requires": [
                 {
                   "kind": "InlineFragment",
-                  "typeCondition": "Customer",
+                  "typeCondition": "Expedition",
                   "selections": [
                     {
                       "kind": "Field",
@@ -1932,7 +1958,7 @@ fn multiple_context_arguments_merge_into_an_ancestor_fetch() -> Result<(), Box<d
                     },
                     {
                       "kind": "Field",
-                      "name": "id"
+                      "name": "ref"
                     }
                   ]
                 }
@@ -1946,14 +1972,14 @@ fn multiple_context_arguments_merge_into_an_ancestor_fetch() -> Result<(), Box<d
                   "path": [
                     {
                       "TypenameEquals": [
-                        "Customer"
+                        "Expedition"
                       ]
                     },
                     {
-                      "Key": "identifiers"
+                      "Key": "destination"
                     },
                     {
-                      "Key": "id5"
+                      "Key": "cityCode"
                     }
                   ],
                   "renameKeyTo": "__context_0"
@@ -1962,11 +1988,11 @@ fn multiple_context_arguments_merge_into_an_ancestor_fetch() -> Result<(), Box<d
                   "path": [
                     {
                       "TypenameEquals": [
-                        "Customer"
+                        "Expedition"
                       ]
                     },
                     {
-                      "Key": "mid"
+                      "Key": "partyId"
                     }
                   ],
                   "renameKeyTo": "__context_1"
@@ -3631,77 +3657,77 @@ fn same_context_value_under_a_condition_shares_its_variable() -> Result<(), Box<
     Ok(())
 }
 
-/// `foo` and `bar` read their context from `customer`, under `accounts @include(if: $a)`, so the
-/// context fields go in `... on Customer @include(if: $a)` of the root fetch. `bar`'s context
-/// reads `identifiers { wid }`, and `wid` needs another fetch into the same `identifiers`: its
-/// path doesn't say it's in that fragment, and merging it in failed to find `customer.identifiers`.
+/// Both fields read context from `expedition` under `itinerary @include(if: $show)`. Their
+/// context selections land inside `... on Expedition @include(if: $show)` in the root fetch.
+/// `transferMinutes` needs another fetch for `destination { hub }`. Its path omits the
+/// fragment, so merging it used to fail to find `expedition.destination`.
 #[test]
 fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Result<(), Box<dyn Error>>
 {
     let plan = build_query_plan_with_defaults(
         "fixture/tests/context-merged-arguments.supergraph.graphql",
         parse_operation(
-            "query ($a: Boolean!) { customer { accounts @include(if: $a) { foo { id } bar { id } } } }",
+            "query ($show: Boolean!) { expedition { itinerary @include(if: $show) { lodging { nights } transferMinutes } } }",
         ),
     )?;
     insta::assert_snapshot!(plan.to_string(), @r#"
     QueryPlan {
       Sequence {
-        Fetch(service: "b") {
-          query ($a:Boolean!) {
-            customer {
+        Fetch(service: "bookings") {
+          query ($show:Boolean!) {
+            expedition {
               __typename
-              id
-              ... on Customer @include(if: $a) {
+              ref
+              ... on Expedition @include(if: $show) {
                 __typename
-                identifiers {
+                destination {
                   __typename
-                  id5
-                  id
-                  id2
-                  id3
+                  cityCode
+                  placeId
+                  latitude
+                  longitude
                 }
-                mid
-                id
+                partyId
+                ref
               }
             }
           }
         },
         Parallel {
-          Flatten(path: "customer.identifiers") {
-            Fetch(service: "a", if: $a) {
+          Flatten(path: "expedition.destination") {
+            Fetch(service: "airports", if: $show) {
               {
-                ... on Identifiers {
+                ... on Destination {
                   __typename
-                  id2
-                  id3
-                  id
+                  latitude
+                  longitude
+                  placeId
                 }
               } =>
               {
-                ... on Identifiers {
-                  wid
+                ... on Destination {
+                  hub
                 }
               }
             },
           },
-          Flatten(path: "customer") {
-            Fetch(service: "c", if: $a) {
+          Flatten(path: "expedition") {
+            Fetch(service: "hotels", if: $show) {
               {
-                ... on Customer {
+                ... on Expedition {
                   __typename
-                  id
+                  ref
                 }
               } =>
               ($__context_0:ID,$__context_1:ID) {
-                ... on Customer {
+                ... on Expedition {
                   __typename
-                  id
-                  accounts {
+                  ref
+                  itinerary {
                     __typename
-                    id
-                    foo(ctx_id5: $__context_0, ctx_mid: $__context_1) {
-                      id
+                    routeId
+                    lodging(city: $__context_0, party: $__context_1) {
+                      nights
                     }
                   }
                 }
@@ -3709,19 +3735,17 @@ fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Resul
             },
           },
         },
-        Flatten(path: "customer.accounts") {
-          Fetch(service: "d", if: $a) {
+        Flatten(path: "expedition.itinerary") {
+          Fetch(service: "shuttles", if: $show) {
             {
-              ... on Accounts {
+              ... on Itinerary {
                 __typename
-                id
+                routeId
               }
             } =>
             ($__context_2:ID) {
-              ... on Accounts {
-                bar(ctx_wid: $__context_2) {
-                  id
-                }
+              ... on Itinerary {
+                transferMinutes(airport: $__context_2)
               }
             }
           },
