@@ -32,12 +32,25 @@ impl SubgraphSchema {
             }
             parent
         };
+        let members = self.concrete_types(output);
+        if members.is_empty() {
+            return Ok(());
+        }
         let shape = if self.version == ConnectVersion::V0_4 {
-            connector.selection.output_shape()
+            let (shape, invalid_method) =
+                connector.selection.shape_with_variables(Vec::new(), false);
+            if let Some(name) = invalid_method {
+                return Err(Diagnostic::new(
+                    "INVALID_SELECTION",
+                    "selection",
+                    format!("invalid arguments for ->{name}"),
+                ));
+            }
+            shape
         } else {
             connector.selection.legacy_shape()
         };
-        for member in self.concrete_types(output) {
+        for member in members {
             if self.version != ConnectVersion::V0_4 && output != member {
                 continue;
             }

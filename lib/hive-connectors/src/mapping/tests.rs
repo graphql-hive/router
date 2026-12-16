@@ -425,8 +425,8 @@ fn public_method_examples() {
             json!(2),
         ),
         ("$.count->match([1, 'one'], [@, 'other'])", json!("other")),
-        ("'1'->jsonParse()", json!(1)),
-        ("1->jsonStringify()", json!("1")),
+        ("'1'->jsonParse", json!(1)),
+        ("1->jsonStringify", json!("1")),
         ("'ab>é'->encode('base64')", json!("YWI+w6k=")),
         ("'ab>é'->encode('base64url')", json!("YWI-w6k")),
         ("' YWI-\\nw6k='->decode('base64')", json!("ab>é")),
@@ -453,6 +453,10 @@ fn public_method_examples() {
         ("true->not", json!(false)),
         ("{ x: 2 }->eq({x: 2})", json!(true)),
         ("2->ne('2')", json!(true)),
+        ("3->gt(2, 4)", json!(true)),
+        ("3->gte(3, 4)", json!(true)),
+        ("3->lt(4, 2)", json!(true)),
+        ("3->lte(3, 2)", json!(true)),
         ("2->in([1, 2.0])", json!(true)),
         ("[1, 2, 3]->contains(2)", json!(true)),
         (
@@ -545,8 +549,19 @@ fn method_problems_do_not_replace_successful_results() {
 
 #[test]
 fn public_method_failures() {
-    for method in ["jsonParse", "jsonStringify"] {
-        let selection = Selection::parse(&format!("$->{method}(true)"), V0_4).unwrap();
+    for method in [
+        "jsonParse",
+        "jsonStringify",
+        "eq",
+        "ne",
+        "in",
+        "contains",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+    ] {
+        let selection = Selection::parse(&format!("$->{method}(true, false)"), V0_4).unwrap();
         assert_eq!(selection.output_shape(), OutputShape::Missing);
     }
     for (text, expected, count) in [
@@ -565,6 +580,10 @@ fn public_method_failures() {
         ("[1, 2]->filter(@)", None, 2),
         ("[1, 2]->find(@)", None, 1),
         ("1->eq()", None, 1),
+        ("1->eq(1, 2)", None, 1),
+        ("1->ne(2, 1)", None, 1),
+        ("1->in([1], [2])", None, 1),
+        ("[1]->contains(1, 2)", None, 1),
         ("1->ne()", None, 1),
         ("1->gt('1')", None, 1),
         ("1->gte('1')", None, 1),
@@ -584,6 +603,8 @@ fn public_method_failures() {
         ("'12'->parseInt(1)", None, 1),
         ("'12'->parseInt(10, 16)", None, 1),
         ("'a'->jsonParse", None, 1),
+        ("'1'->jsonParse()", None, 1),
+        ("1->jsonStringify()", None, 1),
         ("'x'->encode", None, 1),
         ("'x'->decode('json', 'base64')", None, 1),
         ("'x'->encode('BASE64')", None, 1),
