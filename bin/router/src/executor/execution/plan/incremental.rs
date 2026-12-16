@@ -145,7 +145,7 @@ pub(crate) async fn defer_query_plan(
                         });
                         let ended = crate::pipeline::execution::run_deferred_end_hooks(
                             state, callbacks, extensions, None, run, rejected, errors, &members,
-                            has_next, headers, sink, dc_cost,
+                            has_next, headers, sink, dc_cost, query_plan,
                         );
                         match ended {
                             Ok(ended) => {

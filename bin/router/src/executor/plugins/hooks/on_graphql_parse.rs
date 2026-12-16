@@ -67,14 +67,14 @@ pub struct OnGraphQLParseEndHookPayload {
 impl OnGraphQLParseEndHookPayload {
     /// The operation the request's `operationName` picks, as the client wrote it: its fragments
     /// followed, introspection fields included, variables as the request sends them. `None`
-    /// when the document has no such operation. See [`OperationView`].
+    /// when the document has no such operation, or when walking it would never end (fragments
+    /// that spread themselves) or go too deep; validation rejects those. See [`OperationView`].
     pub fn operation(&self) -> Option<OperationView<'_>> {
-        OperationView::parsed(
+        OperationView::unvalidated(
             self.parsed.doc(),
             self.operation_name.as_deref(),
             &self.supergraph.schemas().metadata,
             Some(&self.variables),
-            false,
         )
     }
 }

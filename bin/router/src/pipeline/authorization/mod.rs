@@ -184,6 +184,7 @@ pub fn collect_required_policies(
         normalized_payload.operation_identity.name.as_deref(),
         &normalized_payload.root_type_name,
         variable_payload,
+        normalized_payload.may_defer,
         |selection| {
             match selection {
                 Selection::Field(field) => {
@@ -249,6 +250,7 @@ pub fn filter_unauthorized<'op>(
         normalized_payload.operation_identity.name.as_deref(),
         &normalized_payload.root_type_name,
         variable_payload,
+        normalized_payload.may_defer,
         |selection| match selection {
             Selection::Field(field) => {
                 if !checker.parent_has_auth(field.parent_type_name) {

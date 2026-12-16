@@ -163,7 +163,6 @@ impl<'p, 's> OperationRun<'p, 's> {
                 // with @fromContext values the targets are per wave and alias, see
                 // `prepare_parts`
                 let n = aliases.len();
-                let has_ctx = program.requests.iter().any(|r| r.ctx.is_some());
                 let (w0, copies) = match r.ctx {
                     Some(_) if group.has_copies() => (group.first_wave(), GROUP_WAVES),
                     Some(_) => (group.first_wave(), 1),
@@ -190,9 +189,9 @@ impl<'p, 's> OperationRun<'p, 's> {
                     };
                     let width = program.widths[alias.class as usize];
                     // an item that goes to a few objects (same key) gets its nested objects
-                    // copied for all but the first, when a `@fromContext` request may write
-                    // under them: each copy is under other ancestors, with other values
-                    let mut seen = if has_ctx {
+                    // copied for all but the first, when later writes under them differ per
+                    // place (see `Alias::copy_shared`)
+                    let mut seen = if alias.copy_shared {
                         vec![false; len as usize]
                     } else {
                         Vec::new()

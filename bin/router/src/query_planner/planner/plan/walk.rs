@@ -5,6 +5,7 @@ use super::*;
 impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn walk_set(&mut self, c: SelectionContext, set: u32) {
         let mark = self.pending.len();
+        let held = self.held.len();
         let outer_set = std::mem::replace(&mut self.cur_set, set);
         for &sel in self.op.set(set) {
             match sel {
@@ -12,6 +13,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 Sel::Inline(iid) => self.walk_inline(c, iid),
                 Sel::Spread(sid) => self.walk_spread(c, sid),
             }
+        }
+        if self.held.len() > held {
+            self.replay_held(held);
         }
         self.cur_set = outer_set;
         self.finish_pending(mark);
@@ -456,11 +460,41 @@ impl<'s, 'o> Planner<'s, 'o> {
                 continue;
             }
             for i in a..b {
-                if rank(&self.escapes[i as usize]) == r {
-                    self.replay_at(c, i, base, conds, from, on);
+                if rank(&self.escapes[i as usize]) != r {
+                    continue;
                 }
+                if r < 2 || !self.hold {
+                    self.replay_at(c, i, base, conds, from, on);
+                    continue;
+                }
+                let filters = self.replays.filters[from..].to_vec();
+                self.held.push(Held {
+                    c,
+                    i,
+                    base,
+                    conds,
+                    filters,
+                    on,
+                    block: self.defer_walk.cur,
+                });
             }
         }
+    }
+
+    /// Replays the `... @defer` escapes put off since `mark` (see `local`)
+    #[cold]
+    #[inline(never)]
+    pub(super) fn replay_held(&mut self, mark: usize) {
+        let pending = self.pending.len();
+        for h in self.held.split_off(mark) {
+            let from = self.replays.filters.len();
+            self.replays.filters.extend(h.filters);
+            let cur = std::mem::replace(&mut self.defer_walk.cur, h.block);
+            self.replay_at(h.c, h.i, h.base, h.conds, from, h.on);
+            self.defer_walk.cur = cur;
+            self.replays.filters.truncate(from);
+        }
+        self.finish_pending(pending);
     }
 
     /// Notes `e`'s list replayed here: false when it was already.
@@ -805,7 +839,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             on: NONE,
             ..c
         };
+        // the same field written again later in this selection: its list may be what the
+        // `... @defer` escapes here share, so they wait till that one's attached too
+        let hold = self.defer
+            && (range.0..range.1).any(|i| self.escapes[i as usize].defer != NONE)
+            && self.key_shared(fid);
+        let prev = std::mem::replace(&mut self.hold, hold);
         self.replay_one(pc, range, path, c.conds, (ty, ty), NONE);
+        self.hold = prev;
     }
 
     /// A field the subgraph types differently (say nullable) selected under a

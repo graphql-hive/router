@@ -253,6 +253,15 @@ impl<'a> Build<'_, '_, 'a> {
             if dirs.0 != dirs.1 && never(op.text(dirs)) {
                 continue; // `@skip(if: true)` / `@include(if: false)`: not there at all
             }
+            // only `@include(if: true)` / `@skip(if: false)`: always there, just like without
+            if dirs.0 != dirs.1 && always(op.text(dirs)) {
+                let none = (dirs.0, dirs.0);
+                match sel.0 {
+                    Sel::Field(i) => op.fields[i as usize].dirs = none,
+                    Sel::Inline(i) => op.inlines[i as usize].dirs = none,
+                    Sel::Spread(i) => op.spreads[i as usize].dirs = none,
+                }
+            }
             self.stack.push(sel);
         }
         let start = op.items.len() as u32;
@@ -369,6 +378,24 @@ fn never(dirs: &str) -> bool {
         }
     }
     false
+}
+
+/// Nothing but `@include(if: true)` / `@skip(if: false)` in `dirs`
+fn always(dirs: &str) -> bool {
+    use super::cond::{parse_dir, Value};
+    let ranges = super::plan::cond_dir_ranges(dirs);
+    let mut rest = 0;
+    for &(a, b) in &ranges {
+        if !dirs[rest..a].trim().is_empty() {
+            return false;
+        }
+        rest = b;
+        match parse_dir(&dirs[a..b]) {
+            Some((include, Value::Lit(v))) if v == include => {}
+            _ => return false,
+        }
+    }
+    !ranges.is_empty() && dirs[rest..].trim().is_empty()
 }
 
 /// Adds the written fields `rejected` (indexes into `doc`'s field table, `op` built from `doc`)

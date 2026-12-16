@@ -622,7 +622,7 @@ fn mark_typed_apart(s: &mut Schema) {
         for &o in s.objects[t as usize].iter() {
             for &(n, f) in &by_ty[o as usize] {
                 let fd = &s.fields[f as usize];
-                let sig = (fd.ret, fd.non_null, fd.flags & F_LIST);
+                let sig = (fd.ret, fd.non_null, fd.flags >> LIST_SHIFT);
                 let first = *seen.entry(n).or_insert(sig);
                 if first == sig {
                     continue;

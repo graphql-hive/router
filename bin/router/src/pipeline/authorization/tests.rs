@@ -74,8 +74,15 @@ impl SupergraphTestData {
         granted_policies: &[&str],
         operation: &'static str,
     ) -> AuthorizationDecision {
-        let payload = self.normalize(operation);
+        self.decide_on(scopes, granted_policies, self.normalize(operation))
+    }
 
+    fn decide_on(
+        &self,
+        scopes: Option<Vec<&str>>,
+        granted_policies: &[&str],
+        payload: GraphQLNormalizationPayload,
+    ) -> AuthorizationDecision {
         let jwt = if let Some(scopes) = scopes {
             JwtRequestDetails::Authenticated {
                 token: "asd".into(),
@@ -1327,6 +1334,34 @@ mod variable_cleanup {
 #[cfg(test)]
 mod mutations {
     use super::*;
+
+    // with defer off a deferred fragment is plain: a rejected non-null field in it takes
+    // the mutation field out, so the mutation never runs
+    #[test]
+    fn defer_off_takes_the_mutation_out() {
+        let supergraph_data = build_supergraph_data(
+            r#"
+            type Query { ok: Boolean }
+            type Mutation { createOrder: Order }
+            type Order { id: ID! secret: String! @authenticated }
+        "#,
+        );
+        let query = "mutation { createOrder { id ... @defer { secret } } }";
+        let off = supergraph_data.decide(None, query);
+        insta::assert_snapshot!(off, @r#"
+        [Modified]
+        Rejected: ["createOrder.secret", "createOrder"]
+        Errors:   ["Unauthorized field or type @ createOrder.secret"]
+        "#);
+        let mut payload = supergraph_data.normalize(query);
+        payload.may_defer = true;
+        let on = supergraph_data.decide_on(None, &[], payload);
+        insta::assert_snapshot!(on, @r#"
+        [Modified]
+        Rejected: ["createOrder.secret"]
+        Errors:   ["Unauthorized field or type @ createOrder.secret"]
+        "#);
+    }
 
     static MUTATION_SCHEMA: &str = r#"
         type Query {

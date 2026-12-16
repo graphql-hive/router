@@ -146,6 +146,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         paths: paths.into(),
                         class,
                         reps: reps.into(),
+                        copy_shared: false,
                     });
                 }
                 for f in used {
@@ -200,6 +201,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 .collect();
             out[i].dependents = dependents.into();
         }
+        mark_copy_shared(&mut out);
         out
     }
 
@@ -693,4 +695,80 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             on.push((types.into(), of.into()));
         }
     }
+}
+
+/// Sets `Alias::copy_shared`. With `@fromContext` anywhere every alias copies. Otherwise an
+/// alias copies when the same spot under two of its paths gets written by different aliases
+/// (or nested root queries): `a.profile` by one, `b.profile` by another. They can put different
+/// values under one response key, and an entity both `a` and `b` got would share `profile`.
+/// When each writer writes under all of them, every place gets the same, no copy needed.
+fn mark_copy_shared(out: &mut [RequestTemplate]) {
+    let has_ctx = out.iter().any(|r| r.ctx.is_some());
+    // every writer: (request, alias or `u32::MAX` for a nested root query, its path)
+    let mut writers: Vec<(u32, u32, &Path)> = Vec::new();
+    for (j, r) in out.iter().enumerate() {
+        match &r.kind {
+            RequestKind::Root => {}
+            RequestKind::Query(path) => writers.push((j as u32, u32::MAX, path)),
+            RequestKind::Entities(aliases) => {
+                for (a, alias) in aliases.iter().enumerate() {
+                    for path in alias.paths.iter() {
+                        writers.push((j as u32, a as u32, path));
+                    }
+                }
+            }
+        }
+    }
+    let mut flags: Vec<(usize, usize)> = Vec::new();
+    for (i, r) in out.iter().enumerate() {
+        let RequestKind::Entities(aliases) = &r.kind else {
+            continue;
+        };
+        for (a, alias) in aliases.iter().enumerate() {
+            if has_ctx || shared_spot(&writers, (i as u32, a as u32), &alias.paths) {
+                flags.push((i, a));
+            }
+        }
+    }
+    for (i, a) in flags {
+        let RequestKind::Entities(aliases) = &mut out[i].kind else {
+            continue;
+        };
+        aliases[a].copy_shared = true;
+    }
+}
+
+/// Some writer other than `me` reaches a spot below one path of `paths` but not the same spot
+/// below another path that's written too
+fn shared_spot(writers: &[(u32, u32, &Path)], me: (u32, u32), paths: &[Path]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    // (the cells below it, which path it's under, writer), sorted so each spot's writers
+    // per path sit together
+    let mut below: Vec<(Vec<u16>, usize, (u32, u32))> = Vec::new();
+    for &(j, a, path) in writers {
+        if (j, a) == me {
+            continue;
+        }
+        for (k, p) in paths.iter().enumerate() {
+            if path.len() > p.len() && same_fields(&path[..p.len()], p) {
+                let cells = path[p.len()..].iter().map(|s| s.field).collect();
+                below.push((cells, k, (j, a)));
+            }
+        }
+    }
+    below.sort_unstable();
+    below.dedup();
+    // per spot: the first path's writers, every other path written there has the same ones
+    below.chunk_by(|x, y| x.0 == y.0).any(|spot| {
+        let mut per_path = spot.chunk_by(|x, y| x.1 == y.1);
+        let first: Vec<_> = per_path.next().unwrap().iter().map(|x| x.2).collect();
+        per_path.any(|w| !w.iter().map(|x| x.2).eq(first.iter().copied()))
+    })
+}
+
+/// The same cells step by step, type filters aside
+fn same_fields(a: &[Step], b: &[Step]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.field == y.field)
 }

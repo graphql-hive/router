@@ -186,7 +186,7 @@ pub(super) fn push_subgraph_error(
 }
 
 /// `extensions` (a JSON object, empty for none) with `queryPlan` first
-pub(super) fn with_query_plan(extensions: &mut Vec<u8>, plan: &[u8]) {
+pub(crate) fn with_query_plan(extensions: &mut Vec<u8>, plan: &[u8]) {
     let rest = match extensions.split_first() {
         Some((b'{', rest)) if rest != b"}" => rest.to_vec(),
         _ => Vec::new(),

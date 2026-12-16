@@ -59,14 +59,15 @@ pub type ValidationRuleFn =
 impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
     /// The operation the request runs, as the client sent it, before validation: introspection
     /// fields included, variables as the request sends them. `None` when the document has no
-    /// operation the request's `operationName` picks. See [`OperationView`].
+    /// operation the request's `operationName` picks, or when walking it would never end
+    /// (fragments that spread themselves) or go too deep; validation rejects those. See
+    /// [`OperationView`].
     pub fn operation(&self) -> Option<OperationView<'_>> {
-        OperationView::parsed(
+        OperationView::unvalidated(
             self.doc,
             self.operation_name,
             self.metadata,
             Some(self.variables),
-            false,
         )
     }
 

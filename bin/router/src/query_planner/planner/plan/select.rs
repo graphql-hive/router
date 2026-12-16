@@ -152,7 +152,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if name != NONE && ty != NONE && s.typed_apart(name) {
                 if let Some(fd) = s.field(ty, name) {
                     let x = &s.fields[fd as usize];
-                    let sig = (x.ret, x.non_null, x.flags & F_LIST);
+                    let sig = (x.ret, x.non_null, x.flags >> LIST_SHIFT);
                     let clash = seen
                         .iter()
                         .any(|&(m, g, a)| m == name && g != sig && (a != NONE || added));

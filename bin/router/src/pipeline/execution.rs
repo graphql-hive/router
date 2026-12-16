@@ -11,7 +11,7 @@ use crate::executor::execution::plan::{
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
     RunOptions, SubscriptionRun,
 };
-use crate::executor::execution::plan::{record_found_errors, OperationRun};
+use crate::executor::execution::plan::{record_found_errors, with_query_plan, OperationRun};
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::headers::response::{ResponseHeaderAggregator, ResponseHeaderSink};
@@ -428,6 +428,7 @@ pub async fn execute_plan<'exec>(
                     rejected.as_ref(),
                     &response_header_sink,
                     record,
+                    query_plan,
                 ),
                 _ => {
                     let mut errors = planned_request
@@ -586,6 +587,7 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
     headers: &mut ResponseHeaderAggregator,
     sink: &ResponseHeaderSink,
     demand_control_cost: Option<DemandControlCost>,
+    query_plan: Option<&[u8]>,
 ) -> Result<DeferredHookOutput, PlanExecutionOutput> {
     merge_members(&mut extensions, members);
     let mut errors = errors;
@@ -618,7 +620,7 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
     let (errors, status) = plugin_errors(state, masking, errors);
     Ok(DeferredHookOutput {
         errors,
-        extension_members_json: members_json(&extensions),
+        extension_members_json: members_with_plan(extensions, query_plan),
         status,
         patches,
     })
@@ -730,6 +732,21 @@ fn members_json(extensions: &HashMap<String, sonic_rs::Value>) -> Vec<u8> {
     sonic_rs::to_vec(extensions).unwrap_or_default()
 }
 
+/// `extensions` as the writer writes them, the exposed plan put in last: a hook can't drop it
+/// or swap in its own `queryPlan`
+fn members_with_plan(
+    mut extensions: HashMap<String, sonic_rs::Value>,
+    query_plan: Option<&[u8]>,
+) -> Vec<u8> {
+    let Some(plan) = query_plan else {
+        return members_json(&extensions);
+    };
+    extensions.remove("queryPlan");
+    let mut members = members_json(&extensions);
+    with_query_plan(&mut members, plan);
+    members
+}
+
 /// What `run_deferred_end_hooks` gives back for the primary part
 pub(crate) struct DeferredHookOutput {
     pub(crate) errors: Vec<GraphQLError>,
@@ -800,6 +817,7 @@ fn finish_with_plugins<'exec>(
     rejected: Option<&'exec Trie<'exec>>,
     response_header_sink: &ResponseHeaderSink,
     record: impl Fn(&[GraphQLError]),
+    query_plan: Option<&[u8]>,
 ) -> PlanExecutionOutput {
     errors.extend(run_errors(&executed.run));
     record(&errors);
@@ -841,7 +859,7 @@ fn finish_with_plugins<'exec>(
     let (errors, status_code) = plugin_errors(state, masking, errors);
     // the errors and extensions as the writer writes them
     set_run_errors(&mut executed.run, &errors);
-    executed.extensions = members_json(&extensions);
+    executed.extensions = members_with_plan(extensions, query_plan);
     let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink, &record);
     output.status_code = status_code;
     output

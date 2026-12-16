@@ -388,6 +388,10 @@ pub struct Alias {
     /// In a request with several aliases, `affectedPath` of the alias's errors: its path,
     /// when it has one. With one alias the request's own `affected_path` is it.
     pub affected: Option<Box<str>>,
+    /// An entity that lands at a few places gets its own copy of its nested objects at each
+    /// one after the first: other requests write under them differently per place (other
+    /// aliases, `@fromContext` values), one shared object would take the last write only
+    pub copy_shared: bool,
 }
 
 /// A @fromContext argument's variable: read at an ancestor of each entity

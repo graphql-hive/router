@@ -362,6 +362,26 @@ mod plugin_operation_filter_e2e_tests {
             "{cycle}"
         );
 
+        // two fragments named `G`: the cycle check reads the last one, but the first one closes
+        // a cycle. The plugin's rules don't walk it.
+        let duplicate = router
+            .send_graphql_request(
+                "{ topProducts(first: 9) { ...F } } \
+                 fragment F on Product { reviews { product { ...G } } } \
+                 fragment G on Product { reviews { product { ...F } } } \
+                 fragment G on Product { upc }",
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        let errors = duplicate["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().all(|e| e["message"] != "first is at most 3"),
+            "{duplicate}"
+        );
+
         // a fragment chain way past the nesting cap: the plugin's rules don't walk it either,
         // a walk per level would blow the stack
         let mut deep = String::from("{ topProducts(first: 9) { ...F0 } }");
@@ -740,8 +760,11 @@ mod plugin_operation_filter_e2e_tests {
             payload: OnGraphQLParseStartHookPayload<'exec>,
         ) -> OnGraphQLParseHookResult<'exec> {
             payload.on_end(|payload| {
-                let operation = payload.operation().unwrap();
                 let mut parsed = PARSED.lock().unwrap();
+                let Some(operation) = payload.operation() else {
+                    parsed.push("no operation".into());
+                    return payload.proceed();
+                };
                 parsed.push(format!("op {}", operation.name().unwrap_or("-")));
                 operation.walk_fields(|field| {
                     let ty = field.type_name().unwrap_or("?");
@@ -787,5 +810,23 @@ mod plugin_operation_filter_e2e_tests {
                 "__Type.name: String",
             ],
         );
+
+        // fragments that spread themselves through a field: no operation to walk, walking it
+        // would never end. Validation turns the request down after.
+        PARSED.lock().unwrap().clear();
+        let cycle = router
+            .send_graphql_request(
+                "{ me { ...U } } fragment U on User { reviews { author { ...U } } }",
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert!(cycle["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("within itself"));
+        assert_eq!(*PARSED.lock().unwrap(), ["no operation"]);
     }
 }

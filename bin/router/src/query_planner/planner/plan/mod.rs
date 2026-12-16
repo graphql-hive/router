@@ -9,7 +9,7 @@
 use super::cond;
 use super::lex::{Fx, FxMap, Interner};
 use super::op::{Op, Sel, Span};
-use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
+use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
 use crate::fast_exec::program::SPREAD;
 
 mod context;
@@ -1001,6 +1001,18 @@ pub struct Stats {
     pub second_pass: bool,
 }
 
+/// A `... @defer` escape put off (`replay_at` arguments, the filters it was under)
+struct Held {
+    c: SelectionContext,
+    i: u32,
+    base: u32,
+    conds: u32,
+    filters: Vec<(TypeId, TypeId)>,
+    on: TypeId,
+    /// `defer_walk.cur` then
+    block: u32,
+}
+
 #[derive(Clone, Copy)]
 struct SelectionContext {
     sg: SubgraphId,
@@ -1185,6 +1197,10 @@ struct Planner<'s, 'o> {
     ensured: FxMap<(u32, u32, bool), u32>,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
+    /// `... @defer` escapes put off until the selection they're in is walked whole (`held`)
+    held: Vec<Held>,
+    /// put `... @defer` escapes off instead of replaying them (see `local`)
+    hold: bool,
     /// the field an escape unit is being planned for (see `split_off`)
     unit_root: u32,
     extra_ids: FxMap<String, u32>,
@@ -1301,7 +1317,8 @@ pub fn plan_by<'s, 'o>(
 ) -> Plan<'s, 'o> {
     let mut planner = Planner::new(s, op);
     planner.deadline = deadline;
-    planner.defer = defer;
+    // no `defer` anywhere in the text: nothing to look for
+    planner.defer = defer && op.src.contains("defer");
     planner.build(entity_reuse)
 }
 
@@ -1361,6 +1378,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             given_aliases: FxMap::default(),
             ensured: FxMap::default(),
             set_links: None,
+            held: Vec::new(),
+            hold: false,
             unit_root: NONE,
             extra_ids: FxMap::default(),
             variant_memo: FxMap::default(),

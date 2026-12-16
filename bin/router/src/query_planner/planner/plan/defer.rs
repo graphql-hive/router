@@ -155,7 +155,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// anyway (`stays`). Positions it can't key keep their fields.
     #[cold]
     #[inline(never)]
-    pub(super) fn forced(&self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+    pub(super) fn forced(&mut self, c: SelectionContext, fid: u32, fd: u32) -> bool {
         c.defer != NONE
             && !self.stays(c, fid, fd)
             && !self.has_here(c.node, fid)
@@ -163,14 +163,29 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Does `node` hold field `fid` already, its whole selection the same (written outside a
-    /// `... @defer` before it)? Then the deferred copy is in the first part anyway.
-    // ponytail: only one written before the fragment; one after it is fetched twice
-    fn has_here(&self, node: u32, fid: u32) -> bool {
-        let full = self.op.fields[fid as usize].subtree_signature;
-        self.plan.children(node).any(|n| {
-            matches!(self.plan.nodes[n as usize].kind,
-                SelectionKind::Field(x) if self.op.fields[x as usize].subtree_signature == full)
-        })
+    /// `... @defer`)? Then the deferred copy is in the first part anyway. One written after
+    /// the fragment isn't in `node` yet: then it's looked up in the written selection
+    fn has_here(&mut self, node: u32, fid: u32) -> bool {
+        let op = self.op;
+        let full = op.fields[fid as usize].subtree_signature;
+        let same = |x: u32| op.fields[x as usize].subtree_signature == full;
+        if self
+            .plan
+            .children(node)
+            .any(|n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::Field(x) if same(x)))
+        {
+            return true;
+        }
+        // right in every selection the fragment is written in, not masked
+        let links = self.set_links.get_or_insert_with(|| SetLinks::new(op));
+        let (mut frags, mut sets) = (Vec::new(), Vec::new());
+        links.up(links.field_in[fid as usize], &mut frags, &mut sets);
+        !sets.is_empty()
+            && sets.iter().all(|&set| {
+                op.set(set).iter().any(
+                    |sel| matches!(*sel, Sel::Field(x) if x != fid && same(x) && !op.masked(x)),
+                )
+            })
     }
 
     /// A spread in a `... @defer` fragment (or deferred itself): its body is
@@ -332,12 +347,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if f.set == NONE {
             return false;
         }
-        let Some(fd) = s.field(e.ty, f.name) else {
-            return false;
-        };
-        // items with no key too: what's below them can't be keyed, it's selected right in the
-        // owner's field (still deferred, the response is split by the operation)
-        if !s.is_object(s.fields[fd as usize].ret) {
+        // items with no key too, interfaces and unions too: what can't be keyed is selected
+        // right in the owner's field (still deferred, the response is split by the operation)
+        if s.field(e.ty, f.name).is_none() {
             return false;
         }
         let path = self.fetch_path(e.rel);
@@ -455,9 +467,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
     }
 
-    /// Is every `place` object a `t`?
+    /// Is every `place` object a `t`? `place` can be an interface too: then all its objects
     fn covers(&self, t: TypeId, place: TypeId) -> bool {
-        t == place || self.s.possible_all(t).contains(&place)
+        if t == place {
+            return true;
+        }
+        let (all, objs) = (self.s.possible_all(t), self.s.possible_all(place));
+        !objs.is_empty() && objs.iter().all(|o| all.contains(o))
     }
 
     /// The child of `level(node, place)` that `pick` matches
@@ -499,7 +515,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         for &(key, _, on) in &want[have.len()..] {
             // the type a fragment on this level must cover: the one the field is selected under
             let here = if on != NONE { on } else { ty };
-            let (_, x) = self.find_in_level(node, here, |y| op.fields[y as usize].key == key)?;
+            // a field with its own `@include`/`@skip` may not be there at all: not a step
+            let (_, x) = self.find_in_level(node, here, |y| {
+                let f = &op.fields[y as usize];
+                f.key == key && f.dirs.0 == f.dirs.1
+            })?;
             let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
                 self.plan.nodes[x as usize].kind
             else {

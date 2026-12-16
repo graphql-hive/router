@@ -745,6 +745,7 @@ pub async fn execute_pipeline<'exec>(
                 doc,
                 graphql_params.operation_name.as_deref(),
                 &normalize_payload.root_type_name,
+                normalize_payload.may_defer,
             ),
         );
         for plugin in plugin_req_state.plugins.iter() {

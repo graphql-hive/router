@@ -30,8 +30,8 @@ pub struct OnGraphqlAnalysisHookPayload<'exec> {
     schema_metadata: &'exec SchemaMetadata<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
     /// What `filter_operation` walks: the client's text as parsed, the operation in it and the
-    /// type its root fields are on
-    filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str),
+    /// type its root fields are on, and whether `@defer` defers
+    filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str, bool),
     operation_filter_visitors: Vec<OperationFilterVisitor<'exec>>,
 }
 
@@ -46,7 +46,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
         graphql_params: &'exec GraphQLParams,
         schema_metadata: &'exec SchemaMetadata<'exec>,
         variable_payload: &'exec CoerceVariablesPayload,
-        filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str),
+        filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str, bool),
     ) -> Self {
         Self {
             router_http_request,
@@ -104,7 +104,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
             return Ok(OperationFilterOutput::default());
         }
 
-        let (doc, operation_name, root_type_name) = self.filter_target;
+        let (doc, operation_name, root_type_name, defer) = self.filter_target;
         let mut visitors = self.operation_filter_visitors;
         filter_doc(
             self.schema_metadata,
@@ -112,6 +112,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
             operation_name,
             root_type_name,
             self.variable_payload,
+            defer,
             |selection| {
                 for visitor in visitors.iter_mut() {
                     if let FilterDecision::Reject { error } = visitor(selection) {

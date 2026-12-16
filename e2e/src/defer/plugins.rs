@@ -16,7 +16,7 @@ use hive_router::plugins::hooks::on_subgraph_execute::{
 use hive_router::plugins::plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload};
 
 use super::Setup;
-use crate::testkit::{TestRouter, TestSubgraphs};
+use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
 
 #[derive(Default)]
 struct DeferHooksPlugin;
@@ -715,4 +715,79 @@ async fn timeout_runs_the_error_hooks_in_one_batch() {
         ],
         "{raw}"
     );
+}
+
+// puts a fake `queryPlan` in at the start, clears everything at the end
+#[derive(Default)]
+struct ClearExtensionsPlugin;
+
+#[hive_router::async_trait]
+impl RouterPlugin for ClearExtensionsPlugin {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "test_clear_extensions"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin_with_defaults()
+    }
+
+    async fn on_execute<'exec>(
+        &'exec self,
+        mut payload: OnExecuteStartHookPayload<'exec>,
+    ) -> OnExecuteStartHookResult<'exec> {
+        payload.add_extension("queryPlan", "fake");
+        payload.on_end(|mut end_payload: OnExecuteEndHookPayload<'exec>| {
+            end_payload.extensions.clear();
+            end_payload.add_extension("cleared", true);
+            end_payload.proceed()
+        })
+    }
+}
+
+/// The exposed plan goes out whatever the hooks do with the extensions, with and without
+/// `@defer`
+#[ntex::test]
+async fn exposed_plan_survives_the_end_hooks() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            query_planner:
+                allow_expose: true
+            plugins:
+                test_clear_extensions:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<ClearExtensionsPlugin>()
+        .build()
+        .start()
+        .await;
+    let expose = hive_router::pipeline::execution::EXPOSE_QUERY_PLAN_HEADER.as_str();
+    for query in [
+        "{ topProducts(first: 1) { upc } }",
+        "{ topProducts(first: 1) { upc ... @defer { reviews { body } } } }",
+    ] {
+        let response = router
+            .serv()
+            .post(router.graphql_path())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::ACCEPT, "multipart/mixed")
+            .header(expose, "true")
+            .send_json(&serde_json::json!({ "query": query }))
+            .await
+            .unwrap();
+        let body = response.string_body().await;
+        assert!(body.contains(r#""queryPlan":{"#), "{body}");
+        assert!(!body.contains("fake"), "{body}");
+        assert!(body.contains(r#""cleared":true"#), "{body}");
+    }
 }

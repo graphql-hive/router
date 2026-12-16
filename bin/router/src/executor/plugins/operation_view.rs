@@ -98,6 +98,20 @@ impl<'a> OperationView<'a> {
         Some(view)
     }
 
+    /// The same as `parsed`, for a document that isn't validated yet (introspection kept).
+    /// `None` when its fragments spread themselves or it nests past the router's depth cap:
+    /// walking it would never end or blow the stack. Fragments resolve to the last definition
+    /// of a name, same as that check, so what passes it always walks to the end.
+    pub(crate) fn unvalidated(
+        doc: &'a Doc<'a>,
+        operation_name: Option<&str>,
+        schema: &'a SchemaMetadata,
+        variables: Option<&'a VariablesMap>,
+    ) -> Option<Self> {
+        graphql_tools::validation::walkable(doc).ok()?;
+        Self::parsed(doc, operation_name, schema, variables, false)
+    }
+
     /// An operation with nothing in it, for when the client's document doesn't have the one the
     /// router runs (a plugin replaced the document)
     pub(crate) fn empty(schema: &'a SchemaMetadata) -> Self {
@@ -402,8 +416,12 @@ impl<'a> Iterator for Fields<'a> {
                     let name = doc.spreads[i as usize].name;
                     // the operation isn't validated yet, a fragment can spread itself
                     let cycle = self.stack.iter().any(|frame| frame.fragment == Some(name));
-                    let Some(fragment) =
-                        doc.frags.iter().find(|f| f.name == name).filter(|_| !cycle)
+                    // the last one of a name, like validation picks it
+                    let Some(fragment) = doc
+                        .frags
+                        .iter()
+                        .rfind(|f| f.name == name)
+                        .filter(|_| !cycle)
                     else {
                         continue;
                     };
@@ -690,6 +708,52 @@ mod tests {
             .schema_metadata();
         let doc = crate::query_planner::planner::doc::parse("subscription { tick }").unwrap();
         assert!(OperationView::parsed(&doc, None, &schema, None, true).is_none());
+    }
+
+    // before validation: a fragment cycle through a field, or a chain past the depth cap, has
+    // no view; walking it would run out of stack
+    #[test]
+    fn no_unvalidated_view_for_cycles_or_deep_chains() {
+        let schema = ConsumerSchema::new(SCHEMA, false)
+            .unwrap()
+            .schema_metadata();
+        let cycle = "{ node(id: 1) { ...F } } fragment F on User { friends { ...F } }";
+        let doc = crate::query_planner::planner::doc::parse(cycle).unwrap();
+        let view = OperationView::unvalidated(&doc, None, &schema, None);
+        // the old view walked this until the stack ran out
+        view.inspect(|view| view.walk_fields(|_| {}));
+        assert!(view.is_none());
+
+        let mut deep = String::from("{ node(id: 1) { ...F0 } }");
+        for i in 0..2000 {
+            deep.push_str(&format!(
+                " fragment F{i} on User {{ friends {{ ...F{} }} }}",
+                i + 1
+            ));
+        }
+        deep.push_str(" fragment F2000 on User { id }");
+        let doc = crate::query_planner::planner::doc::parse(&deep).unwrap();
+        assert!(OperationView::unvalidated(&doc, None, &schema, None).is_none());
+    }
+
+    // two fragments of one name: the view reads the last one, like the cycle check does, so a
+    // cycle through the first one can't loop
+    #[test]
+    fn duplicate_fragment_names_read_the_last_one() {
+        let schema = ConsumerSchema::new(SCHEMA, false)
+            .unwrap()
+            .schema_metadata();
+        let doc = crate::query_planner::planner::doc::parse(
+            "{ node(id: 1) { ...F } } \
+             fragment F on User { friends { ...G } } \
+             fragment G on User { friends { ...F } } \
+             fragment G on User { id }",
+        )
+        .unwrap();
+        let view = OperationView::unvalidated(&doc, None, &schema, None).unwrap();
+        let mut seen = Vec::new();
+        view.walk_fields(|field| seen.push(format!("{}.{}", field.parent_type(), field.name())));
+        assert_eq!(seen, ["Query.node", "User.friends", "User.id"]);
     }
 
     // `@include(if: null)` leaves the field out, same as when it runs

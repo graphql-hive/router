@@ -19,6 +19,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.root_needs(op.root, root_ty);
         }
         self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
+        if !self.held.is_empty() {
+            self.replay_held(0);
+        }
         // root-level `... @defer` once the primary root fetches are known, to reuse them
         let mut i = 0;
         while i < self.defer_walk.later.len() {
@@ -33,6 +36,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             let b = self.root_block(id);
             self.defer_walk.cur = b;
             self.root_set(set, root_ty, &mut wraps, conds, &mut last_root);
+            if !self.held.is_empty() {
+                self.replay_held(0);
+            }
             self.defer_walk.cur = NONE;
             i += 1;
         }
@@ -166,8 +172,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             None
         };
         if let Some(i) = seen {
-            // merged into each place it may run already...
-            for (sf, sn, sd) in self.mut_keys[i].places.clone() {
+            // merged into each place it may run already (the first one already has it when
+            // it was walked there up front, see `walk_later_ones`)...
+            let skip = usize::from(self.mut_keys[i].prewalked.contains(&fid));
+            for (sf, sn, sd) in self.mut_keys[i].places.clone().into_iter().skip(skip) {
                 let mut node = sn;
                 for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
                     node = self.get_or_append_child(node, SelectionKind::Cond(d));
@@ -243,8 +251,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 key: op.fields[fid as usize].key,
                 occurrences: vec![mine],
                 places: vec![(fetch, node, dirs)],
+                prewalked: Vec::new(),
             });
-            return self.root_walk(fetch, node, root_ty, conds, fid);
+            self.root_walk(fetch, node, root_ty, conds, fid);
+            return self.walk_later_ones(fid, root_ty);
         };
         // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
         // directives or more would double the copies per occurrence, so those are one
@@ -285,6 +295,32 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.mut_keys[i].places.push((fetch, n, dirs));
         }
         self.mut_keys[i].occurrences.push(mine);
+    }
+
+    /// A mutation field the document repeats is one field at its first place: the later
+    /// ones' selections go there now, before the next root field can join its request. Planned
+    /// when reached, the next field could already sit in the request, or go next to the
+    /// fetches below. Later ones inside a fragment with directives wait for their turn.
+    fn walk_later_ones(&mut self, fid: u32, root_ty: TypeId) {
+        let op = self.op;
+        let key = op.fields[fid as usize].key;
+        let mut later = Vec::new();
+        same_key_fields(op, op.root, key, &mut later);
+        later.retain(|&f| f != fid && !op.masked(f));
+        later.dedup();
+        if later.is_empty() {
+            return;
+        }
+        let i = self.mut_keys.len() - 1;
+        let (sf, sn, sd) = self.mut_keys[i].places[0];
+        for &f in &later {
+            let mut node = sn;
+            for d in cond_dirs(op, sd) {
+                node = self.get_or_append_child(node, SelectionKind::Cond(d));
+            }
+            self.root_walk(sf, node, root_ty, NONE, f);
+        }
+        self.mut_keys[i].prewalked = later;
     }
 
     /// The `nones` entry for `atoms`, shared by equal ones made the same way (`defer`: by
@@ -824,6 +860,30 @@ pub(super) struct MutationKey {
     occurrences: Vec<Vec<Span>>,
     /// where it may run: (fetch, node, the field's own directives)
     places: Vec<(u32, u32, Span)>,
+    /// later occurrences already walked into the first place
+    prewalked: Vec<u32>,
+}
+
+/// Root fields with response key `key` in `set`, through fragments without directives
+fn same_key_fields(op: &Op, set: u32, key: u32, out: &mut Vec<u32>) {
+    for &sel in op.set(set) {
+        let (dirs, inner) = match sel {
+            Sel::Field(f) => {
+                if op.fields[f as usize].key == key && !out.contains(&f) {
+                    out.push(f);
+                }
+                continue;
+            }
+            Sel::Inline(i) => (op.inlines[i as usize].dirs, op.inlines[i as usize].set),
+            Sel::Spread(sid) => {
+                let sp = &op.spreads[sid as usize];
+                (sp.dirs, op.frags[sp.frag as usize].set)
+            }
+        };
+        if dirs.0 == dirs.1 {
+            same_key_fields(op, inner, key, out);
+        }
+    }
 }
 
 /// A root-level `... @defer` fragment, planned after the rest of the root

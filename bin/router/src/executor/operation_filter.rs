@@ -109,6 +109,8 @@ pub fn filter_doc<'exec>(
     operation_name: Option<&str>,
     root_type_name: &'exec str,
     variable_payload: &'exec CoerceVariablesPayload,
+    // `@defer` counts only when the router defers: off, a null goes right through it
+    defer: bool,
     mut visitor: impl FnMut(&Selection<'exec>) -> FilterDecision,
 ) -> Result<OperationFilterOutput<'exec>, OperationFilterError> {
     let Some(op) = doc
@@ -122,6 +124,7 @@ pub fn filter_doc<'exec>(
         schema_metadata,
         doc,
         variable_payload,
+        defer,
         decisions: HashMap::default(),
         seen: ahash::HashSet::default(),
         path: Vec::new(),
@@ -145,6 +148,8 @@ struct DocContext<'exec> {
     schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
+    /// whether `@defer` defers at all
+    defer: bool,
     decisions: HashMap<(&'exec str, &'exec str), FilterDecision>,
     /// where errors were reported, so a field reached twice gets one
     seen: ahash::HashSet<Vec<PathSegment<'exec>>>,
@@ -487,6 +492,9 @@ impl<'exec> DocContext<'exec> {
     }
 
     fn is_deferred(&self, dirs: &'exec [DocDir<'exec>]) -> bool {
+        if !self.defer {
+            return false;
+        }
         let Some(defer) = dirs.iter().find(|d| d.name == "defer") else {
             return false;
         };

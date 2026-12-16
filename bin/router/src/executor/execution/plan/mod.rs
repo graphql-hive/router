@@ -74,6 +74,7 @@ mod variables;
 pub(crate) use self::driver::*;
 pub(crate) use self::incremental::*;
 pub(crate) use self::merge::*;
+pub(crate) use self::subgraph::with_query_plan;
 use self::subgraph::*;
 pub(crate) use self::subscription::*;
 

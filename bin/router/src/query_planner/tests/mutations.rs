@@ -1605,12 +1605,12 @@ fn equal_root_fragments_of_one_fetch_keep_their_order() -> Result<(), Box<dyn Er
       out
         {
           a: multiply(by: 1) @include(if: $on)
-          b: multiply(by: 2)
           ... on Mutation @include(if: $on) { a: multiply(by: 1) }
+          b: multiply(by: 2)
           ... on Mutation @skip(if: $on) { a: multiply(by: 1) }
           c: multiply(by: 3) @include(if: $on)
-          d: multiply(by: 4)
           ... on Mutation @include(if: $on) { c: multiply(by: 3) }
+          d: multiply(by: 4)
           ... on Mutation @skip(if: $on) { c: multiply(by: 3) }
         }
       vars

@@ -202,7 +202,9 @@ story.
   when nothing was planned after the previous one; a root mutation request waits for every
   earlier request. Before sending the next root field, the fields so far are written (dry) and
   checked: if they null `data`, the rest is never sent. A field that comes back null with no
-  error doesn't stop the mutation. (26e9c47c8, b05e49307, 8ab5c05f9, 35e17e96c)
+  error doesn't stop the mutation. (26e9c47c8, b05e49307, 8ab5c05f9, 35e17e96c) A repeated
+  field is one field at its first place: the later copies' selections are walked there right
+  away, so the next field never joins its request or runs next to fetches below it.
 - **A mutation field repeated under many conditions plans in linear size.** A later copy runs
   only when every earlier one is off; as exclusive branches that doubled per copy (20 copies =
   2^20 branches, 30+ s). Each earlier copy with 2+ directives becomes one `$__none_k` computed
@@ -335,7 +337,9 @@ story.
   the router's own `NON_NULL_VIOLATION`s too. (f1024c976, 98044b98c)
 - **The router's own `NON_NULL_VIOLATION`s are found while writing**, after the end hooks and
   `on_graphql_error` (their patches can add or remove nulls): plugins don't see them and can't
-  change them or the status for them. They're recorded and reach the client.
+  change them or the status for them. They're recorded and reach the client. In @defer parts
+  it's different: they're found before `on_graphql_error` runs for that part, so it sees them
+  and can rewrite them, but the status it gives back is ignored (the head already went out).
 - **A failing header rule fails only its requests** (`HEADER_PROPAGATION_FAILURE`), not the
   whole response. (7fb790602)
 - **`partial_response` is read from the written response**, and so is the usage report's error

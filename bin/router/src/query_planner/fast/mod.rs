@@ -868,11 +868,22 @@ type Product @join__type(graph: A) { sku: String! label: String }
         while !run.is_done() {
             out.clear();
             run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                break;
+            }
             for prepared in out.drain(..) {
                 let body = String::from_utf8(prepared.body).unwrap();
                 let reply = answer(&body);
                 sent.push(body);
-                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+                let done =
+                    run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+                // the caller adds a subgraph's errors, as the pipeline does
+                if let crate::fast_exec::Completion::Done {
+                    errors: Some(_), ..
+                } = done
+                {
+                    run.error(br#"{"message":"subgraph error"}"#);
+                }
             }
         }
         (String::from_utf8(run.finish().0).unwrap(), sent)
@@ -1201,6 +1212,143 @@ type P @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             "{}",
             entities[0]
         );
+    }
+
+    // a mutation field the document repeats is one field at its first place: what the later
+    // one asks for from another subgraph comes before the next fields run, and a null that
+    // takes `data` out stops them
+    #[test]
+    fn a_repeated_mutation_field_finishes_before_the_next() {
+        const SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ok: Boolean }
+type Mutation @join__type(graph: A) @join__type(graph: B) {
+  create: User! @join__field(graph: A)
+  otherA: Int @join__field(graph: A)
+  otherB: Int @join__field(graph: B)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  secret: String! @join__field(graph: B)
+}
+"#;
+        let query = "mutation { create { id } otherA otherB create { secret } }";
+        let answer = |secret: &'static str| {
+            move |body: &str| -> &'static str {
+                if body.contains("_entities") {
+                    secret
+                } else if body.contains("create") {
+                    r#"{"data":{"create":{"__typename":"User","id":"1"}}}"#
+                } else if body.contains("otherA") {
+                    r#"{"data":{"otherA":1}}"#
+                } else {
+                    r#"{"data":{"otherB":2}}"#
+                }
+            }
+        };
+        let (response, sent) = run_with(
+            SDL,
+            query,
+            answer(r#"{"data":{"_entities":[{"secret":"s"}]}}"#),
+        );
+        let order: Vec<&str> = sent
+            .iter()
+            .map(|b| {
+                ["_entities", "create", "otherA", "otherB"]
+                    .into_iter()
+                    .find(|k| b.contains(k))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["create", "_entities", "otherA", "otherB"],
+            "{sent:#?}"
+        );
+        assert!(response.contains(r#""otherB":2"#), "{response}");
+        let (response, sent) = run_with(
+            SDL,
+            query,
+            answer(r#"{"data":{"_entities":[{"secret":null}]},"errors":[{"message":"no"}]}"#),
+        );
+        assert!(
+            !sent.iter().any(|b| b.contains("other")),
+            "{response}\n{sent:#?}"
+        );
+    }
+
+    // one entity at `a` and `b` (one `_entities` item for both): `a.profile.x` and
+    // `b.profile.x` are other fields, each keeps its own
+    #[test]
+    fn a_shared_entity_keeps_each_places_nested_fields() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { a: User b: User }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  profile: Profile @join__field(graph: B)
+}
+type Profile @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  firstName: String @join__field(graph: C)
+  lastName: String @join__field(graph: C)
+}
+"#;
+        let (response, sent) = run_with(
+            SDL,
+            "{ a { id profile { x: firstName } } b { id profile { x: lastName } } }",
+            |body| {
+                if body.contains("_e0") {
+                    r#"{"data":{"_e0":[{"x":"Alice"}],"_e1":[{"x":"Smith"}]}}"#
+                } else if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"profile":{"__typename":"Profile","id":"p1"}}]}}"#
+                } else {
+                    r#"{"data":{"a":{"__typename":"User","id":"1"},"b":{"__typename":"User","id":"1"}}}"#
+                }
+            },
+        );
+        assert_eq!(
+            response,
+            r#"{"data":{"a":{"id":"1","profile":{"x":"Alice"}},"b":{"id":"1","profile":{"x":"Smith"}}}}"#,
+            "{sent:#?}"
+        );
+    }
+
+    // `[String]` and `[[String]]` under one name on two union members clash too: the
+    // planner-added copy gets an alias
+    #[test]
+    fn list_depths_apart_get_an_alias() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { u: U }
+union U @join__type(graph: A) @join__unionMember(graph: A, member: "A") @join__unionMember(graph: A, member: "B") = A | B
+type A @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  tags: [String] @join__field(graph: A) @join__field(graph: B, external: true)
+  extraA: String @join__field(graph: B, requires: "tags")
+}
+type B @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  tags: [[String]] @join__field(graph: A) @join__field(graph: B, external: true)
+  extraB: String @join__field(graph: B, requires: "tags")
+}
+"#;
+        let texts = request_texts(SDL, "{ u { ... on A { extraA } ... on B { extraB } } }");
+        let root = texts.iter().find(|t| t.contains("{u{")).unwrap();
+        assert!(root.contains(":tags"), "{texts:#?}");
     }
 
     const NODES: &str = r#"
@@ -2183,6 +2331,132 @@ type Review @join__type(graph: A, key: "id") { id: ID! body: String }
             .filter(|(_, t)| reads(t, "reviews") != 1 || reads(t, "...on Review") == 0)
             .collect();
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    const DEFER_LISTS: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User pet: Pet products: [Product] }
+type User @join__type(graph: A, key: "id") { id: ID! name: String profile: Profile reviews: [Review] feed: [Entry] }
+type Profile @join__type(graph: A, key: "id") { id: ID! reviews: [Review] }
+type Review @join__type(graph: A, key: "id") { id: ID! body: String }
+type Product @join__type(graph: A, key: "id") { id: ID! name: String }
+interface Entry @join__type(graph: A) { id: ID! text: String }
+type Post implements Entry @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Entry") { id: ID! text: String }
+type Comment implements Entry @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Entry") { id: ID! text: String }
+interface Node @join__type(graph: A, key: "id") { id: ID! reviews: [Review] }
+interface Pet implements Node @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Node") { id: ID! reviews: [Review] }
+type Dog implements Pet & Node @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Pet") @join__implements(graph: A, interface: "Node") { id: ID! reviews: [Review] }
+"#;
+
+    /// How many requests read `field` for `query` on `DEFER_LISTS`, and the texts
+    fn defer_list_reads(query: &str, field: &str) -> (usize, Vec<String>) {
+        let texts = request_texts(DEFER_LISTS, query);
+        (reads(&texts, field), texts)
+    }
+
+    // a list under a type condition on an interface `Pet` implements: still the list the
+    // deferred children go below by key
+    #[test]
+    fn deferred_list_under_a_super_interface_condition_reads_once() {
+        let q = "{ pet { ... on Node { id reviews { id } } ... @defer { reviews { body } } } }";
+        let (n, texts) = defer_list_reads(q, "reviews");
+        assert!(n == 1 && reads(&texts, "...on Review") == 1, "{texts:#?}");
+    }
+
+    // a list of interface values is one list too: the deferred children don't read it again
+    #[test]
+    fn deferred_children_of_an_interface_list_read_it_once() {
+        let q = "{ me { id feed { id } ... @defer { feed { text } } } }";
+        let (n, texts) = defer_list_reads(q, "feed");
+        assert_eq!(n, 1, "{texts:#?}");
+    }
+
+    // `@include(if: true)` and `@skip(if: false)` are always on: the list is still the one the
+    // deferred names go below
+    #[test]
+    fn always_on_condition_keeps_a_shared_list() {
+        for q in [
+            "{ products @include(if: true) { id } ... @defer { products { name } } }",
+            "{ products @skip(if: false) { id } ... @defer { products { name } } }",
+        ] {
+            let (n, texts) = defer_list_reads(q, "products");
+            assert_eq!(n, 1, "{q}\n{texts:#?}");
+        }
+    }
+
+    // the list written in a later copy of the parent field is found too
+    #[test]
+    fn deferred_list_in_a_later_copy_of_the_parent_reads_once() {
+        let q = "{ me { id ... @defer { reviews { body } } } me { reviews { id } } }";
+        let (n, texts) = defer_list_reads(q, "reviews");
+        assert!(n == 1 && reads(&texts, "...on Review") == 1, "{texts:#?}");
+    }
+
+    // a deferred field written plainly after the fragment too is in the first part already
+    #[test]
+    fn deferred_field_written_again_after_needs_no_fetch() {
+        let q = "{ me { id ... @defer { name } name } }";
+        let texts = request_texts(DEFER_LISTS, q);
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+    }
+
+    /// Every part of the response for `query` with `variables` and `@defer` on, every
+    /// request answered by `answer(body)`
+    fn run_deferred(
+        sdl: &str,
+        query: &str,
+        variables: &[u8],
+        answer: impl Fn(&str) -> &'static str,
+    ) -> (String, Vec<String>) {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                break;
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let reply = answer(&body);
+                sent.push(body);
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        let all = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        (all, sent)
+    }
+
+    // a copy of the parent with its own `@include` isn't where the deferred list goes: off,
+    // it isn't there at all and the reviews would be lost
+    #[test]
+    fn deferred_list_skips_a_conditional_copy_of_the_parent() {
+        let q = "query($show: Boolean!) { me { profile @include(if: $show) { reviews { id } } ...F } } fragment F on User { profile { id ... @defer { reviews { body } } } }";
+        let (all, sent) = run_deferred(DEFER_LISTS, q, br#"{"show":false}"#, |body| {
+            if body.contains("...on Profile") {
+                r#"{"data":{"_entities":[{"reviews":[{"body":"b1"}]}]}}"#
+            } else if body.contains("...on Review") {
+                r#"{"data":{"_entities":[{"body":"b1"}]}}"#
+            } else {
+                r#"{"data":{"me":{"profile":{"id":"p1","__typename":"Profile"}}}}"#
+            }
+        });
+        assert!(
+            all.contains(r#""reviews":[{"body":"b1"}]"#),
+            "{all}\n{sent:#?}"
+        );
     }
 
     // a list with `@requires` is still one list: its deferred children come by key

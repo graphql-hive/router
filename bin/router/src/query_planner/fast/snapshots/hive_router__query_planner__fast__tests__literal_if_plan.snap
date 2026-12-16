@@ -5,7 +5,7 @@ expression: "plan(\"{ me { name @include(if: true) id @skip(if: true) reviews @s
 QueryPlan {
   Sequence {
     Fetch(service: "accounts") {
-      {me{name @include(if:true) __typename id}}
+      {me{name __typename id}}
     },
     Flatten(path: "me") {
       Fetch(service: "reviews") {
@@ -15,7 +15,7 @@ QueryPlan {
             id
           }
         } =>
-        query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews @skip(if:false){body}}}}
+        query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}
       },
     },
   },
