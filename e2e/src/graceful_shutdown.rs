@@ -9,8 +9,8 @@ mod graceful_shutdown_tests {
     use tokio::net::TcpStream;
 
     use crate::testkit::{
-        get_available_port, supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter,
-        TestSubgraphs,
+        get_available_port, supergraph_temp_file_with_subgraphs, websocket::RawWebSocketClient,
+        ClientResponseExt, TestRouter, TestSubgraphs,
     };
 
     /// Graceful shutdown (`ntex`'s `Server::stop(true)`, triggered on `SIGTERM` in
@@ -300,5 +300,75 @@ mod graceful_shutdown_tests {
             body["data"]["topProducts"].is_array(),
             "expected a full GraphQL response, got: {body:?}"
         );
+    }
+
+    /// The test router wires the server's stop to the open WebSockets itself, so this checks the
+    /// wiring of the real binary: on `SIGTERM`, a client WebSocket is closed with `1001` (going
+    /// away) instead of being dropped.
+    ///
+    /// Ignored by default for the same reason as the test above, CI runs it.
+    #[ntex::test]
+    #[ignore = "painful to run locally, but that's the only real way to test a real shutdown through SIGTERM"]
+    async fn should_send_going_away_to_websockets_on_real_sigterm() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("e2e crate must be a workspace member");
+        let binary_path = workspace_root.join("target/debug/hive_router");
+        assert!(
+            binary_path.exists(),
+            "hive_router binary not found at {binary_path:?}, build it first with: \
+             cargo build -p hive-router --bin hive_router --features testing"
+        );
+
+        let supergraph_path = concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql");
+        let port = get_available_port();
+
+        let mut child = tokio::process::Command::new(&binary_path)
+            .env("SUPERGRAPH_FILE_PATH", supergraph_path)
+            .env("PORT", port.to_string())
+            .env("WEBSOCKET_ENABLED", "true")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to spawn hive_router subprocess");
+        let pid = child.id().expect("spawned child must have a pid");
+
+        let client = reqwest::Client::new();
+        let readiness_url = format!("http://127.0.0.1:{port}/readiness");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(res) = client.get(&readiness_url).send().await {
+                    if res.status().is_success() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("hive_router subprocess did not become ready in time");
+
+        let addr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid socket address");
+        let mut websocket = RawWebSocketClient::connect(addr, "/graphql").await;
+        websocket.init().await;
+
+        let kill_status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("failed to send SIGTERM to the hive_router subprocess");
+        assert!(kill_status.success(), "kill -TERM failed");
+
+        let code = tokio::time::timeout(Duration::from_secs(10), websocket.close_code())
+            .await
+            .expect("the websocket stayed open after SIGTERM");
+        assert_eq!(code, Some(1001), "expected a going away close frame");
+
+        tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .expect("hive_router subprocess did not exit after SIGTERM")
+            .expect("failed to wait on hive_router subprocess");
     }
 }

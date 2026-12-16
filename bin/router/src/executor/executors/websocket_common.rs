@@ -1,5 +1,7 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration, time::Instant};
 
+use crate::background_tasks::CancellationToken;
+use crate::config::websocket::{WebSocketHeartbeatConfig, WebSocketHeartbeatTimeoutAction};
 use crate::telemetry::logging::targets;
 use ntex::{
     channel::oneshot,
@@ -70,34 +72,33 @@ impl<T> WsState<T> {
     }
 }
 
-/// Heartbeat ping interval.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-/// Peer response to heartbeat timeout.
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Handshake message received timeout.
+/// How long the router waits for the peer's handshake message by default.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Ping peer every heartbeat interval.
+/// Ping peer every heartbeat interval, and close the connection with a peer that stopped
+/// responding. When `going_away` is cancelled, the peer is told the server is going away (`1001`)
+/// and the task ends.
 pub async fn heartbeat<T>(
     state: Rc<RefCell<WsState<T>>>,
     sink: WsSink,
     mut stop_rx: oneshot::Receiver<()>,
+    config: WebSocketHeartbeatConfig,
+    going_away: Option<CancellationToken>,
 ) {
+    let going_away = async {
+        match going_away {
+            Some(token) => token.cancelled_owned().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(going_away);
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {
-                if Instant::now().duration_since(state.borrow().last_heartbeat) > HEARTBEAT_TIMEOUT
+            _ = tokio::time::sleep(config.interval) => {
+                if Instant::now().duration_since(state.borrow().last_heartbeat) > config.timeout
                 {
                     debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket heartbeat timeout, closing connection");
-
-                    let _ = sink
-                        .send(ws::Message::Close(Some(
-                            // client is violating the WebSocket protocol by not responding
-                            // to the PING frames with PONG frames as required by the spec,
-                            // so we use the "Protocol Error" to close the connection
-                            ws::CloseCode::Protocol.into(),
-                        )))
-                        .await;
+                    close_unresponsive_peer(&sink, config.on_timeout).await;
                     return;
                 }
                 if sink
@@ -110,9 +111,29 @@ pub async fn heartbeat<T>(
                     return;
                 }
             }
+            _ = &mut going_away => {
+                debug!(target: targets::WEBSOCKET_SERVER, "Server is shutting down, closing WebSocket connection");
+                let _ = sink.send(ws::Message::Close(Some(ws::CloseCode::Away.into()))).await;
+                return;
+            }
             _ = &mut stop_rx => return,
         }
     }
+}
+
+async fn close_unresponsive_peer(sink: &WsSink, action: WebSocketHeartbeatTimeoutAction) {
+    if action == WebSocketHeartbeatTimeoutAction::Terminate {
+        sink.io().terminate();
+        return;
+    }
+    let _ = sink
+        .send(ws::Message::Close(Some(
+            // the peer is violating the WebSocket protocol by not responding
+            // to the PING frames with PONG frames as required by the spec,
+            // so we use the "Protocol Error" to close the connection
+            ws::CloseCode::Protocol.into(),
+        )))
+        .await;
 }
 
 /// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided
@@ -121,10 +142,11 @@ pub async fn handshake_timeout<T>(
     state: Rc<RefCell<WsState<T>>>,
     sink: WsSink,
     mut stop_rx: oneshot::Receiver<()>,
+    timeout: Duration,
     timeout_close_code: CloseCode,
 ) {
     tokio::select! {
-        _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => {
+        _ = tokio::time::sleep(timeout) => {
             // handshake_received should always be here false, but double check
             // just to avoid any potential race conditions
             if !state.borrow().handshake_received {

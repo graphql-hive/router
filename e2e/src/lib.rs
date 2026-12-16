@@ -123,6 +123,8 @@ mod variables_coercion;
 #[cfg(test)]
 mod websocket;
 #[cfg(test)]
+mod websocket_keepalive;
+#[cfg(test)]
 mod websocket_pool;
 
 pub use insta;

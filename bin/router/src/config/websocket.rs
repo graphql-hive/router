@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 
 use crate::config::primitives::{absolute_path::AbsolutePath, http_header::HttpHeaderName};
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct WebSocketConfig {
@@ -39,6 +41,146 @@ pub struct WebSocketConfig {
     /// By default, the extension is not accepted.
     #[serde(default)]
     pub permessage_deflate: bool,
+
+    /// How long a client has to send `connection_init` after the WebSocket connection opens.
+    ///
+    /// A client that doesn't send it in time is disconnected with the `4408` close code, as the
+    /// GraphQL over WebSocket protocol requires.
+    ///
+    /// Defaults to 10 seconds.
+    #[serde(
+        default = "default_connection_init_timeout",
+        deserialize_with = "deserialize_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub connection_init_timeout: Duration,
+
+    /// How the router checks that connected clients are still there.
+    ///
+    /// The router sends a WebSocket ping frame to every client connection, and disconnects a
+    /// client that sends neither a pong nor a ping frame within `timeout`.
+    ///
+    /// ```yaml
+    /// websocket:
+    ///   enabled: true
+    ///   heartbeat:
+    ///     interval: 15s
+    ///     timeout: 30s
+    ///     on_timeout: terminate
+    /// ```
+    #[serde(default, deserialize_with = "deserialize_heartbeat")]
+    pub heartbeat: WebSocketHeartbeatConfig,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: None,
+            headers: WebSocketHeadersConfig::default(),
+            permessage_deflate: false,
+            connection_init_timeout: default_connection_init_timeout(),
+            heartbeat: WebSocketHeartbeatConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WebSocketHeartbeatConfig {
+    /// How often the router pings each client.
+    ///
+    /// Defaults to 5 seconds.
+    #[serde(
+        default = "default_heartbeat_interval",
+        deserialize_with = "deserialize_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub interval: Duration,
+
+    /// How long a client can go without sending a pong or ping frame before the router
+    /// disconnects it. Must be longer than `interval`.
+    ///
+    /// Defaults to 10 seconds.
+    #[serde(
+        default = "default_heartbeat_timeout",
+        deserialize_with = "deserialize_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub timeout: Duration,
+
+    /// How the router disconnects a client that missed the heartbeat `timeout`.
+    #[serde(default)]
+    pub on_timeout: WebSocketHeartbeatTimeoutAction,
+}
+
+impl Default for WebSocketHeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            interval: default_heartbeat_interval(),
+            timeout: default_heartbeat_timeout(),
+            on_timeout: WebSocketHeartbeatTimeoutAction::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum WebSocketHeartbeatTimeoutAction {
+    /// Sends a close frame with the `1002` (protocol error) code. This is the default.
+    ///
+    /// Some clients treat `1002` as fatal and stop reconnecting, `graphql-ws` among them.
+    #[default]
+    Close,
+    /// Drops the connection without a close frame, the way RFC 6455 fails a connection.
+    ///
+    /// The client sees an abnormal closure (`1006`), which clients like `graphql-ws` reconnect
+    /// after. A client that stopped answering pings is often not reading at all, so it wouldn't
+    /// see a close frame anyway.
+    Terminate,
+}
+
+fn default_connection_init_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
+fn default_heartbeat_interval() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn default_heartbeat_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
+/// `humantime_serde` that refuses `0s`, which would ping nonstop or disconnect right away.
+fn deserialize_nonzero_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let value: Duration = humantime_serde::deserialize(deserializer)?;
+    if value.is_zero() {
+        return Err(de::Error::custom("must be more than 0s"));
+    }
+    Ok(value)
+}
+
+/// A timeout that isn't longer than the interval disconnects every client at the first ping.
+fn deserialize_heartbeat<'de, D>(deserializer: D) -> Result<WebSocketHeartbeatConfig, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let heartbeat = WebSocketHeartbeatConfig::deserialize(deserializer)?;
+    if heartbeat.timeout <= heartbeat.interval {
+        return Err(de::Error::custom(
+            "heartbeat timeout must be longer than the heartbeat interval",
+        ));
+    }
+    Ok(heartbeat)
 }
 
 #[derive(Default, Deserialize, Serialize, JsonSchema, Debug)]
@@ -159,5 +301,95 @@ impl WebSocketHeadersConfig {
             self.source,
             WebSocketHeadersSource::Operation | WebSocketHeadersSource::Both
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{WebSocketConfig, WebSocketHeartbeatConfig, WebSocketHeartbeatTimeoutAction};
+
+    #[test]
+    fn timers_default_to_the_previous_hardcoded_values() {
+        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
+
+        assert_eq!(config.connection_init_timeout, Duration::from_secs(10));
+        assert_eq!(config.heartbeat, WebSocketHeartbeatConfig::default());
+        assert_eq!(config.heartbeat.interval, Duration::from_secs(5));
+        assert_eq!(config.heartbeat.timeout, Duration::from_secs(10));
+        assert_eq!(
+            config.heartbeat.on_timeout,
+            WebSocketHeartbeatTimeoutAction::Close
+        );
+    }
+
+    #[test]
+    fn timers_accept_human_readable_durations() {
+        let config: WebSocketConfig = serde_json::from_str(
+            r#"{
+                "connection_init_timeout": "3s",
+                "heartbeat": { "interval": "12s", "timeout": "500ms 23s", "on_timeout": "terminate" }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.connection_init_timeout, Duration::from_secs(3));
+        assert_eq!(config.heartbeat.interval, Duration::from_secs(12));
+        assert_eq!(config.heartbeat.timeout, Duration::from_millis(23_500));
+        assert_eq!(
+            config.heartbeat.on_timeout,
+            WebSocketHeartbeatTimeoutAction::Terminate
+        );
+    }
+
+    #[test]
+    fn a_partial_heartbeat_keeps_the_other_defaults() {
+        let config: WebSocketConfig =
+            serde_json::from_str(r#"{ "heartbeat": { "timeout": "1m" } }"#).unwrap();
+
+        assert_eq!(config.heartbeat.interval, Duration::from_secs(5));
+        assert_eq!(config.heartbeat.timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn timers_refuse_zero() {
+        for json in [
+            r#"{ "connection_init_timeout": "0s" }"#,
+            r#"{ "heartbeat": { "interval": "0s" } }"#,
+            r#"{ "heartbeat": { "timeout": "0s" } }"#,
+        ] {
+            let err = serde_json::from_str::<WebSocketConfig>(json)
+                .expect_err(json)
+                .to_string();
+            assert!(err.contains("must be more than 0s"), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn heartbeat_timeout_must_be_longer_than_the_interval() {
+        for json in [
+            r#"{ "heartbeat": { "interval": "10s" } }"#,
+            r#"{ "heartbeat": { "interval": "5s", "timeout": "4s" } }"#,
+        ] {
+            let err = serde_json::from_str::<WebSocketConfig>(json)
+                .expect_err(json)
+                .to_string();
+            assert!(
+                err.contains("heartbeat timeout must be longer than the heartbeat interval"),
+                "{json}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn timers_serialize_back_to_duration_strings() {
+        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+
+        assert_eq!(json["connection_init_timeout"], "10s");
+        assert_eq!(json["heartbeat"]["interval"], "5s");
+        assert_eq!(json["heartbeat"]["timeout"], "10s");
+        assert_eq!(json["heartbeat"]["on_timeout"], "close");
     }
 }

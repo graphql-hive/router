@@ -201,11 +201,19 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
             }
 
-            rt::spawn(heartbeat(self.state.clone(), sink.clone(), heartbeat_rx));
+            let config = &self.shared_state.router_config.websocket;
+            rt::spawn(heartbeat(
+                self.state.clone(),
+                sink.clone(),
+                heartbeat_rx,
+                config.heartbeat,
+                Some(self.shared_state.server_shutdown.clone()),
+            ));
             rt::spawn(handshake_timeout(
                 self.state.clone(),
                 sink,
                 acknowledged_rx,
+                config.connection_init_timeout,
                 CloseCode::ConnectionInitTimeout,
             ));
         }
