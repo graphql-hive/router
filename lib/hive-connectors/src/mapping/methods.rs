@@ -365,10 +365,12 @@ impl Eval<'_> {
                 let text = match data {
                     Value::String(text) => text,
                     Value::Number(value) => {
-                        number = value.as_i64().map_or_else(
-                            || value.as_f64().unwrap().trunc().to_string(),
-                            |n| n.to_string(),
-                        );
+                        // the cast truncates and saturates before the digits are read in the requested base.
+                        number = match value.as_i64() {
+                            Some(n) => n,
+                            None => value.as_f64()? as i64,
+                        }
+                        .to_string();
                         &number
                     }
                     _ => return fail(self),
