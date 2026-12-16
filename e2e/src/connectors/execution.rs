@@ -92,6 +92,60 @@ async fn should_project_root_aliases_and_isolate_headers() {
 }
 
 #[ntex::test]
+async fn should_project_aliased_typenames_on_abstract_results() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql")
+            .replace("  title: String", "  related: Node @join__field(graph: NODES)\n  title: String")
+            .replace(r#"selection: "id""#, r#"selection: """
+                ... kind->match(
+                    ['book', {__typename: 'Book', title, related: {__typename: 'Film'}}],
+                    ['film', {__typename: 'Film', director}]
+                )
+            """"#),
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "supergraph: {{ source: file, path: {} }}",
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::NODES_ORIGINS)
+        .build()
+        .start()
+        .await;
+    let nodes = server
+        .mock("GET", "/")
+        .with_body(r#"[{"kind":"book","title":"Dune"},{"kind":"film","director":"Villeneuve"}]"#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            "query($skip: Boolean!) { nodes {
+                type: __typename
+                ... on Book { title related { hidden: __typename @skip(if: $skip) kind: __typename } }
+                ... on Film { __typename director }
+            } }",
+            Some(sonic_rs::json!({"skip": true})),
+            None,
+        )
+        .await
+        .string_body()
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap(),
+        json!({"data":{"nodes":[
+            {"type":"Book", "title":"Dune", "related":{"kind":"Film"}},
+            {"type":"Film", "__typename":"Film", "director":"Villeneuve"}
+        ]}})
+    );
+    nodes.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_prune_unrequested_fields_before_mapping_abstract_results() {
     let mut server = mockito::Server::new_async().await;
     let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
@@ -132,14 +186,14 @@ async fn should_prune_unrequested_fields_before_mapping_abstract_results() {
         .create_async()
         .await;
     let response = router
-        .send_graphql_request("{ list: nodes { key: id __typename } }", None, None)
+        .send_graphql_request("{ list: nodes { key: id type: __typename } }", None, None)
         .await
         .string_body()
         .await;
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
         json!({"data":{"list":[
-            {"key":"1", "__typename":"Book"}, {"key":"2", "__typename":"Film"}
+            {"key":"1", "type":"Book"}, {"key":"2", "type":"Film"}
         ]}})
     );
     nodes.assert_async().await;

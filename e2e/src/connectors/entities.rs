@@ -673,7 +673,7 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
     let nodes = server
         .mock("GET", "/")
         .with_body(r#"[{"id":"film","kind":"film"},{"id":"book","kind":"book"}]"#)
-        .expect(3)
+        .expect(4)
         .create_async()
         .await;
     let film = server.mock("GET", "/film").expect(0).create_async().await;
@@ -693,6 +693,7 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
     for query in [
         "{ nodes { id ... on Film { director } } }",
         "{ nodes { id __typename } }",
+        "{ nodes { id kind: __typename } }",
     ] {
         let body = router
             .send_graphql_request(query, None, None)
@@ -724,7 +725,7 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
             })
         })
         .collect::<Vec<_>>();
-    assert_eq!(unresolved.len(), 2, "{unresolved:?}");
+    assert_eq!(unresolved.len(), 3, "{unresolved:?}");
     for log in unresolved {
         assert_eq!(log["target"], "router::executor");
         assert_eq!(log["coordinate"], "nodes:Query.nodes[0]");
