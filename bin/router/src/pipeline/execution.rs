@@ -3,9 +3,8 @@ use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::jwt_forward::JwtAuthForwardingPlan;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::execution::plan::{
-    execute_query_plan_with_context, CoerceVariablesPayload, DeferExecution,
-    ExecutionResultExtensions, PlanExecutionOutput, QueryPlanExecutionOpts,
-    QueryPlanExecutionResult,
+    execute_query_plan, CoerceVariablesPayload, DeferExecution, ExecutionResultExtensions,
+    PlanExecutionOutput, QueryPlanExecutionOpts, QueryPlanExecutionResult,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -47,31 +46,7 @@ pub struct PlannedRequest<'req> {
     pub defer: Option<DeferExecution>,
 }
 
-#[inline]
 pub async fn execute_plan<'exec>(
-    supergraph: &SelectedSupergraph,
-    app_state: &RouterSharedState,
-    planned_request: PlannedRequest<'exec>,
-    span: GraphQLOperationSpan,
-    response_header_sink: ResponseHeaderSink,
-) -> Result<QueryPlanExecutionResult, PipelineError> {
-    let context = planned_request
-        .plugin_req_state
-        .as_ref()
-        .map(|state| state.request_context.clone())
-        .unwrap_or_default();
-    execute_plan_with_context(
-        supergraph,
-        app_state,
-        planned_request,
-        span,
-        response_header_sink,
-        context,
-    )
-    .await
-}
-
-pub(super) async fn execute_plan_with_context<'exec>(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
     planned_request: PlannedRequest<'exec>,
@@ -225,7 +200,7 @@ pub(super) async fn execute_plan_with_context<'exec>(
             defer: planned_request.defer,
         };
         // boxed, so the handler future doesn't carry the run's state while it waits for a permit
-        let result = Box::pin(execute_query_plan_with_context(request_context, opts)).await;
+        let result = Box::pin(execute_query_plan(request_context, opts)).await;
         // the run finished, so it's timed; a run cut short drops the permit untimed
         if let Some(permit) = permit {
             permit.finish();
