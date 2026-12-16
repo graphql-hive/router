@@ -314,6 +314,22 @@ fn path_rejects_unknown_and_nullable_segments() {
 }
 
 #[test]
+fn codec_methods_are_available_in_all_connect_versions() {
+    let mut schema = schema();
+    for version in [V0_1, V0_2, V0_3, V0_4] {
+        schema.version = version;
+        let input = directives(json!({
+            "http": {
+                "POST": "https://a/{$args.id->encode('base64url')}",
+                "body": "$args.id->encode('json')->decode('json')"
+            },
+            "selection": "$->decode('base64')"
+        }));
+        assert!(codes(&schema, input).is_empty(), "{version:?}");
+    }
+}
+
+#[test]
 fn method_inputs_and_selection_references() {
     let mut schema = schema();
     let args = &mut schema
@@ -344,7 +360,12 @@ fn method_inputs_and_selection_references() {
         for body in ["$args.id->jsonStringify()", "$args.id->jsonParse()"] {
             assert!(codes(&schema, input(body)).is_empty());
         }
-        for body in ["$args.count->first", "$args.id->split(1)"] {
+        for body in [
+            "$args.count->first",
+            "$args.id->split(1)",
+            "$args.id->encode('hex')",
+            "$args.id->decode()",
+        ] {
             assert_eq!(codes(&schema, input(body)), ["INVALID_BODY"]);
         }
         let first = directives(json!({"http":{"GET":"https://a"}, "selection":"$args.ids->first"}));

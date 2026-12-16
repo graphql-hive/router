@@ -283,7 +283,7 @@ fn unknown_arrow_method_only_fails_the_evaluated_path() {
 
 #[test]
 fn public_method_examples() {
-    let input = json!({"markup": "<a>", "count": 2, "items": [{"name": "one", "ok": false}, {"name": "two", "ok": true}]});
+    let input = json!({"markup": "<a>", "codec": "json", "count": 2, "items": [{"name": "one", "ok": false}, {"name": "two", "ok": true}]});
     let vars = Variables::from([("args".into(), json!({"unit": "m"}))]);
     for (text, expected) in [
         (
@@ -300,6 +300,15 @@ fn public_method_examples() {
         ("$.count->match([1, 'one'], [@, 'other'])", json!("other")),
         ("'1'->jsonParse()", json!(1)),
         ("1->jsonStringify()", json!("1")),
+        ("'ab>é'->encode('base64')", json!("YWI+w6k=")),
+        ("'ab>é'->encode('base64url')", json!("YWI-w6k")),
+        ("' YWI-\\nw6k='->decode('base64')", json!("ab>é")),
+        ("'YWI+w6k'->decode('base64url')", json!("ab>é")),
+        ("'w58_eg'->decode('base64url')", json!("ß?z")),
+        ("null->encode('json')", json!("null")),
+        ("{ count: 2 }->encode('json')", json!(r#"{"count":2}"#)),
+        ("'[2, null]'->decode('json')", json!([2, null])),
+        ("$.count->encode($.codec)", json!("2")),
         ("'Éclair'->first", json!("É")),
         ("'bread'->last", json!("d")),
         ("[1, 2, 3]->slice(1, 2)", json!([2])),
@@ -447,6 +456,16 @@ fn public_method_failures() {
         ("'12'->parseInt(1)", None, 1),
         ("'12'->parseInt(10, 16)", None, 1),
         ("'a'->jsonParse", None, 1),
+        ("'x'->encode", None, 1),
+        ("'x'->decode('json', 'base64')", None, 1),
+        ("'x'->encode('BASE64')", None, 1),
+        ("'x'->decode(false)", None, 1),
+        ("'x'->decode($?)", None, 0),
+        ("false->encode('base64')", None, 1),
+        ("42->decode('base64url')", None, 1),
+        ("'a'->decode('json')", None, 1),
+        ("'%%%%'->decode('base64')", None, 1),
+        ("'/w=='->decode('base64url')", None, 1),
         ("1->jsonStringify(true)", None, 1),
         (
             "{ water_temp: 1 WATER_TEMP: 2 }->keysToCamelCase",
@@ -515,6 +534,11 @@ fn selection_shapes_keep_known_fields_and_alternatives() {
     use OutputShape::*;
     let id = Object([("id".into(), Unknown)].into());
     for (text, expected) in [
+        ("$->encode('json')", Text),
+        ("$->decode('base64')", Text),
+        ("$->decode('json')", Unknown),
+        ("$->decode($args.codec)", Unknown),
+        ("$->decode('bogus')", Missing),
         ("id ...$.inner", id.clone()),
         ("...$.inner id", id.clone()),
         ("id ...inner?", id.clone()),

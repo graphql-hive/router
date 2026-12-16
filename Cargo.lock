@@ -2786,6 +2786,7 @@ dependencies = [
 name = "hive-connectors"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "heck 0.5.0",
  "http",
  "indexmap 2.14.2",

@@ -103,6 +103,8 @@ enum Method {
     ParseInt,
     JsonParse,
     JsonStringify,
+    Encode,
+    Decode,
     KeysToCamelCase,
     KeysToCamelCaseDeep,
     Split,
