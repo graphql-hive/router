@@ -82,7 +82,14 @@ use std::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-pub(crate) type ParsedFetches = HashMap<Box<str>, gql::Document>;
+pub(crate) type ParsedFetches = HashMap<Box<str>, ParsedFetch>;
+
+#[derive(Debug)]
+pub(crate) struct ParsedFetch {
+    pub document: gql::Document,
+    // different synthetic services can have identical fetch text
+    pub selections: HashMap<String, hive_connectors::mapping::Selection>,
+}
 
 // Only serialized, to show it. A plan read back from JSON wouldn't have its schedule.
 #[derive(Serialize, Debug, Clone)]
@@ -129,8 +136,13 @@ impl QueryPlan {
         self.parsed_fetches = (!parsed.is_empty()).then(|| Arc::new(parsed));
     }
 
-    pub(crate) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
-        self.parsed_fetches.as_ref()?.get(query)
+    pub(crate) fn parsed_fetch(
+        &self,
+        query: &str,
+        service: &str,
+    ) -> Option<(&gql::Document, &hive_connectors::mapping::Selection)> {
+        let fetch = self.parsed_fetches.as_ref()?.get(query)?;
+        Some((&fetch.document, fetch.selections.get(service)?))
     }
 }
 

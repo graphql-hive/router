@@ -92,6 +92,60 @@ async fn should_project_root_aliases_and_isolate_headers() {
 }
 
 #[ntex::test]
+async fn should_prune_unrequested_fields_before_mapping_abstract_results() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    let mut fields = String::from("  id: ID!");
+    let mut mapping =
+        String::from("id: sku __typename: kind->match(['book', 'Book'], ['film', 'Film'])");
+    for i in 0..48 {
+        fields.push_str(&format!(" extra{i}: String"));
+        mapping.push_str(&format!(" extra{i}: text->split('')->joinNotNull($.text)"));
+    }
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql")
+            .replace("  id: ID!", &fields)
+            .replace(r#"selection: "id""#, &format!(r#"selection: "{mapping}""#)),
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "supergraph: {{ source: file, path: {} }}",
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::NODES_ORIGINS)
+        .build()
+        .start()
+        .await;
+    // evaluating even one extra field would exhaust the mapping budget
+    let nodes = server
+        .mock("GET", "/")
+        .with_body(
+            json!([
+                {"sku": 1, "kind": "book", "text": "x".repeat(8193)},
+                {"sku": 2, "kind": "film"}
+            ])
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request("{ list: nodes { key: id __typename } }", None, None)
+        .await
+        .string_body()
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap(),
+        json!({"data":{"list":[
+            {"key":"1", "__typename":"Book"}, {"key":"2", "__typename":"Film"}
+        ]}})
+    );
+    nodes.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_override_source_url_and_supply_mapping_inputs() {
     let mut server = mockito::Server::new_async().await;
     let upstream = server.url();

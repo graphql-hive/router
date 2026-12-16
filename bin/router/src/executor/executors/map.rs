@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::executor::executors::inflight::InFlightMap;
 use crate::query_planner::planner::plan_nodes::{
-    dependencies::plan_fetches, ParsedFetches, PlanNode, QueryPlan,
+    dependencies::plan_fetches, ParsedFetch, ParsedFetches, PlanNode, QueryPlan,
 };
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::TelemetryContext;
@@ -589,13 +589,24 @@ impl SubgraphExecutorMap {
                     PlanNode::BatchFetch(fetch) => (&fetch.service_name, &fetch.operation),
                     _ => continue,
                 };
-                if self.connectors.contains_key(service) {
-                    let query = operation.document_str.as_ref();
-                    if !parsed.contains_key(query) {
-                        if let Some(document) = parse_operation(query) {
-                            parsed.insert(query.into(), document);
+                if let Some(executor) = self.connectors.get(service) {
+                    use std::collections::hash_map::Entry;
+                    let fetch = match parsed.entry(operation.document_str.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let Some(document) = parse_operation(entry.key()) else {
+                                continue;
+                            };
+                            entry.insert(ParsedFetch {
+                                document,
+                                selections: HashMap::new(),
+                            })
                         }
-                    }
+                    };
+                    fetch
+                        .selections
+                        .entry(service.clone())
+                        .or_insert_with(|| executor.response_selection(&fetch.document));
                 }
             }
             plan.install_parsed_fetches(parsed);
@@ -676,7 +687,13 @@ impl SubgraphExecutorMap {
                 "the operation has no connector state",
             ))?;
             let result = executor
-                .execute(execution_request, timeout, state, client_request)
+                .execute(
+                    subgraph_name,
+                    execution_request,
+                    timeout,
+                    state,
+                    client_request,
+                )
                 .await;
             summary::record(|s| {
                 s.record_subgraph_call_duration(executor.subgraph(), started.elapsed())

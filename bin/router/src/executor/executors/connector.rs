@@ -162,6 +162,7 @@ pub(super) enum BudgetKey {
 }
 
 struct Invocation<'a> {
+    selection: &'a Selection,
     incoming: &'a HeaderMap,
     header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
@@ -213,22 +214,26 @@ impl ConnectorExecutor {
 
     pub(super) async fn execute(
         &self,
+        service: &str,
         request: SubgraphExecutionRequest<'_>,
         timeout: Option<Duration>,
         state: &ConnectorOperationState<'_>,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let parsed;
-        let document = match state.plan.parsed_fetch(request.query) {
-            Some(document) => Some(document),
+        let pruned;
+        let (document, selection) = match state.plan.parsed_fetch(request.query, service) {
+            Some(fetch) => fetch,
             None => {
-                parsed = parse_operation(request.query);
-                parsed.as_ref()
+                parsed = parse_operation(request.query).ok_or(
+                    SubgraphExecutorError::ConnectorInvalidOperation(
+                        "the fetch document could not be parsed",
+                    ),
+                )?;
+                pruned = self.response_selection(&parsed);
+                (&parsed, &pruned)
             }
-        }
-        .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
-            "the fetch document could not be parsed",
-        ))?;
+        };
         let operation = operation::Operation::new(document, &request).map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation(
                 "the fetch operation could not be read",
@@ -277,6 +282,7 @@ impl ConnectorExecutor {
         vars.insert_borrowed("config".into(), &self.mapping_config);
         vars.insert_borrowed("env".into(), &self.env);
         let invocation = Invocation {
+            selection,
             incoming: &request.headers,
             header_context: RequestExpressionContext {
                 subgraph_name: &self.subgraph,
@@ -662,7 +668,7 @@ impl ConnectorExecutor {
                 phase: "virtual",
                 count: 0,
             };
-            return Ok(connector
+            return Ok(invocation
                 .selection
                 .apply(&json!({}), &vars, &mut problems.count)
                 .map_err(|reason| mapping_failure(reason, None))?
@@ -786,7 +792,7 @@ impl ConnectorExecutor {
             parts.status.is_success()
         };
         if success {
-            Ok(connector
+            Ok(invocation
                 .selection
                 .apply(data, &vars, &mut problems.count)
                 .map_err(mapping_failure)?
