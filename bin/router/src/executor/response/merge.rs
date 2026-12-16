@@ -47,4 +47,32 @@ impl Arena {
             }
         }
     }
+
+    /// `cell` with nested blocks of its own: for a value merged into two objects that get
+    /// different values under it later (a `@fromContext` value from each one's ancestors)
+    #[cold]
+    pub fn deep_copy(&mut self, widths: &[u16], cell: Cell) -> Cell {
+        match cell {
+            Cell::Object { class, first } => {
+                let width = widths[class as usize] as u32;
+                let copy = self.object(width as usize);
+                for i in 0..width {
+                    let c = self.deep_copy(widths, self.cells[(first + i) as usize]);
+                    self.cells[(copy + i) as usize] = c;
+                }
+                Cell::Object { class, first: copy }
+            }
+            Cell::List { start, len } => {
+                let copy = self.items.len() as u32;
+                self.items
+                    .resize(self.items.len() + len as usize, Cell::Missing);
+                for i in 0..len {
+                    let c = self.deep_copy(widths, self.items[(start + i) as usize]);
+                    self.items[(copy + i) as usize] = c;
+                }
+                Cell::List { start: copy, len }
+            }
+            other => other,
+        }
+    }
 }

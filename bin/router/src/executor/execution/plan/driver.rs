@@ -63,6 +63,8 @@ pub(crate) async fn run_query_plan<'p>(
         dedupe,
         local,
     } = options;
+    // a plugin can turn dedupe off, never on for a mutation: two of them are two side effects
+    let dedupe = dedupe && !program.mutation;
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     // errors are masked after the telemetry recorded them, and after the plugins' hooks saw
@@ -81,6 +83,7 @@ pub(crate) async fn run_query_plan<'p>(
     let mut subgraph_cost = 0u64;
     let mut answered = false;
     let mut last = None;
+    let mut stop = false;
     loop {
         run.prepare_ready_requests(&mut outgoing);
         for PreparedRequest {
@@ -114,7 +117,19 @@ pub(crate) async fn run_query_plan<'p>(
             // a header rule that fails fails this request only, like a subgraph that's down
             if let Err(err) = modified {
                 log_failure(&err);
+                // what came in before goes out with its own request, this error with this one
+                // (`@defer` sends each request's errors in its part)
+                if let Some(progress) = progress.as_deref_mut().filter(|_| last.is_some()) {
+                    stop |= progress(
+                        &mut run,
+                        last.take(),
+                        &extensions,
+                        &mut response_headers,
+                        subgraph_cost,
+                    );
+                }
                 run.fail_with(request, &error_json(GraphQLError::from(&err), None));
+                last = Some(run.request_of(request));
                 answered = true;
                 continue;
             }
@@ -153,6 +168,9 @@ pub(crate) async fn run_query_plan<'p>(
                     .await;
                 (request, sg, response, span)
             });
+        }
+        if stop {
+            break;
         }
         if let Some(progress) = progress.as_deref_mut() {
             if progress(

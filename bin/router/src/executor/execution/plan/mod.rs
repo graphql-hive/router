@@ -63,6 +63,7 @@ use crate::telemetry::traces::spans::graphql::{
 
 pub(crate) mod driver;
 mod incremental;
+pub(crate) use incremental::record_found_errors;
 mod merge;
 mod parts;
 mod prepare;
@@ -448,6 +449,9 @@ impl Executed<'_, '_> {
                 mutation || error_count > 0,
                 self.with_headers,
             );
+        } else if !nulls.is_empty() {
+            // finalized before writing (the plugins' end hooks), so without the writer's errors
+            cache_control::finalize(&mut self.response_headers, true, self.with_headers);
         }
         response_header_sink.store(self.response_headers);
         PlanExecutionOutput {

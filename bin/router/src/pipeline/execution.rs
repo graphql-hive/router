@@ -6,12 +6,12 @@ use tracing::Instrument;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::OperationRun;
 use crate::executor::execution::plan::{
     defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
     RunOptions, SubscriptionRun,
 };
+use crate::executor::execution::plan::{record_found_errors, OperationRun};
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::headers::response::{ResponseHeaderAggregator, ResponseHeaderSink};
@@ -37,7 +37,6 @@ use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
-use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 use std::collections::HashMap;
 
@@ -395,6 +394,9 @@ pub async fn execute_plan<'exec>(
             let masking = supergraph.runtime.error_masking.as_ref().as_ref();
             // the run's errors as it found them, before the hooks and masking, with the
             // filters' ones
+            // called for the run's errors, then for the ones writing the response found: the
+            // span's count is of both
+            let recorded = std::cell::Cell::new(0);
             let record = |errors: &[GraphQLError]| {
                 if errors.is_empty() {
                     return;
@@ -404,7 +406,9 @@ pub async fn execute_plan<'exec>(
                     .metrics
                     .graphql
                     .error_recorder(Some(supergraph.snapshot.name.clone()));
-                record_errors(&span, recorder.as_ref(), errors);
+                let mut total = recorded.get();
+                record_found_errors(&span, recorder.as_ref(), errors, &mut total);
+                recorded.set(total);
             };
             let output = match (plugins, &planned_request.plugin_req_state) {
                 (Some((start, callbacks)), Some(state)) => finish_with_plugins(
@@ -844,19 +848,6 @@ pub(crate) fn set_run_errors(run: &mut OperationRun<'_, '_>, errors: &[GraphQLEr
         let _ = sonic_rs::to_writer(&mut s.errors, error);
     }
     s.error_count = errors.len();
-}
-
-/// Puts the operation's errors on its span and in the error metrics
-fn record_errors(
-    span: &GraphQLOperationSpan,
-    recorder: Option<&GraphQLErrorMetricsRecorder>,
-    errors: &[GraphQLError],
-) {
-    span.record_error_count(errors.len());
-    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
-    if let Some(recorder) = recorder {
-        recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
-    }
 }
 
 /// `on_graphql_error`, then masking

@@ -827,6 +827,56 @@ type Product @join__type(graph: A) { sku: String! label: String }
         (String::from_utf8(run.finish().0).unwrap(), sent)
     }
 
+    // one entity under two `@context` ancestors: its nested object gets each one's
+    // `@fromContext` value, not the last one twice
+    #[test]
+    fn a_shared_child_gets_each_contexts_value() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { stores: [Store] @join__field(graph: A) }
+type Store @join__type(graph: A, key: "id") @context(name: "s") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  product: Product @join__field(graph: A)
+}
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  offer: Offer @join__field(graph: B)
+}
+type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: C, contextArguments: [{context: "s", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let (response, sent) = run_with(
+            SDL,
+            "{ stores { currency product { offer { price } } } }",
+            |body| {
+                if body.contains("\"USD\"") && body.contains("\"EUR\"") {
+                    if body.find("USD") < body.find("EUR") {
+                        r#"{"data":{"_entities_0":[{"price":10}],"_entities_1":[{"price":9}]}}"#
+                    } else {
+                        r#"{"data":{"_entities_0":[{"price":9}],"_entities_1":[{"price":10}]}}"#
+                    }
+                } else if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"offer":{"__typename":"Offer","id":"7"}}]}}"#
+                } else {
+                    r#"{"data":{"stores":[{"__typename":"Store","id":"s1","currency":"USD","product":{"__typename":"Product","id":"1"}},{"__typename":"Store","id":"s2","currency":"EUR","product":{"__typename":"Product","id":"1"}}]}}"#
+                }
+            },
+        );
+        assert!(
+            response.contains(r#""currency":"USD","product":{"offer":{"price":10}}"#)
+                && response.contains(r#""currency":"EUR","product":{"offer":{"price":9}}"#),
+            "{response}\n{sent:#?}"
+        );
+    }
+
     // two entities with the same key but different required lists are two representations:
     // a list's length never hashes like the cell after it
     #[test]

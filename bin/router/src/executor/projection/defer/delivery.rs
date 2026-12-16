@@ -417,29 +417,47 @@ impl<'a> Incremental<'a> {
     }
 
     /// The payload that ends the response early (it timed out): every announced part fails
-    /// with `error`, a JSON object, after the errors already in for it. The run is gone, so
-    /// those can't be matched to the selection: each goes with the first part of its fragment
-    /// (the first part when its fragment has none), its path cut to that part's. The plugins'
-    /// hooks don't run now
+    /// with `error`, a JSON object, after the errors already in for it. Each goes with the
+    /// part of its fragment with the most of its path (the first part when its fragment has
+    /// none), its path kept when it's under that part, else cut to what they share.
+    /// `on_error` is the plugins' `on_graphql_error`, before masking.
+    // ponytail: the run is gone, so a path under the part isn't matched to the selection;
+    // keep the run for the timeout if a path ever names a field the client didn't select
     pub(crate) fn fail_pending(
         &mut self,
         program: &ExecutionProgram,
         error: &str,
+        on_error: &mut dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError>,
     ) -> Option<Vec<u8>> {
         if self.pending.is_empty() {
             return None;
         }
         let mut pending = std::mem::take(&mut self.pending);
+        let paths: Vec<Vec<_>> = pending.iter().map(|p| p.at.path_values()).collect();
         for b in 0..self.errors.len() {
-            let n = (pending.iter().position(|p| slot(p.at.block) == b)).unwrap_or(0);
-            pending[n].errors.append(&mut self.errors[b]);
+            for mut e in std::mem::take(&mut self.errors[b]) {
+                let path = error_path(&e).unwrap_or_default();
+                let shared = |n: usize| {
+                    let own = &paths[n];
+                    let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
+                    if same == own.len() {
+                        path.len()
+                    } else {
+                        same
+                    }
+                };
+                let best = (0..pending.len())
+                    .filter(|&n| slot(pending[n].at.block) == b)
+                    .max_by_key(|&n| (shared(n), std::cmp::Reverse(n)));
+                let n = best.unwrap_or(0);
+                let keep = shared(n);
+                truncate_path(&mut e, keep);
+                pending[n].errors.push(e);
+            }
         }
         for p in &mut pending {
-            let own = p.at.path_values();
-            for e in &mut p.errors {
-                let path = error_path(e).unwrap_or_default();
-                let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
-                truncate_path(e, same);
+            if !p.errors.is_empty() {
+                p.errors = on_error(std::mem::take(&mut p.errors));
             }
             self.going_out(&mut p.errors);
         }

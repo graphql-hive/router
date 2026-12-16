@@ -131,9 +131,9 @@ impl<'a, 'de> Visitor<'de> for SubgraphResponseVisitor<'a> {
         let mut scratch = DeserializeScratch::default();
         let mut extensions = None;
 
-        while let Some(key) = map.next_key::<&str>()? {
+        while let Some(key) = map.next_key::<TopKey>()? {
             match key {
-                "data" => {
+                TopKey::Data => {
                     if data.is_some() {
                         return Err(de::Error::duplicate_field("data"));
                     }
@@ -142,20 +142,20 @@ impl<'a, 'de> Visitor<'de> for SubgraphResponseVisitor<'a> {
                         scratch: &mut scratch,
                     })?);
                 }
-                "errors" => {
+                TopKey::Errors => {
                     if errors.is_some() {
                         return Err(de::Error::duplicate_field("errors"));
                     }
                     errors = Some(map.next_value()?);
                 }
-                "extensions" => {
+                TopKey::Extensions => {
                     if extensions.is_some() {
                         return Err(de::Error::duplicate_field("extensions"));
                     }
                     // Extensions intentionally stay on the structured path.
                     extensions = Some(map.next_value()?);
                 }
-                _ => {
+                TopKey::Other => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
                 }
             }
@@ -169,6 +169,35 @@ impl<'a, 'de> Visitor<'de> for SubgraphResponseVisitor<'a> {
             bytes: None,
             status: None,
         })
+    }
+}
+
+/// A response's top-level key, escaped or not, as the run reads it
+enum TopKey {
+    Data,
+    Errors,
+    Extensions,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for TopKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl de::Visitor<'_> for KeyVisitor {
+            type Value = TopKey;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E: de::Error>(self, key: &str) -> Result<TopKey, E> {
+                Ok(match key {
+                    "data" => TopKey::Data,
+                    "errors" => TopKey::Errors,
+                    "extensions" => TopKey::Extensions,
+                    _ => TopKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
     }
 }
 
@@ -1175,28 +1204,43 @@ pub fn has_errors(body: &[u8]) -> bool {
     found
 }
 
-/// Whether a body read later has errors, `None` when it isn't a GraphQL response: not one JSON
-/// object, `errors` that isn't a list or null, or neither `data` nor `errors`. Without reading
-/// the values, for a check the run's own read comes after (capture, the circuit breaker).
+/// Whether a body read later has errors, `None` when the run would fail it: not one JSON
+/// object, a top-level key twice, `errors` that isn't a list of errors, or neither `data` nor
+/// `errors`. Keys are read as the run reads them, escapes and all; `data` itself isn't read.
+/// For a check the run's own read comes after (capture, the circuit breaker).
 pub fn body_has_errors(body: &[u8]) -> Option<bool> {
-    let (mut data, mut errors, mut valid) = (false, false, true);
+    let (mut data, mut errors, mut extensions) = (None, None, false);
+    let mut valid = true;
     let end = object_entries_end(body, |key, start, end| {
         let value = &body[start as usize..end as usize];
+        let quoted;
+        let key = if key.contains(&b'\\') {
+            quoted = [&b"\""[..], key, b"\""].concat();
+            top_level_key(&quoted).unwrap_or(key)
+        } else {
+            key
+        };
         match key {
-            b"data" => data = value != b"null",
-            b"errors" if value == b"null" => {}
+            b"data" => {
+                valid &= data.is_none();
+                data = Some(value != b"null");
+            }
             b"errors" => {
-                valid &= value.first() == Some(&b'[');
-                errors = value
-                    .iter()
-                    .filter(|b| !b.is_ascii_whitespace())
-                    .ne(b"[]".iter());
+                valid &= errors.is_none();
+                let read = sonic_rs::from_slice::<Vec<GraphQLError>>(value);
+                valid &= read.is_ok();
+                errors = Some(read.is_ok_and(|errors| !errors.is_empty()));
+            }
+            b"extensions" => {
+                valid &= !extensions;
+                extensions = true;
             }
             _ => {}
         }
     })?;
     let rest_blank = body[end..].iter().all(u8::is_ascii_whitespace);
-    (valid && rest_blank && (data || errors)).then_some(errors)
+    (valid && rest_blank && (data == Some(true) || errors.is_some()))
+        .then_some(errors == Some(true))
 }
 
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
@@ -1339,6 +1383,31 @@ mod tests {
         assert_eq!(read(r#"{"data":{},"errors":{}}"#), None);
         assert_eq!(read(r#"{"data":{}}junk"#), None);
         assert_eq!(read("{\"data\":{}}\n"), Some(false));
+        // as the run reads them: escaped keys, a key twice, `errors` that aren't errors
+        assert_eq!(
+            read(r#"{"data":{"a":null},"err\u006frs":[{"message":"x"}]}"#),
+            Some(true)
+        );
+        assert_eq!(read(r#"{"d\u0061ta":{"a":1}}"#), Some(false));
+        assert_eq!(read(r#"{"data":{"a":1},"data":{"a":2}}"#), None);
+        assert_eq!(read(r#"{"data":{"a":1},"errors":[1]}"#), None);
+        assert_eq!(read(r#"{"data":{"a":1},"errors":null}"#), None);
+        assert_eq!(read(r#"{"data":null,"errors":[]}"#), Some(false));
+    }
+
+    #[test]
+    fn structured_reader_reads_escaped_keys() {
+        let body = r#"{"d\u0061ta":{"a":1},"err\u006frs":[{"message":"x"}]}"#;
+        let response =
+            super::SubgraphResponse::deserialize_from_bytes(bytes::Bytes::from(body), None)
+                .unwrap();
+        assert!(!response.data.is_null());
+        assert_eq!(response.errors.map(|e| e.len()), Some(1));
+        let null = r#"{"data":{"a":1},"errors":null}"#;
+        assert!(
+            super::SubgraphResponse::deserialize_from_bytes(bytes::Bytes::from(null), None)
+                .is_err()
+        );
     }
 
     #[test]

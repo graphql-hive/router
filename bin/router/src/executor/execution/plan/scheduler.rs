@@ -118,8 +118,9 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// Whether the mutation fields done so far make `data` null
     pub(super) fn data_is_null(&self) -> bool {
         // a null with no error is a subgraph breaking its schema, not a failed field: the
-        // fields after it still run
-        if !self.program.mutation || self.buffers.errors.is_empty() {
+        // fields after it still run. `failed`, not `errors`: `@defer` takes the errors as it
+        // sends them, before the next mutation field is ready
+        if !self.program.mutation || !self.buffers.failed {
             return false;
         }
         let done = |cell: u16| {

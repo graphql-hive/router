@@ -4,22 +4,24 @@ use super::*;
 
 /// The objects in `cell`, lists flattened, into `out`
 #[inline]
-/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`):
-/// fetch conditions read `$d` as true then, the same as the deferral does
+/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`): the
+/// `@defer` variables sent as null. Only the router's own conditions read them as true, the
+/// ones `@defer(if:)` makes: `@include(if: $d)` still reads null as not true.
+// ponytail: a mutation's root `@skip`/`@include` conditions are the router's own too, and read
+// a null `$d` as true when `$d` is also a `@defer(if:)`'s; split them if that ever matters
 #[cold]
-pub(super) fn defer_null_is_true(
+fn defer_nulls(
     blocks: &[crate::fast_exec::program::DeferBlock],
     spans: &[Option<(u32, u32)>],
     variables: &[u8],
-    values: &mut [bool],
-) {
-    for v in blocks.iter().filter_map(|b| b.var) {
-        if let Some((a, z)) = spans[v as usize] {
-            if &variables[a as usize..z as usize] == b"null" {
-                values[v as usize] = true;
-            }
-        }
-    }
+) -> Vec<u16> {
+    blocks
+        .iter()
+        .filter_map(|b| b.var)
+        .filter(|&v| {
+            spans[v as usize].is_some_and(|(a, z)| &variables[a as usize..z as usize] == b"null")
+        })
+        .collect()
 }
 
 impl<'p, 's> OperationRun<'p, 's> {
@@ -59,14 +61,19 @@ impl<'p, 's> OperationRun<'p, 's> {
                     None => v.default_bool.unwrap_or(false),
                 }),
         );
-        if !self.program.blocks.is_empty() {
-            defer_null_is_true(&self.program.blocks, &s.var_spans, variables, &mut s.values);
-        }
+        let nulls = if self.program.blocks.is_empty() {
+            Vec::new()
+        } else {
+            defer_nulls(&self.program.blocks, &s.var_spans, variables)
+        };
         // the router's own, from the client's
         for (i, v) in self.program.vars.iter().enumerate() {
             if let Some(atoms) = &v.none_of {
-                let holds =
-                    |&(a, want): &(u16, bool)| s.values.get(a as usize).is_some_and(|&x| x == want);
+                let holds = |&(a, want): &(u16, bool)| {
+                    s.values
+                        .get(a as usize)
+                        .is_some_and(|&x| (x || nulls.contains(&a)) == want)
+                };
                 s.values[i] = !atoms.iter().all(holds);
             }
         }

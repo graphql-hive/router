@@ -111,7 +111,19 @@ pub(crate) async fn defer_query_plan(
         };
         incremental.merge = Some(&merge);
         let mut payloads = Vec::new();
+        // the actual cost known so far, for a run the deadline stops: the subgraphs' as they
+        // answer, the response shape's when the primary part goes out
+        let by_subgraph = d.demand_control.as_deref().is_some_and(|dc| {
+            !matches!(
+                dc.actual.cost_plan.as_ref(),
+                CompiledActualCostPlan::ByResponseShape(_)
+            )
+        });
+        let cost_so_far = std::sync::atomic::AtomicU64::new(0);
         let mut progress = one_run(|run, last, bodies, headers, cost| {
+            if by_subgraph {
+                cost_so_far.store(cost, std::sync::atomic::Ordering::Relaxed);
+            }
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
@@ -167,10 +179,9 @@ pub(crate) async fn defer_query_plan(
                 // the cost so far, the rest comes after the head is out
                 if let Some(dc) = d.demand_control.as_deref() {
                     let vars = &d.variable_payload.variables_map;
-                    dc.apply_expose_headers(
-                        &mut headers,
-                        actual_cost(run, cost, dc, vars, rejected),
-                    );
+                    let actual = actual_cost(run, cost, dc, vars, rejected);
+                    cost_so_far.store(actual, std::sync::atomic::Ordering::Relaxed);
+                    dc.apply_expose_headers(&mut headers, actual);
                 }
                 cache_control::forbid(&mut headers);
                 sink.store(headers);
@@ -224,19 +235,37 @@ pub(crate) async fn defer_query_plan(
                         error.graphql_error_message(),
                         error.graphql_error_code(),
                     );
+                    // `on_graphql_error`, then masking, as for any part's errors
+                    let mut on_error = |errors: Vec<GraphQLError>| match plugin_state.as_ref() {
+                        Some(state) => {
+                            crate::pipeline::execution::plugin_errors(state, None, errors).0
+                        }
+                        None => errors,
+                    };
                     if incremental.has_pending() {
                         record(std::slice::from_ref(&error));
+                        if let Some(hooked) = on_error(vec![error.clone()]).into_iter().next() {
+                            error = hooked;
+                        }
                     }
                     if let Some(masking) = masking {
                         masking.apply(&mut error);
                     }
                     let error = sonic_rs::to_string(&error).unwrap_or_default();
-                    if let Some(body) = incremental.fail_pending(&d.program, &error) {
+                    if let Some(body) = incremental.fail_pending(&d.program, &error, &mut on_error)
+                    {
                         counted.store(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         let _ = tx.unbounded_send(Ok(part(body)));
+                    }
+                    if let Some(dc) = d.demand_control.as_deref() {
+                        dc.report_telemetry(
+                            cost_so_far.load(std::sync::atomic::Ordering::Relaxed),
+                            name.as_deref(),
+                            &d.operation_span,
+                        );
                     }
                     return;
                 };
@@ -254,6 +283,9 @@ pub(crate) async fn defer_query_plan(
         // the cost of every part, for the telemetry
         if let Some(dc) = d.demand_control.as_deref() {
             executed.run.buffers.effective_blocks.fill(NONE);
+            // the deferred fields' conditions were false for the primary part
+            let buffers = &mut executed.run.buffers;
+            buffers.cond_ok.copy_from_slice(&buffers.cond_vars);
             let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, rejected);
             dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
         }
@@ -296,7 +328,7 @@ pub(crate) async fn defer_query_plan(
 
 /// `errors` on the operation's span (`total`, the count so far, goes up by them) and in the
 /// error metrics
-pub(super) fn record_found_errors(
+pub(crate) fn record_found_errors(
     span: &GraphQLOperationSpan,
     recorder: Option<&crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder>,
     errors: &[GraphQLError],

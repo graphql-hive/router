@@ -476,9 +476,9 @@ async fn request_timeout_keeps_the_errors_of_the_deferred_parts() {
     }
     assert_snapshot!(out.join("\n"), @r#"
     {"data":{"topProducts":[{"upc":"1"}]},"pending":[{"id":"0","path":["topProducts",0],"label":"slow"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["topProducts",0],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
+    {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["topProducts",0,"reviews"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
     {"data":{"topProducts":[{"upc":"1"}]},"hasNext":true}
-    {"incremental":[{"data":null,"path":["topProducts",0],"label":"slow","errors":[{"message":"Unexpected error","path":["topProducts",0],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
+    {"incremental":[{"data":null,"path":["topProducts",0],"label":"slow","errors":[{"message":"Unexpected error","path":["topProducts",0,"reviews"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
     "#);
 }
 

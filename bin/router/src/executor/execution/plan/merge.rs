@@ -155,6 +155,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 // with @fromContext values the targets are per wave and alias, see
                 // `prepare_parts`
                 let n = aliases.len();
+                let has_ctx = program.requests.iter().any(|r| r.ctx.is_some());
                 let (w0, copies) = match r.ctx {
                     Some(_) if group.has_copies() => (group.first_wave(), GROUP_WAVES),
                     Some(_) => (group.first_wave(), 1),
@@ -180,11 +181,24 @@ impl<'p, 's> OperationRun<'p, 's> {
                         continue;
                     };
                     let width = program.widths[alias.class as usize];
+                    // an item that goes to a few objects (same key) gets its nested objects
+                    // copied for all but the first, when a `@fromContext` request may write
+                    // under them: each copy is under other ancestors, with other values
+                    let mut seen = if has_ctx {
+                        vec![false; len as usize]
+                    } else {
+                        Vec::new()
+                    };
                     for &(target, idx) in targets {
                         if idx >= len {
                             continue;
                         }
-                        let item = self.arena.items[(start + idx) as usize];
+                        let mut item = self.arena.items[(start + idx) as usize];
+                        if let Some(seen) = seen.get_mut(idx as usize) {
+                            if std::mem::replace(seen, true) {
+                                item = self.arena.deep_copy(&program.widths, item);
+                            }
+                        }
                         if let Cell::Object { first, class } = item {
                             if class == alias.class && first != target {
                                 self.arena

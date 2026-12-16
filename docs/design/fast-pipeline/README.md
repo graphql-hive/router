@@ -297,8 +297,9 @@ story.
   a null `@requires` field is sent as null. (02ccef011, 1be029785)
 - **Entity reuse** (`traffic_shaping.entity_reuse`): an alias copies entities the response
   already has, from fetches it waits for that asked the same fields (by name, arguments and
-  key, not subgraph: `@shareable` means the same data). Never in mutations, never once an error
-  came in, never for `@provides`-only fields. A request with nothing left isn't sent.
+  key, not subgraph: `@shareable` means the same data). Never in mutations, never once a
+  subgraph error came in (a start hook's or authorization's errors don't touch what's stored),
+  never for `@provides`-only fields. A request with nothing left isn't sent.
   (59a6c1e8f, 247dc93d7, 652ae1f4b, 7049c3bda)
 - **An object without `__typename` is written as its field's declared type.** (a26d4eff7)
 - **A subgraph key written with escapes is matched by what it says**; a lone surrogate escape
@@ -324,7 +325,8 @@ story.
   have filled it, authorization). Built in one pass on the way back up: a response with no
   such nulls pays nothing; 3 MB with 90 nulls 1.49 → 0.925 ms. (766c42504, 82049ea42, 4ffc3f5c9)
 - **A subgraph's `"data": null` with errors is a failed request**; `errors` that isn't a list
-  fails the body. (88ceb5152, 4bd29335c)
+  of errors (`null` too) fails the body. Capture, the circuit breaker and an end hook's reader
+  read a body the way the run does: escaped keys, a key twice, `errors`. (88ceb5152, 4bd29335c)
 - **Entity errors go to every place the entity fills**; errors of a query fetched at a path go
   under that path; an error pointing at no entity goes out without a path. `affectedPath` names
   the alias's own path. (54e9308ae, adfe8a70b, c5a02bb8e, ad8c0148d, e934b6730)
@@ -332,7 +334,8 @@ story.
   the router's own `NON_NULL_VIOLATION`s too. (f1024c976, 98044b98c)
 - **A failing header rule fails only its requests** (`HEADER_PROPAGATION_FAILURE`), not the
   whole response. (7fb790602)
-- **`partial_response` is read from the written response.** (8cc3fc3e2)
+- **`partial_response` is read from the written response**, and so is the usage report's error
+  count: after the end hooks, with the errors writing the response found. (8cc3fc3e2)
 
 ### Pipeline and caches
 
@@ -411,7 +414,8 @@ story.
   whatever the variables; one turned on by a variable is refused once variables are read.
   (dcfa3ad77, 9be9c489f)
 - **End hooks run once, before the primary part, and can change its data.** (925002c41, fa20580fb)
-- **A timeout keeps errors pending parts already have**, and masks them when plugins are on.
+- **A timeout keeps errors pending parts already have**, each with the part its path is under;
+  they and the timeout error go through `on_graphql_error`, then masking.
   (1616d98d8, cfd621e31, a851bc671)
 
 ### Subscriptions
@@ -451,8 +455,9 @@ Spec over parity:
 - `@skip(if: $s)` with an explicit null writes the field (the spec skips only on true).
 - An unknown `__bar` field is a validation error.
 - A null in a non-null field gets a `NON_NULL_VIOLATION` error with its path.
-- Wrong-typed subgraph values and unknown or inaccessible enum values become a field error and
-  a null. An unknown or `@inaccessible` `__typename` is a null (an error only where the field
+- Unknown or inaccessible enum values become a field error and a null. A value of the wrong
+  shape (a scalar where a list or an object goes) is a null, a wrong built-in scalar is written
+  as sent; neither gets an error. An unknown or `@inaccessible` `__typename` is a null (an error only where the field
   is non-null), also when the field has one possible type.
 - A field skipped by `@skip`/`@include` doesn't take its response key's place: with the first
   of two same-key fields skipped, the key goes where the second one is.

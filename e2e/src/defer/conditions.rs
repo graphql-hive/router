@@ -324,3 +324,13 @@ async fn null_if_defers_like_true() {
     let yes = demo().await.send(query, Some(json!({ "d": true }))).await;
     assert_eq!(null.text, yes.text);
 }
+
+/// `"d": null` reads as true for `@defer(if: $d)` only: an `@include(if: $d)` beside it still
+/// drops its field
+#[ntex::test]
+async fn null_if_leaves_include_off() {
+    let query = r#"query ($d: Boolean = false) { marker: __typename @include(if: $d) me { id ... @defer(if: $d) { name } } }"#;
+    let null = demo().await.send(query, Some(json!({ "d": null }))).await;
+    assert!(!null.text.contains("marker"), "{}", null.text);
+    assert!(null.text.contains("name"), "{}", null.text);
+}

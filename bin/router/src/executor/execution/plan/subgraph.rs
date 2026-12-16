@@ -81,19 +81,15 @@ pub(super) fn error_json(
 }
 
 /// The parser only skips `errors`: they're read here, `None` (an invalid body) when they
-/// aren't a list of errors, as the usual reader fails them. `"errors":null` is no errors.
+/// aren't a list of errors, `null` included, as the usual reader fails them
 pub(super) fn readable_errors(
-    mut parsed: ParsedSubgraphBody,
+    parsed: ParsedSubgraphBody,
     body: &[u8],
 ) -> Option<ParsedSubgraphBody> {
     let Some((a, b)) = parsed.errors_range else {
         return Some(parsed);
     };
-    let errors =
-        sonic_rs::from_slice::<Option<Vec<GraphQLError>>>(&body[a as usize..b as usize]).ok()?;
-    if errors.is_none() {
-        parsed.errors_range = None;
-    }
+    sonic_rs::from_slice::<Vec<GraphQLError>>(&body[a as usize..b as usize]).ok()?;
     Some(parsed)
 }
 
