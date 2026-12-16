@@ -20,10 +20,17 @@ use crate::query_planner::{
     state::supergraph_state::{OperationKind, SupergraphDefinition, SupergraphState, TypeNode},
 };
 use crate::telemetry::logging::targets;
+use ahash::AHashMap;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use tracing::warn;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use smallvec::SmallVec;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fmt,
+    sync::Arc,
+};
 
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 
@@ -66,6 +73,11 @@ pub(crate) enum CostExpr {
         value: AstValue,
         value_type: TypeNode,
     },
+    /// Evaluated for its errors, like a missing slicing argument, it costs nothing. What a list
+    /// of size 0 multiplies turns into this, so the checks in it still run.
+    Check(Box<CostExpr>),
+    /// A selection set compiled once and used in several places, evaluated once per request
+    Shared(Arc<CostExpr>),
 }
 
 impl CostExpr {
@@ -117,12 +129,12 @@ impl CostExpr {
 
     /// Build a Mul with constant-folding.
     fn mul(lhs: Self, rhs: Self) -> Self {
-        match (&lhs, &rhs) {
-            (Self::Const(0), _) | (_, Self::Const(0)) => Self::Const(0),
-            (Self::Const(1), _) => rhs,
-            (_, Self::Const(1)) => lhs,
-            (Self::Const(a), Self::Const(b)) => Self::Const(a.saturating_mul(*b)),
-            _ => Self::Mul(Box::new(lhs), Box::new(rhs)),
+        match (lhs, rhs) {
+            (Self::Const(0), Self::Const(_)) | (Self::Const(_), Self::Const(0)) => Self::Const(0),
+            (Self::Const(0), other) | (other, Self::Const(0)) => Self::Check(Box::new(other)),
+            (Self::Const(1), other) | (other, Self::Const(1)) => other,
+            (Self::Const(a), Self::Const(b)) => Self::Const(a.saturating_mul(b)),
+            (lhs, rhs) => Self::Mul(Box::new(lhs), Box::new(rhs)),
         }
     }
 }
@@ -190,6 +202,8 @@ impl fmt::Display for CostExpr {
                 AstValue::Object(_) => write!(f, "inputCost({{...}})"),
                 _ => write!(f, "inputCost(...)"),
             },
+            Self::Check(expr) => write!(f, "check({expr})"),
+            Self::Shared(expr) => write!(f, "{expr}"),
         }
     }
 }
@@ -281,119 +295,131 @@ fn eval_cost_expr(
     variable_payload: &CoerceVariablesPayload,
     input_object_cost: u64,
 ) -> Result<u64, PipelineError> {
-    match expr {
-        CostExpr::Const(n) => Ok(*n),
-        CostExpr::Add(exprs) => {
-            let mut total = 0u64;
-            for e in exprs {
-                total = total.saturating_add(eval_cost_expr(
-                    e,
-                    supergraph_state,
-                    variable_payload,
-                    input_object_cost,
-                )?);
-            }
-            Ok(total)
-        }
-        CostExpr::Max(exprs) => {
-            let mut max = 0u64;
-            for e in exprs {
-                max = max.max(eval_cost_expr(
-                    e,
-                    supergraph_state,
-                    variable_payload,
-                    input_object_cost,
-                )?);
-            }
-            Ok(max)
-        }
-        CostExpr::Mul(lhs, rhs) => {
-            let lhs = eval_cost_expr(lhs, supergraph_state, variable_payload, input_object_cost)?;
-            let rhs = eval_cost_expr(rhs, supergraph_state, variable_payload, input_object_cost)?;
-            Ok(lhs.saturating_mul(rhs))
-        }
-        CostExpr::Cond {
-            variable,
-            if_true,
-            if_false,
-        } => {
-            if variable_payload.variable_equals_true(variable) {
-                eval_cost_expr(
-                    if_true,
-                    supergraph_state,
-                    variable_payload,
-                    input_object_cost,
-                )
-            } else {
-                eval_cost_expr(
-                    if_false,
-                    supergraph_state,
-                    variable_payload,
-                    input_object_cost,
-                )
-            }
-        }
-        CostExpr::AnyOf { groups, expr } => {
-            let is_true = |name: &str| variable_payload.variable_equals_true(name);
-            if groups.iter().any(|group| group.holds(is_true)) {
-                eval_cost_expr(expr, supergraph_state, variable_payload, input_object_cost)
-            } else {
-                Ok(0)
-            }
-        }
-        CostExpr::ListSize {
-            field_name,
-            args,
-            require_one,
-            default,
-        } => {
-            if *require_one {
-                let mut resolved_count = 0usize;
-                let mut only_value = 0u64;
-                for arg in args {
-                    if let Some(resolved) = arg.resolve(variable_payload) {
-                        resolved_count += 1;
-                        only_value = resolved;
-                    }
-                }
+    Evaluator {
+        supergraph_state,
+        variable_payload,
+        input_object_cost,
+        shared: None,
+    }
+    .eval(expr)
+}
 
-                if resolved_count == 1 {
-                    Ok(only_value)
+/// Evaluates a `CostExpr`, each `CostExpr::Shared` once
+struct Evaluator<'a> {
+    supergraph_state: &'a SupergraphState,
+    variable_payload: &'a CoerceVariablesPayload,
+    input_object_cost: u64,
+    /// The cost of each `CostExpr::Shared` evaluated so far, made on the first one, most
+    /// expressions have none
+    shared: Option<AHashMap<*const CostExpr, u64>>,
+}
+
+impl Evaluator<'_> {
+    fn eval(&mut self, expr: &CostExpr) -> Result<u64, PipelineError> {
+        match expr {
+            CostExpr::Const(n) => Ok(*n),
+            CostExpr::Add(exprs) => {
+                let mut total = 0u64;
+                for e in exprs {
+                    total = total.saturating_add(self.eval(e)?);
+                }
+                Ok(total)
+            }
+            CostExpr::Max(exprs) => {
+                let mut max = 0u64;
+                for e in exprs {
+                    max = max.max(self.eval(e)?);
+                }
+                Ok(max)
+            }
+            CostExpr::Mul(lhs, rhs) => {
+                let lhs = self.eval(lhs)?;
+                let rhs = self.eval(rhs)?;
+                Ok(lhs.saturating_mul(rhs))
+            }
+            CostExpr::Cond {
+                variable,
+                if_true,
+                if_false,
+            } => {
+                if self.variable_payload.variable_equals_true(variable) {
+                    self.eval(if_true)
                 } else {
-                    warn!(
-                        target: targets::DEMAND_CONTROL,
-                        field = field_name.as_str(),
-                        found = resolved_count,
-                        "rejecting operation: expected exactly one slicing argument for @listSize"
-                    );
-
-                    Err(ClientPipelineError::CostInvalidSlicingArguments {
-                        field_name: field_name.clone(),
-                        found: resolved_count,
-                    }
-                    .into())
+                    self.eval(if_false)
                 }
-            } else {
-                let mut max_value: Option<u64> = None;
-                for arg in args {
-                    if let Some(resolved) = arg.resolve(variable_payload) {
-                        max_value = Some(match max_value {
-                            Some(current_max) => current_max.max(resolved),
-                            None => resolved,
-                        });
-                    }
-                }
-
-                Ok(max_value.unwrap_or(*default as u64))
             }
+            CostExpr::AnyOf { groups, expr } => {
+                let is_true = |name: &str| self.variable_payload.variable_equals_true(name);
+                if groups.iter().any(|group| group.holds(is_true)) {
+                    self.eval(expr)
+                } else {
+                    Ok(0)
+                }
+            }
+            CostExpr::ListSize {
+                field_name,
+                args,
+                require_one,
+                default,
+            } => {
+                if *require_one {
+                    let mut resolved_count = 0usize;
+                    let mut only_value = 0u64;
+                    for arg in args {
+                        if let Some(resolved) = arg.resolve(self.variable_payload) {
+                            resolved_count += 1;
+                            only_value = resolved;
+                        }
+                    }
+
+                    if resolved_count == 1 {
+                        Ok(only_value)
+                    } else {
+                        warn!(
+                            target: targets::DEMAND_CONTROL,
+                            field = field_name.as_str(),
+                            found = resolved_count,
+                            "rejecting operation: expected exactly one slicing argument for @listSize"
+                        );
+
+                        Err(ClientPipelineError::CostInvalidSlicingArguments {
+                            field_name: field_name.clone(),
+                            found: resolved_count,
+                        }
+                        .into())
+                    }
+                } else {
+                    let mut max_value: Option<u64> = None;
+                    for arg in args {
+                        if let Some(resolved) = arg.resolve(self.variable_payload) {
+                            max_value = Some(match max_value {
+                                Some(current_max) => current_max.max(resolved),
+                                None => resolved,
+                            });
+                        }
+                    }
+
+                    Ok(max_value.unwrap_or(*default as u64))
+                }
+            }
+            CostExpr::Check(expr) => self.eval(expr).map(|_| 0),
+            CostExpr::Shared(expr) => {
+                let key = Arc::as_ptr(expr);
+                if let Some(cost) = self.shared.as_ref().and_then(|shared| shared.get(&key)) {
+                    return Ok(*cost);
+                }
+                let cost = self.eval(expr)?;
+                self.shared.get_or_insert_default().insert(key, cost);
+                Ok(cost)
+            }
+            CostExpr::InputArgCost { value, value_type } => Ok(estimate_input_value_cost(
+                value,
+                value_type,
+                self.supergraph_state,
+                &self.variable_payload.variables_map,
+                self.input_object_cost,
+            )),
         }
-        CostExpr::InputArgCost { value, value_type } => Ok(estimate_input_value_cost(
-            value,
-            value_type,
-            supergraph_state,
-            &variable_payload.variables_map,
-            input_object_cost,
-        )),
     }
 }
 
@@ -414,6 +440,8 @@ pub(crate) fn compile_cost_expr_for_operation(
         default_costs,
         default_list_size,
         abstract_types,
+        compiled: RefCell::default(),
+        grouped: Cell::new(false),
     };
     let fields_expr = compiler.selection_set(
         &[Scoped::new(&operation.selection_set)],
@@ -433,7 +461,20 @@ struct CostCompiler<'a> {
     default_costs: &'a DemandControlDefaultCosts,
     default_list_size: usize,
     abstract_types: DemandControlAbstractTypes,
+    /// Selection sets compiled under `max`, by what they're compiled from, see `SetKey`
+    compiled: RefCell<AHashMap<SetKey<'a>, CostExpr>>,
+    /// Compiling the fields of an abstract type's groups, which can share sub-selections, the
+    /// same field in two groups would compile its sub-selections twice at every level. Nothing
+    /// else compiles a selection set twice, so only then is it looked up.
+    grouped: Cell<bool>,
 }
+
+/// What a selection set compiles from: the type it's selected on, and the selection sets merged
+/// into it with their conditions
+type SetKey<'a> = (
+    &'a str,
+    SmallVec<[(*const SelectionSet, Conditions<'a>); 1]>,
+);
 
 impl<'a> CostCompiler<'a> {
     /// The cost of an object's fields. The fragments of an abstract type can give each of its
@@ -452,6 +493,40 @@ impl<'a> CostCompiler<'a> {
             }
             return CostExpr::add_nonzero(exprs);
         }
+        // a size from a parent's `sizedFields` makes it compile to something else
+        if !self.grouped.get() || !overrides.is_empty() {
+            return self.merged_selection_set(selections, parent_type, overrides);
+        }
+        let key: SetKey<'a> = (
+            parent_type,
+            selections
+                .iter()
+                .map(|selection| {
+                    (
+                        selection.set as *const SelectionSet,
+                        selection.conditions.clone(),
+                    )
+                })
+                .collect(),
+        );
+        if let Some(expr) = self.compiled.borrow().get(&key) {
+            return expr.clone();
+        }
+        let expr = match self.merged_selection_set(selections, parent_type, overrides) {
+            expr @ CostExpr::Const(_) => expr,
+            expr => CostExpr::Shared(Arc::new(expr)),
+        };
+        self.compiled.borrow_mut().insert(key, expr.clone());
+        expr
+    }
+
+    /// `selection_set` under `max`
+    fn merged_selection_set(
+        &self,
+        selections: &[Scoped<'a>],
+        parent_type: &'a str,
+        overrides: &SizeOverrides,
+    ) -> CostExpr {
         match fast_shape(selections, parent_type, self.fragments, self.supergraph) {
             Some(FastShape::Plain(plain)) => return self.plain_fields(plain, overrides),
             Some(FastShape::PerType { shared, fragments }) => {
@@ -470,13 +545,7 @@ impl<'a> CostCompiler<'a> {
             shared,
             groups,
             fallback,
-        } = group_selections(
-            selections,
-            parent_type,
-            true,
-            self.fragments,
-            self.supergraph,
-        );
+        } = group_selections(selections, parent_type, self.fragments, self.supergraph);
         // an object of a type no fragment names gets only the fields on the parent type, so it
         // can be the costliest one too
         let fallback = fallback.filter(|_| {
@@ -493,6 +562,7 @@ impl<'a> CostCompiler<'a> {
                     })
                 })
         });
+        let grouped = self.grouped.replace(true);
         let per_group = CostExpr::max(
             groups
                 .iter()
@@ -501,7 +571,9 @@ impl<'a> CostCompiler<'a> {
                 .map(|fields| self.fields(fields, overrides))
                 .collect(),
         );
-        CostExpr::add_nonzero(vec![self.fields(&shared, overrides), per_group])
+        let shared = self.fields(&shared, overrides);
+        self.grouped.set(grouped);
+        CostExpr::add_nonzero(vec![shared, per_group])
     }
 
     /// Every field and every fragment adds up, a field selected twice counts twice
@@ -677,26 +749,26 @@ impl<'a> CostCompiler<'a> {
                     field,
                     self.default_list_size,
                 );
-                // the slicing arguments are checked even when the items cost nothing or no sized
-                // field is selected, so it's not folded into the list's cost
-                if matches!(
+                // the slicing arguments are checked even when the size isn't the list's own, a
+                // `sizedFields` one or a parent's sets it
+                let require_one = matches!(
                     size_expr,
                     CostExpr::ListSize {
                         require_one: true,
                         ..
                     }
-                ) {
-                    base_parts.push(CostExpr::Mul(
-                        Box::new(size_expr.clone()),
-                        Box::new(CostExpr::Const(0)),
-                    ));
-                }
+                );
                 if let Some(sized_fields) = &list_size_directive.sized_fields {
                     for path in sized_fields {
                         child_overrides.push((path.clone(), size_expr.clone()));
                     }
+                    if require_one {
+                        base_parts.push(CostExpr::Check(Box::new(size_expr)));
+                    }
                 } else if def.field_type.is_list() && own_list_size_expr.is_none() {
                     own_list_size_expr = Some(size_expr);
+                } else if require_one {
+                    base_parts.push(CostExpr::Check(Box::new(size_expr)));
                 }
             }
             if own_list_size_expr.is_none() && def.field_type.is_list() {
@@ -909,7 +981,7 @@ pub(crate) fn estimate_input_value_cost(
                         input_object_cost,
                     )
                 })
-                .sum(),
+                .fold(0, u64::saturating_add),
             _ => 0,
         },
         AstValue::Null => 0,
@@ -939,7 +1011,7 @@ fn estimate_input_json_value_cost(
                         input_object_cost,
                     )
                 })
-                .sum(),
+                .fold(0, u64::saturating_add),
             _ => 0,
         };
     }
@@ -996,7 +1068,7 @@ where
                 .unwrap_or(0);
             Some(field_cost.saturating_add(nested_cost(field_value, &input_field.field_type)))
         })
-        .sum::<u64>()
+        .fold(0, u64::saturating_add)
         // Every input object instance contributes a default cost (1 unless
         // configured) in addition to any per-field `@cost(weight)` contributions,
         // so an input object without `@cost` directives still consumes budget
@@ -1448,5 +1520,95 @@ mod tests {
         // every type named, each costs its own `area`
         let query = "{ shape { ... on Square { area } ... on Circle { area } } }";
         assert_eq!(estimate_max(query, "{}", "{}"), 11);
+    }
+
+    /// Under `max`, a field one fragment extends is in that type's group and in the others', with
+    /// other sub-selections, at every level. Each is compiled once and shared, so the cost
+    /// expression grows with the depth, not exponentially.
+    #[test]
+    fn nested_extended_fields_compile_linearly() {
+        use super::{compile_cost_expr_for_operation, CostExpr};
+        use crate::config::demand_control::DemandControlAbstractTypes;
+
+        fn nodes(expr: &CostExpr, seen: &mut ahash::AHashSet<*const CostExpr>) -> usize {
+            let children: Vec<&CostExpr> = match expr {
+                CostExpr::Shared(shared) => {
+                    if !seen.insert(Arc::as_ptr(shared)) {
+                        return 1;
+                    }
+                    vec![shared]
+                }
+                CostExpr::Add(exprs) | CostExpr::Max(exprs) => exprs.iter().collect(),
+                CostExpr::Mul(lhs, rhs) => vec![lhs, rhs],
+                CostExpr::Cond {
+                    if_true, if_false, ..
+                } => vec![if_true, if_false],
+                CostExpr::AnyOf { expr, .. } | CostExpr::Check(expr) => vec![expr],
+                _ => vec![],
+            };
+            1 + children
+                .into_iter()
+                .map(|child| nodes(child, seen))
+                .sum::<usize>()
+        }
+
+        let supergraph = SupergraphState::new(&parse_schema(&read_supergraph(FIXTURE)));
+        // a scalar that costs keeps the `@include`s in the expression
+        let default_costs = sonic_rs::from_str(r#"{ "scalar": 1 }"#).unwrap();
+        let size = |depth: usize| {
+            let mut query = String::from("query($v: Boolean!) { node { REPEAT } }");
+            for _ in 0..depth {
+                query = query.replace(
+                    "REPEAT",
+                    "id @include(if: $v) next { REPEAT } ... on NodeA { next { id @include(if: $v) } }",
+                );
+            }
+            let query = query.replace("REPEAT", "id");
+            let operation = normalize_operation(&supergraph, &parse_operation(&query), None)
+                .unwrap()
+                .operation;
+            let expr = compile_cost_expr_for_operation(
+                &operation,
+                &[],
+                "Query",
+                None,
+                &supergraph,
+                10,
+                &default_costs,
+                DemandControlAbstractTypes::Max,
+            );
+            nodes(&expr, &mut Default::default())
+        };
+        assert_eq!(size(12) - size(11), size(11) - size(10));
+    }
+
+    #[test]
+    fn required_slicing_arguments_are_checked_under_an_empty_list() {
+        // `zeroParents` has a size of 0, its `names` still has to get exactly one `first`
+        for abstract_types in ["sum", "max"] {
+            let query = "{ zeroParents { names } }";
+            assert!(try_estimate(query, "{}", "{}", abstract_types).is_err());
+            let query = "{ tenParents { names } }";
+            assert!(try_estimate(query, "{}", "{}", abstract_types).is_err());
+            let query = "{ zeroParents { names(first: 3) } }";
+            assert_eq!(try_estimate(query, "{}", "{}", abstract_types), Ok(0));
+        }
+    }
+
+    #[test]
+    fn an_abstract_type_costs_as_much_as_its_costliest_type() {
+        // `CostlyA` has `@cost(weight: 100)`, `CostlyB` none, so it doesn't count
+        for abstract_types in ["sum", "max"] {
+            for query in [
+                "{ costly { __typename } }",
+                "{ costly { ... on CostlyA { x } } }",
+            ] {
+                assert_eq!(
+                    estimate_with(query, "{}", "{}", abstract_types),
+                    100,
+                    "{query}"
+                );
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! so the fragments of an abstract selection are costed per type, not added up, and a field
 //! selected twice, like `type` and `... on Point { type }`, is one field in the response.
 
+use ahash::AHashMap;
 use smallvec::SmallVec;
 
 use crate::query_planner::{
@@ -339,11 +340,10 @@ pub(crate) struct SelectionGroups<'a> {
 }
 
 /// Groups `selections`, selected on `parent_type`, by the concrete types their fragments
-/// narrow to. `with_fallback` fills `SelectionGroups::fallback`.
+/// narrow to.
 pub(crate) fn group_selections<'a>(
     selections: &[Scoped<'a>],
     parent_type: &'a str,
-    with_fallback: bool,
     fragments: &'a [FragmentDefinition],
     supergraph: &'a SupergraphState,
 ) -> SelectionGroups<'a> {
@@ -449,11 +449,9 @@ pub(crate) fn group_selections<'a>(
         })
         .collect();
 
-    let mut fallback = with_fallback.then(|| {
-        walker.fields(selections, parent_type, &|type_condition| {
-            type_condition == parent_type
-        })
-    });
+    let mut fallback = Some(walker.fields(selections, parent_type, &|type_condition| {
+        type_condition == parent_type
+    }));
 
     // A field no fragment touches is the same in every group, compiling it once per group would
     // compile its sub-selections over and over, as many times as there are groups at each level
@@ -635,6 +633,8 @@ fn push_condition<'a>(
 #[derive(Default)]
 struct FieldMerger<'a> {
     fields: Vec<MergedField<'a>>,
+    /// Where each response key is in `fields`
+    by_key: AHashMap<&'a str, usize>,
 }
 
 impl<'a> FieldMerger<'a> {
@@ -648,10 +648,8 @@ impl<'a> FieldMerger<'a> {
         conditions: &Conditions<'a>,
     ) {
         let key = field.selection_identifier();
-        // ponytail: linear scan, quadratic in fields per selection set; only `max` with
-        // overlapping fragments gets here, once per query shape
-        let merged = match self.fields.iter().position(|merged| merged.key == key) {
-            Some(index) => {
+        let merged = match self.by_key.get(key) {
+            Some(&index) => {
                 let merged = &mut self.fields[index];
                 if on_object && !merged.on_object {
                     merged.parent_type = parent_type;
@@ -668,6 +666,7 @@ impl<'a> FieldMerger<'a> {
                 merged
             }
             None => {
+                self.by_key.insert(key, self.fields.len());
                 self.fields.push(MergedField {
                     key,
                     parent_type,

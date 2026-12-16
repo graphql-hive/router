@@ -123,6 +123,9 @@ type Query @join__type(graph: MAIN) {
       requireOneSlicingArgument: false
     )
   node: Node
+  zeroParents: [Parent!]! @listSize(assumedSize: 0)
+  tenParents: [Parent!]! @listSize(assumedSize: 10)
+  costly: Costly
   shape: Shape
 }
 
@@ -237,4 +240,24 @@ type Circle implements Shape
   @join__implements(graph: MAIN, interface: "Shape")
   @join__type(graph: MAIN) {
   area: String @cost(weight: 10)
+}
+
+type Parent @join__type(graph: MAIN) {
+  id: ID!
+  names(first: Int): [String!]! @listSize(slicingArguments: ["first"])
+}
+
+union Costly
+  @join__type(graph: MAIN)
+  @join__unionMember(graph: MAIN, member: "CostlyA")
+  @join__unionMember(graph: MAIN, member: "CostlyB") =
+  | CostlyA
+  | CostlyB
+
+type CostlyA @join__type(graph: MAIN) @cost(weight: 100) {
+  x: Int
+}
+
+type CostlyB @join__type(graph: MAIN) {
+  x: Int
 }

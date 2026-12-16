@@ -717,7 +717,6 @@ impl<'a> ActualCostCompiler<'a> {
         } = group_selections(
             selections,
             parent_type_name,
-            true,
             self.fragments,
             self.supergraph,
         );
@@ -1111,7 +1110,22 @@ pub fn demand_control_definition_cost(
     };
     match definition {
         SupergraphDefinition::Object(def) => weight(&def.cost, 1),
-        SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_) => 1,
+        // as costly as the costliest of its types that has a `@cost`, a type without one doesn't
+        // count, 1 when none has one
+        SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_) => supergraph_state
+            .all_possible_types(type_name)
+            .into_iter()
+            .flatten()
+            .filter_map(
+                |type_name| match supergraph_state.definitions.get(type_name) {
+                    Some(SupergraphDefinition::Object(def)) => {
+                        def.cost.as_ref().map(|cost| cost.weight)
+                    }
+                    _ => None,
+                },
+            )
+            .max()
+            .unwrap_or(1),
         SupergraphDefinition::Enum(def) => weight(&def.cost, default_costs.enum_value),
         SupergraphDefinition::Scalar(def) => weight(&def.cost, default_costs.scalar),
         SupergraphDefinition::InputObject(_) => 0,

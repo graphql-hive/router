@@ -228,29 +228,26 @@ fn estimated_cost_benchmarks(c: &mut Criterion) {
     let cases = [
         (
             "bench_operation",
-            "../../bench/supergraph.graphql",
-            "../../bench/operation.graphql",
+            include_str!("../../../bench/supergraph.graphql"),
+            include_str!("../../../bench/operation.graphql"),
         ),
         (
             "abstract_fragments",
-            "../../e2e/fixtures/demand_control/basic_supergraph_schema.graphql",
-            "../../e2e/fixtures/demand_control/basic_fragments_query.graphql",
+            include_str!("../../../e2e/fixtures/demand_control/radio_schema.graphql"),
+            include_str!("../../../e2e/fixtures/demand_control/radio_highlights.graphql"),
         ),
         (
             "custom_costs",
-            "../../e2e/fixtures/demand_control/custom_cost_schema.graphql",
-            "../../e2e/fixtures/demand_control/custom_cost_query.graphql",
+            include_str!("../../../e2e/fixtures/demand_control/print_shop_schema.graphql"),
+            include_str!("../../../e2e/fixtures/demand_control/print_preview.graphql"),
         ),
     ];
 
-    for (name, supergraph_path, operation_path) in cases {
-        let sdl = std::fs::read_to_string(supergraph_path).unwrap();
-        let planner =
-            Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
+    for (name, sdl, operation_text) in cases {
+        let planner = Planner::new_from_supergraph(&parse_schema(sdl), Default::default()).unwrap();
         let supergraph_state = planner.supergraph();
-        let operation_text = std::fs::read_to_string(operation_path).unwrap();
         let operation =
-            normalize_operation(supergraph_state, &parse_operation(&operation_text), None)
+            normalize_operation(supergraph_state, &parse_operation(operation_text), None)
                 .unwrap()
                 .operation;
         let query_plan = planner
