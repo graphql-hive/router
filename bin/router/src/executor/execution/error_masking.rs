@@ -120,10 +120,10 @@ impl RedactExtensionsPlan {
                 "code" => allow_code = true,
                 "service" => allow_service_name = true,
                 "affectedPath" => allow_affected_path = true,
-                other => {
-                    allowed_keys.insert(other);
-                }
+                _ => {}
             }
+            // a `code` or `service` that isn't a string is with the other keys
+            allowed_keys.insert(key.as_str());
         }
 
         if !allow_code {
@@ -154,9 +154,37 @@ impl RedactExtensionsPlan {
             "affectedPath" => {
                 extensions.affected_path = None;
             }
-            _ => {
-                extensions.extensions.remove(key);
-            }
+            _ => {}
         }
+        // a `code` or `service` that isn't a string is with the other keys
+        extensions.extensions.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedactExtensionsPlan;
+    use crate::executor::response::graphql_error::GraphQLError;
+
+    #[test]
+    fn a_non_string_code_and_service_are_masked_like_strings() {
+        let masked = |plan: RedactExtensionsPlan| {
+            let mut error: GraphQLError = sonic_rs::from_str(
+                r#"{"message":"x","extensions":{"code":3002,"service":7,"other":1}}"#,
+            )
+            .unwrap();
+            error = error.add_subgraph_name("users");
+            plan.apply(&mut error.extensions);
+            sonic_rs::to_string(&error.extensions).unwrap()
+        };
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        use RedactExtensionsPlan::{Allow, Deny};
+        assert_eq!(masked(Allow(keys(&["code"]))), r#"{"code":3002}"#);
+        assert_eq!(masked(Allow(keys(&["other"]))), r#"{"other":1}"#);
+        assert_eq!(masked(Deny(keys(&["code", "service"]))), r#"{"other":1}"#);
+        assert_eq!(
+            masked(Deny(keys(&["service"]))),
+            r#"{"code":3002,"other":1}"#
+        );
     }
 }

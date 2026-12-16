@@ -140,6 +140,58 @@ mod error_handling_e2e_tests {
         "#);
     }
 
+    /// A `code` that isn't a string costs neither the `data` nor the error, on a root and on an
+    /// entity fetch, and is in the response once
+    #[ntex::test]
+    async fn non_string_error_code_keeps_the_response() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body = match req.path.as_str() {
+                    "/accounts" => {
+                        r#"{"data":{"me":{"__typename":"User","id":"1","name":"Uri"}},"errors":[{"message":"root","extensions":{"code":3002}}]}"#
+                    }
+                    "/reviews" => {
+                        r#"{"data":{"_entities":[{"reviews":[{"id":"1"}]}]},"errors":[{"message":"entity","path":["_entities",0,"reviews"],"extensions":{"code":{"id":7},"service":9}}]}"#
+                    }
+                    _ => return None,
+                };
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(body.to_string()),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                error_masking:
+                  all:
+                    enabled: false
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ me { name reviews { id } } }", None, None)
+            .await;
+
+        insta::assert_snapshot!(res.string_body().await, @r#"{"data":{"me":{"name":"Uri","reviews":[{"id":"1"}]}},"errors":[{"message":"root","extensions":{"service":"accounts","code":3002}},{"message":"entity","path":["me","reviews"],"extensions":{"affectedPath":"me","code":{"id":7},"service":9}}]}"#);
+    }
+
     /// An entity error with a path, in an operation with `@include` and no `@defer`, is placed
     /// where its entity is (this used to panic the worker)
     #[ntex::test]

@@ -1,8 +1,8 @@
 use crate::pipeline::validation::{Pos, ValidationError};
 use core::fmt;
 use http::StatusCode;
-use serde::{de, Deserialize, Deserializer, Serialize};
-use sonic_rs::{json, Value};
+use serde::{de, ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
+use sonic_rs::{json, JsonValueTrait, Value};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -288,18 +288,38 @@ impl GraphQLErrorPath {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct GraphQLErrorExtensions {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    #[serde(rename = "service", skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
     /// Corresponds to a path of a Flatten(Fetch) node that caused the error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affected_path: Option<String>,
-    #[serde(flatten)]
+    /// The rest, and a `code` or `service` a subgraph sent that isn't a string
     pub extensions: BTreeMap<String, Value>,
+}
+
+impl Serialize for GraphQLErrorExtensions {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in [
+            ("code", &self.code),
+            ("service", &self.service_name),
+            ("affectedPath", &self.affected_path),
+        ] {
+            // the router's own value next to what the subgraph sent: the subgraph's is written,
+            // the key can't be there twice
+            if let Some(value) = value
+                .as_ref()
+                .filter(|_| !self.extensions.contains_key(key))
+            {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in &self.extensions {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 // Workaround for https://github.com/cloudwego/sonic-rs/issues/114
@@ -333,13 +353,23 @@ impl<'de> Deserialize<'de> for GraphQLErrorExtensions {
                             if code.is_some() {
                                 return Err(de::Error::duplicate_field("code"));
                             }
-                            code = Some(map.next_value()?);
+                            match map.next_value::<Value>()? {
+                                v if v.is_str() => code = v.as_str().map(String::from),
+                                v => {
+                                    extensions.insert(key, v);
+                                }
+                            }
                         }
                         "service" => {
                             if service_name.is_some() {
                                 return Err(de::Error::duplicate_field("service"));
                             }
-                            service_name = Some(map.next_value()?);
+                            match map.next_value::<Value>()? {
+                                v if v.is_str() => service_name = v.as_str().map(String::from),
+                                v => {
+                                    extensions.insert(key, v);
+                                }
+                            }
                         }
                         "affectedPath" => {
                             if affected_path.is_some() {
@@ -402,5 +432,34 @@ impl GraphQLErrorExtensions {
             && self.service_name.is_none()
             && self.affected_path.is_none()
             && self.extensions.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GraphQLError;
+
+    #[test]
+    fn non_string_code_is_kept_as_is() {
+        let input = r#"{"message":"Not authenticated","extensions":{"code":3002,"httpCode":401}}"#;
+        let error: GraphQLError = sonic_rs::from_str(input).unwrap();
+        assert_eq!(error.extensions.code, None);
+        assert_eq!(sonic_rs::to_string(&error).unwrap(), input);
+    }
+
+    #[test]
+    fn string_code_still_goes_to_code() {
+        let error: GraphQLError =
+            sonic_rs::from_str(r#"{"message":"x","extensions":{"code":"FOO"}}"#).unwrap();
+        assert_eq!(error.extensions.code.as_deref(), Some("FOO"));
+    }
+
+    #[test]
+    fn a_non_string_code_and_service_are_written_once() {
+        let input = r#"{"message":"x","extensions":{"code":3002,"service":{"id":7}}}"#;
+        let error: GraphQLError = sonic_rs::from_str(input).unwrap();
+        let error = error.add_subgraph_name("users");
+        assert_eq!(error.extensions.service_name.as_deref(), Some("users"));
+        assert_eq!(sonic_rs::to_string(&error).unwrap(), input);
     }
 }
