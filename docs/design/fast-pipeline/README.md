@@ -362,6 +362,9 @@ story.
 - **`concurrency_limit` takes a permit only for programs that call subgraphs.** (120aaa25b)
 - **An operation type the supergraph lacks is a 400**, not a panic. (7bd2eafac)
 - **The `graphql.normalize` span is gone**, there's no such step; cache metric names stay.
+- **With operation names forwarded, a subgraph span's document and hash are those of the text
+  sent**, name included, so they differ per client operation name; the name is also on the
+  span. Usage reports don't list argument coordinates of fields the schema lacks.
   (0aac37df9)
 
 ### Authorization
