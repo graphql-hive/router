@@ -991,6 +991,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                                 super::plan::push_typed_alias(
                                     head,
                                     &op.keys,
+                                    s,
                                     op.keys.name(f.key),
                                     s.type_name(t),
                                 );

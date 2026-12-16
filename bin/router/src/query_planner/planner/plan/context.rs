@@ -100,6 +100,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         for item in op.set(set) {
             match *item {
                 Sel::Field(fid) => {
+                    // taken out (authorization, say): it reads nothing
+                    if op.masked(fid) {
+                        continue;
+                    }
                     let f = &op.fields[fid as usize];
                     let Some(fd) = s.field(ty, f.name) else {
                         continue;

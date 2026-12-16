@@ -347,7 +347,30 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.plan.reqf.push((name, args.to_string(), tag));
         let id = self.plan.reqf.len() as u32 - 1;
         self.req_ids.insert(key, id);
+        self.give_alias(id);
         id
+    }
+
+    /// Hands `reqf[id]` its alias. Two different arguments can hash the same: the later one
+    /// tries the next seeds until it gets an alias nobody has
+    fn give_alias(&mut self, id: u32) {
+        loop {
+            let (nm, args, tag) = &self.plan.reqf[id as usize];
+            let mut alias = String::new();
+            let seed = self
+                .plan
+                .push_req_alias(&mut alias, self.s.names.name(*nm), args, *tag);
+            let Some(&other) = self.given_aliases.get(&alias) else {
+                self.given_aliases.insert(alias, id);
+                return;
+            };
+            debug_assert_ne!(other, id);
+            let next = seed + 1;
+            match self.plan.alias_seeds.iter_mut().find(|x| x.0 == id) {
+                Some(x) => x.1 = next,
+                None => self.plan.alias_seeds.push((id, next)),
+            }
+        }
     }
 
     /// The fields of `sub` under `node`, `... on T` parts included.
@@ -403,10 +426,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// `req_alias` written onto `out`. `tag`: which type a field typed differently by
-    /// sibling types is aliased for (see `check_apart`), 0 for none
-    pub fn push_req_alias(&self, out: &mut String, name: &str, args: &str, tag: u32) {
+    /// sibling types is aliased for (see `check_apart`), 0 for none. Gives back the hash seed
+    pub fn push_req_alias(&self, out: &mut String, name: &str, args: &str, tag: u32) -> u32 {
         let start = out.len();
-        let mut seed = 0;
+        let mut seed = self.first_seed(name, args, tag);
         loop {
             push_seeded_alias(out, name, args, tag, seed);
             // the operation wrote that key itself, or it's a field name the planner may
@@ -415,10 +438,22 @@ impl<'s, 'o> Plan<'s, 'o> {
             let written = self.keys_like_ours && self.op.keys.get(key).is_some();
             let schema = self.s.names_like_ours && self.s.names.get(key).is_some();
             if !written && !schema {
-                return;
+                return seed;
             }
             out.truncate(start);
             seed += 1;
         }
+    }
+
+    /// The seed `push_req_alias` starts from: 0, unless `give_alias` moved that requirement on
+    fn first_seed(&self, name: &str, args: &str, tag: u32) -> u32 {
+        if self.alias_seeds.is_empty() {
+            return 0;
+        }
+        let same = |&&(id, _): &&(u32, u32)| {
+            let (nm, a, t) = &self.reqf[id as usize];
+            *t == tag && self.s.names.name(*nm) == name && same_arg_text(a, args)
+        };
+        self.alias_seeds.iter().find(same).map_or(0, |x| x.1)
     }
 }

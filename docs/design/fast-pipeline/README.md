@@ -471,6 +471,7 @@ Spec over parity:
 - When authorization takes out every child of a field, the field stays an object with the
   rejected children null, each with its error. A null goes up only from a rejected non-null
   field, by the spec's field-error rule.
+- Float exponents follow the spec: any digits, with or without a sign, so `1e0` and `1e9` parse.
 
 Other choices:
 
@@ -491,6 +492,8 @@ Other choices:
   unparsable text instead of throwing.
 - DNS ignores NSS, per-domain resolvers and VPN split DNS; coprocessor and WebSocket still use the
   system resolver.
+- `__schema.types` lists types in schema order. When the supergraph defines a built-in scalar or
+  directive itself (`"My string" scalar String`), its definition wins over the built-in one.
 
 ## Known limits and open items
 

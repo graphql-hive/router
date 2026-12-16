@@ -81,12 +81,12 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// `@defer` on it, without `if: false`
     pub(super) fn is_defer(&self, dirs: Span) -> bool {
-        crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
+        self.defer && crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
     }
 
     /// Only `@defer` on it, without `if: false`
     pub(super) fn bare_defer(&self, dirs: Span) -> bool {
-        crate::fast_exec::program::bare_defer(self.op.text(dirs))
+        self.defer && crate::fast_exec::program::bare_defer(self.op.text(dirs))
     }
 
     /// The block of root-level `... @defer` `id`, in the block it's written in
@@ -319,8 +319,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn defer_in_primary(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // only the owner has to be unconditional: the reader's conditions (`@defer(if: $v)`
         // too) go along with what's planned below the owner's field. A list with `@requires`
-        // too: the owner's fetch got what it needs
-        if e.hop || e.multi {
+        // too: the owner's fetch got what it needs. Same for a key that comes through another
+        // subgraph first: the owner's fetch is past that hop already
+        if e.multi {
             return false;
         }
         let ItemKind::Field(fid) = e.field.kind() else {
@@ -334,8 +335,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some(fd) = s.field(e.ty, f.name) else {
             return false;
         };
-        let ret = s.fields[fd as usize].ret;
-        if !s.is_object(ret) || self.key_for(ret, e.sg, e.sg).is_none() {
+        // items with no key too: what's below them can't be keyed, it's selected right in the
+        // owner's field (still deferred, the response is split by the operation)
+        if !s.is_object(s.fields[fd as usize].ret) {
             return false;
         }
         let path = self.fetch_path(e.rel);
@@ -375,7 +377,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     ) -> Option<(u32, u32, u32)> {
         // the list is in the parent's own fetch already
         if e.sg == c.sg {
-            if let Some(found) = self.local_list(c, fid) {
+            if let Some(found) = self.local_list(c, e.rel, fid) {
                 return Some(found);
             }
         }
@@ -390,7 +392,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let own = self.defer_walk.ids.get(&(e.defer, 0)).copied();
         (0..self.plan.defers.len() as u32)
             .filter(|&b| Some(b) != own && self.plan.defers[b as usize].parent == part)
-            .filter_map(|b| self.defer_walk.memo.get(&(b, e.sg, path, 0)).copied())
+            .flat_map(|b| self.block_fetches(b, e.sg, path))
             .filter(|&f| self.plan.fetches[f as usize].parent == c.fetch)
             .find_map(|f| self.primary_parent(f, e.ty, fid))
     }
@@ -412,17 +414,62 @@ impl<'s, 'o> Planner<'s, 'o> {
         plain.into_iter().chain(req)
     }
 
-    /// (fetch, node, field node) of `fid`'s list right in `c`'s selection (or a shared
-    /// piece of it), unconditionally
-    fn local_list(&self, c: SelectionContext, fid: u32) -> Option<(u32, u32, u32)> {
+    /// Block `b`'s entity fetches of `sg` at `path`: the plain one, then the ones for
+    /// `@requires` fields and hop keys (see `block_fetch`)
+    fn block_fetches(&self, b: u32, sg: SubgraphId, path: u32) -> impl Iterator<Item = u32> + '_ {
+        let memo = &self.defer_walk.memo;
+        let plain = memo.get(&(b, sg, path, 0)).copied();
+        let req = (0..).map_while(move |v| memo.get(&(b, sg, path, v << 1 | 1)).copied());
+        plain.into_iter().chain(req)
+    }
+
+    /// `node` and the shared pieces right in it
+    fn with_pieces(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
         let pieces =
             self.plan
-                .children(c.node)
+                .children(node)
                 .filter_map(|n| match self.plan.nodes[n as usize].kind {
                     SelectionKind::Shared(r, _) => Some(r),
                     _ => None,
                 });
-        std::iter::once(c.node).chain(pieces).find_map(|n| {
+        std::iter::once(node).chain(pieces)
+    }
+
+    /// The field node at `rel`, from `c`'s node down: replaying a shared piece keeps the
+    /// context of the field it's in, the escape can sit deeper. Plain field nodes only (no
+    /// type conditions or `@include`), anything else is `None`
+    fn node_at(&self, c: SelectionContext, rel: u32) -> Option<u32> {
+        let paths = &self.plan.paths;
+        let (have, want) = (paths.segments(c.path), paths.segments(rel));
+        if want.len() < have.len()
+            || want[..have.len()]
+                .iter()
+                .zip(&have)
+                .any(|(w, h)| w.0 != h.0)
+        {
+            return None;
+        }
+        let mut node = c.node;
+        for &(key, _, _) in &want[have.len()..] {
+            node = self.with_pieces(node).find_map(|n| {
+                self.plan
+                    .children(n)
+                    .find(|&x| match self.plan.nodes[x as usize].kind {
+                        SelectionKind::Field(y) | SelectionKind::Typed(y, _) => {
+                            self.op.fields[y as usize].key == key
+                        }
+                        _ => false,
+                    })
+            })?;
+        }
+        Some(node)
+    }
+
+    /// (fetch, node, field node) of `fid`'s list right in the selection at `rel` (or a shared
+    /// piece of it), unconditionally
+    fn local_list(&self, c: SelectionContext, rel: u32, fid: u32) -> Option<(u32, u32, u32)> {
+        let node = self.node_at(c, rel)?;
+        self.with_pieces(node).find_map(|n| {
             self.plan
                 .children(n)
                 .find(|&x| match self.plan.nodes[x as usize].kind {
@@ -468,7 +515,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // the part has it unconditionally: a condition on the deferred copy changes nothing
-        if e.hop || e.multi {
+        if e.multi {
             return false;
         }
         let path = self.fetch_path(e.rel);

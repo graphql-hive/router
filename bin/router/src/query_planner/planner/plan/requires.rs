@@ -447,6 +447,15 @@ impl<'s, 'o> Planner<'s, 'o> {
             };
             self.req_field(c.fetch, c.sg, target, rel, ty, *n, &sel.fargs[i], sub, deps);
         }
+        // a fragment that always applies here (`... on Order` on an Order) is just more fields
+        for (tn, sub) in &sel.on {
+            let Some(&u) = s.type_of_name.get(tn) else {
+                continue;
+            };
+            if u == ty || s.is_object(ty) && s.possible_all(u).contains(&ty) {
+                self.below_parent_at(c, ty, at, rel, target, sub, deps);
+            }
+        }
     }
 
     /// The fetch for a key whose fields come from other subgraphs first.
@@ -615,23 +624,27 @@ impl<'s, 'o> Planner<'s, 'o> {
             for (kn, ks) in &s.ty(t).keys[k as usize].sel.fields {
                 self.ensure(node, *kn, ks);
             }
-            if f == NONE {
-                // selecting only, the hops come later; what the owner requires goes in the
-                // representation too, so it's selected here with the key
-                if self.plan.has_req(fd, g) {
-                    self.select_required(node, t, fd, g, sg, 1);
-                }
-                return;
-            }
+            // what the owner requires goes in the representation too, even when the parent
+            // has it already (no provider needed)
             let chained = self.plan.has_req(fd, g);
-            let ef = self.entity_fetch(g, path, f, chained);
             if chained {
-                // its own required fields first, into the representation
+                self.select_required(node, t, fd, g, sg, 1);
+            }
+            if f == NONE {
+                return; // selecting only, the hops come later
+            }
+            let ef = if chained {
+                // its own required fields first: their providers, then a fetch whose
+                // representation doesn't clash with theirs (see `req_fetch`)
                 self.check_required(t, fd, g, sg);
                 let c = SelectionContext::new(sg, f, node, t, path);
                 let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
+                let ef = self.req_fetch(g, path, f, t, fd, &more, false);
                 self.add_deps(ef, more);
-            }
+                ef
+            } else {
+                self.entity_fetch(g, path, f, false)
+            };
             self.add_rep(ef, t, k, if chained { fd } else { NONE }, obj);
             let on =
                 self.get_or_append_child(self.plan.fetches[ef as usize].root, SelectionKind::On(t));

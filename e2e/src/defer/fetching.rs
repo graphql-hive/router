@@ -651,3 +651,33 @@ async fn sibling_defers_share_a_list_below_the_root() {
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id __typename}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
+
+#[ntex::test]
+/// Bundle items have no key: the deferred `quantity` comes with the primary part's `bundle`
+/// (one call), but still in the deferred part.
+async fn deferred_fields_of_an_unkeyed_list_come_with_it() {
+    let setup = start(json!({
+        "products": {
+            "query": { "product": {
+                "__typename": "Product", "id": "1",
+                "bundle": [
+                    { "quantity": 2, "product": { "__typename": "Product", "id": "2" } },
+                    { "quantity": 5, "product": { "__typename": "Product", "id": "3" } }
+                ]
+            } }
+        }
+    }))
+    .await;
+    let parts = setup
+        .run(
+            r#"{ product(id: "1") { id bundle { product { id } } ... @defer { bundle { quantity } } } }"#,
+            None,
+            Plain::Stripped,
+        )
+        .await;
+    assert_snapshot!(parts, @r#"
+    {"data":{"product":{"id":"1","bundle":[{"product":{"id":"2"}},{"product":{"id":"3"}}]}},"pending":[{"id":"0","path":["product"]}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"bundle":[{"quantity":2},{"quantity":5}]}}],"completed":[{"id":"0"}]}
+    products: query($_v0:ID!){product(id:$_v0){id bundle{product{id} quantity} __typename}} {"_v0":"1"}
+    "#);
+}

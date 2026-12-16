@@ -1072,7 +1072,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {
         let key = self.op.keys.name(self.op.fields[fid as usize].key);
         let pair = (
-            typed_alias(&self.op.keys, key, self.s.type_name(ty)),
+            typed_alias(&self.op.keys, self.s, key, self.s.type_name(ty)),
             key.to_string(),
         );
         if !self.plan.renames.contains(&pair) {

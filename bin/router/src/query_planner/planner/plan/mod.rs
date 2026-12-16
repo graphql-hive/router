@@ -147,15 +147,16 @@ fn key_count(op: &Op, set: u32, key: u32, frags: &mut Vec<u32>) -> usize {
 }
 
 /// `key__Type`: the response key of a field a subgraph types its own way, planned under a
-/// concrete type. If the operation writes that key itself, `_2`, `_3`… goes on until it's free
-pub fn typed_alias(keys: &Interner, key: &str, ty: &str) -> String {
+/// concrete type. If the operation writes that key itself, or the schema has a field of that
+/// name the planner may select right beside it, `_2`, `_3`… goes on until it's free
+pub fn typed_alias(keys: &Interner, s: &Schema, key: &str, ty: &str) -> String {
     let mut out = String::new();
-    push_typed_alias(&mut out, keys, key, ty);
+    push_typed_alias(&mut out, keys, s, key, ty);
     out
 }
 
 /// `typed_alias` written onto `out`
-pub fn push_typed_alias(out: &mut String, keys: &Interner, key: &str, ty: &str) {
+pub fn push_typed_alias(out: &mut String, keys: &Interner, s: &Schema, key: &str, ty: &str) {
     use std::fmt::Write;
     let start = out.len();
     out.push_str(key);
@@ -163,7 +164,8 @@ pub fn push_typed_alias(out: &mut String, keys: &Interner, key: &str, ty: &str) 
     out.push_str(ty);
     let base = out.len();
     let mut n = 2u32;
-    while keys.get(&out[start..]).is_some() {
+    let taken = |a: &str| keys.get(a).is_some() || s.names_like_ours && s.names.get(a).is_some();
+    while taken(&out[start..]) {
         out.truncate(base);
         let _ = write!(out, "_{n}");
         n += 1;
@@ -184,11 +186,14 @@ fn push_seeded_alias(out: &mut String, name: &str, args: &str, tag: u32, seed: u
     }
 }
 
-/// Might `key` be one of our generated aliases (`_` and 8 hex digits in it)?
+/// Might `key` be one of our generated aliases (`_` and 8 hex digits in it, or `__` past
+/// the start like `title__Book`)?
 pub(crate) fn looks_generated(key: &str) -> bool {
-    key.as_bytes()
-        .windows(9)
-        .any(|w| w[0] == b'_' && w[1..].iter().all(u8::is_ascii_hexdigit))
+    key.get(1..).is_some_and(|k| k.contains("__"))
+        || key
+            .as_bytes()
+            .windows(9)
+            .any(|w| w[0] == b'_' && w[1..].iter().all(u8::is_ascii_hexdigit))
 }
 
 /// Arguments as written, minus what doesn't change their meaning (see `ArgBytes`).
@@ -290,14 +295,38 @@ fn sorted_value(v: &[u8], i: &mut usize, out: &mut Vec<u8>) -> Option<()> {
             if !(open == b'$' || is_word(open)) {
                 return None;
             }
+            let start = out.len();
             out.push(open);
             while v.get(*i).is_some_and(|&b| is_word(b)) {
                 out.push(v[*i]);
                 *i += 1;
             }
+            normalize_float(out, start);
         }
     }
     Some(())
+}
+
+/// A float token at `out[start..]` written by its value, so `1.0`, `1.00` and `10e-1` read
+/// the same. Ints and everything else stay as written: `1` and `1.0` aren't the same value
+fn normalize_float(out: &mut Vec<u8>, start: usize) {
+    let token = &out[start..];
+    if !(token[0].is_ascii_digit() || token[0] == b'-') {
+        return;
+    }
+    if !token.iter().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+        return;
+    }
+    let Some(n) = std::str::from_utf8(token)
+        .ok()
+        .and_then(|t| t.parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+    else {
+        return;
+    };
+    out.truncate(start);
+    // `+ 0.0` turns `-0.0` into `0.0`, they're equal floats
+    out.extend_from_slice(format!("{:?}", n + 0.0).as_bytes());
 }
 
 fn skip_space(v: &[u8], i: &mut usize) {
@@ -1109,6 +1138,9 @@ pub struct Plan<'s, 'o> {
     /// planner-added fields with arguments: (name, arguments as written)
     /// (name, arguments, tag) of each `SelectionKind::Req`, see `req_alias`
     pub reqf: Vec<(u32, String, u32)>,
+    /// (`reqf` entry, first seed) for the few whose alias hash another entry got first, see
+    /// `give_alias`. Almost always empty
+    alias_seeds: Vec<(u32, u32)>,
     /// (name, tag) of planner-added fields aliased per type in a selection set where sibling
     /// types type them differently (`check_apart`). The executor reads their values there too
     pub apart_tags: Vec<(u32, u32)>,
@@ -1145,6 +1177,8 @@ struct Planner<'s, 'o> {
     /// (name, type signature) per tag - 1, see `alias_apart`
     apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
     req_ids: FxMap<(u32, String, u32), u32>,
+    /// alias -> `reqf` entry it's given to, see `give_alias`
+    given_aliases: FxMap<String, u32>,
     /// `ensure` answers after a long walk of a node's children, (node, name, sub-selection
     /// empty) -> the child that has it, `WRITTEN` when a written field does. Children are only
     /// ever appended, so an answer holds: what's before it doesn't change.
@@ -1234,6 +1268,8 @@ struct Planner<'s, 'o> {
     defer_walk: DeferWalk,
     /// When to give up (`query_planner.timeout`)
     deadline: Option<std::time::Instant>,
+    /// `@defer` makes parts; off, a deferred fragment is planned like any other
+    defer: bool,
     /// Past `deadline`: fields aren't walked anymore, and the plan is `TimedOut`
     late: bool,
 }
@@ -1251,18 +1287,21 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// an entity fetch right below a root fetch isn't moved into a later request
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
-    plan_by(s, op, entity_reuse, None)
+    plan_by(s, op, entity_reuse, true, None)
 }
 
-/// `plan_with`, giving up at `deadline`: then the plan's only spot is `IssueKind::TimedOut`
+/// `plan_with`, giving up at `deadline`: then the plan's only spot is `IssueKind::TimedOut`.
+/// With `defer` off, a `... @defer` is planned like any fragment
 pub fn plan_by<'s, 'o>(
     s: &'s Schema<'s>,
     op: &'o Op<'o>,
     entity_reuse: bool,
+    defer: bool,
     deadline: Option<std::time::Instant>,
 ) -> Plan<'s, 'o> {
     let mut planner = Planner::new(s, op);
     planner.deadline = deadline;
+    planner.defer = defer;
     planner.build(entity_reuse)
 }
 
@@ -1281,6 +1320,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             stats: Stats::default(),
             conds: Vec::new(),
             reqf: Vec::new(),
+            alias_seeds: Vec::new(),
             apart_tags: Vec::new(),
             extra_keys: Vec::new(),
             renames: Vec::new(),
@@ -1318,6 +1358,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             escapes: Vec::new(),
             apart_sigs: Vec::new(),
             req_ids: FxMap::default(),
+            given_aliases: FxMap::default(),
             ensured: FxMap::default(),
             set_links: None,
             unit_root: NONE,
@@ -1361,6 +1402,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             replays: Replays::for_op(op),
             defer_walk: DeferWalk::default(),
             deadline: None,
+            defer: true,
             late: false,
         }
     }

@@ -171,7 +171,7 @@ impl<'s> PlannerSchemas<'s> {
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
-        let p = plan::plan_by(s, &op, reuse, deadline);
+        let p = plan::plan_by(s, &op, reuse, defer, deadline);
         // nothing can fetch what the operation asks for there
         if let Some(spot) = p.spots.first() {
             if spot.kind == plan::IssueKind::TimedOut {
@@ -357,7 +357,7 @@ impl<'s> PlannerSchemas<'s> {
         if !input.rejected.is_empty() {
             op::mask_written(&mut op, doc, input.rejected);
         }
-        let p = plan::plan_with(s, &op, input.reuse);
+        let p = plan::plan_by(s, &op, input.reuse, input.defer, None);
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
         }
@@ -488,6 +488,32 @@ mod tests {
             &*program.masked,
             &[query.find("dimensions").unwrap() as u32]
         );
+    }
+
+    // a contextual field authorization took out reads nothing: its context's field isn't
+    // fetched for it
+    #[test]
+    fn masked_contextual_field_skips_its_context_input() {
+        let path = "fixture/tests/context-with-directives.supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let query = "{ user { id vault { id balance } } }";
+        let doc = super::super::planner::doc::parse(query).unwrap();
+        let rejected: Vec<u32> = (0..doc.fields.len() as u32)
+            .filter(|&i| doc.fields[i as usize].name == "balance")
+            .collect();
+        let program = fast
+            .program(
+                &input(&parse(query), &rejected, false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        for r in &program.requests {
+            let body = String::from_utf8_lossy(&r.body_prefix);
+            assert!(!body.contains("secret"), "{body}");
+        }
     }
 
     // what the program keeps in u16 can't hold the operation: a client error, not a program
@@ -763,6 +789,31 @@ type Query @join__type(graph: A) { a(n: [Int]): Int b: Int }
         assert!(plan(100).is_ok());
         let err = plan(32_767).expect_err("refused");
         assert!(err.contains("more than 32767 variables"), "{err}");
+    }
+
+    // with `@defer` off a deferred fragment is planned with the rest: one request, also in
+    // the plan shown to the client
+    #[test]
+    fn defer_off_plans_one_request() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { a: Int b: Int c: C }
+type C @join__type(graph: A, key: "id") { id: ID! d: Int }
+"#;
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        for q in ["{ a ... @defer { b } }", "{ c { id ... @defer { d } } }"] {
+            let parsed = parse(q);
+            let program = fast
+                .program(&input(&parsed, &[], false), None, |_| usize::MAX, None)
+                .unwrap();
+            assert_eq!(program.requests.len(), 1, "{q}");
+            let plan = fast
+                .exposed_plan(&input(&parsed, &[], false), &|_| usize::MAX)
+                .unwrap();
+            let plan = serde_json::to_string(&plan).unwrap();
+            assert_eq!(plan.matches("Fetch").count(), 1, "{q}: {plan}");
+        }
     }
 
     // the response-shape cost reads what was fetched: a null in a non-null place doesn't take
@@ -1780,6 +1831,7 @@ input Inner { x: Int y: Int }
 type Query @join__type(graph: A) {
   me: User @join__field(graph: A)
   topProducts(first: Int): [Product] @join__field(graph: A)
+  products(min: Float): [Product] @join__field(graph: A)
 }
 type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   id: ID!
@@ -1832,6 +1884,20 @@ type Product @join__type(graph: A, key: "upc") @join__type(graph: B, key: "upc")
         assert_eq!(reads, 1, "{texts:#?}");
     }
 
+    // equal floats spelled two ways are the same argument: the list is read once
+    #[test]
+    fn deferred_root_field_with_equal_floats_reads_once() {
+        let q = "{ products(min: 1.0) { upc } ... @defer { products(min: 1.00) { name } } }";
+        let texts = request_texts(SHARED_LIST, q);
+        let reads: usize = texts.iter().map(|t| t.matches("products").count()).sum();
+        assert_eq!(reads, 1, "{texts:#?}");
+        // an int isn't a float
+        let q = "{ products(min: 1) { upc } ... @defer { products(min: 1.0) { name } } }";
+        let texts = request_texts(SHARED_LIST, q);
+        let reads: usize = texts.iter().map(|t| t.matches("products").count()).sum();
+        assert_eq!(reads, 2, "{texts:#?}");
+    }
+
     // input object fields in another order, at any depth, are the same argument
     #[test]
     fn deferred_list_with_reordered_object_fields_reads_once() {
@@ -1869,6 +1935,30 @@ type Film @join__type(graph: A) { title: String }
             response.contains(r#""title":"T","title__Book":"S""#),
             "{response}"
         );
+    }
+
+    // a schema field named like the typed alias, selected by the planner as the entity key,
+    // keeps its name: the alias moves on
+    #[test]
+    fn typed_alias_skips_schema_names() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { search: [Search] @join__field(graph: A) }
+union Search @join__type(graph: A) @join__unionMember(graph: A, member: "Book") @join__unionMember(graph: A, member: "Film") = Book | Film
+type Book @join__type(graph: A, key: "title__Book") @join__type(graph: B, key: "title__Book") {
+  title__Book: ID!
+  title: String @join__field(graph: A, type: "String!")
+  price: Int @join__field(graph: B)
+}
+type Film @join__type(graph: A) { title: String }
+"#;
+        let texts = request_texts(SDL, "{ search { ... on Book { title price } } }");
+        assert!(texts[0].contains("title__Book_2:title"), "{texts:#?}");
+        assert_eq!(texts[0].matches("title__Book:").count(), 0, "{texts:#?}");
     }
 
     // two `@provides` variants of one fragment in one request are two fragment definitions
@@ -2172,6 +2262,211 @@ type Order @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         );
         let texts = request_texts(&sdl, "{ orders { first second } }");
         assert_eq!(texts[0].matches("price(").count(), 2, "{texts:#?}");
+    }
+
+    // these two arguments hash to the same alias: the second one gets another
+    #[test]
+    fn requires_aliases_with_the_same_hash_stay_apart() {
+        let sdl = order_requires("price(n: 211397705)", "price(n: 427792299)")
+            .replace("tags: [String]", "tags: [String], n: Int");
+        let texts = request_texts(&sdl, "{ orders { first second } }");
+        let text = &texts[0];
+        let aliases: std::collections::HashSet<&str> = text
+            .match_indices("price_")
+            .map(|(i, _)| &text[i..i + 14])
+            .collect();
+        assert_eq!(aliases.len(), 2, "{texts:#?}");
+    }
+
+    /// How many requests read `field`
+    fn reads(texts: &[String], field: &str) -> usize {
+        texts.iter().filter(|t| t.contains(field)).count()
+    }
+
+    // a required field's own requirement is in the parent subgraph: it still goes in the
+    // representation, `net` needs `base`
+    #[test]
+    fn nested_requirement_owned_by_the_parent_is_selected() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { order: Order @join__field(graph: A) }
+type Order @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  item: Item @join__field(graph: A) @join__field(graph: C, external: true)
+  total: Float @join__field(graph: C, requires: "item { net }")
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  base: Float @join__field(graph: A) @join__field(graph: B, external: true)
+  net: Float @join__field(graph: B, requires: "base") @join__field(graph: C, external: true)
+}
+"#;
+        let texts = request_texts(SDL, "{ order { total } }");
+        assert!(texts[0].contains("base"), "{texts:#?}");
+    }
+
+    // two nested required fields that need `price` with other arguments: one representation
+    // each, like at the top
+    #[test]
+    fn nested_requirements_with_other_arguments_stay_apart() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+  D @join__graph(name: "d", url: "")
+}
+type Query @join__type(graph: A) { order: Order @join__field(graph: A) }
+type Order @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  item: Item @join__field(graph: A) @join__field(graph: C, external: true)
+  total: Float @join__field(graph: C, requires: "item { usd eur }")
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
+  id: ID!
+  price(c: String): Float @join__field(graph: D) @join__field(graph: B, external: true)
+  usd: Float @join__field(graph: B, requires: "price(c: \"USD\")") @join__field(graph: C, external: true)
+  eur: Float @join__field(graph: B, requires: "price(c: \"EUR\")") @join__field(graph: C, external: true)
+}
+"#;
+        let texts = request_texts(SDL, "{ order { total } }");
+        let b = texts.iter().find(|t| t.contains("usd")).unwrap();
+        assert!(b.contains("_e1:"), "{texts:#?}");
+    }
+
+    // a fragment on the requiring type in `@requires`: the child it needs from another
+    // subgraph is still fetched first
+    #[test]
+    fn same_type_fragment_in_requires_fetches_its_child() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { order: Order @join__field(graph: A) }
+type Order @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  item: Item @join__field(graph: A) @join__field(graph: C, external: true)
+  total: Float @join__field(graph: C, requires: "... on Order { item { id price } }")
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price: Float @join__field(graph: B) @join__field(graph: C, external: true)
+}
+"#;
+        let texts = request_texts(SDL, "{ order { total } }");
+        assert!(
+            texts.iter().any(|t| t.contains("...on Item{price}")),
+            "{texts:#?}"
+        );
+    }
+
+    const FRIEND_REVIEWS: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User }
+type User @join__type(graph: A, key: "id") { id: ID! reviews: [Review] friend: User }
+type Review @join__type(graph: A, key: "id") { id: ID! body: String }
+"#;
+
+    // the deferred list belongs to the friend: the one on `me` isn't it
+    #[test]
+    fn deferred_list_isnt_an_ancestors_list() {
+        let q = "{ me { reviews { id } friend { id ... @defer { reviews { body } } } } }";
+        let texts = request_texts(FRIEND_REVIEWS, q);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("...on User{reviews{body}}")),
+            "{texts:#?}"
+        );
+    }
+
+    // the friend's own list is found from the piece `me` is planned with
+    #[test]
+    fn deferred_list_finds_its_owner_below_a_piece() {
+        let q = "{ me { friend { id reviews { id } ... @defer { reviews { body } } } } }";
+        let texts = request_texts(FRIEND_REVIEWS, q);
+        assert_eq!(reads(&texts, "reviews"), 1, "{texts:#?}");
+        assert!(
+            texts.iter().any(|t| t.contains("...on Review{body}")),
+            "{texts:#?}"
+        );
+    }
+
+    // items with no key: the deferred `body` comes with the primary part's list
+    #[test]
+    fn deferred_children_of_an_unkeyed_list_read_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User }
+type User @join__type(graph: A, key: "id") { id: ID! reviews: [Review] }
+type Review @join__type(graph: A) { id: ID! body: String }
+"#;
+        let q = "{ me { id reviews { id } ... @defer { reviews { body } } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        assert!(texts[0].contains("reviews{id body}"), "{texts:#?}");
+    }
+
+    // the owner of `reviews` keys users by `handle`, from another subgraph: the deferred
+    // copy still reads the primary part's list
+    #[test]
+    fn deferred_list_behind_a_hop_key_reads_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "handle") {
+  id: ID! @join__field(graph: A) @join__field(graph: B)
+  handle: String @join__field(graph: B) @join__field(graph: C)
+  reviews: [Review] @join__field(graph: C)
+}
+type Review @join__type(graph: C, key: "id") { id: ID! body: String }
+"#;
+        let q = "{ me { id reviews { id } ... @defer { reviews { body } } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "reviews"), 1, "{texts:#?}");
+    }
+
+    // sibling defers, the list waits on `region` from a third subgraph: the second one still
+    // reads the first one's list
+    #[test]
+    fn sibling_defers_share_a_list_with_a_third_party_requirement() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  region: String @join__field(graph: C) @join__field(graph: B, external: true)
+  reviews: [Review] @join__field(graph: B, requires: "region")
+}
+type Review @join__type(graph: B, key: "id") {
+  id: ID!
+  body: String @join__field(graph: B)
+}
+"#;
+        let q = "{ me { id ... @defer { reviews { id } } ... @defer { reviews { body } } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "reviews"), 1, "{texts:#?}");
     }
 }
 

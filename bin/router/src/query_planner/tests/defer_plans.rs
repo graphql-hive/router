@@ -1114,7 +1114,7 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
       [1] reviews         [0]
       [2] reviews         [0]
       [3] people          [1]
-      [4] people          [2]
+      [4] people          [1]
 
     [0] catalog
       out
@@ -1128,7 +1128,8 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
       in
         ... on Book { __typename id title }
       out
-        ... on Book { reviews { by { __typename id } } summary }
+        ... on Book { reviews { by { ..._s16 } by { ..._s16 } } summary }
+        fragment _s16 on Person { __typename id }
 
     [2] reviews   after [0]
       defer
@@ -1138,7 +1139,7 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
       in
         ... on Book { __typename id title }
       out
-        ... on Book { reviews { by { __typename id } } summary }
+        ... on Book { summary }
 
     [3] people   after [1]
       defer
@@ -1150,7 +1151,7 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
       out
         ... on Person { email }
 
-    [4] people   after [2]
+    [4] people   after [1]
       defer
         [1] at nodes.@
       merge
