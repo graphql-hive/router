@@ -2,7 +2,10 @@ use std::{fs, path::Path, time::Duration};
 
 use serde_json::Value;
 
-use crate::testkit::{supergraph_temp_file_with_subgraphs, ClientResponseExt, Gate, TestRouter};
+use crate::testkit::{
+    supergraph_temp_file_with_subgraphs, ClientResponseExt, Gate, TestRouter,
+    DEFAULT_SUBGRAPH_ORIGIN,
+};
 
 // one rename with a newer mtime, so a poll never reads half the sdl or skips an equal mtime
 fn replace_supergraph(path: &Path, sdl: String) {
@@ -111,6 +114,7 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
     let file = supergraph_temp_file_with_subgraphs(
         "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
         &upstream.url(),
+        &[DEFAULT_SUBGRAPH_ORIGIN],
     );
     let original = fs::read_to_string(&file).unwrap();
     let invalid_pem = tempfile::NamedTempFile::new().unwrap();
@@ -220,6 +224,7 @@ async fn should_rebind_source_options_on_reload_without_changing_in_flight_work(
     let file = supergraph_temp_file_with_subgraphs(
         "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
         "http://127.0.0.1:1",
+        &[DEFAULT_SUBGRAPH_ORIGIN],
     );
     let mut old = mockito::Server::new_async().await;
     let mut new = mockito::Server::new_async().await;

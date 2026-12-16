@@ -36,7 +36,9 @@ mod embedded_router_e2e_tests {
     };
     use tracing_subscriber::layer::SubscriberExt;
 
-    use crate::testkit::{supergraph_temp_file_with_subgraphs, TestSubgraphs};
+    use crate::testkit::{
+        supergraph_temp_file_with_subgraphs, TestSubgraphs, DEFAULT_SUBGRAPH_ORIGIN,
+    };
     use serde::Deserialize;
     use sonic_rs::JsonValueTrait;
 
@@ -462,8 +464,11 @@ mod embedded_router_e2e_tests {
         extra: &str,
     ) -> (hive_router::config::HiveRouterConfig, tempfile::TempPath) {
         let supergraph = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(supergraph_file);
-        let supergraph =
-            supergraph_temp_file_with_subgraphs(supergraph.to_str().unwrap(), &subgraphs.url());
+        let supergraph = supergraph_temp_file_with_subgraphs(
+            supergraph.to_str().unwrap(),
+            &subgraphs.url(),
+            &[DEFAULT_SUBGRAPH_ORIGIN],
+        );
         let config = parse_yaml_config(format!(
             "supergraph:\n  source: file\n  path: {}\n{extra}",
             supergraph.display()
@@ -575,6 +580,7 @@ mod embedded_router_e2e_tests {
         let supergraph = supergraph_temp_file_with_subgraphs(
             "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
             &upstream.url(),
+            &[DEFAULT_SUBGRAPH_ORIGIN],
         );
         let config = parse_yaml_config(format!(
             r#"supergraph:

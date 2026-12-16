@@ -19,7 +19,8 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -99,7 +100,8 @@ async fn should_log_one_error_for_a_fetch_with_failed_entity_calls() {
             log: { format: json, filter: 'info,router::executor=debug' }
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -174,7 +176,8 @@ async fn should_call_once_for_the_same_field_under_two_aliases() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -222,7 +225,8 @@ async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -307,7 +311,8 @@ async fn should_report_each_entity_of_a_failed_batch_chunk() {
             log: { format: json, filter: 'info,router::executor=debug' }
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -601,7 +606,8 @@ async fn should_resolve_v04_abstract_entities_through_batch_fetch_aliases() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::NODES_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::NODES_ORIGINS)
         .build()
         .start()
         .await;
@@ -659,7 +665,8 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
             log: { format: json, filter: 'info,router::executor=debug' }
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::NODES_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::NODES_ORIGINS)
         .build()
         .start()
         .await;
@@ -742,7 +749,8 @@ async fn type_level_entity_true_binds_the_representation_to_this() {
             "supergraph: {{ source: file, path: {} }}",
             supergraph.path().display()
         ))
-        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::LIBRARY_ORIGINS)
         .build()
         .start()
         .await;
@@ -777,7 +785,8 @@ async fn should_resolve_interface_objects_without_losing_concrete_types() {
                 enabled: false
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::LIBRARY_ORIGINS)
         .build()
         .start()
         .await;
@@ -844,7 +853,8 @@ async fn should_defer_entity_hops_on_the_same_root_list() {
               enabled: true
             "#,
         )
-        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .with_subgraphs_url(server.url())
+        .with_subgraph_origins(super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
