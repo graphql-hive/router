@@ -700,6 +700,9 @@ impl ConnectorExecutor {
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
         }
+        let send_failure = |(err, status): (ConnectorFailure, Option<u16>)| {
+            failure(err, status.map(|status| (status, &Value::Null, &vars)))
+        };
         let (shared, role);
         let single;
         let result = if let Some(requests) = invocation.in_flight_requests {
@@ -719,21 +722,28 @@ impl ConnectorExecutor {
                 requests.claim(hasher.digest128()),
                 invocation.timeout,
                 &span,
-                // share failures too, so only a cancelled leader needs a replacement
-                |timeout| Box::pin(async move { Ok(self.send(request, timeout).await) }),
+                |_| (ConnectorFailure::Timeout, None),
+                |timeout| {
+                    Box::pin(async move {
+                        use ConnectorFailure::{CircuitOpen, SlotTimeout, Timeout};
+                        // joiners have their own deadlines and breakers
+                        match self.send(request, timeout).await {
+                            Err(err @ (Timeout | SlotTimeout | CircuitOpen, _)) => Err(err),
+                            result => Ok(result),
+                        }
+                    })
+                },
             )
             .instrument(span.span.clone())
             .await
-            .map_err(|_| failure(ConnectorFailure::Timeout, None))?;
+            .map_err(send_failure)?;
             &shared.0
         } else {
             role = InFlightRole::Leader;
             single = self.send(request, invocation.timeout).await;
             &single
         };
-        let (parts, data) = result.as_ref().map_err(|&(err, status)| {
-            failure(err, status.map(|status| (status, &Value::Null, &vars)))
-        })?;
+        let (parts, data) = result.as_ref().map_err(|&err| send_failure(err))?;
         let status = parts.status.as_u16();
         vars.insert("status".into(), Value::from(status));
         vars.insert(
