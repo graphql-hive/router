@@ -1,6 +1,8 @@
 use sonic_rs::json;
 
-use crate::testkit::{otel::OtlpCollector, some_header_map, TestRouter, TestSubgraphs};
+use crate::testkit::{
+    otel::OtlpCollector, some_header_map, ResponseLike, TestRouter, TestSubgraphs,
+};
 
 /// Verify only deprecated attributes are emitted for deprecated mode
 #[ntex::test]
@@ -799,5 +801,67 @@ async fn test_custom_resource_attributes() {
         resource_attributes.get("custom.foo"),
         Some(&"bar".to_string()),
         "Expected 'custom.foo' resource attribute to be 'bar'"
+    );
+}
+
+/// An empty body is checked after the subgraph http hooks, and its error code still lands
+/// on the http.client span, even with a 200
+#[ntex::test]
+async fn test_empty_subgraph_body_sets_error_type_on_http_client_span() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let supergraph_path = supergraph_path.to_str().unwrap();
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.grpc_endpoint();
+
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            req.path.contains("accounts").then(|| ResponseLike {
+                status: axum::http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                body: Some(bytes::Bytes::new()),
+            })
+        })
+        .build()
+        .start()
+        .await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {supergraph_path}
+
+          telemetry:
+            tracing:
+              exporters:
+                - kind: otlp
+                  endpoint: {otlp_endpoint}
+                  protocol: grpc
+                  batch_processor:
+                    scheduled_delay: 50ms
+                    max_export_timeout: 2s
+      "#,
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+    router
+        .send_graphql_request("{ users { id } }", None, None)
+        .await;
+
+    let span = otlp_collector
+        .wait_for_span_by_hive_kind_one("http.client")
+        .await;
+
+    assert_eq!(
+        span.attributes.get("error.type").map(String::as_str),
+        Some("SUBGRAPH_RESPONSE_BODY_EMPTY"),
+        "{span}"
     );
 }

@@ -795,6 +795,11 @@ async fn send_request<'a>(
             _ => body,
         };
 
+        // the empty body fails later, after the hooks, but the span ends here
+        if body.is_empty() {
+            http_request_span.record_error("SUBGRAPH_RESPONSE_BODY_EMPTY");
+        }
+
         Ok(SubgraphHttpResponse {
             status: parts.status,
             body,
