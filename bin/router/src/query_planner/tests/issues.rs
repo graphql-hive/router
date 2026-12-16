@@ -953,6 +953,25 @@ fn entity_key_partially_covers_target() -> Result<(), Box<dyn Error>> {
     },
     "#);
 
+    let plan = build_query_plan_with_defaults(
+        supergraph,
+        parse_operation("{ users { org { __typename id } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r#"
+    QueryPlan {
+      Fetch(service: "a") {
+        {
+          users {
+            org {
+              __typename
+              id
+            }
+          }
+        }
+      },
+    },
+    "#);
+
     let plan =
         build_query_plan_with_defaults(supergraph, parse_operation("{ users { org { name } } }"))?;
     insta::assert_snapshot!(format!("{}", plan), @r#"

@@ -81,6 +81,19 @@ fn query_plan_pipeline(c: &mut Criterion) {
     let operation = get_executable_operation(&parsed_document, supergraph_state, Some("TestQuery"));
     bench_query_plan(c, "query_plan", &planner, &operation);
 
+    let nested_key = parse_schema(include_str!(
+        "../fixture/issues/entity-key-partially-covers-target.supergraph.graphql"
+    ));
+    let nested_planner = Planner::new_from_supergraph(&nested_key, planner_options()).unwrap();
+    let nested_query = parse_operation("{ users { org { __typename id } } }");
+    let nested_op = get_executable_operation(&nested_query, nested_planner.supergraph(), None);
+    bench_query_plan(
+        c,
+        "query_plan_nested_key_typename",
+        &nested_planner,
+        &nested_op,
+    );
+
     bench_fixture_plans(
         c,
         &[
