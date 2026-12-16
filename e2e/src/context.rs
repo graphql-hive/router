@@ -56,34 +56,41 @@ mod context_e2e_tests {
             )
             .await;
             let step = Arc::new(AtomicUsize::new(0));
+            let ticket = json!({"__typename": "Ticket", "number": "T-41"});
+            let departure = if multi_hop {
+                json!({
+                    "__typename": "Departure",
+                    "platform": {"__typename": "Platform", "code": "P2"},
+                    "ticket": ticket
+                })
+            } else {
+                json!({"__typename": "Departure", "code": "D7", "ticket": ticket})
+            };
             let root = server
                 .mock("POST", "/a")
                 .match_request(|r| !body(r)["query"].as_str().unwrap().contains("_entities"))
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(
-                    json!({"data": {"t": if multi_hop {
-                        json!({"__typename": "T", "a": {"__typename": "A", "id": "a"},
-                            "u": {"__typename": "U", "id": "u"}})
-                    } else {
-                        json!({"__typename": "T", "id": "t",
-                            "u": {"__typename": "U", "id": "u"}})
-                    }}})
-                    .to_string(),
-                )
+                .with_body(json!({"data": {"departure": departure}}).to_string())
                 .expect(1)
                 .create_async()
                 .await;
             let producer_step = Arc::clone(&step);
+            let (representation, result) = if multi_hop {
+                (
+                    json!({"__typename": "Platform", "code": "P2"}),
+                    json!({"station": {"__typename": "Station", "slug": "central"}}),
+                )
+            } else {
+                (
+                    json!({"__typename": "Departure", "code": "D7"}),
+                    json!({"zone": "outer"}),
+                )
+            };
             let producer = server
                 .mock("POST", "/b")
                 .match_request(move |r| {
-                    let request = body(r);
-                    let typename = if multi_hop { "A" } else { "T" };
-                    let id = if multi_hop { "a" } else { "t" };
-                    if request["variables"]["representations"]
-                        != json!([{"__typename": typename, "id": id}])
-                    {
+                    if body(r)["variables"]["representations"] != json!([representation]) {
                         return false;
                     }
                     assert_eq!(producer_step.fetch_add(1, Ordering::SeqCst), 0);
@@ -91,12 +98,7 @@ mod context_e2e_tests {
                 })
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(
-                    json!({"data": {"_entities": [if multi_hop {
-                    json!({"b": {"__typename": "B", "id": "b"}})
-                } else { json!({"prop": "remote"}) }]}})
-                    .to_string(),
-                )
+                .with_body(json!({"data": {"_entities": [result]}}).to_string())
                 .expect(1)
                 .create_async()
                 .await;
@@ -105,7 +107,7 @@ mod context_e2e_tests {
                 .mock("POST", "/a")
                 .match_request(move |r| {
                     if body(r)["variables"]["representations"]
-                        != json!([{"__typename": "B", "id": "b"}])
+                        != json!([{"__typename": "Station", "slug": "central"}])
                     {
                         return false;
                     }
@@ -114,7 +116,7 @@ mod context_e2e_tests {
                 })
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(r#"{"data":{"_entities":[{"c":{"prop":"remote"}}]}}"#)
+                .with_body(r#"{"data":{"_entities":[{"district":{"zone":"outer"}}]}}"#)
                 .expect(usize::from(multi_hop))
                 .create_async()
                 .await;
@@ -124,8 +126,8 @@ mod context_e2e_tests {
                 .match_request(move |r| {
                     if body(r)["variables"]
                         != json!({
-                            "representations": [{"__typename": "U", "id": "u"}],
-                            "__context_0": "remote"
+                            "representations": [{"__typename": "Ticket", "number": "T-41"}],
+                            "__context_0": "outer"
                         })
                     {
                         return false;
@@ -138,16 +140,19 @@ mod context_e2e_tests {
                 })
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(r#"{"data":{"_entities":[{"field":42}]}}"#)
+                .with_body(r#"{"data":{"_entities":[{"fare":{"cents":375}}]}}"#)
                 .expect(1)
                 .create_async()
                 .await;
             let response = router
-                .send_graphql_request("{ t { u { field } } }", None, None)
+                .send_graphql_request("{ departure { ticket { fare { cents } } } }", None, None)
                 .await;
             let response: Value =
                 serde_json::from_str(&response.json_body_string_pretty().await).unwrap();
-            assert_eq!(response, json!({"data": {"t": {"u": {"field": 42}}}}));
+            assert_eq!(
+                response,
+                json!({"data": {"departure": {"ticket": {"fare": {"cents": 375}}}}})
+            );
             assert_eq!(step.load(Ordering::SeqCst), if multi_hop { 3 } else { 2 });
             root.assert_async().await;
             producer.assert_async().await;
@@ -160,36 +165,47 @@ mod context_e2e_tests {
     async fn query_root_context_injects_a_hidden_sibling() {
         let mut server = mockito::Server::new_async().await;
         let router = start_router("context-query-root", &server).await;
-        let root = server.mock("POST", "/a")
+        let root = server
+            .mock("POST", "/a")
             .match_request(|r| {
                 let request = body(r);
                 let query = request["query"].as_str().unwrap();
-                !query.contains("_entities") && query.contains("me{locale}")
+                !query.contains("_entities") && query.contains("observatory{clock{timeZone}}")
             })
-            .with_status(200).with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"__typename":"Query","me":{"locale":"en-GB"},"product":{"__typename":"Product","id":"1"}}}"#)
-            .expect(1).create_async().await;
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({"data": {
+                    "__typename": "Query",
+                    "observatory": {"clock": {"timeZone": "Europe/Oslo"}},
+                    "sunrise": {"__typename": "Sunrise", "date": "2026-03-20"}
+                }})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
         let consumer = server
             .mock("POST", "/a")
             .match_request(|r| {
                 body(r)["variables"]
                     == json!({
-                        "representations": [{"__typename": "Product", "id": "1"}],
-                        "__context_0": "en-GB"
+                        "representations": [{"__typename": "Sunrise", "date": "2026-03-20"}],
+                        "__context_0": "Europe/Oslo"
                     })
             })
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"_entities":[{"price":42}]}}"#)
+            .with_body(r#"{"data":{"_entities":[{"localTime":"06:17"}]}}"#)
             .expect(1)
             .create_async()
             .await;
         let response = router
-            .send_graphql_request("{ product { price } }", None, None)
+            .send_graphql_request("{ sunrise { localTime } }", None, None)
             .await;
         let response: Value =
             serde_json::from_str(&response.json_body_string_pretty().await).unwrap();
-        assert_eq!(response, json!({"data": {"product": {"price": 42}}}));
+        assert_eq!(response, json!({"data": {"sunrise": {"localTime": "06:17"}}}));
         root.assert_async().await;
         consumer.assert_async().await;
     }
@@ -198,19 +214,30 @@ mod context_e2e_tests {
     async fn list_context_argument_preserves_nullable_elements() {
         let mut server = mockito::Server::new_async().await;
         let router = start_router("context-list-argument", &server).await;
-        let root = server.mock("POST", "/a")
+        let root = server
+            .mock("POST", "/a")
             .match_request(|r| !body(r)["query"].as_str().unwrap().contains("_entities"))
-            .with_status(200).with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"t":{"__typename":"T","prop":["USD",null,"EUR"],"u":{"__typename":"U","id":"1"}}}}"#)
-            .expect(1).create_async().await;
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({"data": {"rehearsal": {
+                    "__typename": "Rehearsal",
+                    "patch": {"inputs": ["vocals", null, "bass"]},
+                    "mixer": {"__typename": "Mixer", "serial": "MX9"}
+                }}})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
         let consumer = server
             .mock("POST", "/a")
             .match_request(|r| {
                 let request = body(r);
                 request["variables"]
                     == json!({
-                        "representations": [{"__typename": "U", "id": "1"}],
-                        "__context_0": ["USD", null, "EUR"]
+                        "representations": [{"__typename": "Mixer", "serial": "MX9"}],
+                        "__context_0": ["vocals", null, "bass"]
                     })
                     && request["query"]
                         .as_str()
@@ -219,16 +246,19 @@ mod context_e2e_tests {
             })
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"_entities":[{"field":3}]}}"#)
+            .with_body(r#"{"data":{"_entities":[{"openChannels":1}]}}"#)
             .expect(1)
             .create_async()
             .await;
         let response = router
-            .send_graphql_request("{ t { u { field } } }", None, None)
+            .send_graphql_request("{ rehearsal { mixer { openChannels } } }", None, None)
             .await;
         let response: Value =
             serde_json::from_str(&response.json_body_string_pretty().await).unwrap();
-        assert_eq!(response, json!({"data": {"t": {"u": {"field": 3}}}}));
+        assert_eq!(
+            response,
+            json!({"data": {"rehearsal": {"mixer": {"openChannels": 1}}}})
+        );
         root.assert_async().await;
         consumer.assert_async().await;
     }
@@ -248,10 +278,14 @@ mod context_e2e_tests {
             )
             .await;
             let root_response = if producer_fails {
-                json!({"data": null, "errors": [{"message": "producer failed", "path": ["t"]}]})
+                json!({"data": null, "errors": [{"message": "producer failed", "path": ["broadcast"]}]})
             } else {
-                json!({"data": {"t": {"__typename": "T", "id": "t", "prop": "available",
-                    "u": {"__typename": "U", "id": "u"}}}})
+                json!({"data": {"broadcast": {
+                    "__typename": "Broadcast",
+                    "callSign": "WAVE",
+                    "profile": {"codec": "opus"},
+                    "stream": {"__typename": "Stream", "channel": "stereo"}
+                }}})
             };
             let root = server
                 .mock("POST", "/a")
@@ -270,25 +304,38 @@ mod context_e2e_tests {
                         && (producer_fails
                             || request["variables"]
                                 == json!({
-                                    "representations": [{"__typename": "U", "id": "u"}],
-                                    "__context_0": "available"
+                                    "representations": [{"__typename": "Stream", "channel": "stereo"}],
+                                    "__context_0": "opus"
                                 }))
                 })
                 .with_status(200)
                 .with_header("content-type", "application/json")
-                .with_body(r#"{"data":{"_entities":[{"field":42}]}}"#)
+                .with_body(r#"{"data":{"_entities":[{"bitrate":128}]}}"#)
                 .expect(usize::from(!producer_fails))
                 .create_async()
                 .await;
-            let unrelated = server.mock("POST", "/b")
-                .match_request(|r| body(r)["variables"]["representations"] == json!([{"__typename": "U", "id": "u"}]))
-                .with_status(200).with_header("content-type", "application/json")
-                .with_body(r#"{"data":null,"errors":[{"message":"unrelated failed","path":["_entities",0,"b"]}]}"#)
-                .expect(usize::from(!producer_fails)).create_async().await;
+            let unrelated = server
+                .mock("POST", "/b")
+                .match_request(|r| {
+                    body(r)["variables"]["representations"]
+                        == json!([{"__typename": "Stream", "channel": "stereo"}])
+                })
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(
+                    json!({"data": null, "errors": [{
+                        "message": "unrelated failed",
+                        "path": ["_entities", 0, "live"]
+                    }]})
+                    .to_string(),
+                )
+                .expect(usize::from(!producer_fails))
+                .create_async()
+                .await;
             let query = if producer_fails {
-                "{ t { id u { field } } }"
+                "{ broadcast { callSign stream { bitrate } } }"
             } else {
-                "{ t { id u { field b } } }"
+                "{ broadcast { callSign stream { bitrate live } } }"
             };
             let response = router.send_graphql_request(query, None, None).await;
             let response: Value =
@@ -302,7 +349,7 @@ mod context_e2e_tests {
                     {
                       "message": "producer failed",
                       "path": [
-                        "t"
+                        "broadcast"
                       ],
                       "extensions": {
                         "code": "DOWNSTREAM_SERVICE_ERROR",
@@ -322,7 +369,7 @@ mod context_e2e_tests {
                       "extensions": {
                         "code": "DOWNSTREAM_SERVICE_ERROR",
                         "service": "b",
-                        "affectedPath": "t.u"
+                        "affectedPath": "broadcast.stream"
                       }
                     }
                   ]
