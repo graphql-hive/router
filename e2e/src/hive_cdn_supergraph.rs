@@ -347,8 +347,8 @@ mod hive_cdn_supergraph_e2e_tests {
         let host1 = server1.host_with_port();
         let mock1 = server1
             .mock("GET", "/supergraph")
-            // 1 first attempt, 1 retry
-            .expect(2)
+            // one try, then the mirror answers, so the retry is never needed
+            .expect(1)
             .match_header("x-hive-cdn-key", "dummy_key")
             .with_status(500)
             .create();
@@ -408,8 +408,8 @@ mod hive_cdn_supergraph_e2e_tests {
         let host1 = server1.host_with_port();
         let mock1 = server1
             .mock("GET", "/supergraph")
-            // 1 first attempt, 1 retry
-            .expect(2)
+            // one try, then the mirror answers, so the retry is never needed
+            .expect(1)
             .match_header("x-hive-cdn-key", "dummy_key")
             .with_status(500)
             .create();

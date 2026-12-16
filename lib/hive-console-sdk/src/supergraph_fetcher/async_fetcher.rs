@@ -1,10 +1,10 @@
-use futures_util::TryFutureExt;
 use recloser::AsyncRecloser;
 use reqwest::header::{HeaderValue, IF_NONE_MATCH};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::RetryTransientMiddleware;
+use retry_policies::policies::ExponentialBackoff;
 use tokio::sync::RwLock;
 
+use crate::endpoint_rounds::{is_transient, try_endpoints, Failed};
 use crate::supergraph_fetcher::{
     builder::SupergraphFetcherBuilder, SupergraphFetcher, SupergraphFetcherError,
 };
@@ -13,84 +13,70 @@ use crate::supergraph_fetcher::{
 pub struct SupergraphFetcherAsyncState {
     endpoints_with_circuit_breakers: Vec<(String, AsyncRecloser)>,
     reqwest_client: ClientWithMiddleware,
+    retry_policy: ExponentialBackoff,
 }
 
 impl SupergraphFetcher<SupergraphFetcherAsyncState> {
     pub async fn fetch_supergraph(&self) -> Result<Option<String>, SupergraphFetcherError> {
-        let mut last_error: Option<SupergraphFetcherError> = None;
-        let mut last_resp = None;
-        for (endpoint, circuit_breaker) in &self.state.endpoints_with_circuit_breakers {
-            let mut req = self.state.reqwest_client.get(endpoint);
-            let etag = self.get_latest_etag().await;
-            if let Some(etag) = etag {
-                req = req.header(IF_NONE_MATCH, etag);
-            }
-            let resp_fut = async {
-                req.send()
-                    .await
-                    .map_err(SupergraphFetcherError::Network)
-                    .and_then(|resp| {
-                        // Server 5xx and Client 4xx errors are considered errors
-                        if resp.status().is_server_error() {
-                            return Err(SupergraphFetcherError::Network(
-                                reqwest_middleware::Error::Middleware(anyhow::anyhow!(
-                                    "Server error: {}",
-                                    resp.status()
-                                )),
-                            ));
-                        }
+        let endpoints = &self.state.endpoints_with_circuit_breakers;
+        let etag = self.get_latest_etag().await;
+        let resp = try_endpoints(endpoints.len(), &self.state.retry_policy, |index| {
+            let (endpoint, circuit_breaker) = &endpoints[index];
+            self.fetch_from(endpoint, circuit_breaker, etag.clone())
+        })
+        .await?;
 
-                        if resp.status().is_client_error() {
-                            return Err(SupergraphFetcherError::Network(
-                                reqwest_middleware::Error::Middleware(anyhow::anyhow!(
-                                    "Server error: {}",
-                                    resp.status()
-                                )),
-                            ));
-                        }
-
-                        Ok(resp)
-                    })
-            };
-            let resp = circuit_breaker
-                .call(resp_fut)
-                // Map recloser errors to SupergraphFetcherError
-                .map_err(|e| match e {
-                    recloser::Error::Inner(e) => e,
-                    recloser::Error::Rejected => SupergraphFetcherError::RejectedByCircuitBreaker,
-                })
-                .await;
-
-            match resp {
-                Err(err) => {
-                    last_error = Some(err);
-                    continue;
-                }
-                Ok(resp) => {
-                    last_resp = Some(resp);
-                    break;
-                }
-            }
+        if resp.status().as_u16() == 304 {
+            return Ok(None);
         }
 
-        if let Some(last_resp) = last_resp {
-            if last_resp.status().as_u16() == 304 {
-                return Ok(None);
-            }
-
-            let etag = last_resp.headers().get("etag");
-            self.update_latest_etag(etag).await;
-            let text = last_resp
-                .text()
-                .await
-                .map_err(SupergraphFetcherError::ResponseParse)?;
-            Ok(Some(text))
-        } else if let Some(error) = last_error {
-            Err(error)
-        } else {
-            Ok(None)
-        }
+        let etag = resp.headers().get("etag");
+        self.update_latest_etag(etag).await;
+        let text = resp
+            .text()
+            .await
+            .map_err(SupergraphFetcherError::ResponseParse)?;
+        Ok(Some(text))
     }
+
+    async fn fetch_from(
+        &self,
+        endpoint: &str,
+        circuit_breaker: &AsyncRecloser,
+        etag: Option<HeaderValue>,
+    ) -> Result<reqwest::Response, Failed<SupergraphFetcherError>> {
+        let mut req = self.state.reqwest_client.get(endpoint);
+        if let Some(etag) = etag {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
+        let resp_fut = async {
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| Failed::retryable(SupergraphFetcherError::Network(err)))?;
+            let status = resp.status();
+            // 4xx and 5xx both count as errors, for the circuit breaker too
+            if !status.is_client_error() && !status.is_server_error() {
+                return Ok(resp);
+            }
+            let error = SupergraphFetcherError::Network(reqwest_middleware::Error::Middleware(
+                anyhow::anyhow!("CDN answered with {status}"),
+            ));
+            if is_transient(status) {
+                Err(Failed::retryable(error))
+            } else {
+                Err(Failed::fatal(error))
+            }
+        };
+
+        circuit_breaker.call(resp_fut).await.map_err(|e| match e {
+            recloser::Error::Inner(failed) => failed,
+            recloser::Error::Rejected => {
+                Failed::fatal(SupergraphFetcherError::RejectedByCircuitBreaker)
+            }
+        })
+    }
+
     async fn get_latest_etag(&self) -> Option<HeaderValue> {
         let guard = self.etag.read().await;
 
@@ -129,13 +115,12 @@ impl SupergraphFetcherBuilder {
         let reqwest_agent = reqwest_agent
             .build()
             .map_err(SupergraphFetcherError::HTTPClientCreation)?;
-        let reqwest_client = ClientBuilder::new(reqwest_agent)
-            .with(RetryTransientMiddleware::new_with_policy(self.retry_policy))
-            .build();
+        let reqwest_client = ClientBuilder::new(reqwest_agent).build();
 
         Ok(SupergraphFetcher {
             state: SupergraphFetcherAsyncState {
                 reqwest_client,
+                retry_policy: self.retry_policy,
                 endpoints_with_circuit_breakers: self
                     .endpoints
                     .into_iter()

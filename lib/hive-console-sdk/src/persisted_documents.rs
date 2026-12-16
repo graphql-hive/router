@@ -3,13 +3,14 @@ use std::time::Duration;
 use crate::agent::usage_agent::non_empty_string;
 use crate::circuit_breaker::CircuitBreakerBuilder;
 use crate::circuit_breaker::CircuitBreakerError;
+use crate::endpoint_rounds::{is_transient, try_endpoints, Failed};
 use moka::future::Cache;
 use recloser::AsyncRecloser;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
+use reqwest::StatusCode;
 use reqwest_middleware::ClientBuilder;
 use reqwest_middleware::ClientWithMiddleware;
-use reqwest_retry::RetryTransientMiddleware;
 use retry_policies::policies::ExponentialBackoff;
 use tracing::{debug, warn};
 
@@ -21,6 +22,7 @@ pub struct PersistedDocumentsManager {
     cache: Cache<String, String>,
     negative_cache: Option<Cache<String, ()>>,
     endpoints_with_circuit_breakers: Vec<(String, AsyncRecloser)>,
+    retry_policy: ExponentialBackoff,
 }
 
 #[derive(Debug, thiserror::Error, Clone)]
@@ -109,12 +111,15 @@ impl PersistedDocumentsManager {
     pub fn builder() -> PersistedDocumentsManagerBuilder {
         PersistedDocumentsManagerBuilder::default()
     }
+    /// `Ok(None)` means the CDN answered 404: the document doesn't exist. Any other failure is an
+    /// outage, never a missing document, so it isn't negative-cached and it counts against the
+    /// endpoint's circuit breaker.
     async fn resolve_from_endpoint(
         &self,
         endpoint: &str,
         document_id: &str,
         circuit_breaker: &AsyncRecloser,
-    ) -> Result<String, PersistedDocumentsError> {
+    ) -> Result<Option<String>, Failed<PersistedDocumentsError>> {
         let cdn_document_id = str::replace(document_id, "~", "/");
         let cdn_artifact_url = format!("{}/apps/{}", endpoint, cdn_document_id);
         debug!(
@@ -122,41 +127,66 @@ impl PersistedDocumentsManager {
             document_id, cdn_artifact_url,
             "Fetching document from CDN",
         );
-        let response_fut = self.client.get(cdn_artifact_url).send();
+
+        let response_fut = async {
+            let response = self
+                .client
+                .get(cdn_artifact_url)
+                .send()
+                .await
+                .map_err(|e| Failed::retryable(PersistedDocumentsError::from(e)))?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(Some(response));
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unavailable".to_string());
+            warn!(
+                target: PERSISTED_DOCUMENTS_TARGET,
+                document_id,
+                status = status.as_u16(),
+                body,
+                "Document fetch from CDN failed",
+            );
+            let error = PersistedDocumentsError::FailedToFetchFromCDN(format!(
+                "CDN answered with {status}"
+            ));
+            if is_transient(status) {
+                Err(Failed::retryable(error))
+            } else {
+                Err(Failed::fatal(error))
+            }
+        };
 
         let response = circuit_breaker
             .call(response_fut)
             .await
             .map_err(|e| match e {
-                recloser::Error::Inner(e) => PersistedDocumentsError::from(e),
-                recloser::Error::Rejected => PersistedDocumentsError::CircuitBreakerRejected,
+                recloser::Error::Inner(failed) => failed,
+                recloser::Error::Rejected => {
+                    Failed::fatal(PersistedDocumentsError::CircuitBreakerRejected)
+                }
             })?;
 
-        if response.status().is_success() {
-            let document = response
-                .text()
-                .await
-                .map_err(|e| PersistedDocumentsError::FailedToReadCDNResponse(e.to_string()))?;
-            debug!(target: PERSISTED_DOCUMENTS_TARGET, document, document_id, "Document fetched from CDN");
+        let Some(response) = response else {
+            debug!(target: PERSISTED_DOCUMENTS_TARGET, document_id, "Document not found on CDN");
+            return Ok(None);
+        };
 
-            return Ok(document);
-        }
+        let document = response.text().await.map_err(|e| {
+            Failed::retryable(PersistedDocumentsError::FailedToReadCDNResponse(
+                e.to_string(),
+            ))
+        })?;
+        debug!(target: PERSISTED_DOCUMENTS_TARGET, document, document_id, "Document fetched from CDN");
 
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unavailable".to_string());
-
-        warn!(
-            target: PERSISTED_DOCUMENTS_TARGET,
-            document_id,
-            status = status.as_u16(),
-            body,
-            "Document fetch from CDN failed",
-        );
-
-        Err(PersistedDocumentsError::DocumentNotFound)
+        Ok(Some(document))
     }
 
     /// Resolves the document from the cache, or from the CDN
@@ -189,18 +219,14 @@ impl PersistedDocumentsManager {
                     "Document not found in cache. Fetching from CDN",
                 );
 
-                let mut last_error: Option<PersistedDocumentsError> = None;
-                for (endpoint, circuit_breaker) in self.endpoints_with_circuit_breakers.iter() {
-                    match self
-                        .resolve_from_endpoint(endpoint, document_id, circuit_breaker)
-                        .await
-                    {
-                        Ok(document) => return Ok(document),
-                        Err(error) => last_error = Some(error),
-                    }
-                }
+                let endpoints = &self.endpoints_with_circuit_breakers;
+                let document = try_endpoints(endpoints.len(), &self.retry_policy, |index| {
+                    let (endpoint, circuit_breaker) = &endpoints[index];
+                    self.resolve_from_endpoint(endpoint, document_id, circuit_breaker)
+                })
+                .await?;
 
-                Err(last_error.unwrap_or(PersistedDocumentsError::Unknown))
+                document.ok_or(PersistedDocumentsError::DocumentNotFound)
             })
             .await
             .map_err(|error| error.as_ref().clone());
@@ -283,6 +309,8 @@ impl PersistedDocumentsManagerBuilder {
 
     /// Retry policy for fetching persisted documents
     /// Default: ExponentialBackoff with max 3 retries
+    /// Each retry goes round every endpoint again, so the mirror is asked before
+    /// a dead primary is tried a second time.
     pub fn retry_policy(mut self, retry_policy: ExponentialBackoff) -> Self {
         self.retry_policy = retry_policy;
         self
@@ -351,9 +379,7 @@ impl PersistedDocumentsManagerBuilder {
         let reqwest_agent = reqwest_agent
             .build()
             .map_err(|e| PersistedDocumentsError::HTTPClientCreationError(e.to_string()))?;
-        let client = ClientBuilder::new(reqwest_agent)
-            .with(RetryTransientMiddleware::new_with_policy(self.retry_policy))
-            .build();
+        let client = ClientBuilder::new(reqwest_agent).build();
 
         let cache = Cache::<String, String>::new(self.cache_size);
         let negative_cache = self.negative_cache_ttl.map(|ttl| {
@@ -373,6 +399,7 @@ impl PersistedDocumentsManagerBuilder {
             client,
             cache,
             negative_cache,
+            retry_policy: self.retry_policy,
             endpoints_with_circuit_breakers: self
                 .endpoints
                 .into_iter()
@@ -382,5 +409,86 @@ impl PersistedDocumentsManagerBuilder {
                 })
                 .collect::<Result<Vec<(String, AsyncRecloser)>, PersistedDocumentsError>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const DOC_ID: &str = "app~1.0~abc";
+    const DOC_PATH: &str = "/apps/app/1.0/abc";
+
+    fn manager(endpoints: &[String]) -> PersistedDocumentsManager {
+        let mut builder = PersistedDocumentsManager::builder()
+            .key("key".into())
+            .max_retries(0)
+            .negative_cache_ttl(Duration::from_secs(60));
+        for endpoint in endpoints {
+            builder = builder.add_endpoint(endpoint.clone());
+        }
+        builder.build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_5xx_is_an_outage_not_a_missing_document() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", DOC_PATH)
+            .with_status(503)
+            .expect(2)
+            .create_async()
+            .await;
+        let manager = manager(&[server.url()]);
+
+        for _ in 0..2 {
+            let error = manager.resolve_document(DOC_ID).await.unwrap_err();
+            assert!(
+                matches!(error, PersistedDocumentsError::FailedToFetchFromCDN(_)),
+                "got {error:?}"
+            );
+        }
+        // not negative-cached, so the second call went to the CDN again
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_404_is_a_missing_document_and_is_negative_cached() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", DOC_PATH)
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let manager = manager(&[server.url()]);
+
+        for _ in 0..2 {
+            let error = manager.resolve_document(DOC_ID).await.unwrap_err();
+            assert!(matches!(error, PersistedDocumentsError::DocumentNotFound));
+        }
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_failing_primary_falls_through_to_the_mirror() {
+        let mut primary = mockito::Server::new_async().await;
+        let mut mirror = mockito::Server::new_async().await;
+        primary
+            .mock("GET", DOC_PATH)
+            .with_status(503)
+            .create_async()
+            .await;
+        mirror
+            .mock("GET", DOC_PATH)
+            .with_status(200)
+            .with_body("{ hello }")
+            .create_async()
+            .await;
+        let manager = manager(&[primary.url(), mirror.url()]);
+
+        assert_eq!(manager.resolve_document(DOC_ID).await.unwrap(), "{ hello }");
     }
 }

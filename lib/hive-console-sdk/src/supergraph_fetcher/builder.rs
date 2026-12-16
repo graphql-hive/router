@@ -87,7 +87,9 @@ impl SupergraphFetcherBuilder {
 
     /// Policy for retrying failed requests.
     ///
-    /// By default, an exponential backoff retry policy is used, with 10 attempts.
+    /// By default, an exponential backoff retry policy is used, with 3 retries.
+    /// The async fetcher retries by going round every endpoint again, so the mirror
+    /// gets asked before a dead primary is tried a second time.
     pub fn retry_policy(mut self, retry_policy: ExponentialBackoff) -> Self {
         self.retry_policy = retry_policy;
         self
@@ -95,7 +97,8 @@ impl SupergraphFetcherBuilder {
 
     /// Maximum number of retries for failed requests.
     ///
-    /// By default, an exponential backoff retry policy is used, with 10 attempts.
+    /// By default, an exponential backoff retry policy is used, with 3 retries.
+    /// See [`Self::retry_policy`] for how the async fetcher spends them.
     pub fn max_retries(mut self, max_retries: u32) -> Self {
         self.retry_policy = ExponentialBackoff::builder().build_with_max_retries(max_retries);
         self
