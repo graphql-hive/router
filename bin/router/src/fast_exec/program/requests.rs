@@ -579,7 +579,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 for &(_, tag) in p.apart_tags.iter().filter(|x| x.0 == *n) {
                     let a = Key::index_in(
                         &self.classes_out[fc as usize].keys,
-                        &req_alias(name, "", tag),
+                        &p.req_alias(name, "", tag),
                     );
                     if a != NO_FIELD {
                         alts.push(a);

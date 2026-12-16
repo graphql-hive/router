@@ -391,6 +391,30 @@ impl<'s, 'o> Plan<'s, 'o> {
         if args.is_empty() && !self.is_alias(n) {
             return name.to_string();
         }
-        req_alias(name, args, 0)
+        self.req_alias(name, args, 0)
+    }
+
+    /// Response key of a planner-added field with arguments: its name and a hash
+    /// of the arguments, so two of them (or a written one) never clash.
+    pub fn req_alias(&self, name: &str, args: &str, tag: u32) -> String {
+        let mut out = String::new();
+        self.push_req_alias(&mut out, name, args, tag);
+        out
+    }
+
+    /// `req_alias` written onto `out`. `tag`: which type a field typed differently by
+    /// sibling types is aliased for (see `check_apart`), 0 for none
+    pub fn push_req_alias(&self, out: &mut String, name: &str, args: &str, tag: u32) {
+        let start = out.len();
+        let mut seed = 0;
+        loop {
+            push_seeded_alias(out, name, args, tag, seed);
+            // the operation wrote that key itself: try another hash
+            if !self.keys_like_ours || self.op.keys.get(&out[start..]).is_none() {
+                return;
+            }
+            out.truncate(start);
+            seed += 1;
+        }
     }
 }

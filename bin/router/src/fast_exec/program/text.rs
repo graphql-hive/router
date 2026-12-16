@@ -130,7 +130,8 @@ pub(super) fn uses_var(text: &str, name: &str) -> bool {
             b'"' => i = skip_string(b, i),
             b'$' => {
                 // `$ x` is legal too
-                let rest = text[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',']);
+                let rest =
+                    text[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',', '\u{feff}']);
                 if rest.strip_prefix(name).is_some_and(|after| {
                     !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 }) {
@@ -170,7 +171,12 @@ pub(crate) fn skip_string(b: &[u8], i: usize) -> usize {
     if b[i..].starts_with(b"\"\"\"") {
         let mut j = i + 3;
         while j < b.len() && !b[j..].starts_with(b"\"\"\"") {
-            j += if b[j] == b'\\' { 2 } else { 1 };
+            // the only escape in a block string is \"""
+            j += if b[j..].starts_with(b"\\\"\"\"") {
+                4
+            } else {
+                1
+            };
         }
         return (j + 2).min(b.len());
     }
@@ -365,6 +371,22 @@ pub fn json_string(out: &mut Vec<u8>, s: &str) {
 
 #[cfg(test)]
 mod tests {
+    // in a block string the only escape is \""", so a lone backslash doesn't eat the next byte
+    #[test]
+    fn skip_string_block_escapes() {
+        let a = br#""""x\\""" y""" $real"#;
+        assert_eq!(super::skip_string(a, 0), 13);
+        let b = br#""""a\""""""" $real"#;
+        assert_eq!(super::skip_string(b, 0), 10);
+        assert!(super::uses_var(r#"f(a: """x\\""" y""", b: $real)"#, "real"));
+    }
+
+    // the lexer skips a byte order mark, so `$<BOM>x` is `$x`
+    #[test]
+    fn uses_var_skips_a_byte_order_mark() {
+        assert!(super::uses_var("f(a:$\u{feff}x)", "x"));
+    }
+
     // a client variable named like a group's copy turns the copies off: it'd be declared twice
     #[test]
     fn a_variable_named_like_a_copy_turns_copies_off() {

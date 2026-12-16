@@ -14,7 +14,7 @@ use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayo
 use crate::query_planner::planner::cond::{self, Atom};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
-use crate::query_planner::planner::plan::{req_alias, typed_alias, Plan, SelectionKind};
+use crate::query_planner::planner::plan::{typed_alias, Plan, SelectionKind};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};

@@ -306,7 +306,8 @@ impl<'a> Build<'_, '_, 'a> {
         let src = op.src;
         let f = &self.doc.fields[i as usize];
         let name_span = span_of(src, f.name);
-        let alias = f.alias.map(|a| span_of(src, a));
+        // `id: id` is just `id`
+        let alias = f.alias.filter(|&a| a != f.name).map(|a| span_of(src, a));
         let first = alias.unwrap_or(name_span);
         let (args, dirs) = (f.args_span, f.dirs_span);
         // a field always has a selection set range when it has a sub-selection, never (0, 0)

@@ -204,12 +204,11 @@ pub async fn execute_plan<'exec>(
                 .then(|| subscription_request(&planned_request.program, fast.schema(), &variables))
                 .flatten();
             if let Some(request) = subscription {
-                let rejected = planned_request.rejected.take();
+                let (rejected, rejected_errors) =
+                    planned_request.rejected.take().unwrap_or_default();
                 let masking = supergraph.runtime.error_masking.clone();
-                let errors = rejected
-                    .as_ref()
-                    .map(|(_, errors)| errors.clone())
-                    .unwrap_or_default()
+                let errors = rejected_errors
+                    .clone()
                     .into_iter()
                     .map(|mut error| {
                         if let Some(masking) = masking.as_ref().as_ref() {
@@ -221,14 +220,11 @@ pub async fn execute_plan<'exec>(
                 let sink = response_header_sink.clone();
                 let finish =
                     move |mut executed: Executed<'_, '_>,
+                          trie: Option<&Trie<'_>>,
                           record: &mut dyn FnMut(&[GraphQLError])| {
-                        let trie = rejected
-                            .as_ref()
-                            .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
-                        if let Some((_, errors)) = &rejected {
-                            prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
-                        }
-                        executed.finish(trie.as_ref(), None, &sink, record).body
+                        let masking = masking.as_ref().as_ref();
+                        prepend_errors(&mut executed.run, &rejected_errors, masking);
+                        executed.finish(trie, None, &sink, record).body
                     };
                 let sub = SubscriptionRun {
                     program: planned_request.program.clone(),
@@ -239,6 +235,7 @@ pub async fn execute_plan<'exec>(
                     request_extensions,
                     request,
                     finish,
+                    rejected,
                     errors,
                     operation_span: GraphQLOperationSpan {
                         span: span.span.clone(),

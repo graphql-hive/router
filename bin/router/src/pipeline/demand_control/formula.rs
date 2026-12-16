@@ -319,6 +319,28 @@ fn evaluate_formula_plan_node(
     Ok(())
 }
 
+/// Marks a condition's variable that reads `true` when the client didn't send it: a
+/// `@defer(if: $d)` variable, whose default is `true`
+pub(crate) const MISSING_TRUE: &str = "?";
+/// Same, and `null` reads `true` too: the conditions `@defer(if:)` makes. Not a name's
+/// character either, so no client variable looks like these.
+pub(crate) const NULL_OR_MISSING_TRUE: &str = "??";
+
+/// A variable of a condition group, as the run reads it
+fn condition_var_true(variables: &CoerceVariablesPayload, name: &str) -> bool {
+    if let Some(name) = name.strip_prefix(NULL_OR_MISSING_TRUE) {
+        return variables
+            .variable(name)
+            .is_none_or(|v| v.is_null() || v.as_bool() == Some(true));
+    }
+    if let Some(name) = name.strip_prefix(MISSING_TRUE) {
+        return variables
+            .variable(name)
+            .is_none_or(|v| v.as_bool() == Some(true));
+    }
+    variables.variable_equals_true(name)
+}
+
 fn eval_cost_expr(
     expr: &CostExpr,
     supergraph_state: &SupergraphState,
@@ -351,7 +373,7 @@ fn eval_cost_expr(
             }
         }
         CostExpr::AnyOf { groups, expr } => {
-            let is_true = |name: &str| variable_payload.variable_equals_true(name);
+            let is_true = |name: &str| condition_var_true(variable_payload, name);
             if groups.iter().any(|group| group.holds(is_true)) {
                 eval_cost_expr(expr, supergraph_state, variable_payload)
             } else {

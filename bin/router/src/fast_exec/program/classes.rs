@@ -364,7 +364,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             SelectionKind::Added(nm) => self.intern_key(s.names.name(nm)),
             SelectionKind::Req(i) => {
                 let (nm, args, tag) = &p.reqf[i as usize];
-                self.intern_key(&req_alias(s.names.name(*nm), args, *tag))
+                self.intern_key(&p.req_alias(s.names.name(*nm), args, *tag))
             }
             _ => unreachable!("a key step on a node that isn't a field"),
         }

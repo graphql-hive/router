@@ -1680,6 +1680,110 @@ type Product implements Node @join__type(graph: A, key: "id") @join__type(graph:
             );
         }
     }
+
+    // `@requires` arguments that differ only inside a string, or between list items, are
+    // different prices: each gets its own alias and its own value
+    #[test]
+    fn requires_arguments_differ_inside_strings_and_lists() {
+        for (usd, eur) in [(r#"\"USD\""#, r#"\"US D\""#), ("[1,2]", "[12]")] {
+            let sdl = format!(
+                r#"
+schema {{ query: Query }}
+enum join__Graph {{
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}}
+type Query @join__type(graph: A) {{ orders: [Order] @join__field(graph: A) }}
+type Order @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {{
+  id: ID!
+  price(c: String, l: [Int]): Int @join__field(graph: A) @join__field(graph: B, external: true)
+  usd: Int @join__field(graph: B, requires: "price({a}: {usd})")
+  eur: Int @join__field(graph: B, requires: "price({a}: {eur})")
+}}
+"#,
+                a = if usd.starts_with('[') { "l" } else { "c" },
+            );
+            let (_, sent) = run_with(&sdl, "{ orders { usd eur } }", |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[]}}"#
+                } else {
+                    r#"{"data":{"orders":[]}}"#
+                }
+            });
+            assert_eq!(sent[0].matches("price(").count(), 2, "{sent:#?}");
+        }
+    }
+
+    // a deferred field with the arguments in another order is still the list the primary
+    // part reads: it's read once and the bodies land by key
+    #[test]
+    fn deferred_list_with_reordered_arguments_goes_by_key() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  reviews(first: Int, offset: Int): [Review] @join__field(graph: B)
+}
+type Review @join__type(graph: B, key: "id") {
+  id: ID!
+  body: String @join__field(graph: B)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        for query in [
+            "{ me { id reviews(first: 2, offset: 0) { id } ... @defer { reviews(offset: 0 first: 2) { body } } } }",
+            "{ me { id ... @defer { reviews(first: 2, offset: 0) { id } } ... @defer { reviews(offset:0,first:2) { body } } } }",
+        ] {
+            shared_list_by_key(&fast, query);
+        }
+    }
+
+    const ALIASED_KEY: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { product: Product @join__field(graph: A) }
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  sku: String @join__field(graph: A)
+  title: String @join__field(graph: A)
+  price: Int @join__field(graph: B)
+}
+"#;
+
+    // a written key that looks like our generated alias doesn't get a second field under it
+    #[test]
+    fn generated_alias_skips_written_keys() {
+        let (_, sent) = run_with(
+            ALIASED_KEY,
+            "{ product { id: sku id_811c9dc5: title price } }",
+            |_| r#"{"data":{"product":null}}"#,
+        );
+        assert_eq!(sent[0].matches("id_811c9dc5:").count(), 1, "{sent:#?}");
+    }
+
+    // `id: id` is just `id`: the planner's own key merges with it
+    #[test]
+    fn identity_alias_on_the_key_plans() {
+        let (response, _) = run_with(ALIASED_KEY, "{ product { id: id price } }", |body| {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"price":5}]}}"#
+            } else {
+                r#"{"data":{"product":{"__typename":"Product","id":"1"}}}"#
+            }
+        });
+        assert!(
+            response.contains(r#""product":{"id":"1","price":5}"#),
+            "{response}"
+        );
+    }
 }
 
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as

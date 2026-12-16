@@ -527,8 +527,10 @@ pub(crate) struct SubscriptionRun<F> {
     pub(crate) request_extensions: Option<Vec<u8>>,
     /// The subscription's request body, from [`subscription_request`]
     pub(crate) request: Vec<u8>,
-    /// Writes the response of one event
+    /// Writes the response of one event, with the trie of `rejected`
     pub(crate) finish: F,
+    /// The paths authorization and the plugins' filters took out, every event leaves them out
+    pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedPathSegment>>,
     /// What authorization and the plugins' filters left out, masked: every event has them
     pub(crate) errors: Vec<GraphQLError>,
     /// The events' errors go on it

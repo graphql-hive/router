@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::formula::{MISSING_TRUE, NULL_OR_MISSING_TRUE};
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlConfig, DemandControlExposeHeadersConfig,
     DemandControlMode,
@@ -487,7 +488,7 @@ fn router_vars(program: &ExecutionProgram, expr: CostExpr) -> CostExpr {
                     return;
                 };
                 let side = |wanted: bool, e: &CostExpr| CostExpr::AnyOf {
-                    groups: atom_groups(program, var as u16, wanted),
+                    groups: atom_groups(program, var as u16, wanted, false),
                     expr: Box::new(e.clone()),
                 };
                 *expr = CostExpr::Add(vec![side(true, if_true), side(false, if_false)]);
@@ -506,7 +507,7 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
     for &id in ids.iter() {
         let mut cond = vec![ConditionGroup::default()];
         for &(var, wanted) in program.conds[id as usize].iter() {
-            let atom = atom_groups(program, var, wanted);
+            let atom = atom_groups(program, var, wanted, false);
             cond = cond
                 .iter()
                 .flat_map(|a| atom.iter().filter_map(move |b| a.and(b)))
@@ -522,11 +523,23 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
 
 /// When variable `var` is `wanted`, as groups of the client's variables (any of them). The
 /// router's own variables aren't in the request: one is `true` when not all of its `none_of`
-/// hold.
-fn atom_groups(program: &ExecutionProgram, var: u16, wanted: bool) -> Vec<ConditionGroup> {
+/// hold. `defer_none`: it's an atom of a `none_of` made by `@defer(if:)`.
+fn atom_groups(
+    program: &ExecutionProgram,
+    var: u16,
+    wanted: bool,
+    defer_none: bool,
+) -> Vec<ConditionGroup> {
     let v = &program.vars[var as usize];
     let Some(atoms) = &v.none_of else {
-        let name = v.name.to_string();
+        // read like the run does: a `@defer(if: $d)` variable not sent is true (its default),
+        // and sent as null it's true too in the conditions `@defer(if:)` makes
+        let defer_var = program.blocks.iter().any(|b| b.var == Some(var));
+        let name = match (defer_none && defer_var, v.default_bool == Some(true)) {
+            (true, _) => format!("{NULL_OR_MISSING_TRUE}{}", v.name),
+            (false, true) => format!("{MISSING_TRUE}{}", v.name),
+            (false, false) => v.name.to_string(),
+        };
         let (include_if, skip_if) = match wanted {
             true => (vec![name], vec![]),
             false => (vec![], vec![name]),
@@ -539,13 +552,13 @@ fn atom_groups(program: &ExecutionProgram, var: u16, wanted: bool) -> Vec<Condit
         // one of them doesn't hold
         return atoms
             .iter()
-            .flat_map(|&(a, w)| atom_groups(program, a, !w))
+            .flat_map(|&(a, w)| atom_groups(program, a, !w, v.defer_none))
             .collect();
     }
     // all of them hold
     let mut all = vec![ConditionGroup::default()];
     for &(a, w) in atoms.iter() {
-        let atom = atom_groups(program, a, w);
+        let atom = atom_groups(program, a, w, v.defer_none);
         all = all
             .iter()
             .flat_map(|g| atom.iter().filter_map(move |b| g.and(b)))

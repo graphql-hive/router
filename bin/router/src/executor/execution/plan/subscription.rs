@@ -59,7 +59,13 @@ pub(crate) async fn subscribe_query_plan<F>(
     client_request: &ClientRequestDetails<'_>,
 ) -> Result<PlanSubscriptionOutput, PipelineError>
 where
-    F: Fn(Executed<'_, '_>, &mut dyn FnMut(&[GraphQLError])) -> Vec<u8> + Send + 'static,
+    F: Fn(
+            Executed<'_, '_>,
+            Option<&crate::pipeline::trie::Trie<'_>>,
+            &mut dyn FnMut(&[GraphQLError]),
+        ) -> Vec<u8>
+        + Send
+        + 'static,
 {
     let runtime = &sub.supergraph.runtime;
     let mut body = sub.request.clone();
@@ -217,12 +223,14 @@ where
             .await;
             match executed {
                 Ok(mut executed) => {
-                    // ponytail: the cost counts fields the filters took out, the trie is
-                    // built in `finish`; share it if filtered subscriptions need exact costs
+                    // one trie per event, for the cost and the response both
+                    let paths = crate::pipeline::execution::borrow_rejected_paths(&sub.rejected);
+                    let trie =
+                        (!paths.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&paths));
                     if let Some(dc) = sub.demand_control.as_deref() {
                         executed.run.buffers.effective_blocks.fill(NONE);
                         let vars = &sub.variable_payload.variables_map;
-                        let actual = executed.actual_cost(dc, vars, None);
+                        let actual = executed.actual_cost(dc, vars, trie.as_ref());
                         dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
                     }
                     // the run's errors are recorded as found, then masked
@@ -239,7 +247,7 @@ where
                     let mut record = |errors: &[GraphQLError]| {
                         record_found_errors(span, recorder.as_ref(), errors, &mut recorded);
                     };
-                    yield (sub.finish)(executed, &mut record);
+                    yield (sub.finish)(executed, trie.as_ref(), &mut record);
                 }
                 Err(err) => {
                     error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription event failed");

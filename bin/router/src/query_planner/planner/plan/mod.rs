@@ -150,25 +150,13 @@ pub fn typed_alias(key: &str, ty: &str) -> String {
     format!("{key}__{ty}")
 }
 
-/// Response key of a planner-added field with arguments: its name and a hash
-/// of the arguments, so two of them (or a written one) never clash.
-pub fn req_alias(name: &str, args: &str, tag: u32) -> String {
-    let mut out = String::new();
-    push_req_alias(&mut out, name, args, tag);
-    out
-}
-
-/// `req_alias` written onto `out`. `tag`: which type a field typed differently by sibling
-/// types is aliased for (see `check_apart`), 0 for none
-pub fn push_req_alias(out: &mut String, name: &str, args: &str, tag: u32) {
+/// `req_alias` written onto `out` with hash seed `seed`. `tag`: which type a field typed
+/// differently by sibling types is aliased for (see `check_apart`), 0 for none
+fn push_seeded_alias(out: &mut String, name: &str, args: &str, tag: u32, seed: u32) {
     use std::fmt::Write;
-    let mut h: u32 = 0x811c9dc5;
-    let mut buf = [0u8; 4];
-    // the bytes of `bare_args(args)`, without building it
-    for c in args.chars().filter(|c| !c.is_whitespace() && *c != ',') {
-        for &b in c.encode_utf8(&mut buf).as_bytes() {
-            h = (h ^ b as u32).wrapping_mul(0x01000193);
-        }
+    let mut h: u32 = 0x811c9dc5 ^ seed;
+    for b in arg_bytes(args) {
+        h = (h ^ b as u32).wrapping_mul(0x01000193);
     }
     let _ = write!(out, "{name}_{h:08x}");
     if tag != 0 {
@@ -176,11 +164,148 @@ pub fn push_req_alias(out: &mut String, name: &str, args: &str, tag: u32) {
     }
 }
 
-/// Arguments without whitespace and commas (outside of what we compare, they don't matter).
+/// Might `key` be one of our generated aliases (`_` and 8 hex digits in it)?
+fn looks_generated(key: &str) -> bool {
+    key.as_bytes()
+        .windows(9)
+        .any(|w| w[0] == b'_' && w[1..].iter().all(u8::is_ascii_hexdigit))
+}
+
+/// Arguments as written, minus what doesn't change their meaning (see `ArgBytes`).
 pub fn bare_args(args: &str) -> String {
-    args.chars()
-        .filter(|c| !c.is_whitespace() && *c != ',')
-        .collect()
+    // only ASCII bytes get dropped or added, so it's still UTF-8
+    String::from_utf8(arg_bytes(args).collect()).unwrap_or_default()
+}
+
+/// Same arguments as written, in the same order, however they're spaced.
+pub fn same_arg_text(a: &str, b: &str) -> bool {
+    arg_bytes(a).eq(arg_bytes(b))
+}
+
+/// Same arguments in any order: `(a: 1, b: 2)` and `(b:2 a:1)` are the same.
+pub fn same_arg_set(a: &str, b: &str) -> bool {
+    if same_arg_text(a, b) {
+        return true;
+    }
+    let (a, b) = (arg_pieces(a), arg_pieces(b));
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+}
+
+/// Each `name:value` of written arguments, from `bare_args`.
+fn arg_pieces(args: &str) -> Vec<Vec<u8>> {
+    let mut bytes = arg_bytes(args);
+    let mut v = Vec::new();
+    // where each top-level `:` is
+    let mut colons = Vec::new();
+    let mut depth = 0u32;
+    while let Some(c) = bytes.next() {
+        v.push(c);
+        if bytes.quote != 0 {
+            continue; // in a string (or its opening quote)
+        }
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 1 => colons.push(v.len() - 1),
+            _ => {}
+        }
+    }
+    // a piece starts at its name, right before its colon
+    let starts: Vec<usize> = colons
+        .iter()
+        .map(|&c| c - v[..c].iter().rev().take_while(|&&b| is_word(b)).count())
+        .collect();
+    let mut out = Vec::with_capacity(starts.len());
+    for (i, &st) in starts.iter().enumerate() {
+        let mut end = starts.get(i + 1).copied().unwrap_or(v.len() - 1);
+        if v[end - 1] == b' ' {
+            end -= 1;
+        }
+        out.push(v[st..end].to_vec());
+    }
+    out
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.') || b >= 0x80
+}
+
+/// The bytes of written arguments without whitespace and commas outside strings, but with one
+/// space where two names or numbers would run together. So `(a: [1, 2])` and `(a:[1 2])` are
+/// the same, while `[1,2]` and `[12]`, or `"U SD"` and `"USD"`, aren't.
+pub fn arg_bytes(args: &str) -> ArgBytes<'_> {
+    ArgBytes {
+        b: args.as_bytes(),
+        i: 0,
+        quote: 0,
+        raw: 0,
+        gap: false,
+        word: false,
+    }
+}
+
+pub struct ArgBytes<'a> {
+    b: &'a [u8],
+    i: usize,
+    /// in a string: 1 for `"`, 3 for `"""`
+    quote: u8,
+    /// bytes to pass on as they are (an escaped char, the rest of a `"""`)
+    raw: u8,
+    /// skipped whitespace or commas right after a word byte
+    gap: bool,
+    /// the last byte out was a word byte (outside strings)
+    word: bool,
+}
+
+impl Iterator for ArgBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.b;
+        let c = *b.get(self.i)?;
+        if self.raw > 0 {
+            self.raw -= 1;
+            self.i += 1;
+            return Some(c);
+        }
+        if self.quote != 0 {
+            self.i += 1;
+            let rest = &b[self.i..];
+            match c {
+                b'\\' if self.quote == 1 => self.raw = 1,
+                // `\"""` in a block string
+                b'\\' if rest.starts_with(b"\"\"\"") => self.raw = 3,
+                b'"' if self.quote == 1 => self.quote = 0,
+                b'"' if rest.starts_with(b"\"\"") => {
+                    self.quote = 0;
+                    self.raw = 2;
+                }
+                _ => {}
+            }
+            return Some(c);
+        }
+        let mut c = c;
+        while c.is_ascii_whitespace() || c == b',' {
+            self.gap |= self.word;
+            self.i += 1;
+            c = *b.get(self.i)?;
+        }
+        if std::mem::take(&mut self.gap) && is_word(c) {
+            self.word = false;
+            return Some(b' ');
+        }
+        self.i += 1;
+        self.word = is_word(c);
+        if c == b'"' {
+            if b[self.i..].starts_with(b"\"\"") {
+                self.quote = 3;
+                self.raw = 2;
+            } else {
+                self.quote = 1;
+            }
+        }
+        Some(c)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -466,6 +591,27 @@ impl Item {
     }
 }
 #[cfg(test)]
+#[test]
+fn argument_text_compares_by_meaning() {
+    let bare = |a: &str| bare_args(a);
+    assert_eq!(bare("(a: [1, 2], b: $v)"), "(a:[1 2]b:$v)");
+    assert_ne!(bare("(a:[1,2])"), bare("(a:[12])"));
+    assert_ne!(bare(r#"(c:"USD")"#), bare(r#"(c:"US D")"#));
+    // strings keep commas, escaped quotes and `\"""` in block strings
+    assert_eq!(bare(r#"(c: "a, \" b")"#), r#"(c:"a, \" b")"#);
+    assert_eq!(
+        bare(r#"(c: """x \""" , y""" d: 1)"#),
+        r#"(c:"""x \""" , y"""d:1)"#
+    );
+    assert!(same_arg_set("(first: 2, offset: 0)", "(offset:0 first:2)"));
+    assert!(same_arg_set(
+        r#"(a: "x: y" b: [1])"#,
+        r#"(b: [1], a: "x: y")"#
+    ));
+    assert!(!same_arg_set("(first: 2, offset: 0)", "(offset:2 first:0)"));
+}
+
+#[cfg(test)]
 mod item_tests {
     use super::{Item, ItemKind};
 
@@ -512,7 +658,7 @@ enum Apply {
 fn sels_clash(a: &KeySel, b: &KeySel) -> bool {
     a.fields.iter().enumerate().any(|(i, (n, sa))| {
         b.fields.iter().enumerate().any(|(j, (m, sb))| {
-            n == m && (bare_args(&a.fargs[i]) != bare_args(&b.fargs[j]) || sels_clash(sa, sb))
+            n == m && (!same_arg_text(&a.fargs[i], &b.fargs[j]) || sels_clash(sa, sb))
         })
     })
 }
@@ -783,6 +929,9 @@ pub struct Plan<'s, 'o> {
     /// names the operation uses as a response key for something else:
     /// planner-added fields of that name go under an alias (`added_key`)
     alias_bits: Vec<u64>,
+    /// some response key of the operation might look like a generated alias: check them
+    /// against its keys (`push_req_alias`)
+    keys_like_ours: bool,
     /// the operation has a `... @defer(if: $v)`
     defer_ifs: bool,
 }
@@ -935,6 +1084,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             nones: Vec::new(),
             defer_nones: Vec::new(),
             alias_bits: alias_bits(s, op),
+            keys_like_ours: op.keys.names.iter().any(|k| looks_generated(k)),
             defer_ifs: false,
             max_wave: 0,
         }

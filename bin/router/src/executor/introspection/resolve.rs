@@ -106,7 +106,7 @@ fn resolve_input_value<'exec>(
     Value::Object(iv_data)
 }
 
-/// A default value the way it's always been printed: object keys sorted, strings quoted
+/// A default value the way it's always been printed: object keys in source order, strings quoted
 /// again from their text, floats without a trailing `.0`
 fn default_value(v: &sdl::Value<'_>, out: &mut String) {
     use std::fmt::Write;

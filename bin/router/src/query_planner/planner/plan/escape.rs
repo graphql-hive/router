@@ -1396,8 +1396,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if fx.field_signature == fy.field_signature {
             return true;
         }
-        let bare = |t: &'o str| t.chars().filter(|c| !c.is_whitespace() && *c != ',');
-        fx.name == fy.name && bare(op.text(fx.args)).eq(bare(op.text(fy.args)))
+        fx.name == fy.name && same_arg_set(op.text(fx.args), op.text(fy.args))
     }
 
     /// Written fields `x` and `y` are one field in a response: same response key, name,

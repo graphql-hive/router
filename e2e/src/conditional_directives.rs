@@ -878,6 +878,58 @@ mod repeated_mutation_field_e2e_tests {
         assert_eq!(deferred.cost_header("x-cost-estimated"), plain);
     }
 
+    /// `$d` not sent or null defers, like the run reads it: the estimate prices the deferred
+    /// copy (its own `_entities` fetch of the reviews), not the inline one
+    #[ntex::test]
+    async fn defer_if_missing_or_null_is_costed_as_deferred() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph-cost-weight.graphql
+                  defer:
+                    enabled: true
+                  demand_control:
+                    enabled: true
+                    operation_cost:
+                      max: 100000
+                      mode: measure
+                      expose_headers:
+                        estimated: true
+                    default_list_size:
+                      all: 10
+                    subgraphs_budget:
+                      mode: measure
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let query =
+            "query($d: Boolean) { topProducts { reviews { ... @defer(if: $d) { body } } } }";
+        let mut accept = http::HeaderMap::new();
+        accept.insert(http::header::ACCEPT, "multipart/mixed".parse().unwrap());
+        let mut costs = Vec::new();
+        for vars in [
+            sonic_rs::json!({ "d": true }),
+            sonic_rs::json!({ "d": false }),
+            sonic_rs::json!({}),
+            sonic_rs::json!({ "d": null }),
+        ] {
+            let res = router
+                .send_graphql_request(query, Some(vars), Some(accept.clone()))
+                .await;
+            costs.push(res.cost_header("x-cost-estimated"));
+        }
+        // the deferred copy's own fetch: 10 more reviews
+        assert_eq!(costs[..2], [Some(130), Some(120)]);
+        assert_eq!(costs[2], costs[0], "not sent defers");
+        assert_eq!(costs[3], costs[0], "null defers");
+    }
+
     /// Both earlier `create`s are off: the last one goes on its own, and the router tells `a`
     /// that each earlier one is off (`$__none_k`)
     #[ntex::test]

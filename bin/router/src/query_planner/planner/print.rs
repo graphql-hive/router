@@ -471,7 +471,8 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
                 b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
                 b'$' => {
                     // `$ x` is legal too
-                    let rest = t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',']);
+                    let rest =
+                        t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',', '\u{feff}']);
                     let end = rest
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .unwrap_or(rest.len());
@@ -1001,7 +1002,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         SelectionKind::Req(i) => {
                             let (nm, args, tag) = &p.reqf[i as usize];
                             let name = s.names.name(*nm);
-                            super::plan::push_req_alias(head, name, args, *tag);
+                            p.push_req_alias(head, name, args, *tag);
                             head.push(':');
                             head.push_str(name);
                             push_min(head, args);
@@ -1440,6 +1441,12 @@ pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    // the lexer skips a byte order mark, so `$<BOM>x` is `$x`
+    #[test]
+    fn used_vars_skips_a_byte_order_mark() {
+        assert_eq!(super::used_vars("f(a:$\u{feff}x)", ""), ["x"]);
+    }
+
     #[test]
     fn top_fields_reads_names_not_aliases() {
         assert_eq!(

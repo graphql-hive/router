@@ -191,8 +191,7 @@ impl<'a> C<'a> {
                         (
                             *nm,
                             &*Box::leak(
-                                super::plan::req_alias(s.names.name(*nm), args, *tag)
-                                    .into_boxed_str(),
+                                p.req_alias(s.names.name(*nm), args, *tag).into_boxed_str(),
                             ),
                         )
                     }
@@ -379,7 +378,7 @@ impl<'a> C<'a> {
             .apart_tags
             .iter()
             .filter(|x| p.s.names.name(x.0) == key)
-            .map(|x| super::plan::req_alias(key, "", x.1))
+            .map(|x| p.req_alias(key, "", x.1))
             .collect();
         let has = |t: TypeId| {
             std::iter::once(key)

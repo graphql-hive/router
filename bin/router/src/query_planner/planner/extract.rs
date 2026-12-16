@@ -172,7 +172,14 @@ impl<'d, 'a> Extractor<'d, 'a> {
             };
             let argument = || format!("{parent_type}.{}({}:)", field.name, arg.name);
             let name = self.variable_for(ty, &arg.value, argument);
-            self.edits.push((start, end, format!("${name}")));
+            // `a:"x"b:"y"` has no gap between the values, `$_v0b` would be one name
+            let glued = doc
+                .src
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            let gap = if glued { " " } else { "" };
+            self.edits.push((start, end, format!("${name}{gap}")));
         }
         if field.set.0 != field.set.1 {
             self.set(field.set, definition.field_type.inner());
@@ -192,7 +199,7 @@ impl<'d, 'a> Extractor<'d, 'a> {
         if let Some(found) = self
             .found
             .iter()
-            .find(|f| f.ty == ty && same_value(f.literal, value))
+            .find(|f| f.ty == ty && same_literal(f.literal, value))
         {
             return found.name.clone();
         }
@@ -211,6 +218,29 @@ impl<'d, 'a> Extractor<'d, 'a> {
             argument: argument(),
         });
         name
+    }
+}
+
+/// Like `same_value`, but floats by their bits: `0.0` and `-0.0` are different values
+fn same_literal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (Value::List(a), Value::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_literal(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let mut matched = vec![false; b.len()];
+            a.len() == b.len()
+                && a.iter().all(|(ka, va)| {
+                    let found = (b.iter().enumerate())
+                        .position(|(i, (kb, vb))| !matched[i] && ka == kb && same_literal(va, vb));
+                    found.is_some_and(|i| {
+                        matched[i] = true;
+                        true
+                    })
+                })
+        }
+        _ => same_value(a, b),
     }
 }
 
@@ -396,6 +426,29 @@ mod tests {
         assert_eq!(
             run("query # c\n{ user(id: \"1\") { id } }"),
             "query($_v0: ID!) # c\n{ user(id: $_v0) { id } }\n_v0 = \"1\" at Query.user(id:)"
+        );
+    }
+
+    #[test]
+    fn glued_values_stay_separate_names() {
+        let out = run(r#"{ users(ids:"x"status:ACTIVE) { id } }"#);
+        let text = out.lines().next().unwrap();
+        assert!(text.contains("ids:$_v0 status:$_v1"), "{out}");
+        assert!(
+            crate::query_planner::planner::doc::parse(text).is_ok(),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn zero_and_negative_zero_are_two_values() {
+        let out =
+            run("{ a: user(id: 0.0) { id } b: user(id: -0.0) { id } c: user(id: 0.0) { id } }");
+        assert!(
+            out.contains("a: user(id: $_v0)")
+                && out.contains("b: user(id: $_v1)")
+                && out.contains("c: user(id: $_v0)"),
+            "{out}"
         );
     }
 

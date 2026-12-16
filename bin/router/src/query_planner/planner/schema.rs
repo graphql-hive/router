@@ -292,7 +292,7 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                 if vt == Tk::Str
                     && name.starts_with("join__")
                     && v.contains('\\')
-                    && matches!(an, "graph" | "name" | "member" | "overrideLabel")
+                    && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")
                 {
                     return Err(format!("@{name}({an}:) has escapes in its string"));
                 }
@@ -1086,18 +1086,72 @@ fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
 
 /// A field set as written: a @fromContext selection can be just `{ __typename }`
 fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
-    // field sets are strings: undo `\n` and `\"` before reading them
-    let text: &'a str = if text.contains('\\') {
-        let t = text
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\");
-        Box::leak(t.into_boxed_str())
-    } else {
-        text
-    };
+    // field sets are strings: undo the escapes before reading them. The decoded text is
+    // local, so names are looked up (they're all in the interner by now), never borrowed
+    if text.contains('\\') {
+        let text = unescape(text).ok_or_else(|| format!("malformed escape in field set \"{text}\""))?;
+        // an unknown name is no field or type anywhere, known_fields would refuse it anyway
+        let look = |i: &mut Interner<'a>, n: &str| {
+            i.get(n).ok_or_else(|| format!("field set names {n} which isn't there"))
+        };
+        return read_field_set(s, &text, look);
+    }
+    read_field_set(s, text, |i, n| Ok(i.intern(n)))
+}
+
+/// The text a string token's inside stands for (`\n`, `\t`, `\uXXXX`, surrogate pairs...)
+fn unescape(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    let mut hi: Option<u32> = None;
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if hi.is_some() {
+                return None;
+            }
+            out.push(c);
+            continue;
+        }
+        let e = chars.next()?;
+        if e != 'u' {
+            if hi.is_some() {
+                return None;
+            }
+            out.push(match e {
+                '"' | '\\' | '/' => e,
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                _ => return None,
+            });
+            continue;
+        }
+        let hex: String = chars.by_ref().take(4).collect();
+        let n = u32::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 4)?;
+        match (hi.take(), n) {
+            (Some(h), 0xDC00..=0xDFFF) => {
+                out.push(char::from_u32(0x10000 + ((h - 0xD800) << 10) + (n - 0xDC00))?)
+            }
+            (Some(_), _) | (None, 0xDC00..=0xDFFF) => return None,
+            (None, 0xD800..=0xDBFF) => hi = Some(n),
+            (None, _) => out.push(char::from_u32(n)?),
+        }
+    }
+    if hi.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_field_set<'l, 'a>(
+    s: &mut Schema<'a>,
+    text: &'l str,
+    mut name_of: impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>,
+) -> Result<KeySel, String> {
     let mut lx = Lex::new(text);
-    let sel = parse_key_sel(s, &mut lx)?;
+    let sel = parse_key_sel(s, &mut lx, &mut name_of)?;
     // anything left is a field set we can't read: refused, not cut short
     if lx.tk != Tk::Eof {
         return Err(format!("malformed field set \"{text}\""));
@@ -1127,7 +1181,9 @@ fn known_fields(s: &Schema<'_>, t: TypeId, sel: &KeySel) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, String> {
+/// `name_of` turns a name into its id: it interns for text that lives as long as the schema, and
+/// only looks up for decoded (short-lived) text
+fn parse_key_sel<'l, 'a>(s: &mut Schema<'a>, lx: &mut Lex<'l>, name_of: &mut impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>) -> Result<KeySel, String> {
     let mut out = KeySel::default();
     loop {
         if lx.tk == Tk::Spread {
@@ -1135,7 +1191,7 @@ fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, Str
             // `... { }` with no type condition: its fields are right here
             if lx.tk == Tk::P(b'{') {
                 lx.bump();
-                let sub = parse_key_sel(s, lx)?;
+                let sub = parse_key_sel(s, lx, name_of)?;
                 lx.expect(b'}')?;
                 out.fields.extend(sub.fields);
                 out.fargs.extend(sub.fargs);
@@ -1147,9 +1203,9 @@ fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, Str
                 return Err("fragment spread in a field set".into());
             }
             lx.bump();
-            let t = s.names.intern(lx.name()?);
+            let t = name_of(&mut s.names, lx.name()?)?;
             lx.expect(b'{')?;
-            let sub = parse_key_sel(s, lx)?;
+            let sub = parse_key_sel(s, lx, name_of)?;
             lx.expect(b'}')?;
             out.on.push((t, sub));
             continue;
@@ -1157,7 +1213,7 @@ fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, Str
         if lx.tk != Tk::Name {
             break;
         }
-        let n = s.names.intern(lx.name()?);
+        let n = name_of(&mut s.names, lx.name()?)?;
         let mut args = String::new();
         if lx.tk == Tk::P(b'(') {
             let (a, b) = lx.group_span();
@@ -1168,7 +1224,7 @@ fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, Str
         let mut sub = KeySel::default();
         if lx.tk == Tk::P(b'{') {
             lx.bump();
-            sub = parse_key_sel(s, lx)?;
+            sub = parse_key_sel(s, lx, name_of)?;
             lx.expect(b'}')?;
         }
         out.fields.push((n, sub));
@@ -1213,5 +1269,27 @@ union U @join__unionMember(graph: NOPE, member: "User") = User
         );
         let err = load(&src).err().expect("should reject");
         assert!(err.contains("escapes"), "{err}");
+        let src = format!("{TYPES}enum join__Graph {{ A @join__graph(name: \"a\", url: \"\") }} type X @join__implements(graph: A, interface: \"I\\u0041\")");
+        let err = load(&src).err().expect("should reject");
+        assert!(err.contains("escapes"), "{err}");
+    }
+
+    // composition prints tab / CRLF indented field sets as `\t` / `\r\n`: they load and plan
+    #[test]
+    fn escaped_whitespace_in_field_sets() {
+        let src = format!(
+            "{}enum join__Graph {{ A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\", url: \"\") }}",
+            TYPES.replace("key: \"id\"", "key: \"\\r\\n\\t\\u0069d\\n\"")
+        );
+        let s = load(&src).unwrap_or_else(|er| panic!("{er}"));
+        let o = op::parse("{ me { name } }", &s).unwrap();
+        assert_eq!(plan::plan(&s, &o).fetches.len(), 2);
+    }
+
+    #[test]
+    fn unescape_covers_the_spec() {
+        assert_eq!(unescape(r"a\tb\r\n\/\u0041\uD83D\uDE00").as_deref(), Some("a\tb\r\n/A\u{1F600}"));
+        assert_eq!(unescape(r"\uD83D"), None);
+        assert_eq!(unescape(r"\q"), None);
     }
 }
