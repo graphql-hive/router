@@ -25,12 +25,7 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use tracing::warn;
 
 use smallvec::SmallVec;
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 
@@ -434,14 +429,14 @@ pub(crate) fn compile_cost_expr_for_operation(
     default_costs: &DemandControlDefaultCosts,
     abstract_types: DemandControlAbstractTypes,
 ) -> CostExpr {
-    let compiler = CostCompiler {
+    let mut compiler = CostCompiler {
         fragments: operation_fragments,
         supergraph: supergraph_state,
         default_costs,
         default_list_size,
         abstract_types,
-        compiled: RefCell::default(),
-        grouped: Cell::new(false),
+        compiled: AHashMap::default(),
+        grouped: false,
     };
     let fields_expr = compiler.selection_set(
         &[Scoped::new(&operation.selection_set)],
@@ -462,11 +457,11 @@ struct CostCompiler<'a> {
     default_list_size: usize,
     abstract_types: DemandControlAbstractTypes,
     /// Selection sets compiled under `max`, by what they're compiled from, see `SetKey`
-    compiled: RefCell<AHashMap<SetKey<'a>, CostExpr>>,
+    compiled: AHashMap<SetKey<'a>, CostExpr>,
     /// Compiling the fields of an abstract type's groups, which can share sub-selections, the
     /// same field in two groups would compile its sub-selections twice at every level. Nothing
     /// else compiles a selection set twice, so only then is it looked up.
-    grouped: Cell<bool>,
+    grouped: bool,
 }
 
 /// What a selection set compiles from: the type it's selected on, and the selection sets merged
@@ -480,7 +475,7 @@ impl<'a> CostCompiler<'a> {
     /// The cost of an object's fields. The fragments of an abstract type can give each of its
     /// types other fields, and an object is of one type, so it costs as much as the costliest.
     fn selection_set(
-        &self,
+        &mut self,
         selections: &[Scoped<'a>],
         parent_type: &'a str,
         overrides: &SizeOverrides,
@@ -494,7 +489,7 @@ impl<'a> CostCompiler<'a> {
             return CostExpr::add_nonzero(exprs);
         }
         // a size from a parent's `sizedFields` makes it compile to something else
-        if !self.grouped.get() || !overrides.is_empty() {
+        if !self.grouped || !overrides.is_empty() {
             return self.merged_selection_set(selections, parent_type, overrides);
         }
         let key: SetKey<'a> = (
@@ -509,20 +504,20 @@ impl<'a> CostCompiler<'a> {
                 })
                 .collect(),
         );
-        if let Some(expr) = self.compiled.borrow().get(&key) {
+        if let Some(expr) = self.compiled.get(&key) {
             return expr.clone();
         }
         let expr = match self.merged_selection_set(selections, parent_type, overrides) {
             expr @ CostExpr::Const(_) => expr,
             expr => CostExpr::Shared(Arc::new(expr)),
         };
-        self.compiled.borrow_mut().insert(key, expr.clone());
+        self.compiled.insert(key, expr.clone());
         expr
     }
 
     /// `selection_set` under `max`
     fn merged_selection_set(
-        &self,
+        &mut self,
         selections: &[Scoped<'a>],
         parent_type: &'a str,
         overrides: &SizeOverrides,
@@ -562,7 +557,7 @@ impl<'a> CostCompiler<'a> {
                     })
                 })
         });
-        let grouped = self.grouped.replace(true);
+        let grouped = std::mem::replace(&mut self.grouped, true);
         let per_group = CostExpr::max(
             groups
                 .iter()
@@ -572,13 +567,13 @@ impl<'a> CostCompiler<'a> {
                 .collect(),
         );
         let shared = self.fields(&shared, overrides);
-        self.grouped.set(grouped);
+        self.grouped = grouped;
         CostExpr::add_nonzero(vec![shared, per_group])
     }
 
     /// Every field and every fragment adds up, a field selected twice counts twice
     fn sum_items(
-        &self,
+        &mut self,
         selection_set: &'a SelectionSet,
         parent_type: &'a str,
         overrides: &SizeOverrides,
@@ -620,7 +615,7 @@ impl<'a> CostCompiler<'a> {
         }
     }
 
-    fn plain_fields(&self, plain: PlainSelection<'a>, overrides: &SizeOverrides) -> CostExpr {
+    fn plain_fields(&mut self, plain: PlainSelection<'a>, overrides: &SizeOverrides) -> CostExpr {
         let mut exprs = Vec::new();
         plain.for_each(|field| {
             let expr = with_plain_field(plain.parent_type, field, |field_ref| {
@@ -637,7 +632,7 @@ impl<'a> CostCompiler<'a> {
         CostExpr::add_nonzero(exprs)
     }
 
-    fn fields(&self, fields: &[MergedField<'a>], overrides: &SizeOverrides) -> CostExpr {
+    fn fields(&mut self, fields: &[MergedField<'a>], overrides: &SizeOverrides) -> CostExpr {
         let mut exprs = Vec::with_capacity(fields.len());
         // fields under the same conditions share one check of them
         let mut conditional: Vec<(&[Conditions<'a>], Vec<CostExpr>)> = Vec::new();
@@ -689,7 +684,7 @@ impl<'a> CostCompiler<'a> {
         CostExpr::add_nonzero(exprs)
     }
 
-    fn field(&self, merged: FieldRef<'_, 'a>, overrides: &SizeOverrides) -> CostExpr {
+    fn field(&mut self, merged: FieldRef<'_, 'a>, overrides: &SizeOverrides) -> CostExpr {
         let field = merged.field;
         if field.name == "__typename" {
             return CostExpr::Const(0);
@@ -807,7 +802,7 @@ impl<'a> CostCompiler<'a> {
         }
     }
 
-    fn entities(&self, merged: FieldRef<'_, 'a>) -> CostExpr {
+    fn entities(&mut self, merged: FieldRef<'_, 'a>) -> CostExpr {
         // The `representations` argument is injected by the query planner at runtime
         // and is not part of the user-provided variables payload, so it cannot be
         // resolved during estimated-cost evaluation. Conceptually the entity list

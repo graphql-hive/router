@@ -2,7 +2,6 @@ pub(crate) mod merged_selection;
 pub mod subgraph_response_tracker;
 
 use std::{
-    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
@@ -444,13 +443,13 @@ pub fn compile_actual_subgraph_cost_plan(
     let operation_def = &document.operation;
     let root_type_name =
         supergraph_state.expect_root_type_name(operation_def.operation_kind.as_ref());
-    let compiler = ActualCostCompiler {
+    let mut compiler = ActualCostCompiler {
         fragments: &document.fragments,
         supergraph: supergraph_state,
         default_costs,
         abstract_types,
-        nodes: RefCell::new(NodesBuilder::new()),
-        grouped: Cell::new(false),
+        nodes: NodesBuilder::new(),
+        grouped: false,
     };
 
     // Detect if every top-level selection is a `_entities` field (with or without alias).
@@ -504,10 +503,7 @@ pub fn compile_actual_subgraph_cost_plan(
 
     CompiledSubgraphActualCostPlan {
         root,
-        nodes: compiler
-            .nodes
-            .into_inner()
-            .finish(default_costs.input_object),
+        nodes: compiler.nodes.finish(default_costs.input_object),
     }
 }
 
@@ -518,22 +514,19 @@ pub fn compile_actual_response_shape_cost_plan(
     default_costs: &DemandControlDefaultCosts,
     abstract_types: DemandControlAbstractTypes,
 ) -> CompiledResponseShapeActualCostPlan {
-    let compiler = ActualCostCompiler {
+    let mut compiler = ActualCostCompiler {
         // normalized operations have their fragment spreads inlined
         fragments: &[],
         supergraph: supergraph_state,
         default_costs,
         abstract_types,
-        nodes: RefCell::new(NodesBuilder::new()),
-        grouped: Cell::new(false),
+        nodes: NodesBuilder::new(),
+        grouped: false,
     };
     let root = compiler.selection_set(&[Scoped::new(&operation.selection_set)], root_type_name);
     CompiledResponseShapeActualCostPlan {
         root,
-        nodes: compiler
-            .nodes
-            .into_inner()
-            .finish(default_costs.input_object),
+        nodes: compiler.nodes.finish(default_costs.input_object),
     }
 }
 
@@ -632,16 +625,15 @@ struct ActualCostCompiler<'a> {
     supergraph: &'a SupergraphState,
     default_costs: &'a DemandControlDefaultCosts,
     abstract_types: DemandControlAbstractTypes,
-    /// Borrowed only to add to it, never across a call that compiles more
-    nodes: RefCell<NodesBuilder<'a>>,
+    nodes: NodesBuilder<'a>,
     /// Compiling the fields of an abstract type's groups, which can share sub-selections, see
     /// `SetKey`. Nothing else compiles a selection set twice, so only then is it looked up.
-    grouped: Cell<bool>,
+    grouped: bool,
 }
 
 impl<'a> ActualCostCompiler<'a> {
     /// Compiles a selection set into `nodes`, its index there
-    fn selection_set(&self, selections: &[Scoped<'a>], parent_type_name: &'a str) -> u32 {
+    fn selection_set(&mut self, selections: &[Scoped<'a>], parent_type_name: &'a str) -> u32 {
         if self.abstract_types == DemandControlAbstractTypes::Sum {
             // `sum` merges nothing, so nothing is inherited
             let mut fields = Vec::new();
@@ -655,9 +647,9 @@ impl<'a> ActualCostCompiler<'a> {
                 );
             }
             let by_type = (!fragments.is_empty()).then(|| ByType::Fragments(fragments.into()));
-            return self.nodes.borrow_mut().set(fields, by_type);
+            return self.nodes.set(fields, by_type);
         }
-        if !self.grouped.get() {
+        if !self.grouped {
             return self.merged_selection_set(selections, parent_type_name);
         }
         let key: SetKey<'a> = (
@@ -672,16 +664,20 @@ impl<'a> ActualCostCompiler<'a> {
                 })
                 .collect(),
         );
-        if let Some(set) = self.nodes.borrow().compiled.get(&key) {
+        if let Some(set) = self.nodes.compiled.get(&key) {
             return *set;
         }
         let set = self.merged_selection_set(selections, parent_type_name);
-        self.nodes.borrow_mut().compiled.insert(key, set);
+        self.nodes.compiled.insert(key, set);
         set
     }
 
     /// `selection_set` under `max`
-    fn merged_selection_set(&self, selections: &[Scoped<'a>], parent_type_name: &'a str) -> u32 {
+    fn merged_selection_set(
+        &mut self,
+        selections: &[Scoped<'a>],
+        parent_type_name: &'a str,
+    ) -> u32 {
         match fast_shape(
             selections,
             parent_type_name,
@@ -690,7 +686,7 @@ impl<'a> ActualCostCompiler<'a> {
         ) {
             Some(FastShape::Plain(plain)) => {
                 let fields = self.plain_fields(plain);
-                return self.nodes.borrow_mut().set(fields, None);
+                return self.nodes.set(fields, None);
             }
             Some(FastShape::PerType { shared, fragments }) => {
                 let mut group_by_type = Vec::with_capacity(fragments.len());
@@ -698,7 +694,7 @@ impl<'a> ActualCostCompiler<'a> {
                 for (type_name, fragment) in fragments {
                     group_by_type.push((type_name.into(), groups.len() as u32));
                     let fields = self.plain_fields(fragment);
-                    groups.push(self.nodes.borrow_mut().fields(fields));
+                    groups.push(self.nodes.fields(fields));
                 }
                 let fields = self.plain_fields(shared);
                 let by_type = ByType::Groups {
@@ -706,7 +702,7 @@ impl<'a> ActualCostCompiler<'a> {
                     groups: groups.into(),
                     fallback: NONE,
                 };
-                return self.nodes.borrow_mut().set(fields, Some(by_type));
+                return self.nodes.set(fields, Some(by_type));
             }
             None => {}
         }
@@ -720,23 +716,13 @@ impl<'a> ActualCostCompiler<'a> {
             self.fragments,
             self.supergraph,
         );
-        let compile_fields = |fields: Vec<MergedField<'a>>| {
-            let grouped = self.grouped.replace(true);
-            let compiled = fields
-                .iter()
-                .map(|field| self.field(field.as_ref()))
-                .collect::<Vec<_>>();
-            self.grouped.set(grouped);
-            compiled
-        };
-
         let Some(fallback) = fallback else {
             let fields = groups
                 .into_iter()
                 .next()
-                .map(|group| compile_fields(group.fields))
+                .map(|group| self.compile_fields(group.fields))
                 .unwrap_or_default();
-            return self.nodes.borrow_mut().set(fields, None);
+            return self.nodes.set(fields, None);
         };
 
         let mut group_by_type =
@@ -746,24 +732,35 @@ impl<'a> ActualCostCompiler<'a> {
             for type_name in group.types {
                 group_by_type.push((type_name.into(), compiled_groups.len() as u32));
             }
-            let fields = compile_fields(group.fields);
-            compiled_groups.push(self.nodes.borrow_mut().fields(fields));
+            let fields = self.compile_fields(group.fields);
+            compiled_groups.push(self.nodes.fields(fields));
         }
-        let fields = compile_fields(fallback);
+        let fields = self.compile_fields(fallback);
         let fallback = compiled_groups.len() as u32;
-        compiled_groups.push(self.nodes.borrow_mut().fields(fields));
+        compiled_groups.push(self.nodes.fields(fields));
         let by_type = ByType::Groups {
             group_by_type: sorted(group_by_type),
             groups: compiled_groups.into(),
             fallback,
         };
-        let fields = compile_fields(shared);
-        self.nodes.borrow_mut().set(fields, Some(by_type))
+        let fields = self.compile_fields(shared);
+        self.nodes.set(fields, Some(by_type))
+    }
+
+    /// The fields of one of an abstract type's groups, see `grouped`
+    fn compile_fields(&mut self, fields: Vec<MergedField<'a>>) -> Vec<FieldNode> {
+        let grouped = std::mem::replace(&mut self.grouped, true);
+        let compiled = fields
+            .iter()
+            .map(|field| self.field(field.as_ref()))
+            .collect();
+        self.grouped = grouped;
+        compiled
     }
 
     /// Every field and every fragment that applies adds up, a field selected twice counts twice
     fn sum_items(
-        &self,
+        &mut self,
         selection_set: &'a SelectionSet,
         parent_type_name: &'a str,
         fields: &mut Vec<FieldNode>,
@@ -781,7 +778,7 @@ impl<'a> ActualCostCompiler<'a> {
                 SelectionItem::InlineFragment(fragment) => {
                     if fragment.include_if.is_some() || fragment.skip_if.is_some() {
                         let condition = (fragment.include_if.clone(), fragment.skip_if.clone());
-                        let mut nodes = self.nodes.borrow_mut();
+                        let nodes = &mut self.nodes;
                         nodes.conditions.push(Box::new([Box::new([condition])]));
                         conditions = nodes.conditions.len() as u32 - 1;
                     }
@@ -807,7 +804,7 @@ impl<'a> ActualCostCompiler<'a> {
         }
     }
 
-    fn plain_fields(&self, plain: PlainSelection<'a>) -> Vec<FieldNode> {
+    fn plain_fields(&mut self, plain: PlainSelection<'a>) -> Vec<FieldNode> {
         let mut fields = Vec::new();
         plain.for_each(|field| {
             fields.push(with_plain_field(plain.parent_type, field, |field_ref| {
@@ -817,7 +814,7 @@ impl<'a> ActualCostCompiler<'a> {
         fields
     }
 
-    fn field(&self, merged: FieldRef<'_, 'a>) -> FieldNode {
+    fn field(&mut self, merged: FieldRef<'_, 'a>) -> FieldNode {
         let field = merged.field;
         let conditions = if merged.alternatives.is_empty() {
             NONE
@@ -834,12 +831,12 @@ impl<'a> ActualCostCompiler<'a> {
                         .collect()
                 })
                 .collect();
-            let mut nodes = self.nodes.borrow_mut();
+            let nodes = &mut self.nodes;
             nodes.conditions.push(conditions);
             nodes.conditions.len() as u32 - 1
         };
         let key = field.selection_identifier();
-        let key_start = self.nodes.borrow_mut().key(key);
+        let key_start = self.nodes.key(key);
 
         // `__typename` is a built-in introspection field returning String. It
         // never appears in the parent type's `fields()` map, so the generic
@@ -901,7 +898,7 @@ impl<'a> ActualCostCompiler<'a> {
         let input_object_arguments = if input_object_arguments.is_empty() {
             NONE
         } else {
-            let mut nodes = self.nodes.borrow_mut();
+            let nodes = &mut self.nodes;
             nodes
                 .input_object_arguments
                 .push(input_object_arguments.into_boxed_slice());
