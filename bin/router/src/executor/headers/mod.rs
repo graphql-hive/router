@@ -82,7 +82,7 @@ mod tests {
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
 
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
 
         let mut client_headers = NtexHeaderMap::new();
         client_headers.insert(
@@ -123,7 +123,7 @@ mod tests {
                     default: default-value
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -157,7 +157,7 @@ mod tests {
                     exclude: ["^x-secret-.*"]
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
 
         let mut client_headers = NtexHeaderMap::new();
         client_headers.insert(
@@ -210,7 +210,7 @@ mod tests {
                     expression: '.request.operation.name || "unknown"'
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -245,7 +245,7 @@ mod tests {
                     expression: '.request.operation.name || "unknown"'
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -286,7 +286,7 @@ mod tests {
                       value: accounts
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -331,7 +331,7 @@ mod tests {
                     algorithm: last
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -400,7 +400,7 @@ mod tests {
                     algorithm: first
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -468,7 +468,7 @@ mod tests {
                     algorithm: append
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -529,7 +529,7 @@ mod tests {
                     algorithm: append
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -591,7 +591,7 @@ mod tests {
                     expression: '.response.headers."x-forwarded-for"'
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
         let client_headers = NtexHeaderMap::new();
         let client_details = ClientRequestDetails {
             method: &http::Method::POST,
@@ -646,7 +646,7 @@ mod tests {
                     named: x-remove
         "#;
         let config = parse_yaml_config(String::from(yaml_str)).unwrap();
-        let plan = compile_headers_plan(&config.headers).unwrap();
+        let plan = compile_headers_plan(&config.headers, None).unwrap();
 
         let mut client_headers = NtexHeaderMap::new();
 
