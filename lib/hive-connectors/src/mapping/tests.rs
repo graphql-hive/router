@@ -491,6 +491,34 @@ fn public_method_examples() {
 }
 
 #[test]
+fn parse_int_saturates_numbers_but_not_strings() {
+    let decimal = Selection::parse("$->parseInt", V0_4).unwrap();
+    let binary = Selection::parse("$->parseInt(2)", V0_4).unwrap();
+    for (selection, input, expected) in [
+        (&decimal, json!(u64::MAX), Some(i64::MAX)),
+        (&decimal, json!(1e25), Some(i64::MAX)),
+        (&decimal, json!(-1e25), Some(i64::MIN)),
+        (
+            &decimal,
+            json!(9_007_199_254_740_993_i64),
+            Some(9_007_199_254_740_993),
+        ),
+        (&decimal, json!("9223372036854775808"), None),
+        (&decimal, json!("-9223372036854775809"), None),
+        (&decimal, json!(false), None),
+        (&binary, json!(-101.75), Some(-5)),
+        (&binary, json!(u64::MAX), None),
+    ] {
+        let mut problems = 0;
+        let value = selection
+            .apply(&input, &Variables::default(), &mut problems)
+            .unwrap();
+        assert_eq!(value, expected.map(Value::from), "{input}");
+        assert_eq!(problems, usize::from(expected.is_none()), "{input}");
+    }
+}
+
+#[test]
 fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
     let selection = Selection::parse(
         "local: 1->as($args)->echo($args) derived: $this.product->as($args)->echo($args.sku) original: $args.id",
