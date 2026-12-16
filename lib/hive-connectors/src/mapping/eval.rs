@@ -49,7 +49,7 @@ impl Selection {
             variables,
             locals: Vec::new(),
             remaining: 64 * 1024 * 1024,
-            array_depth: 0,
+            depth: 0,
             problems: 0,
         };
         let value = eval.expr(&self.0, Scope::root(input));
@@ -84,33 +84,84 @@ impl<'a> Scope<'a> {
 pub(super) struct Eval<'a> {
     variables: &'a Variables<'a>,
     locals: Vec<(String, Rc<Value>)>,
-    remaining: usize,
-    array_depth: usize,
+    pub(super) remaining: usize,
+    depth: usize,
     pub(super) problems: usize,
 }
 
-// charge materialized values, including repeated copies of a local and stringified json
-fn charge(value: &Value, remaining: &mut usize, depth: usize) -> bool {
-    *remaining = remaining.saturating_sub(128);
-    if depth > 128 || *remaining == 0 {
-        *remaining = 0;
-        return false;
-    }
-    match value {
-        Value::Array(items) => items.iter().all(|item| charge(item, remaining, depth + 1)),
-        Value::Object(fields) => fields.iter().all(|(key, item)| {
-            *remaining = remaining.saturating_sub(key.len());
-            charge(item, remaining, depth + 1)
-        }),
-        Value::String(s) => {
-            *remaining = remaining.saturating_sub(s.len());
-            *remaining > 0
-        }
-        _ => true,
-    }
-}
-
 impl Eval<'_> {
+    pub(super) fn spend(&mut self, bytes: usize) -> Option<()> {
+        self.remaining = self.remaining.saturating_sub(bytes);
+        (self.remaining > 0).then_some(())
+    }
+
+    // charge materialized values, including repeated copies of a local and stringified json
+    // only walk new trees. moving a child into its parent doesn't copy it.
+    pub(super) fn charge(&mut self, value: &Value, depth: usize) -> Option<()> {
+        if self.depth + depth > 128 {
+            self.remaining = 0;
+            return None;
+        }
+        self.spend(size_of::<Value>())?;
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.charge(item, depth + 1)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    self.spend(key.len())?;
+                    self.charge(item, depth + 1)?;
+                }
+            }
+            Value::String(text) => self.spend(text.len())?,
+            _ => {}
+        }
+        Some(())
+    }
+
+    pub(super) fn container(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Option<Value>,
+    ) -> Option<Value> {
+        if self.depth >= 128 {
+            self.remaining = 0;
+            return None;
+        }
+        self.spend(size_of::<Value>())?;
+        self.depth += 1;
+        let result = build(self);
+        self.depth -= 1;
+        result
+    }
+
+    pub(super) fn array<T>(
+        &mut self,
+        items: &[T],
+        mut map: impl FnMut(&mut Self, &T) -> Option<Value>,
+    ) -> Option<Value> {
+        self.container(|eval| {
+            let mut output = Vec::new();
+            for item in items {
+                output.push(map(eval, item).or_else(|| eval.copy(&Value::Null))?);
+            }
+            Some(Value::Array(output))
+        })
+    }
+
+    pub(super) fn copy(&mut self, value: &Value) -> Option<Value> {
+        self.charge(value, 0)?;
+        Some(value.clone())
+    }
+
+    fn materialize(&mut self, value: Cow<'_, Value>) -> Option<Value> {
+        match value {
+            Cow::Borrowed(value) => self.copy(value),
+            Cow::Owned(value) => Some(value),
+        }
+    }
+
     pub(super) fn bind_local(&mut self, name: String, value: Value) {
         self.locals.push((name, Rc::new(value)));
     }
@@ -119,28 +170,23 @@ impl Eval<'_> {
         if self.remaining == 0 {
             return None;
         }
-        let output = match expr {
-            Expr::Literal(value) => Some(value.clone()),
-            Expr::Array(items) => Some(Value::Array(
-                items
-                    .iter()
-                    .map(|item| self.expr(item, scope).unwrap_or(Value::Null))
-                    .collect(),
-            )),
-            Expr::Fields(fields) => Some(self.selection(fields, scope)),
+        match expr {
+            Expr::Literal(value) => self.copy(value),
+            Expr::Array(items) => self.array(items, |eval, item| eval.expr(item, scope)),
+            Expr::Fields(fields) => self.selection(fields, scope),
             // object literals share selection syntax but don't rebind $ or auto-map the input.
-            Expr::Object(fields) => Some(self.object(fields, scope)),
-            Expr::LegacyObject(fields) => Some(Value::Object(
-                fields
-                    .iter()
-                    .filter_map(|member| {
-                        Some((
-                            member.name.clone().unwrap(),
-                            self.expr(&member.value, scope)?,
-                        ))
-                    })
-                    .collect(),
-            )),
+            Expr::Object(fields) => self.container(|eval| eval.object(fields, scope)),
+            Expr::LegacyObject(fields) => self.container(|eval| {
+                let mut output = Map::new();
+                for member in fields {
+                    if let Some(value) = eval.expr(&member.value, scope) {
+                        let name = member.name.as_ref().unwrap();
+                        eval.spend(name.len())?;
+                        output.insert(name.clone(), value);
+                    }
+                }
+                Some(Value::Object(output))
+            }),
             Expr::Coalesce(operator, operands) => {
                 let start = self.problems;
                 let mut result = None;
@@ -158,8 +204,7 @@ impl Eval<'_> {
                 result
             }
             Expr::Path(head, steps, fields) => self.path(head, steps, fields.as_deref(), scope),
-        }?;
-        charge(&output, &mut self.remaining, 0).then_some(output)
+        }
     }
 
     fn path(
@@ -210,9 +255,6 @@ impl Eval<'_> {
                     Step::Method(method, args) => {
                         value =
                             Cow::Owned(self.method(*method, args.as_deref(), scope.at(&value))?);
-                        if !charge(&value, &mut self.remaining, 0) {
-                            return None;
-                        }
                     }
                     Step::UnknownMethod(..) => {
                         self.problems += 1;
@@ -221,9 +263,9 @@ impl Eval<'_> {
                 }
             }
             if let Some(fields) = fields {
-                return Some(self.selection(fields, scope.at(&value)));
+                return self.selection(fields, scope.at(&value));
             }
-            Some(value.into_owned())
+            self.materialize(value)
         })();
         self.locals.truncate(locals_start);
         result
@@ -236,15 +278,12 @@ impl Eval<'_> {
         optional: bool,
     ) -> Option<Cow<'value, Value>> {
         if let Value::Array(values) = input.as_ref() {
-            return Some(Cow::Owned(Value::Array(
-                values
-                    .iter()
-                    .map(|value| {
-                        self.key(Cow::Borrowed(value), key, false)
-                            .map_or(Value::Null, Cow::into_owned)
-                    })
-                    .collect(),
-            )));
+            return self
+                .array(values, |eval, item| {
+                    let value = eval.key(Cow::Borrowed(item), key, false)?;
+                    eval.materialize(value)
+                })
+                .map(Cow::Owned);
         }
         let report_missing = !optional || !input.is_object();
         let result = match input {
@@ -258,39 +297,37 @@ impl Eval<'_> {
         result
     }
 
-    fn selection(&mut self, fields: &[Member], scope: Scope<'_>) -> Value {
-        if self.remaining == 0 || self.array_depth >= 128 {
-            self.remaining = 0;
-            return Value::Null;
-        }
+    fn selection(&mut self, fields: &[Member], scope: Scope<'_>) -> Option<Value> {
         if let Value::Array(values) = scope.at {
-            self.array_depth += 1;
-            let output = values
-                .iter()
-                .map(|value| self.selection(fields, scope.at(value)))
-                .collect();
-            self.array_depth -= 1;
-            return Value::Array(output);
+            return self.array(values, |eval, value| {
+                eval.selection(fields, scope.at(value))
+            });
         }
-        let output = self.object(
-            fields,
-            Scope {
-                dollar: scope.at,
-                ..scope
-            },
-        );
+        let output = self.container(|eval| {
+            eval.object(
+                fields,
+                Scope {
+                    dollar: scope.at,
+                    ..scope
+                },
+            )
+        })?;
         if !scope.at.is_object() && output.as_object().is_some_and(Map::is_empty) {
-            return scope.at.clone();
+            if let Value::String(text) = scope.at {
+                self.spend(text.len())?;
+            }
+            return Some(scope.at.clone());
         }
-        output
+        Some(output)
     }
 
-    fn object(&mut self, fields: &[Member], scope: Scope<'_>) -> Value {
+    fn object(&mut self, fields: &[Member], scope: Scope<'_>) -> Option<Value> {
         let mut result = Some(Map::new());
         for member in fields {
             let value = self.expr(&member.value, scope);
             if let Some(name) = &member.name {
                 if let (Some(result), Some(value)) = (&mut result, value) {
+                    self.spend(name.len())?;
                     self.merge_entry(result.entry(name.clone()), value);
                 }
             } else if member.explicit_spread || matches!(&member.value, Expr::Path(_, _, Some(_))) {
@@ -312,10 +349,10 @@ impl Eval<'_> {
                 if let Some(value) = value {
                     self.merge(&mut output, value);
                 }
-                return output;
+                return Some(output);
             }
         }
-        result.map_or(Value::Null, Value::Object)
+        Some(result.map_or(Value::Null, Value::Object))
     }
 
     fn merge_entry(&mut self, entry: Entry<'_>, value: Value) {
