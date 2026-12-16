@@ -645,6 +645,17 @@ impl ConnectorExecutor {
     ) -> Result<Value, Box<GraphQLError>> {
         let connector = &self.connector;
         let source = self.source.as_deref();
+        let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
+            if !matches!(kind, ConnectorFailure::RequestLimit) {
+                invocation.count_failure(kind, context.map(|(status, _, _)| status));
+            }
+            Box::new(self.failure(kind, context, &mut 0))
+        };
+        let mapping_failure = |reason: &'static str, context| {
+            let mut error = failure(ConnectorFailure::Response, context);
+            error.message = reason.into();
+            error
+        };
         let Some(http) = connector.http.as_ref() else {
             let mut problems = MappingProblems {
                 executor: self,
@@ -654,13 +665,8 @@ impl ConnectorExecutor {
             return Ok(connector
                 .selection
                 .apply(&json!({}), &vars, &mut problems.count)
+                .map_err(|reason| mapping_failure(reason, None))?
                 .unwrap_or(Value::Null));
-        };
-        let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
-            if !matches!(kind, ConnectorFailure::RequestLimit) {
-                invocation.count_failure(kind, context.map(|(status, _, _)| status));
-            }
-            Box::new(self.failure(kind, context, &mut 0))
         };
         let mut problems = MappingProblems {
             executor: self,
@@ -764,20 +770,26 @@ impl ConnectorExecutor {
         } else {
             "http_status"
         };
-        let success = success.map_or_else(
-            || parts.status.is_success(),
-            |selection| match selection.apply(data, &vars, &mut problems.count) {
+        let mapping_failure = |reason| mapping_failure(reason, Some((status, data, &vars)));
+        let success = if let Some(selection) = success {
+            match selection
+                .apply(data, &vars, &mut problems.count)
+                .map_err(mapping_failure)?
+            {
                 Some(Value::Bool(success)) => success,
                 _ => {
                     problems.count += 1;
                     false
                 }
-            },
-        );
+            }
+        } else {
+            parts.status.is_success()
+        };
         if success {
             Ok(connector
                 .selection
                 .apply(data, &vars, &mut problems.count)
+                .map_err(mapping_failure)?
                 .unwrap_or(Value::Null))
         } else {
             if role == InFlightRole::Leader {

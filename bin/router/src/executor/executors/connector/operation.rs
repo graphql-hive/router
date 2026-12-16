@@ -605,7 +605,7 @@ mod tests {
             &mut problems,
         );
         assert_eq!(problems, 0);
-        let mapped = mapped.unwrap();
+        let mapped = mapped.unwrap().unwrap();
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
         assert_eq!(
