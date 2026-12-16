@@ -504,11 +504,10 @@ impl HTTPSubgraphExecutor {
         }
 
         let (host, port) = endpoint_host_port(&endpoint);
-        let slot_wait_metrics =
-            telemetry_context
-                .metrics
-                .connection_limit
-                .slot_wait(&subgraph_name, host, port);
+        let slot_wait_metrics = telemetry_context
+            .metrics
+            .connection_limit
+            .slot_wait(&subgraph_name, Some((host, port)));
 
         Self {
             subgraph_name,
@@ -756,6 +755,8 @@ async fn send_request<'a>(
         &req,
         request_body_size,
         Some(subgraph_name),
+        None,
+        Some(endpoint_host_port(req.uri())),
     );
     let transport_started_at = Instant::now();
 
@@ -1656,7 +1657,7 @@ mod tests {
                 .with_reader(PeriodicReader::builder(exporter.clone()).build())
                 .build();
             let metrics = ConnectionLimitMetrics::new(Some(&provider.meter("test")));
-            let metrics = metrics.slot_wait("accounts", "localhost", 4200);
+            let metrics = metrics.slot_wait("accounts", Some(("localhost", 4200)));
             Self {
                 provider,
                 exporter,
