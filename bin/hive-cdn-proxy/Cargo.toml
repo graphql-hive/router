@@ -9,6 +9,7 @@ description = "A pull-through cache in front of the Hive CDN, for router pods in
 axum = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+httpdate = "1.0"
 humantime = { workspace = true }
 object_store = { workspace = true, features = ["aws"] }
 reqwest = { workspace = true }

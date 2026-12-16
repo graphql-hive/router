@@ -2789,6 +2789,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures",
+ "httpdate",
  "humantime",
  "object_store",
  "reqwest 0.12.28",

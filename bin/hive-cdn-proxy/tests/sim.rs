@@ -10,7 +10,7 @@
 //! - no rollback: a router never gets a version older than the one it holds
 //! - isolation: a body only ever reaches a router whose key may read it
 //! - revocation: a replica that got a 401 for a key never serves it a body again,
-//!   and once the CDN is reliable it serves a revoked key at most one stale body
+//!   and once the CDN has been reliable for a while it serves a revoked key nothing
 //! - backoff: after a failed CDN request, the next one for that key waits
 //! - availability: a router with no copy gets a body, before its own timeout, when
 //!   the replica it asked, or the store, has one
@@ -26,9 +26,20 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use bytes::Bytes;
-use hive_cdn_proxy::core::{Action, Config, Input, Key, Millis, Proxy, Record, Reply, Upstream};
+use hive_cdn_proxy::core::{
+    Action, CdnKey, Config, Cred, ETag, FetchId, Input, Key, Persistence, Proxy, Record, Reply,
+    ReqId, Time, Upstream,
+};
+
+/// The simulation's clock: milliseconds from the start of the run.
+type Millis = u64;
+
+fn ms(d: Duration) -> Millis {
+    d.as_millis() as Millis
+}
 
 /// Set by the first failing seed, so the other threads stop instead of running on.
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -50,6 +61,9 @@ impl Rng {
     fn chance(&mut self, p: f64) -> bool {
         (self.next() as f64 / u64::MAX as f64) < p
     }
+    fn millis(&mut self, lo: u64, hi: u64) -> Duration {
+        Duration::from_millis(self.range(lo, hi))
+    }
     fn pick(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
@@ -57,18 +71,26 @@ impl Rng {
 
 #[derive(Clone, Debug)]
 enum Origin {
-    Replica { rep: usize, gen: u64, fetch: u64 },
-    Router { r: usize, req: u64 },
+    Replica {
+        rep: usize,
+        gen: u64,
+        key: Key,
+        fetch: FetchId,
+    },
+    Router {
+        r: usize,
+        req: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum StoreOp {
     Load(Key),
     Put(Key, Record),
-    Touch(Key, Millis),
+    Touch(Key),
     Delete(Key),
-    DeleteCred(String),
-    Sweep(Millis),
+    DeleteCred(Cred),
+    Sweep(Time),
 }
 
 #[derive(Clone, Debug)]
@@ -96,8 +118,8 @@ enum Ev {
     CdnArrive {
         origin: Origin,
         path: String,
-        cdn_key: String,
-        etag: Option<String>,
+        cdn_key: CdnKey,
+        etag: Option<ETag>,
     },
     StoreArrive {
         rep: usize,
@@ -119,9 +141,9 @@ enum Stage {
 
 struct Router {
     target: usize,
-    cdn_key: String,
+    cdn_key: CdnKey,
     /// (etag, version) of the supergraph it runs.
-    held: Option<(String, u32)>,
+    held: Option<(ETag, u32)>,
     replica: Option<usize>,
     pending: Option<(u64, Stage)>,
 }
@@ -130,7 +152,7 @@ struct Params {
     replicas: usize,
     routers: usize,
     targets: usize,
-    has_store: bool,
+    persistence: Persistence,
     store_fail: f64,
     cdn_fail: f64,
     cdn_lost: f64,
@@ -177,7 +199,8 @@ struct World {
     /// Revocation time of each target's spare key.
     revoked_at: Vec<Option<Millis>>,
 
-    store: HashMap<Key, Record>,
+    /// Each record with when it was last written or marked as read.
+    store: HashMap<Key, (Record, Millis)>,
     /// When each key last left the store, so availability isn't blamed on a delete.
     store_deleted_at: HashMap<Key, Millis>,
     /// Since when each key has been in the store without a break.
@@ -190,11 +213,8 @@ struct World {
     /// When a replica's last CDN request for a key failed, until something else comes back.
     failed_at: HashMap<(usize, u64, Key), Millis>,
     /// Credentials each replica process got a 401 for.
-    saw_401: HashSet<(usize, u64, String)>,
-    req_keys: HashMap<u64, (Key, String)>,
-    /// Bodies a replica served to a revoked key once the CDN was reliable again.
-    late_bodies: HashMap<(usize, u64, String), u32>,
-    fetch_keys: HashMap<(usize, u64, u64), Key>,
+    saw_401: HashSet<(usize, u64, Cred)>,
+    req_keys: HashMap<u64, (Key, CdnKey)>,
 
     routers: Vec<Router>,
     next_req: u64,
@@ -216,17 +236,17 @@ fn parse_body(body: &Bytes) -> (usize, u32) {
 impl World {
     fn new(seed: u64, verbose: bool) -> World {
         let mut rng = Rng(seed);
-        let fresh = rng.range(1_000, 10_000);
         let cfg = Config {
-            fresh,
-            idle: rng.range(20_000, 300_000),
+            fresh: rng.millis(1_000, 10_000),
+            idle: rng.millis(20_000, 300_000),
             history: rng.range(1, 4) as usize,
             max_bytes: if rng.chance(0.3) { 20 } else { 1 << 20 },
-            store_touch_every: rng.range(5_000, 60_000),
-            store_idle: rng.range(60_000, 600_000),
-            sweep_only_if_cdn_answered_within: rng.range(5_000, 60_000),
-            retry_min: 1_000,
-            retry_max: rng.range(2_000, 30_000),
+            store_touch_every: rng.millis(5_000, 60_000),
+            store_idle: rng.millis(60_000, 600_000),
+            sweep_every: rng.millis(5_000, 60_000),
+            sweep_only_if_cdn_answered_within: rng.millis(5_000, 60_000),
+            retry_min: Duration::from_secs(1),
+            retry_max: rng.millis(2_000, 30_000),
         };
         let lat_max = rng.range(1, 300);
         let upstream_timeout = [1_000, 5_000, 15_000][rng.pick(3)];
@@ -235,7 +255,11 @@ impl World {
             hop_every_poll: false,
             routers: rng.range(2, 10) as usize,
             targets: rng.range(1, 3) as usize,
-            has_store: rng.chance(0.6),
+            persistence: if rng.chance(0.6) {
+                Persistence::Store
+            } else {
+                Persistence::MemoryOnly
+            },
             store_fail: if rng.chance(0.5) { 0.0 } else { 0.2 },
             cdn_fail: [0.0, 0.1, 0.4][rng.pick(3)],
             cdn_lost: [0.0, 0.05][rng.pick(2)],
@@ -276,15 +300,13 @@ impl World {
             store_since: HashMap::new(),
             req_arrived: HashMap::new(),
             cores: (0..p.replicas)
-                .map(|_| Proxy::new(p.cfg.clone(), p.has_store))
+                .map(|_| Proxy::new(p.cfg.clone(), p.persistence))
                 .collect(),
             gens: vec![0; p.replicas],
             in_fetch: HashSet::new(),
             failed_at: HashMap::new(),
             saw_401: HashSet::new(),
             req_keys: HashMap::new(),
-            late_bodies: HashMap::new(),
-            fetch_keys: HashMap::new(),
             routers: Vec::new(),
             next_req: 1,
             open: HashMap::new(),
@@ -299,6 +321,7 @@ impl World {
                 1 | 2 => format!("spare-t{target}"),
                 _ => format!("main-t{target}"),
             };
+            let cdn_key = CdnKey::new(cdn_key);
             w.routers.push(Router {
                 target,
                 cdn_key,
@@ -446,7 +469,7 @@ impl World {
             }
             Ev::Restart(rep) => {
                 self.gens[rep] += 1;
-                self.cores[rep] = Proxy::new(self.p.cfg.clone(), self.p.has_store);
+                self.cores[rep] = Proxy::new(self.p.cfg.clone(), self.p.persistence);
                 self.in_fetch.retain(|(r, _, _)| *r != rep);
                 self.log(format!("replica {rep} restarted"));
             }
@@ -481,7 +504,7 @@ impl World {
         let gen = self.gens[rep];
         self.routers[r].pending = Some((req, Stage::Proxy));
         let input = Input::Request {
-            id: req,
+            id: ReqId(req),
             path: target_path(self.routers[r].target),
             cdn_key: self.routers[r].cdn_key.clone(),
             if_none_match: self.routers[r].held.as_ref().map(|h| h.0.clone()),
@@ -496,20 +519,19 @@ impl World {
         if gen != self.gens[rep] {
             return; // that process is gone
         }
-        if let Input::Upstream { fetch, result } = &input {
-            if let Some(key) = self.fetch_keys.remove(&(rep, gen, *fetch)) {
-                self.in_fetch.remove(&(rep, gen, key.clone()));
-                match result {
-                    Upstream::Failed => {
-                        self.failed_at.insert((rep, gen, key), self.now);
-                    }
-                    Upstream::Unauthorized => {
-                        self.saw_401.insert((rep, gen, key.cred.clone()));
-                        self.failed_at.remove(&(rep, gen, key));
-                    }
-                    _ => {
-                        self.failed_at.remove(&(rep, gen, key));
-                    }
+        if let Input::Upstream { key, result, .. } = &input {
+            let key = key.clone();
+            self.in_fetch.remove(&(rep, gen, key.clone()));
+            match result {
+                Upstream::Failed => {
+                    self.failed_at.insert((rep, gen, key), self.now);
+                }
+                Upstream::Unauthorized => {
+                    self.saw_401.insert((rep, gen, key.cred.clone()));
+                    self.failed_at.remove(&(rep, gen, key));
+                }
+                _ => {
+                    self.failed_at.remove(&(rep, gen, key));
                 }
             }
         }
@@ -526,6 +548,7 @@ impl World {
             if_none_match,
         } = &input
         {
+            let id = &id.0;
             let key = Key::new(path, cdn_key);
             self.req_keys.insert(*id, (key.clone(), cdn_key.clone()));
             self.req_arrived.insert(*id, self.now);
@@ -541,7 +564,7 @@ impl World {
                 "replica {rep} <- req {id} {path} inm={if_none_match:?} has={has}"
             ));
         }
-        let actions = self.cores[rep].handle(self.now, input);
+        let actions = self.cores[rep].handle(Time::from_millis(self.now), input);
         if let Some((id, true)) = immediate {
             self.must_answer.insert(id, rep);
         }
@@ -553,6 +576,7 @@ impl World {
     fn act(&mut self, rep: usize, gen: u64, action: Action) {
         match action {
             Action::Reply { id, reply } => {
+                let id = id.0;
                 if self
                     .open
                     .entry((rep, gen))
@@ -565,25 +589,27 @@ impl World {
                         "replica {rep} answered req {id} twice, or a request it never got"
                     ));
                 }
-                if matches!(reply, Reply::Ok { .. }) {
+                if matches!(reply, Reply::Ok(_)) {
                     let (key, cdn_key) = self.req_keys[&id].clone();
                     if self.saw_401.contains(&(rep, gen, key.cred.clone())) {
                         self.fail(format!(
                             "replica {rep} served a body to a key the CDN had rejected"
                         ));
                     }
-                    // Serving stale while revalidating means the first read after an outage
-                    // may still get the old copy. The revalidation it starts brings the 401,
-                    // so one is the most a replica may hand out.
-                    let revoked = (0..self.p.targets)
-                        .any(|t| self.revoked_at[t].is_some() && cdn_key == format!("spare-t{t}"));
-                    let reliable_since = self.p.duration - self.p.calm + self.p.router_timeout;
+                    // Once the CDN has been reliable for longer than a fresh copy lasts
+                    // (plus a backoff and a CDN round trip), every copy was checked with the
+                    // CDN since the revocation, so a revoked key gets nothing.
+                    let revoked = (0..self.p.targets).any(|t| {
+                        self.revoked_at[t].is_some() && cdn_key.as_str() == format!("spare-t{t}")
+                    });
+                    let reliable_since = self.p.duration - self.p.calm
+                        + ms(self.p.cfg.fresh)
+                        + ms(self.p.cfg.retry_max)
+                        + self.p.router_timeout;
                     if revoked && self.now > reliable_since {
-                        let n = self.late_bodies.entry((rep, gen, key.cred)).or_default();
-                        *n += 1;
-                        if *n > 1 {
-                            self.fail(format!("replica {rep} served a revoked key more than once after the outage"));
-                        }
+                        self.fail(format!(
+                            "replica {rep} served a revoked key after the CDN was back"
+                        ));
                     }
                 }
                 let r = self
@@ -597,14 +623,14 @@ impl World {
                 }
             }
             Action::Fetch {
+                key,
                 fetch,
-                path,
                 cdn_key,
                 etag,
             } => {
-                let key = Key::new(&path, &cdn_key);
+                let path = key.path.clone();
                 if let Some(at) = self.failed_at.get(&(rep, gen, key.clone())) {
-                    if self.now < at + self.p.cfg.retry_min {
+                    if self.now < at + ms(self.p.cfg.retry_min) {
                         self.fail(format!(
                             "replica {rep} retried {path} {}ms after a failure",
                             self.now - at
@@ -616,9 +642,15 @@ impl World {
                         "replica {rep} sent a second CDN request for {path} while one was out"
                     ));
                 }
-                self.fetch_keys.insert((rep, gen, fetch), key);
-                self.log(format!("replica {rep} fetch {fetch} {path} etag={etag:?}"));
-                let origin = Origin::Replica { rep, gen, fetch };
+                self.log(format!(
+                    "replica {rep} fetch {fetch:?} {path} etag={etag:?}"
+                ));
+                let origin = Origin::Replica {
+                    rep,
+                    gen,
+                    key: key.clone(),
+                    fetch,
+                };
                 if !self.calm() && self.rng.chance(self.p.cdn_lost) {
                     let timeout = self.p.upstream_timeout;
                     self.after(
@@ -627,6 +659,7 @@ impl World {
                             rep,
                             gen,
                             input: Input::Upstream {
+                                key,
                                 fetch,
                                 result: Upstream::Failed,
                             },
@@ -647,15 +680,13 @@ impl World {
             }
             Action::StoreLoad { key } => self.store_op(rep, gen, StoreOp::Load(key)),
             Action::StorePut { key, record } => self.store_op(rep, gen, StoreOp::Put(key, record)),
-            Action::StoreTouch { key, used_at } => {
-                self.store_op(rep, gen, StoreOp::Touch(key, used_at))
-            }
+            Action::StoreTouch { key } => self.store_op(rep, gen, StoreOp::Touch(key)),
             Action::StoreDelete { key } => self.store_op(rep, gen, StoreOp::Delete(key)),
             Action::StoreDeleteCred { cred } => self.store_op(rep, gen, StoreOp::DeleteCred(cred)),
             Action::StoreSweep { unused_before } => {
                 // the core counts from when the CDN's answer arrived, which can be up to a
                 // slow answer later than when the CDN sent it
-                let window = self.p.cfg.sweep_only_if_cdn_answered_within
+                let window = ms(self.p.cfg.sweep_only_if_cdn_answered_within)
                     + self.p.upstream_timeout
                     + self.p.lat_max;
                 if self.now.saturating_sub(self.cdn_last_up) >= window {
@@ -680,7 +711,7 @@ impl World {
                 let record = if failed {
                     None
                 } else {
-                    self.store.get(&key).cloned()
+                    self.store.get(&key).map(|(record, _)| record.clone())
                 };
                 let lat = self.lat();
                 self.after(
@@ -695,11 +726,17 @@ impl World {
             _ if failed => {}
             StoreOp::Put(key, record) => {
                 self.store_since.entry(key.clone()).or_insert(self.now);
-                self.store.insert(key, record);
+                // the same rule the real store applies: never replace a newer version
+                let entry = self.store.entry(key).or_insert((record.clone(), self.now));
+                if record.may_replace(&entry.0) {
+                    entry.0 = record;
+                }
+                entry.1 = self.now;
             }
-            StoreOp::Touch(key, used_at) => {
-                if let Some(rec) = self.store.get_mut(&key) {
-                    rec.used_at = rec.used_at.max(used_at);
+            // like the store's own modified time: the latest mark wins, whatever order
+            StoreOp::Touch(key) => {
+                if let Some((_, used)) = self.store.get_mut(&key) {
+                    *used = self.now;
                 }
             }
             StoreOp::Delete(key) => {
@@ -724,7 +761,7 @@ impl World {
                 let gone: Vec<Key> = self
                     .store
                     .iter()
-                    .filter(|(_, r)| r.used_at < before)
+                    .filter(|(_, (_, used))| *used < before.as_millis())
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in gone {
@@ -736,7 +773,8 @@ impl World {
         }
     }
 
-    fn authorized(&self, cdn_key: &str, path: &str) -> Option<usize> {
+    fn authorized(&self, cdn_key: &CdnKey, path: &str) -> Option<usize> {
+        let cdn_key = cdn_key.as_str();
         let t: usize = path
             .trim_start_matches("/artifacts/v1/t")
             .split('/')
@@ -752,7 +790,7 @@ impl World {
         None
     }
 
-    fn cdn_arrive(&mut self, origin: Origin, path: String, cdn_key: String, etag: Option<String>) {
+    fn cdn_arrive(&mut self, origin: Origin, path: String, cdn_key: CdnKey, etag: Option<ETag>) {
         let result = if !self.cdn_up || (!self.calm() && self.rng.chance(self.p.cdn_fail)) {
             Upstream::Failed
         } else {
@@ -760,13 +798,16 @@ impl World {
                 None => Upstream::Unauthorized,
                 Some(t) => {
                     let current = format!("t{t}-v{}", self.latest[t]);
-                    if etag.as_deref() == Some(current.as_str()) {
+                    if etag.as_ref().map(ETag::as_str) == Some(current.as_str()) {
                         Upstream::NotModified
                     } else {
-                        Upstream::Ok {
+                        // like the real CDN: the publish time, to the second
+                        let published = self.published[t][self.latest[t] as usize - 1];
+                        Upstream::Ok(Record {
                             body: Bytes::from(current.clone()),
-                            etag: current,
-                        }
+                            etag: ETag::new(current),
+                            published: Some(Time::from_millis(published / 1_000 * 1_000)),
+                        })
                     }
                 }
             }
@@ -776,12 +817,17 @@ impl World {
             lat += self.rng.range(0, self.p.upstream_timeout - self.p.lat_max);
         }
         match origin {
-            Origin::Replica { rep, gen, fetch } => self.after(
+            Origin::Replica {
+                rep,
+                gen,
+                key,
+                fetch,
+            } => self.after(
                 lat,
                 Ev::ToReplica {
                     rep,
                     gen,
-                    input: Input::Upstream { fetch, result },
+                    input: Input::Upstream { key, fetch, result },
                 },
             ),
             Origin::Router { r, req } => self.after(lat, Ev::CdnReply { r, req, result }),
@@ -805,7 +851,7 @@ impl World {
         );
     }
 
-    fn accept(&mut self, r: usize, from: &str, etag: String, body: Bytes) {
+    fn accept(&mut self, r: usize, from: &str, etag: ETag, body: Bytes) {
         let (t, v) = parse_body(&body);
         let router = &self.routers[r];
         if t != router.target {
@@ -814,8 +860,7 @@ impl World {
                 router.target
             ));
         }
-        let key = router.cdn_key.clone();
-        if key.starts_with("bogus") {
+        if router.cdn_key.as_str().starts_with("bogus") {
             self.fail(format!(
                 "router {r} with a bogus key got a body from {from}"
             ));
@@ -836,8 +881,8 @@ impl World {
             return; // it already timed out and moved on
         }
         match reply {
-            Reply::Ok { etag, body } => {
-                self.accept(r, "proxy", etag, body);
+            Reply::Ok(version) => {
+                self.accept(r, "proxy", version.etag, version.body);
                 self.routers[r].pending = None;
                 self.check_lag(r, req);
             }
@@ -866,17 +911,17 @@ impl World {
     /// only within that window, and only during a publish.
     fn check_lag(&mut self, r: usize, req: u64) {
         let reliable_cdn = self.p.cdn_fail == 0.0 && self.p.cdn_lost == 0.0;
-        if !reliable_cdn || !self.routers[r].cdn_key.starts_with("main") {
+        if !reliable_cdn || !self.routers[r].cdn_key.as_str().starts_with("main") {
             return;
         }
-        let bound = self.p.cfg.fresh + self.p.upstream_timeout;
+        let bound = ms(self.p.cfg.fresh) + self.p.upstream_timeout;
         let Some(since) = self.req_sent[&req].checked_sub(bound) else {
             return;
         };
         // after an outage a replica in backoff notices the CDN is back only on its next try
         if self
             .cdn_down_last
-            .is_some_and(|down| down + self.p.cfg.retry_max >= since)
+            .is_some_and(|down| down + ms(self.p.cfg.retry_max) >= since)
         {
             return; // an outage in the window: only "never backwards" holds then
         }
@@ -925,7 +970,7 @@ impl World {
             .store_since
             .get(&key)
             .is_some_and(|since| *since < arrived);
-        if self.p.has_store && store_reliable && held {
+        if self.p.persistence == Persistence::Store && store_reliable && held {
             self.fail(format!(
                 "router {r} got 'unavailable' while the store held a copy"
             ));
@@ -937,14 +982,14 @@ impl World {
             return;
         }
         self.routers[r].pending = None;
-        if let Upstream::Ok { etag, body } = result {
-            self.accept(r, "cdn", etag, body);
+        if let Upstream::Ok(version) = result {
+            self.accept(r, "cdn", version.etag, version.body);
         }
     }
 
     fn check_end(&mut self) {
         for (r, router) in self.routers.iter().enumerate() {
-            if !router.cdn_key.starts_with("main") {
+            if !router.cdn_key.as_str().starts_with("main") {
                 continue;
             }
             let want = self.latest[router.target];
@@ -972,7 +1017,7 @@ impl World {
 
 fn short(reply: &Reply) -> String {
     match reply {
-        Reply::Ok { etag, .. } => format!("200 {etag}"),
+        Reply::Ok(version) => format!("200 {}", version.etag.as_str()),
         Reply::NotModified => "304".into(),
         Reply::NotFound => "404".into(),
         Reply::Unauthorized => "401".into(),

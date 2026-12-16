@@ -7,89 +7,199 @@
 //! Scope for now: supergraph-like artifacts, which change over time and are
 //! revalidated by ETag. Persisted documents come later.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::ops::Add;
+use std::time::Duration;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-pub type Millis = u64;
-pub type ReqId = u64;
-pub type FetchId = u64;
+/// A moment, in milliseconds from some fixed start: the Unix epoch in the
+/// shell, zero in the simulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Time(u64);
+
+impl Time {
+    pub const fn from_millis(ms: u64) -> Time {
+        Time(ms)
+    }
+
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    /// How long ago `earlier` was; zero if it's not in the past.
+    pub fn since(self, earlier: Time) -> Duration {
+        Duration::from_millis(self.0.saturating_sub(earlier.0))
+    }
+
+    /// `d` before this moment, or the start if that's earlier.
+    pub fn minus(self, d: Duration) -> Time {
+        Time(self.0.saturating_sub(d.as_millis() as u64))
+    }
+}
+
+impl Add<Duration> for Time {
+    type Output = Time;
+
+    fn add(self, d: Duration) -> Time {
+        Time(self.0 + d.as_millis() as u64)
+    }
+}
+
+/// A router request, as the shell numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReqId(pub u64);
+
+/// One CDN request. Only the core makes these; the shell hands them back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FetchId(u64);
+
+/// An ETag exactly as the CDN sent it, quotes included.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ETag(String);
+
+impl ETag {
+    pub fn new(etag: impl Into<String>) -> ETag {
+        ETag(etag.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The secret a router sends in `X-Hive-CDN-Key`. Never printed.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CdnKey(String);
+
+impl CdnKey {
+    pub fn new(key: impl Into<String>) -> CdnKey {
+        CdnKey(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// SHA-256 of the key, hex. Has to be a real hash: with a weak one, a crafted
+    /// key could collide with someone else's and read their data.
+    pub fn cred(&self) -> Cred {
+        let digest = Sha256::digest(self.0.as_bytes());
+        Cred(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+impl fmt::Debug for CdnKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CdnKey(..)")
+    }
+}
+
+/// What a CDN key is known by everywhere it's kept: memory, store, logs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Cred(String);
+
+impl Cred {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What we cache by: the path plus the key's hash, so one key's data never
+/// reaches a request carrying another key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub path: String,
+    pub cred: Cred,
+}
+
+impl Key {
+    pub fn new(path: &str, cdn_key: &CdnKey) -> Key {
+        Key {
+            path: path.to_string(),
+            cred: cdn_key.cred(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
     /// After this long the copy is revalidated with the CDN on the next read. Also
     /// the most replicas can disagree while the CDN works: lower means replicas
     /// pick up a publish sooner, at one CDN request per key per replica per window.
-    pub fresh: Millis,
+    pub fresh: Duration,
     /// A copy nobody read for this long is dropped from memory.
-    pub idle: Millis,
+    pub idle: Duration,
     /// How many previous ETags we remember per key, to tell "router is behind" from "router is ahead".
     pub history: usize,
     /// Memory cap for bodies. The least recently read copies go first.
     pub max_bytes: usize,
     /// At most one "still in use" write to the store per key per this long.
-    pub store_touch_every: Millis,
+    pub store_touch_every: Duration,
     /// Store records nobody read for this long are swept.
-    pub store_idle: Millis,
-    /// Sweep the store only if the CDN answered within this window, so an outage never deletes anything.
-    pub sweep_only_if_cdn_answered_within: Millis,
+    pub store_idle: Duration,
+    /// How often to sweep the store.
+    pub sweep_every: Duration,
+    /// Sweep only if the CDN answered within this window, so an outage never deletes anything.
+    pub sweep_only_if_cdn_answered_within: Duration,
     /// After a failed CDN request, wait this long before the next one for that key, doubling up to `retry_max`.
-    pub retry_min: Millis,
-    pub retry_max: Millis,
+    pub retry_min: Duration,
+    pub retry_max: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        const DAY: Duration = Duration::from_secs(86_400);
         Config {
-            fresh: 10_000,
-            idle: 3_600_000,
+            fresh: Duration::from_secs(10),
+            idle: Duration::from_secs(3_600),
             history: 16,
             max_bytes: 256 * 1024 * 1024,
-            store_touch_every: 86_400_000,
-            store_idle: 30 * 86_400_000,
-            sweep_only_if_cdn_answered_within: 600_000,
-            retry_min: 1_000,
-            retry_max: 30_000,
+            store_touch_every: DAY,
+            store_idle: 30 * DAY,
+            sweep_every: DAY,
+            sweep_only_if_cdn_answered_within: Duration::from_secs(600),
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(30),
         }
     }
 }
 
-/// What we cache by: the path plus a SHA-256 of the CDN key, so one key's
-/// data is never handed to a request carrying another key. Has to be a real
-/// hash: with a weak one, a crafted key could collide with someone else's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Key {
-    pub path: String,
-    pub cred: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Persistence {
+    MemoryOnly,
+    Store,
 }
 
-impl Key {
-    pub fn new(path: &str, cdn_key: &str) -> Key {
-        let digest = Sha256::digest(cdn_key.as_bytes());
-        let cred = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Key {
-            path: path.to_string(),
-            cred,
-        }
-    }
-}
-
-/// What a store keeps per key. Freshness never comes from here: a loaded
-/// record always gets revalidated before it's trusted as current.
+/// One version of an artifact: what the CDN sent, what we serve and what a
+/// store keeps. Freshness never comes from here: a stored record is always
+/// checked with the CDN before it's trusted as current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub etag: String,
+    pub etag: ETag,
     pub body: Bytes,
-    pub used_at: Millis,
+    /// The CDN's `Last-Modified`: when this version was published, to the second.
+    pub published: Option<Time>,
+}
+
+impl Record {
+    /// Whether this may overwrite `stored` in the store. Only an older publish
+    /// date says no. Without dates, or within the same second, there's no
+    /// telling, so the write goes ahead: a stored copy is checked with the CDN
+    /// before it's served anyway.
+    pub fn may_replace(&self, stored: &Record) -> bool {
+        match (self.published, stored.published) {
+            (Some(new), Some(old)) => new >= old,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Upstream {
-    Ok {
-        etag: String,
-        body: Bytes,
-    },
+    Ok(Record),
     NotModified,
     NotFound,
     Unauthorized,
@@ -99,10 +209,7 @@ pub enum Upstream {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
-    Ok {
-        etag: String,
-        body: Bytes,
-    },
+    Ok(Record),
     NotModified,
     NotFound,
     Unauthorized,
@@ -115,10 +222,11 @@ pub enum Input {
     Request {
         id: ReqId,
         path: String,
-        cdn_key: String,
-        if_none_match: Option<String>,
+        cdn_key: CdnKey,
+        if_none_match: Option<ETag>,
     },
     Upstream {
+        key: Key,
         fetch: FetchId,
         result: Upstream,
     },
@@ -137,112 +245,167 @@ pub enum Action {
         reply: Reply,
     },
     Fetch {
+        key: Key,
         fetch: FetchId,
-        path: String,
-        cdn_key: String,
-        etag: Option<String>,
+        cdn_key: CdnKey,
+        etag: Option<ETag>,
     },
     StoreLoad {
         key: Key,
     },
+    /// Also counts as a read, like `StoreTouch`.
     StorePut {
         key: Key,
         record: Record,
     },
-    /// Bump the record's `used_at` (never lower it).
+    /// Mark the record as still in use, so the sweep keeps it.
     StoreTouch {
         key: Key,
-        used_at: Millis,
     },
     StoreDelete {
         key: Key,
     },
     /// Everything stored under this credential (the key was revoked).
     StoreDeleteCred {
-        cred: String,
+        cred: Cred,
     },
-    /// Delete records whose `used_at` is older than this.
+    /// Delete records not marked in use since this moment.
     StoreSweep {
-        unused_before: Millis,
+        unused_before: Time,
     },
 }
 
+/// Where a copy in memory came from.
+#[derive(Clone, Copy)]
+enum Validity {
+    /// The CDN vouched for it at this moment.
+    Confirmed(Time),
+    /// Read from the store; the CDN hasn't vouched for it yet.
+    FromStore,
+}
+
 struct Entry {
-    etag: String,
-    body: Bytes,
-    validated_at: Millis,
-    used_at: Millis,
-    touched_at: Millis,
+    version: Record,
+    validity: Validity,
+    used_at: Time,
+    touched_at: Time,
     /// Older ETags, oldest first.
-    history: VecDeque<String>,
-    /// Came from the store and the CDN hasn't confirmed it yet.
-    unconfirmed: bool,
+    history: VecDeque<ETag>,
+}
+
+impl Entry {
+    fn is_fresh(&self, now: Time, fresh: Duration) -> bool {
+        match self.validity {
+            Validity::Confirmed(at) => now.since(at) < fresh,
+            Validity::FromStore => false,
+        }
+    }
 }
 
 struct Waiter {
     id: ReqId,
-    if_none_match: Option<String>,
-    /// Input sequence number when the request arrived.
-    seq: u64,
+    if_none_match: Option<ETag>,
 }
 
 struct Flight {
-    cdn_key: String,
-    /// `None` while the store is being read.
-    fetch: Option<FetchId>,
-    /// Input sequence number when the fetch was sent.
-    sent_seq: u64,
+    cdn_key: CdnKey,
     waiters: Vec<Waiter>,
+    stage: Stage,
+}
+
+enum Stage {
+    LoadingStore,
+    /// `late` came in after the request went out, so the CDN's answer may be
+    /// older than a version they hold.
+    Fetching {
+        fetch: FetchId,
+        late: Vec<Waiter>,
+    },
+}
+
+impl Flight {
+    fn join(&mut self, waiter: Waiter) {
+        match &mut self.stage {
+            Stage::LoadingStore => self.waiters.push(waiter),
+            Stage::Fetching { late, .. } => late.push(waiter),
+        }
+    }
+}
+
+/// After a failed CDN request for a key.
+struct Backoff {
+    until: Time,
+    step: Duration,
+}
+
+/// How the router's copy relates to ours.
+#[derive(PartialEq, Eq)]
+enum Holds {
+    Current,
+    /// An older version, or nothing.
+    Older,
+    /// A version we haven't seen: newer (from another replica) or too old for our history.
+    Unknown,
+}
+
+/// What the CDN's latest answer lets us say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The CDN just told us what's current.
+    Confirmed,
+    /// No word from the CDN (or a word we can't trust).
+    Unconfirmed,
+    NotFound,
+    Unauthorized,
+}
+
+impl Verdict {
+    /// The reply when there's no copy at all.
+    fn without_copy(self) -> Reply {
+        match self {
+            Verdict::NotFound => Reply::NotFound,
+            Verdict::Unauthorized => Reply::Unauthorized,
+            Verdict::Confirmed | Verdict::Unconfirmed => Reply::Unavailable,
+        }
+    }
 }
 
 pub struct Proxy {
     cfg: Config,
-    has_store: bool,
+    persistence: Persistence,
     entries: HashMap<Key, Entry>,
     flights: HashMap<Key, Flight>,
-    fetches: HashMap<FetchId, Key>,
-    next_fetch: FetchId,
-    seq: u64,
+    next_fetch: u64,
     bytes: usize,
-    last_cdn_answer: Option<Millis>,
-    last_sweep: Millis,
-    /// Per key, after a failed CDN request: (no new request before, current backoff).
-    backoff: HashMap<Key, (Millis, Millis)>,
+    last_cdn_answer: Option<Time>,
+    last_sweep: Time,
+    backoff: HashMap<Key, Backoff>,
     /// Credentials the CDN answered 401 for. A stored copy is never served to them.
-    revoked: std::collections::HashSet<String>,
-}
-
-enum Known {
-    Current,
-    Behind,
-    Unknown,
+    revoked: HashSet<Cred>,
 }
 
 impl Proxy {
-    pub fn new(cfg: Config, has_store: bool) -> Proxy {
+    pub fn new(cfg: Config, persistence: Persistence) -> Proxy {
         Proxy {
             cfg,
-            has_store,
+            persistence,
             entries: HashMap::new(),
             flights: HashMap::new(),
-            fetches: HashMap::new(),
             next_fetch: 1,
-            seq: 0,
             bytes: 0,
             last_cdn_answer: None,
-            last_sweep: 0,
+            last_sweep: Time::default(),
             backoff: HashMap::new(),
-            revoked: Default::default(),
+            revoked: HashSet::new(),
         }
     }
 
     /// The ETag of the copy in memory, if any.
-    pub fn cached_etag(&self, key: &Key) -> Option<&str> {
-        self.entries.get(key).map(|e| e.etag.as_str())
+    pub fn cached_etag(&self, key: &Key) -> Option<&ETag> {
+        self.entries.get(key).map(|e| &e.version.etag)
     }
 
-    pub fn handle(&mut self, now: Millis, input: Input) -> Vec<Action> {
-        self.seq += 1;
+    pub fn handle(&mut self, now: Time, input: Input) -> Vec<Action> {
         let mut out = Vec::new();
         match input {
             Input::Request {
@@ -250,8 +413,13 @@ impl Proxy {
                 path,
                 cdn_key,
                 if_none_match,
-            } => self.on_request(now, id, path, cdn_key, if_none_match, &mut out),
-            Input::Upstream { fetch, result } => self.on_upstream(now, fetch, result, &mut out),
+            } => {
+                let waiter = Waiter { id, if_none_match };
+                self.on_request(now, Key::new(&path, &cdn_key), cdn_key, waiter, &mut out);
+            }
+            Input::Upstream { key, fetch, result } => {
+                self.on_upstream(now, key, fetch, result, &mut out)
+            }
             Input::StoreLoaded { key, record } => self.on_store_loaded(now, key, record, &mut out),
             Input::Tick => self.on_tick(now, &mut out),
         }
@@ -260,429 +428,397 @@ impl Proxy {
 
     fn on_request(
         &mut self,
-        now: Millis,
-        id: ReqId,
-        path: String,
-        cdn_key: String,
-        if_none_match: Option<String>,
+        now: Time,
+        key: Key,
+        cdn_key: CdnKey,
+        waiter: Waiter,
         out: &mut Vec<Action>,
     ) {
-        let key = Key::new(&path, &cdn_key);
-        let waiter = Waiter {
-            id,
-            if_none_match,
-            seq: self.seq,
-        };
+        self.mark_used(&key, now, out);
         let backing_off = self.backing_off(&key, now);
+        let inm = waiter.if_none_match.as_ref();
 
-        let Some(entry) = self.entries.get_mut(&key) else {
-            // Nothing in memory: share an existing load, or start one.
-            if let Some(flight) = self.flights.get_mut(&key) {
-                flight.waiters.push(waiter);
+        // A fresh copy is answered from memory. A stale one is checked with the CDN
+        // first, so no replica drifts more than `fresh` from the CDN, and replicas
+        // can't drift apart. While the CDN is failing, the copy is served as is.
+        if let Some(entry) = self.entries.get(&key) {
+            let usable = backing_off || entry.is_fresh(now, self.cfg.fresh);
+            if usable && holds(entry, inm) != Holds::Unknown {
+                out.push(reply(waiter.id, serve(entry, inm)));
                 return;
             }
-            let mut flight = Flight {
-                cdn_key,
-                fetch: None,
-                sent_seq: 0,
-                waiters: vec![waiter],
-            };
-            if self.has_store {
-                self.flights.insert(key.clone(), flight);
-                out.push(Action::StoreLoad { key });
-            } else if backing_off {
-                // nothing to serve and the CDN just failed: let the router try its next endpoint
-                out.push(Action::Reply {
-                    id,
-                    reply: Reply::Unavailable,
-                });
-            } else {
-                self.send_fetch(&key, &mut flight, None, out);
-                self.flights.insert(key, flight);
-            }
-            return;
-        };
-
-        entry.used_at = now;
-        if self.has_store && now.saturating_sub(entry.touched_at) >= self.cfg.store_touch_every {
-            entry.touched_at = now;
-            out.push(Action::StoreTouch {
-                key: key.clone(),
-                used_at: now,
-            });
         }
-        let stale = entry.unconfirmed || now.saturating_sub(entry.validated_at) >= self.cfg.fresh;
-
-        let known = known(entry, waiter.if_none_match.as_deref());
-        // A fresh copy is answered from memory. A stale one is checked with the CDN
-        // first, so every replica answers within `fresh` of the CDN, and replicas
-        // can't drift apart. Only while the CDN is failing is the copy served as is.
-        if matches!(known, Known::Current | Known::Behind) && (!stale || backing_off) {
-            out.push(Action::Reply {
-                id,
-                reply: answer_known(entry, waiter.if_none_match.as_deref()),
-            });
-            return;
-        }
-        // The copy is stale, or the router holds a version we haven't seen
-        // (most likely a newer one from another replica). Ask the CDN.
         if let Some(flight) = self.flights.get_mut(&key) {
-            flight.waiters.push(waiter);
+            flight.join(waiter);
             return;
         }
-        let etag = Some(entry.etag.clone());
+        let entry = self.entries.get(&key);
+        if entry.is_none() && self.persistence == Persistence::Store {
+            out.push(Action::StoreLoad { key: key.clone() });
+            let flight = Flight {
+                cdn_key,
+                waiters: vec![waiter],
+                stage: Stage::LoadingStore,
+            };
+            self.flights.insert(key, flight);
+            return;
+        }
         if backing_off {
-            // can't ask the CDN right now, and can't tell which copy is newer
-            out.push(Action::Reply {
-                id,
-                reply: Reply::NotModified,
-            });
+            // can't ask the CDN right now, and can't vouch for anything newer
+            out.push(reply(waiter.id, answer(entry, inm, Verdict::Unconfirmed)));
             return;
         }
-        let mut flight = Flight {
-            cdn_key,
-            fetch: None,
-            sent_seq: 0,
-            waiters: vec![waiter],
-        };
-        self.send_fetch(&key, &mut flight, etag, out);
-        self.flights.insert(key, flight);
-    }
-
-    fn backing_off(&self, key: &Key, now: Millis) -> bool {
-        self.backoff.get(key).is_some_and(|(until, _)| now < *until)
-    }
-
-    fn send_fetch(
-        &mut self,
-        key: &Key,
-        flight: &mut Flight,
-        etag: Option<String>,
-        out: &mut Vec<Action>,
-    ) {
-        let fetch = self.next_fetch;
-        self.next_fetch += 1;
-        self.fetches.insert(fetch, key.clone());
-        flight.fetch = Some(fetch);
-        flight.sent_seq = self.seq;
-        out.push(Action::Fetch {
-            fetch,
-            path: key.path.clone(),
-            cdn_key: flight.cdn_key.clone(),
-            etag,
-        });
+        let etag = entry.map(|e| e.version.etag.clone());
+        self.fetch(key, cdn_key, etag, vec![waiter], out);
     }
 
     fn on_store_loaded(
         &mut self,
-        now: Millis,
+        now: Time,
         key: Key,
         record: Option<Record>,
         out: &mut Vec<Action>,
     ) {
-        let Some(mut flight) = self.flights.remove(&key) else {
+        let loading = self
+            .flights
+            .get(&key)
+            .is_some_and(|f| matches!(f.stage, Stage::LoadingStore));
+        if !loading {
+            return;
+        }
+        let Some(flight) = self.flights.remove(&key) else {
             return;
         };
-        if flight.fetch.is_some() {
-            // Not ours to answer; put it back.
-            self.flights.insert(key, flight);
-            return;
-        }
         // A copy written before the key was revoked may still be in the store.
-        let record = record.filter(|_| !self.revoked.contains(&key.cred));
-        if let Some(record) = record {
-            if !self.entries.contains_key(&key) {
-                self.insert(now, key.clone(), record.etag, record.body, true);
-                out.push(Action::StoreTouch {
-                    key: key.clone(),
-                    used_at: now,
-                });
-            }
+        let usable = !self.revoked.contains(&key.cred) && !self.entries.contains_key(&key);
+        if let Some(record) = record.filter(|_| usable) {
+            self.insert(now, key.clone(), record, Validity::FromStore);
+            out.push(Action::StoreTouch { key: key.clone() });
         }
         // A stored copy may be old (a write that failed, another replica's slower
-        // write), so it's never served as current: ask the CDN, and fall back to the
-        // copy only if the CDN fails. While the CDN is already failing, use it now.
+        // one), so it's checked with the CDN like any stale copy. While the CDN is
+        // already failing, it's served as is.
+        let entry = self.entries.get(&key);
         if self.backing_off(&key, now) {
-            for waiter in flight.waiters {
-                let reply = match self.entries.get(&key) {
-                    Some(entry) => match known(entry, waiter.if_none_match.as_deref()) {
-                        Known::Unknown => Reply::NotModified,
-                        _ => answer_known(entry, waiter.if_none_match.as_deref()),
-                    },
-                    None => Reply::Unavailable,
-                };
-                out.push(Action::Reply {
-                    id: waiter.id,
-                    reply,
-                });
+            for w in flight.waiters {
+                out.push(reply(
+                    w.id,
+                    answer(entry, w.if_none_match.as_ref(), Verdict::Unconfirmed),
+                ));
             }
             return;
         }
-        let etag = self.entries.get(&key).map(|e| e.etag.clone());
-        self.send_fetch(&key, &mut flight, etag, out);
-        self.flights.insert(key, flight);
+        let etag = entry.map(|e| e.version.etag.clone());
+        self.fetch(key, flight.cdn_key, etag, flight.waiters, out);
     }
 
     fn on_upstream(
         &mut self,
-        now: Millis,
+        now: Time,
+        key: Key,
         fetch: FetchId,
         result: Upstream,
         out: &mut Vec<Action>,
     ) {
-        let Some(key) = self.fetches.remove(&fetch) else {
+        let ours = self
+            .flights
+            .get(&key)
+            .is_some_and(|f| matches!(f.stage, Stage::Fetching { fetch: f2, .. } if f2 == fetch));
+        if !ours {
             return;
-        };
-        let Some(flight) = self.flights.remove(&key) else {
-            return;
-        };
-
-        let when_missing = match &result {
-            Upstream::NotFound => Reply::NotFound,
-            Upstream::Unauthorized => Reply::Unauthorized,
-            _ => Reply::Unavailable,
-        };
-        let failed = matches!(result, Upstream::Failed);
-        if failed {
-            let backoff = match self.backoff.get(&key) {
-                Some((_, b)) => (b * 2).min(self.cfg.retry_max),
-                None => self.cfg.retry_min,
-            };
-            self.backoff.insert(key.clone(), (now + backoff, backoff));
-        } else {
-            self.backoff.remove(&key);
         }
+        let Some(Flight {
+            cdn_key,
+            mut waiters,
+            stage: Stage::Fetching { late, .. },
+        }) = self.flights.remove(&key)
+        else {
+            return;
+        };
+        self.note_cdn(now, &key, &result);
+        let verdict = self.apply(now, &key, result, out);
+
+        // The CDN failed and we have nothing: another replica may have written a copy
+        // to the store since we looked, so look once more before giving up.
+        let nothing = verdict == Verdict::Unconfirmed && !self.entries.contains_key(&key);
+        if nothing && self.persistence == Persistence::Store {
+            waiters.extend(late);
+            if waiters.is_empty() {
+                return;
+            }
+            out.push(Action::StoreLoad { key: key.clone() });
+            let flight = Flight {
+                cdn_key,
+                waiters,
+                stage: Stage::LoadingStore,
+            };
+            self.flights.insert(key, flight);
+            return;
+        }
+
+        let entry = self.entries.get(&key);
+        for w in waiters {
+            out.push(reply(
+                w.id,
+                answer(entry, w.if_none_match.as_ref(), verdict),
+            ));
+        }
+        // The CDN may have answered before a late router got its version elsewhere:
+        // ask again for those.
+        let (again, answerable): (Vec<_>, Vec<_>) = late.into_iter().partition(|w| {
+            verdict == Verdict::Confirmed
+                && entry.is_some_and(|e| holds(e, w.if_none_match.as_ref()) == Holds::Unknown)
+        });
+        for w in answerable {
+            out.push(reply(
+                w.id,
+                answer(entry, w.if_none_match.as_ref(), verdict),
+            ));
+        }
+        if again.is_empty() {
+            return;
+        }
+        let etag = entry.map(|e| e.version.etag.clone());
+        self.fetch(key, cdn_key, etag, again, out);
+    }
+
+    /// Backoff, revocations and the "CDN is answering" clock.
+    fn note_cdn(&mut self, now: Time, key: &Key, result: &Upstream) {
+        if matches!(result, Upstream::Failed) {
+            let step = self
+                .backoff
+                .get(key)
+                .map_or(self.cfg.retry_min, |b| (b.step * 2).min(self.cfg.retry_max));
+            let until = now + step;
+            self.backoff.insert(key.clone(), Backoff { until, step });
+            return;
+        }
+        self.backoff.remove(key);
+        self.last_cdn_answer = Some(now);
         match result {
             Upstream::Unauthorized => {
                 self.revoked.insert(key.cred.clone());
             }
-            Upstream::Ok { .. } | Upstream::NotModified => {
+            Upstream::Ok(_) | Upstream::NotModified => {
                 self.revoked.remove(&key.cred);
             }
-            _ => {}
+            Upstream::NotFound | Upstream::Failed => {}
         }
-        // "confirmed": the CDN just told us what's current for this key.
-        let mut confirmed = false;
+    }
+
+    /// Updates memory (and the store) with the CDN's answer.
+    fn apply(&mut self, now: Time, key: &Key, result: Upstream, out: &mut Vec<Action>) -> Verdict {
         match result {
-            Upstream::Ok { etag, body } => {
-                self.last_cdn_answer = Some(now);
-                match self.entries.get_mut(&key) {
-                    Some(entry) if entry.etag == etag => {
-                        entry.validated_at = now;
-                        entry.unconfirmed = false;
-                        confirmed = true;
-                    }
-                    // An edge answered with a version we already moved past. Ignore it.
-                    Some(entry) if entry.history.contains(&etag) => {}
-                    Some(entry) => {
-                        let old = std::mem::replace(&mut entry.etag, etag.clone());
-                        entry.history.push_back(old);
-                        while entry.history.len() > self.cfg.history {
-                            entry.history.pop_front();
-                        }
-                        self.bytes = self.bytes - entry.body.len() + body.len();
-                        entry.body = body.clone();
-                        entry.validated_at = now;
-                        entry.unconfirmed = false;
-                        confirmed = true;
-                        let used_at = entry.used_at;
-                        self.put(&key, etag, body, used_at, out);
-                    }
-                    None => {
-                        self.insert(now, key.clone(), etag.clone(), body.clone(), false);
-                        confirmed = true;
-                        self.put(&key, etag, body, now, out);
-                    }
-                }
-            }
+            Upstream::Failed => Verdict::Unconfirmed,
+            Upstream::Ok(version) => self.apply_version(now, key, version, out),
             Upstream::NotModified => {
-                self.last_cdn_answer = Some(now);
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.validated_at = now;
-                    entry.unconfirmed = false;
-                    confirmed = true;
-                }
+                let Some(entry) = self.entries.get_mut(key) else {
+                    return Verdict::Unconfirmed;
+                };
+                entry.validity = Validity::Confirmed(now);
+                Verdict::Confirmed
             }
             Upstream::NotFound => {
-                self.last_cdn_answer = Some(now);
-                self.remove(&key);
-                if self.has_store {
+                self.evict(|k, _| k == key);
+                if self.persistence == Persistence::Store {
                     out.push(Action::StoreDelete { key: key.clone() });
                 }
+                Verdict::NotFound
             }
             Upstream::Unauthorized => {
-                self.last_cdn_answer = Some(now);
-                let revoked: Vec<Key> = self
-                    .entries
-                    .keys()
-                    .filter(|k| k.cred == key.cred)
-                    .cloned()
-                    .collect();
-                for k in revoked {
-                    self.remove(&k);
-                }
-                if self.has_store {
+                self.evict(|k, _| k.cred == key.cred);
+                if self.persistence == Persistence::Store {
                     out.push(Action::StoreDeleteCred {
                         cred: key.cred.clone(),
                     });
                 }
+                Verdict::Unauthorized
             }
-            Upstream::Failed => {}
-        }
-
-        // The CDN failed and we have nothing: another replica may have written a copy
-        // to the store since we last looked, so look once more before giving up.
-        if failed
-            && self.has_store
-            && !flight.waiters.is_empty()
-            && !self.entries.contains_key(&key)
-        {
-            self.flights.insert(
-                key.clone(),
-                Flight {
-                    cdn_key: flight.cdn_key,
-                    fetch: None,
-                    sent_seq: 0,
-                    waiters: flight.waiters,
-                },
-            );
-            out.push(Action::StoreLoad { key });
-            return;
-        }
-
-        let mut again = Vec::new();
-        for waiter in flight.waiters {
-            let reply = match self.entries.get(&key) {
-                None => when_missing.clone(),
-                Some(entry) => match known(entry, waiter.if_none_match.as_deref()) {
-                    Known::Current | Known::Behind => {
-                        answer_known(entry, waiter.if_none_match.as_deref())
-                    }
-                    // It arrived after this fetch went out, so the answer may predate the
-                    // version it holds. Ask again.
-                    Known::Unknown if confirmed && waiter.seq > flight.sent_seq => {
-                        again.push(waiter);
-                        continue;
-                    }
-                    // The CDN answered after the router got its version, so ours is newer.
-                    Known::Unknown if confirmed => Reply::Ok {
-                        etag: entry.etag.clone(),
-                        body: entry.body.clone(),
-                    },
-                    // Can't tell which is newer: never move a router to a copy that might be older.
-                    Known::Unknown => Reply::NotModified,
-                },
-            };
-            out.push(Action::Reply {
-                id: waiter.id,
-                reply,
-            });
-        }
-        if !again.is_empty() {
-            let etag = self.entries.get(&key).map(|e| e.etag.clone());
-            let mut flight = Flight {
-                cdn_key: flight.cdn_key,
-                fetch: None,
-                sent_seq: 0,
-                waiters: again,
-            };
-            self.send_fetch(&key, &mut flight, etag, out);
-            self.flights.insert(key, flight);
         }
     }
 
-    fn on_tick(&mut self, now: Millis, out: &mut Vec<Action>) {
-        let idle: Vec<Key> = self
-            .entries
-            .iter()
-            .filter(|(k, e)| {
-                now.saturating_sub(e.used_at) >= self.cfg.idle && !self.flights.contains_key(*k)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in idle {
-            self.remove(&key);
+    fn apply_version(
+        &mut self,
+        now: Time,
+        key: &Key,
+        version: Record,
+        out: &mut Vec<Action>,
+    ) -> Verdict {
+        let Some(entry) = self.entries.get_mut(key) else {
+            self.put(key, &version, out);
+            self.insert(now, key.clone(), version, Validity::Confirmed(now));
+            return Verdict::Confirmed;
+        };
+        // An edge answered with a version we already moved past. Ignore it.
+        if entry.history.contains(&version.etag) {
+            return Verdict::Unconfirmed;
         }
+        entry.validity = Validity::Confirmed(now);
+        if entry.version.etag == version.etag {
+            return Verdict::Confirmed;
+        }
+        self.bytes = self.bytes - entry.version.body.len() + version.body.len();
+        let old = std::mem::replace(&mut entry.version, version);
+        entry.history.push_back(old.etag);
+        while entry.history.len() > self.cfg.history {
+            entry.history.pop_front();
+        }
+        let version = entry.version.clone();
+        self.put(key, &version, out);
+        Verdict::Confirmed
+    }
+
+    fn on_tick(&mut self, now: Time, out: &mut Vec<Action>) {
+        let (idle, flights) = (self.cfg.idle, std::mem::take(&mut self.flights));
+        self.evict(|k, e| now.since(e.used_at) >= idle && !flights.contains_key(k));
         // ponytail: linear scan per eviction, fine for dozens of supergraphs; use an LRU list if it ever holds thousands.
         while self.bytes > self.cfg.max_bytes {
-            let Some(key) = self
+            let oldest = self
                 .entries
                 .iter()
-                .filter(|(k, _)| !self.flights.contains_key(*k))
+                .filter(|(k, _)| !flights.contains_key(*k))
                 .min_by_key(|(_, e)| e.used_at)
-                .map(|(k, _)| k.clone())
-            else {
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else {
                 break;
             };
-            self.remove(&key);
+            self.evict(|k, _| *k == oldest);
         }
+        self.flights = flights;
 
-        let cdn_recent = self
-            .last_cdn_answer
-            .is_some_and(|t| now.saturating_sub(t) < self.cfg.sweep_only_if_cdn_answered_within);
-        if self.has_store
-            && cdn_recent
-            && now.saturating_sub(self.last_sweep) >= self.cfg.store_touch_every
-        {
+        if self.sweep_due(now) {
             self.last_sweep = now;
             out.push(Action::StoreSweep {
-                unused_before: now.saturating_sub(self.cfg.store_idle),
+                unused_before: now.minus(self.cfg.store_idle),
             });
         }
     }
 
-    fn insert(&mut self, now: Millis, key: Key, etag: String, body: Bytes, unconfirmed: bool) {
-        self.bytes += body.len();
-        self.entries.insert(
-            key,
-            Entry {
-                etag,
-                body,
-                validated_at: now,
-                used_at: now,
-                touched_at: now,
-                history: VecDeque::new(),
-                unconfirmed,
-            },
-        );
+    fn sweep_due(&self, now: Time) -> bool {
+        let cdn_recent = self
+            .last_cdn_answer
+            .is_some_and(|t| now.since(t) < self.cfg.sweep_only_if_cdn_answered_within);
+        self.persistence == Persistence::Store
+            && cdn_recent
+            && now.since(self.last_sweep) >= self.cfg.sweep_every
     }
 
-    fn remove(&mut self, key: &Key) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.bytes -= entry.body.len();
+    fn mark_used(&mut self, key: &Key, now: Time, out: &mut Vec<Action>) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        entry.used_at = now;
+        if self.persistence == Persistence::MemoryOnly
+            || now.since(entry.touched_at) < self.cfg.store_touch_every
+        {
+            return;
         }
+        entry.touched_at = now;
+        out.push(Action::StoreTouch { key: key.clone() });
     }
 
-    fn put(&self, key: &Key, etag: String, body: Bytes, used_at: Millis, out: &mut Vec<Action>) {
-        if self.has_store {
-            out.push(Action::StorePut {
-                key: key.clone(),
-                record: Record {
-                    etag,
-                    body,
-                    used_at,
-                },
-            });
+    fn backing_off(&self, key: &Key, now: Time) -> bool {
+        self.backoff.get(key).is_some_and(|b| now < b.until)
+    }
+
+    fn fetch(
+        &mut self,
+        key: Key,
+        cdn_key: CdnKey,
+        etag: Option<ETag>,
+        waiters: Vec<Waiter>,
+        out: &mut Vec<Action>,
+    ) {
+        let fetch = FetchId(self.next_fetch);
+        self.next_fetch += 1;
+        out.push(Action::Fetch {
+            key: key.clone(),
+            fetch,
+            cdn_key: cdn_key.clone(),
+            etag,
+        });
+        let stage = Stage::Fetching {
+            fetch,
+            late: Vec::new(),
+        };
+        let flight = Flight {
+            cdn_key,
+            waiters,
+            stage,
+        };
+        self.flights.insert(key, flight);
+    }
+
+    fn insert(&mut self, now: Time, key: Key, version: Record, validity: Validity) {
+        self.bytes += version.body.len();
+        let entry = Entry {
+            version,
+            validity,
+            used_at: now,
+            touched_at: now,
+            history: VecDeque::new(),
+        };
+        self.entries.insert(key, entry);
+    }
+
+    /// Drops matching entries from memory.
+    fn evict(&mut self, mut gone: impl FnMut(&Key, &Entry) -> bool) {
+        let bytes = &mut self.bytes;
+        self.entries.retain(|k, e| {
+            if !gone(k, e) {
+                return true;
+            }
+            *bytes -= e.version.body.len();
+            false
+        });
+    }
+
+    fn put(&self, key: &Key, version: &Record, out: &mut Vec<Action>) {
+        if self.persistence == Persistence::MemoryOnly {
+            return;
         }
+        out.push(Action::StorePut {
+            key: key.clone(),
+            record: version.clone(),
+        });
     }
 }
 
-fn known(entry: &Entry, if_none_match: Option<&str>) -> Known {
-    match if_none_match {
-        None => Known::Behind,
-        Some(etag) if etag == entry.etag => Known::Current,
-        Some(etag) if entry.history.iter().any(|h| h == etag) => Known::Behind,
-        Some(_) => Known::Unknown,
+fn holds(entry: &Entry, if_none_match: Option<&ETag>) -> Holds {
+    let Some(etag) = if_none_match else {
+        return Holds::Older;
+    };
+    if *etag == entry.version.etag {
+        return Holds::Current;
+    }
+    if entry.history.contains(etag) {
+        return Holds::Older;
+    }
+    Holds::Unknown
+}
+
+/// The reply when the router's copy is ours or older.
+fn serve(entry: &Entry, if_none_match: Option<&ETag>) -> Reply {
+    if if_none_match == Some(&entry.version.etag) {
+        return Reply::NotModified;
+    }
+    Reply::Ok(entry.version.clone())
+}
+
+/// The reply after the CDN's `verdict`, for a router holding `if_none_match`.
+fn answer(entry: Option<&Entry>, if_none_match: Option<&ETag>, verdict: Verdict) -> Reply {
+    let Some(entry) = entry else {
+        return verdict.without_copy();
+    };
+    match holds(entry, if_none_match) {
+        Holds::Current | Holds::Older => serve(entry, if_none_match),
+        // The CDN vouched for ours after the router got its version, so ours is newer.
+        Holds::Unknown if verdict == Verdict::Confirmed => serve(entry, None),
+        // Can't tell which is newer: never move a router to a copy that might be older.
+        Holds::Unknown => Reply::NotModified,
     }
 }
 
-fn answer_known(entry: &Entry, if_none_match: Option<&str>) -> Reply {
-    if if_none_match == Some(entry.etag.as_str()) {
-        Reply::NotModified
-    } else {
-        Reply::Ok {
-            etag: entry.etag.clone(),
-            body: entry.body.clone(),
-        }
-    }
+fn reply(id: ReqId, reply: Reply) -> Action {
+    Action::Reply { id, reply }
 }

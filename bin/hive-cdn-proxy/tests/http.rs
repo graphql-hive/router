@@ -61,15 +61,13 @@ async fn start_proxy(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let settings = Settings {
-        upstream: upstream.to_string(),
+        upstream: upstream.parse().unwrap(),
         upstream_timeout: Duration::from_secs(2),
-        store: Some(std::sync::Arc::new(hive_cdn_proxy::store::Store::Fs(
-            dir.to_path_buf(),
-        ))),
+        store: Some(hive_cdn_proxy::store::Store::local(dir).unwrap()),
         cfg: Config {
-            fresh: 300,
-            retry_min: 100,
-            retry_max: 200,
+            fresh: Duration::from_millis(300),
+            retry_min: Duration::from_millis(100),
+            retry_max: Duration::from_millis(200),
             ..Config::default()
         },
     };
