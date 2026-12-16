@@ -135,10 +135,10 @@ pub async fn validate_operation_with_cache(
         };
 
         // the plugins' rules, after the router's own; not cached, they may read the request.
-        // They run on an invalid operation too, but not one whose fragments spread themselves:
-        // walking it never ends.
+        // They run on an invalid operation too, but not one whose fragments spread themselves
+        // (walking it never ends) or one nested too deep (walking it blows the stack).
         let cycle = errors.iter().any(|e| e.error_code == "NoFragmentsCycle");
-        let view = (!rules.is_empty() && !cycle)
+        let view = (!rules.is_empty() && !cycle && fast::walkable(doc).is_ok())
             .then(|| {
                 OperationView::parsed(
                     doc,

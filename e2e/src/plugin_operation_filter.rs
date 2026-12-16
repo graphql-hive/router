@@ -361,6 +361,28 @@ mod plugin_operation_filter_e2e_tests {
                 .contains("within itself"),
             "{cycle}"
         );
+
+        // a fragment chain way past the nesting cap: the plugin's rules don't walk it either,
+        // a walk per level would blow the stack
+        let mut deep = String::from("{ topProducts(first: 9) { ...F0 } }");
+        for i in 0..2000 {
+            deep.push_str(&format!(
+                " fragment F{i} on Product {{ reviews {{ product {{ ...F{} }} }} }}",
+                i + 1
+            ));
+        }
+        deep.push_str(" fragment F2000 on Product { upc }");
+        let too_deep = router
+            .send_graphql_request(&deep, None, None)
+            .await
+            .json_body()
+            .await;
+        let errors = too_deep["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{too_deep}");
+        assert!(
+            errors[0]["message"].as_str().unwrap().contains("depth"),
+            "{too_deep}"
+        );
     }
 
     // changes data in on_execute's end: `User.name` to null with an error, `Product.name`

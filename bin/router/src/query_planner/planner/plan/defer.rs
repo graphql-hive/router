@@ -377,7 +377,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     ) -> Option<(u32, u32, u32)> {
         // the list is in the parent's own fetch already
         if e.sg == c.sg {
-            if let Some(found) = self.local_list(c, e.rel, fid) {
+            if let Some(found) = self.local_list(c, e.rel, e.ty, fid) {
                 return Some(found);
             }
         }
@@ -423,23 +423,68 @@ impl<'s, 'o> Planner<'s, 'o> {
         plain.into_iter().chain(req)
     }
 
-    /// `node` and the shared pieces right in it
-    fn with_pieces(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
-        let pieces =
+    /// `node`, the shared pieces right in it, and the fragments and type conditions in it
+    /// that always apply to a `place` object (no directives, a type that covers it), and so on
+    /// down
+    fn level(&self, node: u32, place: TypeId, out: &mut Vec<u32>) {
+        out.push(node);
+        for n in self.plan.children(node) {
+            match self.plan.nodes[n as usize].kind {
+                SelectionKind::Shared(r, _) => self.level(r, place, out),
+                SelectionKind::On(t) if self.covers(t, place) => self.level(n, place, out),
+                SelectionKind::Inline(iid) => {
+                    let i = &self.op.inlines[iid as usize];
+                    if i.dirs.0 != i.dirs.1 {
+                        continue;
+                    }
+                    let t = i.cond.and_then(|cs| self.s.type_by_name(self.op.text(cs)));
+                    if t.is_none_or(|t| self.covers(t, place)) {
+                        self.level(n, place, out);
+                    }
+                }
+                SelectionKind::Spread(v, sid) => {
+                    let sp = &self.op.spreads[sid as usize];
+                    let written = self.op.frags[sp.frag as usize].cond;
+                    let t = self.s.type_by_name(self.op.text(written));
+                    if sp.dirs.0 == sp.dirs.1 && t.is_some_and(|t| self.covers(t, place)) {
+                        self.level(self.plan.variants[v as usize].root, place, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Is every `place` object a `t`?
+    fn covers(&self, t: TypeId, place: TypeId) -> bool {
+        t == place || self.s.possible_all(t).contains(&place)
+    }
+
+    /// The child of `level(node, place)` that `pick` matches
+    fn find_in_level(
+        &self,
+        node: u32,
+        place: TypeId,
+        pick: impl Fn(u32) -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut nodes = Vec::new();
+        self.level(node, place, &mut nodes);
+        nodes.into_iter().find_map(|n| {
             self.plan
-                .children(node)
-                .filter_map(|n| match self.plan.nodes[n as usize].kind {
-                    SelectionKind::Shared(r, _) => Some(r),
-                    _ => None,
-                });
-        std::iter::once(node).chain(pieces)
+                .children(n)
+                .find(|&x| match self.plan.nodes[x as usize].kind {
+                    SelectionKind::Field(y) | SelectionKind::Typed(y, _) => pick(y),
+                    _ => false,
+                })
+                .map(|x| (n, x))
+        })
     }
 
     /// The field node at `rel`, from `c`'s node down: replaying a shared piece keeps the
     /// context of the field it's in, the escape can sit deeper. Plain field nodes only (no
-    /// type conditions or `@include`), anything else is `None`
+    /// `@include`), through fragments that always apply; anything else is `None`
     fn node_at(&self, c: SelectionContext, rel: u32) -> Option<u32> {
-        let paths = &self.plan.paths;
+        let (s, op, paths) = (self.s, self.op, &self.plan.paths);
         let (have, want) = (paths.segments(c.path), paths.segments(rel));
         if want.len() < have.len()
             || want[..have.len()]
@@ -450,36 +495,37 @@ impl<'s, 'o> Planner<'s, 'o> {
             return None;
         }
         let mut node = c.node;
-        for &(key, _, _) in &want[have.len()..] {
-            node = self.with_pieces(node).find_map(|n| {
-                self.plan
-                    .children(n)
-                    .find(|&x| match self.plan.nodes[x as usize].kind {
-                        SelectionKind::Field(y) | SelectionKind::Typed(y, _) => {
-                            self.op.fields[y as usize].key == key
-                        }
-                        _ => false,
-                    })
-            })?;
+        let mut ty = c.ty;
+        for &(key, _, on) in &want[have.len()..] {
+            // the type a fragment on this level must cover: the one the field is selected under
+            let here = if on != NONE { on } else { ty };
+            let (_, x) = self.find_in_level(node, here, |y| op.fields[y as usize].key == key)?;
+            let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
+                self.plan.nodes[x as usize].kind
+            else {
+                return None;
+            };
+            // not known: no fragment below covers it, only shared pieces count
+            ty = s
+                .field(here, op.fields[y as usize].name)
+                .map_or(NONE, |fd| s.fields[fd as usize].ret);
+            node = x;
         }
         Some(node)
     }
 
     /// (fetch, node, field node) of `fid`'s list right in the selection at `rel` (or a shared
-    /// piece of it), unconditionally
-    fn local_list(&self, c: SelectionContext, rel: u32, fid: u32) -> Option<(u32, u32, u32)> {
+    /// piece of it, or a fragment that always applies to a `place` object), unconditionally
+    fn local_list(
+        &self,
+        c: SelectionContext,
+        rel: u32,
+        place: TypeId,
+        fid: u32,
+    ) -> Option<(u32, u32, u32)> {
         let node = self.node_at(c, rel)?;
-        self.with_pieces(node).find_map(|n| {
-            self.plan
-                .children(n)
-                .find(|&x| match self.plan.nodes[x as usize].kind {
-                    SelectionKind::Field(y) | SelectionKind::Typed(y, _) => {
-                        self.same_written(y, fid)
-                    }
-                    _ => false,
-                })
-                .map(|x| (c.fetch, n, x))
-        })
+        let (n, x) = self.find_in_level(node, place, |y| self.same_written(y, fid))?;
+        Some((c.fetch, n, x))
     }
 
     /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)

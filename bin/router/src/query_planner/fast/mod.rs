@@ -2160,6 +2160,31 @@ type Review @join__type(graph: A, key: "id") { id: ID! body: String }
         }
     }
 
+    // same list read through a fragment spread, an inline fragment or a type condition under
+    // an interface: the deferred children still come by key, not a second read of the list
+    #[test]
+    fn deferred_children_of_a_local_list_under_a_fragment_read_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: User node: Node }
+interface Node @join__type(graph: A) { id: ID! }
+type User implements Node @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Node") { id: ID! reviews: [Review] }
+type Review @join__type(graph: A, key: "id") { id: ID! body: String }
+"#;
+        let queries = [
+            "{ me { ...G ... @defer { reviews { body } } } } fragment G on User { id reviews { id } }",
+            "{ me { ... on User { id reviews { id } } ... @defer { reviews { body } } } }",
+            "{ node { ... on User { id reviews { id } ... @defer { reviews { body } } } } }",
+        ];
+        let bad: Vec<_> = queries
+            .into_iter()
+            .map(|q| (q, request_texts(SDL, q)))
+            .filter(|(_, t)| reads(t, "reviews") != 1 || reads(t, "...on Review") == 0)
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     // a list with `@requires` is still one list: its deferred children come by key
     #[test]
     fn deferred_children_of_a_required_list_read_it_once() {
