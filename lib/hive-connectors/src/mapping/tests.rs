@@ -520,13 +520,33 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
     .render(&vars, TemplateMode::Header, &mut 0)
     .unwrap();
     assert_eq!(value, "Bearer a/b?x=é%20/ok");
-    assert!(StringTemplate::parse("{$({ value: '}' }).value}", V0_4).is_err());
+    assert!(StringTemplate::parse("{$('unterminated)}", V0_4).is_err());
     assert!(StringTemplate::parse("{$args.parts}", V0_4)
         .unwrap()
         .render(&vars, TemplateMode::Header, &mut 0)
         .is_err());
     assert!(StringTemplate::parse("{$args.parts", V0_4).is_err());
     assert!(StringTemplate::parse("x{$args.parts | 0}", V0_4).is_err());
+}
+
+#[test]
+fn template_braces_inside_strings_are_literal() {
+    for (source, expected) in [
+        (r#"/q?s={$("}")}"#, "/q?s=%7D"),
+        ("{$({ value: '}' }).value}", "%7D"),
+        (r#"{$('\'{')}{$("\"}")}"#, "%27%7B%22%7D"),
+        (r#"{$('é\\')}{$('{')}"#, "%C3%A9%5C%7B"),
+        ("{$('x') # don't quote}/{$('y')}", "x/y"),
+        ("{$( # ' \n 'a}b')}", "a%7Db"),
+    ] {
+        let template = StringTemplate::parse(source, V0_4).unwrap();
+        let mut problems = 0;
+        let value = template
+            .render(&Variables::default(), TemplateMode::Url, &mut problems)
+            .unwrap();
+        assert_eq!(value, expected, "{source}");
+        assert_eq!(problems, 0, "{source}");
+    }
 }
 
 #[test]
