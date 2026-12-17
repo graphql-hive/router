@@ -130,7 +130,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 // it's written in unless `$v`, walked after the deferred one (so that one
                 // doesn't take this copy's fetch for its own): the same requests either way
                 let mut off = None;
-                if let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(op.text(dirs)) {
+                let if_var = crate::fast_exec::program::defer_dir(op.text(dirs)).and_then(|d| d.1);
+                // ponytail: a nested `@defer` in it would share its deferred copy's fetches,
+                // which wait on that copy's root fetch: those keep their own root fetches
+                if let Some(v) = if_var.filter(|_| !self.defers_inside(inner)) {
                     self.plan.defer_ifs = true;
                     let atom = |want| cond::Atom { var: v, want };
                     let (k_off, k_on) = (
@@ -1049,6 +1052,27 @@ fn same_key_fields(
 }
 
 /// A root-level `... @defer` fragment, planned after the rest of the root
+impl<'s, 'o> Planner<'s, 'o> {
+    /// Is there a `... @defer` anywhere in `set`, through fragments too?
+    fn defers_inside(&self, set: u32) -> bool {
+        let op = self.op;
+        op.set(set).iter().any(|&sel| match sel {
+            Sel::Field(fid) => {
+                let f = &op.fields[fid as usize];
+                f.set != NONE && self.defers_inside(f.set)
+            }
+            Sel::Inline(i) => {
+                let inl = &op.inlines[i as usize];
+                self.is_defer(inl.dirs) || self.defers_inside(inl.set)
+            }
+            Sel::Spread(sp) => {
+                let sp = &op.spreads[sp as usize];
+                self.is_defer(sp.dirs) || self.defers_inside(op.frags[sp.frag as usize].set)
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct DeferredRoot {
     id: u32,

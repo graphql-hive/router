@@ -350,3 +350,81 @@ fn deferred_root_field_another_subgraph_resolves() -> Result<(), Box<dyn Error>>
     ");
     Ok(())
 }
+
+/// `credit` is an `Account` entity field. The Guest copy is in the primary part, the Admin copy
+/// is deferred: the primary's entity call has it already, so the Admin objects go in with the
+/// Guests. Before, the deferred copy counted as fetched and the Admins got `null`
+#[test]
+fn deferred_copy_for_other_objects_of_a_fetched_entity_field() -> Result<(), Box<dyn Error>> {
+    let q =
+        r#"{ accounts { title ... on Admin @defer { a1: credit } ... on Guest { a1: credit } } }"#;
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        accounts.@
+      in
+        ... on Guest { __typename id } ... on Admin { __typename id }
+      out
+        ... on Account { a1: credit }
+    ");
+    let named = r#"{ accounts { title ...F0 @defer ...F1 } } fragment F0 on Admin { a1: credit } fragment F1 on Guest { a1: credit }"#;
+    insta::assert_snapshot!(plan(named)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        accounts.@
+      in
+        ... on Guest { __typename id } ... on Admin { __typename id }
+      out
+        ... on Account { a1: credit }
+    ");
+    Ok(())
+}
+
+/// A nested `@defer` in a root `@defer(if:)`: its entity fetch waits on the deferred root fetch,
+/// so the fragment keeps its own root fetch, run whichever way `$c` goes
+#[test]
+fn root_defer_if_with_a_nested_defer_keeps_its_root_fetch() -> Result<(), Box<dyn Error>> {
+    let q =
+        r#"query Op($c: Boolean!) { ... @defer(if: $c) { users { ... on User @defer { bio } } } }"#;
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      defer
+        [0] at (root)
+      out
+        { users { ... on User { __typename id } } }
+
+    [1] b   after [0]
+      defer
+        [1] at users.@
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { bio }
+    ");
+    Ok(())
+}

@@ -673,15 +673,22 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
         let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
-        self.part_fetches(e.sg, path, c.fetch)
-            .filter(in_part)
-            .any(|f| {
-                let root = self.plan.fetches[f as usize].root;
-                self.plan
-                    .children(root)
-                    .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))
-                    .is_some_and(|n| self.same_field.contains_key(&(n, unit | 1 << 30)))
-            })
+        let found = self.part_fetches(e.sg, path, c.fetch).filter(in_part).find(|&f| {
+            let root = self.plan.fetches[f as usize].root;
+            self.plan
+                .children(root)
+                .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))
+                .is_some_and(|n| self.same_field.contains_key(&(n, unit | 1 << 30)))
+        });
+        let Some(f) = found else {
+            return false;
+        };
+        // it may be there for other objects only (`... on Guest` next to this `... on Admin`,
+        // one entity type): these go in too
+        if !e.req && !e.hop && !e.query {
+            self.add_rep(f, e.ty, e.key, NONE, e.at);
+        }
+        true
     }
 
     /// `entity_fetch_v` in the current deferred block, from a fetch outside it.
