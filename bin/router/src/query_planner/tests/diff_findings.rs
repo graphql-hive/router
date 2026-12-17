@@ -261,7 +261,7 @@ fn reentered_query_through_a_fragment_in_an_inline_fragment() -> Result<(), Box<
       merge
         a0
       out
-        { ... on Query @include(if: $c) { bField } }
+        { ... @include(if: $c) { bField } }
       vars
         $c
     ");
@@ -284,11 +284,11 @@ fn root_defer_if_goes_in_the_primary_fetch_when_off() -> Result<(), Box<dyn Erro
       defer
         [0] at (root)
       out
-        { ... on Query @include(if: $__none_1) { me { handle } } }
+        { ... @include(if: $__none_1) { me { handle } } }
 
     [1] a
       out
-        { aField ... on Query @include(if: $__none_0) { me { handle } } }
+        { aField ... @include(if: $__none_0) { me { handle } } }
     ");
     Ok(())
 }
@@ -414,7 +414,7 @@ fn root_defer_if_with_a_nested_defer_keeps_its_root_fetch() -> Result<(), Box<dy
       defer
         [0] at (root)
       out
-        { users { ... on User { __typename id } } }
+        { users { __typename id } }
 
     [1] b   after [0]
       defer

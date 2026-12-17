@@ -485,6 +485,99 @@ impl RouterPlugin for EditPrimaryPlugin {
     }
 }
 
+/// Fills in the `email` the subgraph sent as null
+#[derive(Default)]
+struct FillEmailPlugin;
+
+#[hive_router::async_trait]
+impl RouterPlugin for FillEmailPlugin {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "test_fill_email"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin_with_defaults()
+    }
+
+    async fn on_execute<'exec>(
+        &'exec self,
+        payload: OnExecuteStartHookPayload<'exec>,
+    ) -> OnExecuteStartHookResult<'exec> {
+        payload.on_end(|mut end_payload: OnExecuteEndHookPayload<'exec>| {
+            let mut root = end_payload.data.root_mut().unwrap();
+            let mut me = root.field_mut("me").unwrap();
+            let mut user = me.as_object_mut().unwrap();
+            user.field_mut("email").unwrap().set("Anonymous").unwrap();
+            end_payload.proceed()
+        })
+    }
+}
+
+/// A plugin fills in a non-null field the subgraph sent as null: the deferred part still
+/// goes out, the null isn't there anymore.
+#[ntex::test]
+async fn end_hook_repairs_a_null_the_deferred_part_would_fail_on() {
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            let entities_call = req
+                .body
+                .as_ref()
+                .is_some_and(|body| String::from_utf8_lossy(body).contains("_entities"));
+            if entities_call {
+                return super::respond(
+                    serde_json::json!({ "data": { "_entities": [{ "name": "Hello" }] } }),
+                );
+            }
+            super::respond(serde_json::json!({
+                "data": { "me": { "__typename": "User", "id": "1", "email": null } }
+            }))
+        })
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: src/defer/supergraph.graphql
+            defer:
+                enabled: true
+            plugins:
+                test_fill_email:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<FillEmailPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let (_, body) = setup
+        .send_raw(
+            r#"{ me { email ... @defer(label: "later") { name } } }"#,
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    let parts = super::multipart_parts(&body);
+    assert_eq!(parts.len(), 2, "{body}");
+    assert_eq!(parts[0]["data"]["me"]["email"], "Anonymous", "{body}");
+    assert_eq!(
+        parts[1]["incremental"][0]["data"],
+        serde_json::json!({ "name": "Hello" }),
+        "{body}"
+    );
+    assert_eq!(
+        parts[1]["completed"],
+        serde_json::json!([{ "id": "0" }]),
+        "{body}"
+    );
+}
+
 /// The end hook reads the run like on a request without `@defer`, and its changes go out: in
 /// the primary part, and in what comes after (no part for the product it nulled)
 #[ntex::test]

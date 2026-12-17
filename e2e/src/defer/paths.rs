@@ -356,7 +356,7 @@ async fn defer_on_an_object_under_an_interface() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"node":{"id":"1","name":"Desk set","bundle":[{"quantity":2,"product":{}}]}},"pending":[{"id":"0","path":["node","bundle",0,"product"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Lamp"}}],"completed":[{"id":"0"}]}
-    products: query($_v0:ID!){node(id:$_v0){...on Product{id name bundle{quantity product{...on Product{__typename id}}}} __typename}} {"_v0":"1"}
+    products: query($_v0:ID!){node(id:$_v0){...on Product{id name bundle{quantity product{__typename id}}} __typename}} {"_v0":"1"}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"2"}]}
     "#);
 }

@@ -748,7 +748,7 @@ fn shareable_mutation_field_in_conditional_fragment_runs_once() -> Result<(), Bo
 
     [0] a
       out
-        { ... on Mutation @include(if: $run) { createOrder { total __typename id } } }
+        { ... @include(if: $run) { createOrder { total __typename id } } }
       vars
         $run
       mutation
@@ -765,7 +765,7 @@ fn shareable_mutation_field_in_conditional_fragment_runs_once() -> Result<(), Bo
 
     [2] c
       out
-        { ... on Mutation @include(if: $run) { cancelOrder } }
+        { ... @include(if: $run) { cancelOrder } }
       vars
         $run
       mutation
@@ -1058,12 +1058,10 @@ fn field_selected_twice_in_a_conditional_fragment_runs_once() -> Result<(), Box<
     [0] a
       out
         {
-          ... on Mutation @include(if: $a) {
+          ... @include(if: $a) {
             create: addProduct(input: {name: "new", price: 1}) @include(if: $b) { __typename id price }
-            ... on Mutation @include(if: $b) {
-              ... on Mutation @include(if: $a) {
-                create: addProduct(input: {name: "new", price: 1}) { id }
-              }
+            ... @include(if: $b) {
+              ... @include(if: $a) { create: addProduct(input: {name: "new", price: 1}) { id } }
             }
           }
         }
@@ -1086,10 +1084,8 @@ fn field_selected_twice_in_a_conditional_fragment_runs_once() -> Result<(), Box<
     [2] a
       out
         {
-          ... on Mutation @include(if: $a) {
-            ... on Mutation @include(if: $__none_0) {
-              create: addProduct(input: {name: "new", price: 1}) { id }
-            }
+          ... @include(if: $a) {
+            ... @include(if: $__none_0) { create: addProduct(input: {name: "new", price: 1}) { id } }
           }
         }
       vars
@@ -1132,11 +1128,9 @@ fn field_selected_in_two_conditional_fragments_runs_once() -> Result<(), Box<dyn
     [0] a
       out
         {
-          ... on Mutation @include(if: $a) {
+          ... @include(if: $a) {
             create: addProduct(input: {name: "new", price: 1}) { __typename id price }
-            ... on Mutation @include(if: $b) {
-              create: addProduct(input: {name: "new", price: 1}) { id }
-            }
+            ... @include(if: $b) { create: addProduct(input: {name: "new", price: 1}) { id } }
           }
         }
       vars
@@ -1156,8 +1150,8 @@ fn field_selected_in_two_conditional_fragments_runs_once() -> Result<(), Box<dyn
     [2] a
       out
         {
-          ... on Mutation @include(if: $b) {
-            ... on Mutation @skip(if: $a) { create: addProduct(input: {name: "new", price: 1}) { id } }
+          ... @include(if: $b) {
+            ... @skip(if: $a) { create: addProduct(input: {name: "new", price: 1}) { id } }
           }
         }
       vars
@@ -1201,7 +1195,7 @@ fn field_selected_twice_with_another_between_runs_at_its_first_selection_that_is
       out
         {
           create: addProduct(input: {name: "new", price: 1}) @include(if: $b) { __typename id price }
-          ... on Mutation @include(if: $b) { create: addProduct(input: {name: "new", price: 1}) { id } }
+          ... @include(if: $b) { create: addProduct(input: {name: "new", price: 1}) { id } }
         }
       vars
         $b
@@ -1224,7 +1218,7 @@ fn field_selected_twice_with_another_between_runs_at_its_first_selection_that_is
 
     [3] a
       out
-        { ... on Mutation @skip(if: $b) { create: addProduct(input: {name: "new", price: 1}) { id } } }
+        { ... @skip(if: $b) { create: addProduct(input: {name: "new", price: 1}) { id } } }
       vars
         $b
       mutation
@@ -1276,8 +1270,8 @@ fn field_selected_under_two_conditions_twice() -> Result<(), Box<dyn Error>> {
       out
         {
           create: addProduct(input: {name: "new", price: 1}) @include(if: $a0) @skip(if: $b0) { ..._s2 }
-          ... on Mutation @include(if: $a0) {
-            ... on Mutation @skip(if: $b0) {
+          ... @include(if: $a0) {
+            ... @skip(if: $b0) {
               create: addProduct(input: {name: "new", price: 1}) @include(if: $a1) @skip(if: $b1) {
                 ..._s2
               }
@@ -1298,14 +1292,12 @@ fn field_selected_under_two_conditions_twice() -> Result<(), Box<dyn Error>> {
     [2] a
       out
         {
-          ... on Mutation @include(if: $__none_0) {
+          ... @include(if: $__none_0) {
             create: addProduct(input: {name: "new", price: 1}) @include(if: $a1) @skip(if: $b1) {
               ..._s2
             }
-            ... on Mutation @include(if: $a1) {
-              ... on Mutation @skip(if: $b1) {
-                create: addProduct(input: {name: "new", price: 1}) { ..._s2 }
-              }
+            ... @include(if: $a1) {
+              ... @skip(if: $b1) { create: addProduct(input: {name: "new", price: 1}) { ..._s2 } }
             }
           }
         }
@@ -1322,10 +1314,8 @@ fn field_selected_under_two_conditions_twice() -> Result<(), Box<dyn Error>> {
     [4] a
       out
         {
-          ... on Mutation @include(if: $__none_0) {
-            ... on Mutation @include(if: $__none_1) {
-              create: addProduct(input: {name: "new", price: 1}) { id }
-            }
+          ... @include(if: $__none_0) {
+            ... @include(if: $__none_1) { create: addProduct(input: {name: "new", price: 1}) { id } }
           }
         }
       mutation
@@ -1459,12 +1449,10 @@ fn equal_root_fragments_around_another_field_keep_their_order() -> Result<(), Bo
     [0] a
       out
         {
-          ... on Mutation @include(if: $outer) {
+          ... @include(if: $outer) {
             create: addProduct(input: {name: "new", price: 1}) @include(if: $b) { __typename id price }
-            ... on Mutation @include(if: $b) {
-              ... on Mutation @include(if: $outer) {
-                create: addProduct(input: {name: "new", price: 1}) { id }
-              }
+            ... @include(if: $b) {
+              ... @include(if: $outer) { create: addProduct(input: {name: "new", price: 1}) { id } }
             }
           }
         }
@@ -1492,10 +1480,8 @@ fn equal_root_fragments_around_another_field_keep_their_order() -> Result<(), Bo
     [3] a
       out
         {
-          ... on Mutation @include(if: $outer) {
-            ... on Mutation @include(if: $__none_0) {
-              create: addProduct(input: {name: "new", price: 1}) { id }
-            }
+          ... @include(if: $outer) {
+            ... @include(if: $__none_0) { create: addProduct(input: {name: "new", price: 1}) { id } }
           }
         }
       vars
@@ -1544,18 +1530,16 @@ fn equal_nested_root_fragments_around_another_field_keep_their_order() -> Result
     [0] a
       out
         {
-          ... on Mutation @include(if: $wrap) {
-            ... on Mutation @include(if: $outer) {
+          ... @include(if: $wrap) {
+            ... @include(if: $outer) {
               create: addProduct(input: {name: "new", price: 1}) @include(if: $b) {
                 __typename
                 id
                 price
               }
-              ... on Mutation @include(if: $b) {
-                ... on Mutation @include(if: $wrap) {
-                  ... on Mutation @include(if: $outer) {
-                    create: addProduct(input: {name: "new", price: 1}) { id }
-                  }
+              ... @include(if: $b) {
+                ... @include(if: $wrap) {
+                  ... @include(if: $outer) { create: addProduct(input: {name: "new", price: 1}) { id } }
                 }
               }
             }
@@ -1581,7 +1565,7 @@ fn equal_nested_root_fragments_around_another_field_keep_their_order() -> Result
 
     [2] c
       out
-        { ... on Mutation @include(if: $wrap) { count: add(num: 1) } }
+        { ... @include(if: $wrap) { count: add(num: 1) } }
       vars
         $wrap
       mutation
@@ -1589,11 +1573,9 @@ fn equal_nested_root_fragments_around_another_field_keep_their_order() -> Result
     [3] a
       out
         {
-          ... on Mutation @include(if: $wrap) {
-            ... on Mutation @include(if: $outer) {
-              ... on Mutation @include(if: $__none_0) {
-                create: addProduct(input: {name: "new", price: 1}) { id }
-              }
+          ... @include(if: $wrap) {
+            ... @include(if: $outer) {
+              ... @include(if: $__none_0) { create: addProduct(input: {name: "new", price: 1}) { id } }
             }
           }
         }
@@ -1680,13 +1662,13 @@ fn equal_root_fragments_of_one_fetch_keep_their_order() -> Result<(), Box<dyn Er
       out
         {
           a: multiply(by: 1) @include(if: $on)
-          ... on Mutation @include(if: $on) { a: multiply(by: 1) }
+          ... @include(if: $on) { a: multiply(by: 1) }
           b: multiply(by: 2)
-          ... on Mutation @skip(if: $on) { a: multiply(by: 1) }
+          ... @skip(if: $on) { a: multiply(by: 1) }
           c: multiply(by: 3) @include(if: $on)
-          ... on Mutation @include(if: $on) { c: multiply(by: 3) }
+          ... @include(if: $on) { c: multiply(by: 3) }
           d: multiply(by: 4)
-          ... on Mutation @skip(if: $on) { c: multiply(by: 3) }
+          ... @skip(if: $on) { c: multiply(by: 3) }
         }
       vars
         $on
@@ -1728,9 +1710,9 @@ fn equal_root_fragments_of_one_fetch_path_into_the_second() -> Result<(), Box<dy
     [0] a
       out
         {
-          ... on Mutation @include(if: $on) { a: multiply(by: 1) }
+          ... @include(if: $on) { a: multiply(by: 1) }
           b: multiply(by: 2)
-          ... on Mutation @include(if: $on) {
+          ... @include(if: $on) {
             create: addProduct(input: {name: "new", price: 1}) { __typename id price }
           }
         }
@@ -1875,9 +1857,7 @@ fn copy_in_a_fragment_with_other_directives_runs_with_the_first() -> Result<(), 
       out
         {
           create: addProduct(input: {name: "new", price: 1}) { id }
-          ... on Mutation @audit {
-            create: addProduct(input: {name: "new", price: 1}) { __typename id }
-          }
+          create: addProduct(input: {name: "new", price: 1}) { __typename id }
         }
       mutation
 
@@ -1887,7 +1867,7 @@ fn copy_in_a_fragment_with_other_directives_runs_with_the_first() -> Result<(), 
       in
         ... on Product { __typename id }
       out
-        ... on Product { ... on Product @audit { isAvailable } }
+        ... on Product { isAvailable }
 
     [2] a
       out

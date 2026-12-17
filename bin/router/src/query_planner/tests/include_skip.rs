@@ -1455,7 +1455,7 @@ fn conditional_root_fragment_survives_merges() -> Result<(), Box<dyn Error>> {
 
     [0] b
       out
-        { ... on Query @include(if: $x) { userInB { __typename id name } } }
+        { ... @include(if: $x) { userInB { __typename id name } } }
       vars
         $x
 

@@ -1,7 +1,7 @@
 // Turns a plan into requests (merged per subgraph + wave) and operation text.
 
 use super::lex::{push_min, FxMap, Lex, Tk};
-use super::plan::{Plan, SelectionKind};
+use super::plan::{cond_dir_ranges, Plan, SelectionKind};
 use super::schema::{KeySel, Kind, SubgraphId, TypeId, LIST_SHIFT, NONE};
 
 pub struct Alias {
@@ -989,8 +989,13 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.items(root, ty, seen, first);
                 } else {
                     self.sep(first);
-                    self.out.push_str("...on ");
-                    self.out.push_str(s.type_name(fty));
+                    self.out.push_str("...");
+                    if fty == ty {
+                        self.on(ty);
+                    } else {
+                        self.out.push_str("on ");
+                        self.out.push_str(s.type_name(fty));
+                    }
                     self.conds(dirs);
                     self.fragment_set(root, fty, undo, first);
                 }
@@ -1037,10 +1042,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                                     &mut self.unlinked,
                                 );
                             }
-                            if f.dirs.0 != f.dirs.1 {
-                                head.push(' ');
-                                push_min(head, op.text(f.dirs));
-                            }
+                            push_conds(head, op.text(f.dirs));
                             f.name
                         }
                         SelectionKind::Added(nm) => {
@@ -1102,19 +1104,22 @@ impl<'a, 'p> Printer<'a, 'p> {
                         .cond
                         .and_then(|cs| s.type_by_name(op.text(cs)))
                         .unwrap_or(ty);
-                    if inl.dirs.0 == inl.dirs.1 && cty == ty {
+                    let dirs = op.text(inl.dirs);
+                    let conds = cond_dir_ranges(dirs);
+                    if conds.is_empty() && cty == ty {
                         self.items(c, ty, seen, first);
                         continue;
                     }
                     self.sep(first);
                     self.out.push_str("...");
-                    if let Some(cs) = inl.cond {
-                        self.out.push_str("on ");
-                        self.out.push_str(op.text(cs));
-                    } else {
-                        self.on(ty);
+                    match inl.cond {
+                        Some(cs) if cty != ty => {
+                            self.out.push_str("on ");
+                            self.out.push_str(op.text(cs));
+                        }
+                        _ => self.on(ty),
                     }
-                    self.dirs(inl.dirs);
+                    push_ranges(&mut self.out, dirs, &conds);
                     self.fragment_set(c, cty, undo, first);
                 }
                 SelectionKind::On(t) => {
@@ -1128,15 +1133,16 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.fragment_set(c, t, undo, first);
                 }
                 SelectionKind::Cond(span) => {
+                    let dirs = op.text(span);
+                    let conds = cond_dir_ranges(dirs);
+                    if conds.is_empty() {
+                        self.items(c, ty, seen, first);
+                        continue;
+                    }
                     self.sep(first);
                     self.out.push_str("...");
                     self.on(ty);
-                    // a named spread written inline: its other directives don't fit there
-                    if op.spreads.iter().any(|sp| sp.dirs == span) {
-                        self.conds(span);
-                    } else {
-                        self.dirs(span);
-                    }
+                    push_ranges(&mut self.out, dirs, &conds);
                     self.fragment_set(c, ty, undo, first);
                 }
                 SelectionKind::Not(span) => {
@@ -1173,33 +1179,37 @@ impl<'a, 'p> Printer<'a, 'p> {
     }
 
     /// `on T` for a fragment that only adds directives: some readers want every inline
-    /// fragment typed. Left out where the type isn't known.
+    /// fragment typed. Left out where the type isn't known, and on a root type: a subgraph
+    /// can name its root something else than the supergraph does.
     fn on(&mut self, ty: TypeId) {
-        if ty != NONE {
+        let s = self.p.s;
+        if ty != NONE && ty != s.query && ty != s.mutation && ty != s.subscription {
             self.out.push_str("on ");
             self.out.push_str(self.p.s.type_name(ty));
         }
     }
 
-    /// Only the `@include`/`@skip` of a spread's directives
+    /// Only the `@include`/`@skip` of directives `d`
     fn conds(&mut self, d: (u32, u32)) {
-        let text = self.p.op.text(d);
-        for (a, b) in super::plan::cond_dir_ranges(text) {
-            self.out.push(' ');
-            push_min(&mut self.out, &text[a..b]);
-        }
+        push_conds(&mut self.out, self.p.op.text(d));
     }
+}
 
-    fn dirs(&mut self, d: (u32, u32)) {
-        if d.0 == d.1 {
-            return;
-        }
-        let text = self.p.op.text(d);
-        if has_defer(text) {
-            return self.out.push_str(&no_defer(text));
-        }
-        self.out.push(' ');
-        push_min(&mut self.out, text);
+/// Only the `@include`/`@skip` of directive text: the others (`@defer`, the client's own
+/// ones) mean nothing to a subgraph, or it may not even define them
+fn push_conds(out: &mut String, text: &str) {
+    // most fields have no directives: skip the lexer
+    if !text.contains('@') {
+        return;
+    }
+    push_ranges(out, text, &cond_dir_ranges(text));
+}
+
+/// `ranges` of directive text `text`, each after a space
+fn push_ranges(out: &mut String, text: &str, ranges: &[(usize, usize)]) {
+    for &(a, b) in ranges {
+        out.push(' ');
+        push_min(out, &text[a..b]);
     }
 }
 

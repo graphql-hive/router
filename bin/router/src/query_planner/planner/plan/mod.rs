@@ -1621,8 +1621,8 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
 }
 
 /// Per written field: the type of the selection set it's in (NONE when we can't tell).
-/// Right under a type condition it's NONE too: other types' fields sit next to it in the
-/// response (`...on A { id: name } ...on User { id }`), so the condition alone says too little.
+/// Under a type condition (at any depth) it's NONE too: other types' fields sit next to it in
+/// the response (`...on A { id: name } ...on User { id }`), so the condition alone says too little.
 fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
     let mut out = vec![NONE; op.fields.len()];
     let root = if op.mutation {
@@ -1652,7 +1652,9 @@ fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
                             .field(ty, fl.name)
                             .filter(|_| ty != NONE)
                             .map_or(NONE, |fd| s.fields[fd as usize].ret);
-                        todo.push((fl.set, ret, false));
+                        // still unsure below: `...on A { box { id: text } }` and
+                        // `...on B { box { id } }` share the `box` response object
+                        todo.push((fl.set, ret, cond));
                     }
                 }
                 Sel::Inline(i) => {

@@ -1325,7 +1325,7 @@ fn issue_1647_include_on_fragment_after_conditional_entity_call() -> Result<(), 
       out
         {
           record(id: $id) @include(if: $withDetails) { ... on User { id email __typename } __typename }
-          ... on Query @include(if: $withDetails) {
+          ... @include(if: $withDetails) {
             listed: catalog {
               search(term: $term, kind: "item", source: "store") { ... on Item { id label } __typename }
             }

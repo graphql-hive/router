@@ -239,7 +239,7 @@ fn defer_beside_another_directive_is_deferred() -> Result<(), Box<dyn Error>> {
       in
         ... on Product { __typename upc }
       out
-        ... on Product { ... on Product @custom { reviews { body } } }
+        ... on Product { reviews { body } }
     ");
     Ok(())
 }

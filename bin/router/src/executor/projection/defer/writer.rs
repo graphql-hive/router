@@ -326,7 +326,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
                 written.set(d);
             }
-            if status == FieldDelivery::Sent && self.sent_null(e, first) {
+            if status == FieldDelivery::Sent && self.sent_null::<CHANGED>(e, first, patch) {
                 self.gone = true;
                 out.truncate(mark);
                 self.found.truncate(found_mark);
@@ -443,12 +443,24 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     }
 
     /// Whether an earlier part's non-null field `e` of the object at `first` came back null:
-    /// that part wrote null above it, not the object
-    fn sent_null(&self, e: &FieldLayout, first: u32) -> bool {
+    /// that part wrote null above it, not the object. A plugin's change decides over the cell
+    fn sent_null<const CHANGED: bool>(
+        &self,
+        e: &FieldLayout,
+        first: u32,
+        patch: Option<&Patch>,
+    ) -> bool {
         if e.kind == EntryKind::Typename || e.non_null_mask & 1 == 0 {
             return false;
         }
-        // ponytail: only a missing or null value, not a bad enum or a field a plugin nulled
+        if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.key(entry_key(e))) {
+            match &p.change {
+                Some(Change::Null) => return true,
+                Some(Change::Json(_)) => return false,
+                None => {}
+            }
+        }
+        // ponytail: only a missing or null value, not a bad enum
         e.cell_index == NO_FIELD
             || matches!(
                 self.run.arena.cells[(first + e.cell_index as u32) as usize],

@@ -352,10 +352,12 @@ pub fn push_min(out: &mut String, text: &str) {
         } else {
             i + text[i..].chars().next().map_or(1, char::len_utf8)
         };
-        if space
+        let spaced = space
             && !out.ends_with(['(', '[', '{', ':', '$', ' '])
-            && !matches!(c, b')' | b']' | b'}' | b':')
-        {
+            && !matches!(c, b')' | b']' | b'}' | b':');
+        // two strings always get a space: a block string goes out as `""`, and `""` glued
+        // to the next string reads as a block string quote
+        if spaced || (c == b'"' && out.ends_with('"')) {
             out.push(' ');
         }
         space = false;
@@ -431,6 +433,33 @@ mod tests {
             "($BOMx: Int, a:BOM b)".replace("BOM", "\u{FEFF}").as_str(),
         );
         assert_eq!(out, "($x:Int a:b)");
+    }
+
+    /// Tokens as the lexer reads them, strings by their value
+    fn tokens(text: &str) -> Vec<String> {
+        let mut l = super::Lex::new(text);
+        let mut out = vec![];
+        while l.tk != super::Tk::Eof {
+            out.push(match l.tk {
+                super::Tk::Str => crate::unquote(&text[l.start..l.end]).into_owned(),
+                _ => l.text().to_string(),
+            });
+            l.bump();
+        }
+        out
+    }
+
+    #[test]
+    fn push_min_keeps_strings_apart() {
+        for text in [
+            r#"[""" """""" """""" """ $s]"#,
+            r#"(a: """ """"x")"#,
+            r#"(a: "x""""y""")"#,
+        ] {
+            let mut out = String::new();
+            super::push_min(&mut out, text);
+            assert_eq!(tokens(&out), tokens(text), "{text} -> {out}");
+        }
     }
 
     #[test]

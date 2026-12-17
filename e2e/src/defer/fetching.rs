@@ -603,7 +603,7 @@ async fn a_conditional_sibling_fetches_its_own_root_field() {
     {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
     products: query($_v0:Int){topProducts(first:$_v0){__typename upc}} {"_v0":1}
-    products: query($_v0:Int,$__none_1:Boolean!){...on Query @include(if:$__none_1){topProducts(first:$_v0){name}}} {"__none_1":true,"_v0":1}
+    products: query($_v0:Int,$__none_1:Boolean!){... @include(if:$__none_1){topProducts(first:$_v0){name}}} {"__none_1":true,"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }

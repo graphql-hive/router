@@ -2554,6 +2554,96 @@ type T @join__type(graph: A) { a: Int b: Int }
         assert_eq!(texts[0].matches("f(").count(), 2, "{texts:?}");
     }
 
+    // a block string goes out plain (`""`), and a string right after it keeps its space:
+    // glued, `"" ""` would read as a block string quote and swallow the list
+    #[test]
+    fn a_plain_printed_block_string_stays_apart_from_the_next_string() {
+        let q = r#"{ me { f(tags: [""" """""" """""" """]) { a } } }"#;
+        let texts = request_texts(ARGS_SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains(r#"f(tags:["" "" ""])"#), "{texts:?}");
+    }
+
+    // a subgraph may call its root something else, so a fragment that only adds a condition
+    // on a root type goes out untyped, written typed or not, at the top or under a field
+    #[test]
+    fn root_condition_fragments_go_out_untyped() {
+        const SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { me: Query secret: Int public: Int }
+type Mutation @join__type(graph: A) { a: Int b: Int }
+"#;
+        for q in [
+            "query($x: Boolean!) { secret ... @include(if: $x) { public } }",
+            "query($x: Boolean!) { secret ... on Query @include(if: $x) { public } }",
+            "query($x: Boolean!) { me { secret ... @skip(if: $x) { public } } }",
+            "query($x: Boolean!) { secret ...F @include(if: $x) } fragment F on Query { public }",
+            "mutation($x: Boolean!) { a ... @include(if: $x) { b } }",
+        ] {
+            let texts = request_texts(SDL, q);
+            assert_eq!(texts.len(), 1, "{q}: {texts:?}");
+            assert!(!texts[0].contains("on "), "{q}: {texts:?}");
+            assert!(texts[0].contains("... @"), "{q}: {texts:?}");
+        }
+    }
+
+    // the client's own directives stay with the router: a subgraph gets only @include/@skip,
+    // on fields and on fragments alike
+    #[test]
+    fn custom_directives_stay_out_of_subgraph_requests() {
+        let q = r#"query($x: Boolean!) { secret @audit(tag: "f") @include(if: $x) ... @audit(tag: "g") { public } me { ... on Query @audit @skip(if: $x) { public } } }"#;
+        let texts = request_texts(ARGS_SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(!texts[0].contains("audit"), "{texts:?}");
+        assert!(texts[0].contains("secret @include(if:$x)"), "{texts:?}");
+        assert!(texts[0].contains("@skip(if:$x)"), "{texts:?}");
+    }
+
+    // a key the planner adds deep under one union member can't take a name the client gave
+    // another member's field there: both `box`es are one object in the response
+    #[test]
+    fn added_key_under_a_member_avoids_a_sibling_members_alias() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { result: Result @join__field(graph: A) }
+union Result @join__type(graph: A) @join__unionMember(graph: A, member: "Left") @join__unionMember(graph: A, member: "Right") = Left | Right
+type Left @join__type(graph: A) { box: Caption }
+type Right @join__type(graph: A) { box: Product }
+type Caption @join__type(graph: A) { text: String }
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: B)
+}
+"#;
+        let q = "{ result { ... on Left { box { id: text } } ... on Right { box { price } } } }";
+        let texts = request_texts(SDL, q);
+        assert!(!texts[0].contains("box{__typename id}"), "{texts:?}");
+        let (out, sent) = run_with(SDL, q, |body| {
+            if body.contains("_entities") {
+                assert!(body.contains(r#""id":"p1""#), "{body}");
+                r#"{"data":{"_entities":[{"price":5}]}}"#
+            } else {
+                Box::leak(
+                    body.split("Right{box{")
+                        .nth(1)
+                        .and_then(|rest| rest.split(':').next()?.split(' ').next_back())
+                        .map(|alias| {
+                            format!(r#"{{"data":{{"result":{{"__typename":"Right","box":{{"__typename":"Product","{alias}":"p1"}}}}}}}}"#)
+                        })
+                        .unwrap_or_else(|| panic!("{body}"))
+                        .into_boxed_str(),
+                )
+            }
+        });
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(out.contains(r#""box":{"price":5}"#), "{out}");
+    }
+
     // with two fragments of one name (only when a plugin drops validation errors) the last one
     // wins, like everywhere else
     #[test]
