@@ -320,3 +320,33 @@ fn deferred_spread_narrowing_an_interface() -> Result<(), Box<dyn Error>> {
     ");
     Ok(())
 }
+
+/// `rows` comes from A and B, `Row` has no key. The deferred copy asks for B's `y`: the primary
+/// fetch to A can't get it (no key to jump with), so it gets a root fetch of its own to B. Before,
+/// it went into the primary fetch and planning failed
+#[test]
+fn deferred_root_field_another_subgraph_resolves() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let q = r#"{ rows(n: 1) { x } ... @defer { rows(n: 1) { y } } }"#;
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/defer-keyless-root-field.supergraph.graphql",
+        parse_operation(q),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               -
+
+    [0] b
+      defer
+        [0] at (root)
+      out
+        { rows(n: 1) { y } }
+
+    [1] a
+      out
+        { rows(n: 1) { x } }
+    ");
+    Ok(())
+}

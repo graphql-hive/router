@@ -112,7 +112,15 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
         let b = self.defer_walk.cur;
-        if let Some((f, n)) = self.primary_with(fid) {
+        let primary = self.primary_with(fid).filter(|&(f, _)| {
+            // only when that subgraph can get the deferred selection: a keyed type, or its
+            // own fields all the way down (nothing to jump from to another subgraph)
+            let g = self.plan.fetches[f as usize].sg;
+            let set = self.op.fields[fid as usize].set;
+            let t = self.s.fields[fd as usize].ret;
+            set == NONE || self.key_for(t, g, g).is_some() || self.local_set(g, t, set)
+        });
+        if let Some((f, n)) = primary {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
             let sig = self.op.fields[fid as usize].field_signature;
@@ -275,6 +283,45 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .fields
                 .iter()
                 .any(|(n, sub)| *n == f.name && sub.fields.is_empty())
+    }
+
+    /// Does subgraph `sg` own every field of `set` at `t`, down to the leaves or a type it can
+    /// key? A fragment goes by its own type condition
+    fn local_set(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
+        let (s, op) = (self.s, self.op);
+        op.set(set).iter().all(|&sel| match sel {
+            Sel::Field(fid) => {
+                let f = &op.fields[fid as usize];
+                if f.name == s.typename {
+                    return true;
+                }
+                let Some(fd) = s.field(t, f.name).filter(|&fd| s.owns(fd, sg)) else {
+                    return false;
+                };
+                let r = s.fields[fd as usize].ret;
+                f.set == NONE || self.key_for(r, sg, sg).is_some() || self.local_set(sg, r, f.set)
+            }
+            Sel::Inline(i) => {
+                let inl = &op.inlines[i as usize];
+                self.local_frag(sg, t, inl.cond, inl.set)
+            }
+            Sel::Spread(sp) => {
+                let fr = &op.frags[op.spreads[sp as usize].frag as usize];
+                self.local_frag(sg, t, Some(fr.cond), fr.set)
+            }
+        })
+    }
+
+    /// `local_set` for a fragment: on its own type, which `sg` may key
+    fn local_frag(&self, sg: SubgraphId, t: TypeId, cond: Option<Span>, set: u32) -> bool {
+        let t = match cond {
+            Some(cs) => match self.s.type_by_name(self.op.text(cs)) {
+                Some(c) => c,
+                None => return false,
+            },
+            None => t,
+        };
+        self.key_for(t, sg, sg).is_some() || self.local_set(sg, t, set)
     }
 
     /// Is nothing in `set` on object `t` for `sg` but its key? Then the field
