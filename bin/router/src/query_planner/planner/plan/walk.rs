@@ -497,16 +497,124 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.finish_pending(pending);
     }
 
-    /// Notes `e`'s list replayed here: false when it was already.
-    pub(super) fn first_replay(&mut self, e: &Escape, path: u32, fetch: u32, conds: u32) -> bool {
-        self.replays.done.insert(ReplayKey {
+    fn replay_key(e: &Escape, path: u32, fetch: u32, conds: u32) -> ReplayKey {
+        ReplayKey {
             list: e.range.0,
             path,
             fetch,
             conds,
             ty: e.ty,
             outer: e.outer,
-        })
+        }
+    }
+
+    /// Notes `e`'s list replayed here: false when it was already.
+    pub(super) fn first_replay(&mut self, e: &Escape, path: u32, fetch: u32, conds: u32) -> bool {
+        let key = Self::replay_key(e, path, fetch, conds);
+        let done = ReplayDone {
+            typed: NONE,
+            start: NONE,
+            end: NONE,
+            multi: (NONE, NONE),
+            wide: false,
+            gen: self.replays.gen,
+        };
+        self.replays.done.insert(key, done).is_none()
+    }
+
+    /// Was `e`'s list planned at `fp` (its path, type conditions mostly left out) already?
+    /// If that was under another type condition than `typed`, the fetches it reached only
+    /// take the first branch's entities. They switch to their plain paths so this branch's go
+    /// in too, instead of planning the whole list again for it. A fetch keyed by its typed
+    /// path can't take them, so then the list is planned again after all.
+    fn replayed(&mut self, e: &Escape, fp: u32, typed: u32, fetch: u32, conds: u32) -> bool {
+        let key = Self::replay_key(e, fp, fetch, conds);
+        let Some(d) = self.replays.done.get(&key).copied() else {
+            let start = self.replays.narrowed.len() as u32;
+            let done = ReplayDone {
+                typed,
+                start,
+                end: NONE,
+                multi: (self.multi_at(), NONE),
+                wide: false,
+                gen: self.replays.gen,
+            };
+            self.replays.done.insert(key, done);
+            return false;
+        };
+        // the same branch, or still being planned
+        if d.typed == typed || (d.start != NONE && d.end == NONE) {
+            return true;
+        }
+        // noted without its fetches (see `again`), or before fetches were dropped and
+        // renumbered: plan it again to be safe
+        if d.start == NONE || d.gen != self.replays.gen {
+            return false;
+        }
+        // owners it left to pick already picked: this branch's would come too late
+        if d.multi.0 < self.replays.multi_off {
+            return false;
+        }
+        let (start, end) = (
+            d.start as usize,
+            if d.wide { d.start } else { d.end } as usize,
+        );
+        for i in start..end {
+            let f = self.replays.narrowed[i];
+            if f == NONE {
+                continue;
+            }
+            let p = self.plan.fetches[f as usize].path;
+            if self.plan.paths.plain[p as usize] != p && self.fetch_path(p) == p {
+                return false;
+            }
+        }
+        for i in start..end {
+            let f = self.replays.narrowed[i];
+            if f == NONE {
+                continue;
+            }
+            let p = self.plan.fetches[f as usize].path;
+            self.plan.fetches[f as usize].path = self.fetch_path(p);
+            // stays one fetch: this branch's units aren't noted, so a split per branch
+            // (`split_branches`) would leave them out
+            self.unsplit.insert(f);
+        }
+        // the fields it left for `pick_owners` are queued for this branch too: the fetches
+        // they make come after this, and must take this branch's entities as well
+        for i in d.multi.0..d.multi.1 {
+            let (c, e) = self.multi_q[(i - self.replays.multi_off) as usize];
+            let rel = self.plan.paths.rebase(e.rel, d.typed, typed);
+            if rel == NONE {
+                continue;
+            }
+            let at = self.plan.paths.rebase(c.path, d.typed, typed);
+            let c = SelectionContext {
+                path: if at == NONE { c.path } else { at },
+                ..c
+            };
+            self.multi_q.push((c, Escape { rel, ..e }));
+        }
+        if let Some(d) = self.replays.done.get_mut(&key) {
+            d.wide = true;
+        }
+        true
+    }
+
+    /// Closes the range of fetches `replayed` noted for this list, when it opened it
+    fn replayed_end(&mut self, e: &Escape, fp: u32, fetch: u32, conds: u32, start: u32) {
+        let key = Self::replay_key(e, fp, fetch, conds);
+        let end = self.replays.narrowed.len() as u32;
+        let multi = self.multi_at();
+        if let Some(d) = self.replays.done.get_mut(&key).filter(|d| d.start == start) {
+            d.end = end;
+            d.multi.1 = multi;
+        }
+    }
+
+    /// Where the next `multi_q` entry goes, counting the ones `pick_owners` took already
+    fn multi_at(&self) -> u32 {
+        self.replays.multi_off + self.multi_q.len() as u32
     }
 
     #[inline(always)]
@@ -561,9 +669,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             };
             // The same nested list at the same place was planned already. Only
             // for lists below the root, where the filter is fully in the key.
-            // Keyed by the typed path: under another type condition it's planned
-            // again, so the fetches it reaches take that branch's entities too
-            if !at_root && !self.first_replay(&e, path, c.fetch, econds) {
+            let fp = if at_root { NONE } else { self.fpath(path) };
+            if !at_root && self.replayed(&e, fp, path, c.fetch, econds) {
                 if !self.plan.stats.second_pass {
                     self.replays.skipped.push((c, e, path, econds));
                 }
@@ -582,7 +689,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 );
                 self.replays.filters.truncate(mark);
             } else {
+                let start = self.replays.narrowed.len() as u32;
                 self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
+                self.replayed_end(&e, fp, c.fetch, econds, start);
             }
         }
     }
@@ -1184,6 +1293,21 @@ pub(super) struct ReplayKey {
     conds: u32,
     ty: TypeId,
     outer: TypeId,
+}
+
+/// A nested list's first replay: the branch (typed path) it was planned for, and the range
+/// of `Replays::narrowed` it added
+#[derive(Clone, Copy)]
+pub(super) struct ReplayDone {
+    pub(super) typed: u32,
+    pub(super) start: u32,
+    pub(super) end: u32,
+    /// the range of `multi_q` it added (counted as `multi_at`)
+    pub(super) multi: (u32, u32),
+    /// its fetches were widened to their plain paths already
+    pub(super) wide: bool,
+    /// `Replays::gen` when noted: fetch ids are only good within one
+    pub(super) gen: u32,
 }
 
 /// A selection set planned in a subgraph (`set_piece`): the same one again, in the same place,

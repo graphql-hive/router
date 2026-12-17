@@ -292,6 +292,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 next += 1;
             }
         }
+        // fetch ids change: the ones replays noted are stale
+        self.replays.gen += 1;
         self.unit_at.retain_mut(|x| {
             x.fetch = id[x.fetch as usize];
             x.fetch != NONE
@@ -438,10 +440,14 @@ impl<'s, 'o> Planner<'s, 'o> {
         let typed = path;
         let path = self.fetch_path(path);
         let key = (sg, path, parent | if req { 1 << 31 } else { 0 }, v);
+        let narrow = self.plan.paths.plain[typed as usize] != typed;
         if let Some(&f) = self.fetch_memo.get(&key) {
             // reached through another type condition too: the plain path takes both
             if self.plan.fetches[f as usize].path != typed {
                 self.plan.fetches[f as usize].path = path;
+            }
+            if narrow {
+                self.replays.narrowed.push(f);
             }
             return f;
         }
@@ -449,6 +455,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         // stay: entities under another branch's same field aren't sent for
         let f = self.new_fetch(sg, parent, typed, req);
         self.fetch_memo.insert(key, f);
+        if narrow {
+            self.replays.narrowed.push(f);
+        }
         f
     }
 

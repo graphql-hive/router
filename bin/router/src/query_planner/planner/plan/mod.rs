@@ -25,7 +25,7 @@ use self::defer::DeferWalk;
 use self::escape::{DeepPass, UnitKey};
 use self::requires::ReqSite;
 use self::root::{DeferredRoot, MutationKey};
-use self::walk::{PieceKey, ReplayKey, VariantKey};
+use self::walk::{PieceKey, ReplayDone, ReplayKey, VariantKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SelectionKind {
@@ -702,6 +702,21 @@ impl Paths {
         let b = self.concat_on(base, p, on);
         self.child(b, k, l, o)
     }
+    /// `p` with its prefix `from` swapped for `to` (NONE when `from` isn't a prefix)
+    pub fn rebase(&mut self, p: u32, from: u32, to: u32) -> u32 {
+        if p == from {
+            return to;
+        }
+        if p == 0 {
+            return NONE;
+        }
+        let (parent, k, l, on) = self.nodes[p as usize];
+        let b = self.rebase(parent, from, to);
+        if b == NONE {
+            return NONE;
+        }
+        self.child(b, k, l, on)
+    }
     pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
         let mut v = Vec::new();
         while p != 0 {
@@ -1113,7 +1128,13 @@ impl Clashes {
 /// Fragment replay's bookkeeping
 struct Replays {
     /// nested escape lists already replayed (see `ReplayKey`)
-    done: FxSet<ReplayKey>,
+    done: FxMap<ReplayKey, ReplayDone>,
+    /// entity fetches reached at a typed path, in order (see `replayed`)
+    narrowed: Vec<u32>,
+    /// bumped when fetches are dropped (see `ReplayDone::gen`)
+    gen: u32,
+    /// `multi_q` entries `pick_owners` took so far
+    multi_off: u32,
     /// first pass: nested replays skipped as already done, so `again` can redo the part under
     /// clashed paths without walking everything again
     skipped: Vec<(SelectionContext, Escape, u32, u32)>,
@@ -1127,7 +1148,10 @@ impl Replays {
     /// sized from the operation: `done` grows with every replay
     fn for_op(op: &Op) -> Self {
         Replays {
-            done: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
+            done: FxMap::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
+            narrowed: Vec::new(),
+            gen: 0,
+            multi_off: 0,
             skipped: Vec::new(),
             filters: Vec::new(),
             placed: Vec::new(),

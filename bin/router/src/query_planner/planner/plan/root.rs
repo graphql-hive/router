@@ -709,6 +709,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 },
             );
         }
+        self.replays.multi_off += self.multi_q.len() as u32;
         self.multi_q.clear();
     }
 
