@@ -167,7 +167,7 @@ pub(super) fn plan_nodes(
 
         let service_name = s.sg_names[r.sg as usize].to_string();
         let node = if !r.entity {
-            let parsed = doc::parse(&r.text).map_err(|_| UNREADABLE)?;
+            let parsed = doc::parse_printed(&r.text).map_err(|_| UNREADABLE)?;
             let root = supergraph.expect_root_type_name(Some(&kind(&parsed)));
             let mut fetch = fetch_node(
                 id(i),
@@ -603,7 +603,7 @@ pub(super) fn fetch_node(
     depends_on: FetchIdList,
     supergraph: &SupergraphState,
 ) -> Option<FetchNode<Planning>> {
-    let document = doc::parse(text).ok()?;
+    let document = doc::parse_printed(text).ok()?;
     let op = document.ops.first()?;
     let variable_usages = document
         .vars(op.vars)

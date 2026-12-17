@@ -695,6 +695,60 @@ type Query @join__type(graph: A) { amount: Decimal label: String }
             .any(|w| w == b"1.123456789012345678901"));
     }
 
+    const DEEP_SDL: &str = r#"
+schema @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) { query: Query }
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+scalar join__FieldSet
+scalar link__Import
+enum link__Purpose { SECURITY EXECUTION }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+scalar Decimal @join__type(graph: A)
+type Query @join__type(graph: A) { amount: Decimal label: String node: Node }
+type Node @join__type(graph: A) { id: ID next: Node }
+"#;
+
+    /// 28 levels in the operation and 28 in a fragment: fine for a client, but the printed
+    /// request inlines the fragment and nests deeper than a client's text may
+    fn deep_query() -> String {
+        let (nexts, closes) = ("next { ".repeat(28), "} ".repeat(28));
+        format!(
+            "{{ amount label node {{ {nexts}...Tail {closes}}} }} fragment Tail on Node {{ {nexts}id {closes}}}"
+        )
+    }
+
+    // the deep printed request still reads back, so a hook gets the raw custom scalars
+    #[test]
+    fn deep_request_knows_its_custom_scalar_paths() {
+        let fast = PlannerSchemas::new(DEEP_SDL).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(DEEP_SDL).unwrap(),
+        );
+        let query = deep_query();
+        let program = fast
+            .program(
+                &input(&parse(&query), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let paths = program.scalar_paths(0, &state).expect("paths");
+        assert!(paths.child("amount").is_some_and(|p| p.terminal));
+    }
+
+    // the deep printed request still reads back into a plan (node addon, dev-cli)
+    #[test]
+    fn deep_request_plans() {
+        let fast = PlannerSchemas::new(DEEP_SDL).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(DEEP_SDL).unwrap(),
+        );
+        assert!(fast.plan(&deep_query(), &state, 0).is_some());
+    }
+
     /// The response for `query` when every subgraph answers `answer`
     fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
         let fast = PlannerSchemas::new(sdl).unwrap();
@@ -2320,6 +2374,26 @@ type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 }
 "#;
 
+    // the same field written with other spacing, commas or argument order is one field:
+    // one selection in the request, not two
+    #[test]
+    fn same_arguments_written_differently_merge() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { f(x: Int, y: Int): T }
+type T @join__type(graph: A) { a: Int b: Int }
+"#;
+        let one = |query| {
+            let texts = request_texts(SDL, query);
+            assert_eq!(texts.len(), 1, "{texts:?}");
+            assert_eq!(texts[0].matches("f(").count(), 1, "{texts:?}");
+        };
+        one("{ f(x:1) { a } f(x: 1) { b } }");
+        one("{ f(x:1,y:2) { a } f(y:2,x:1) { b } }");
+        one("query($v: Boolean!) { f(x:1) @include(if:$v) { a } f(x:1) @include(if: $v) { b } }");
+    }
+
     /// The request texts the planner prints for `query`, deferred blocks too
     fn request_texts(sdl: &str, query: &str) -> Vec<String> {
         let fast = PlannerSchemas::new(sdl).unwrap();
@@ -3405,6 +3479,74 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 }
             }
         }
+    }
+
+    // the same @fromContext field one and two levels below the context: each copy gets its own
+    // variable, so each user's price goes out with that user's currency
+    #[test]
+    fn context_copies_at_different_depths_get_their_own_values() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @context(name: "u") {
+  id: ID!
+  currency: String! @join__field(graph: A)
+  a: Item @join__field(graph: A)
+  b: Box @join__field(graph: A)
+}
+type Box @join__type(graph: A) { c: Item @join__field(graph: A) }
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: B, contextArguments: [{context: "u", name: "cur", type: "String!", selection: "{ currency }"}])
+  extra: String @join__field(graph: B)
+}
+"#;
+        let (_, sent) = run_with(
+            SDL,
+            "{ users { a { price } b { c { price extra } } } }",
+            |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"price":1,"extra":"x"}]}}"#
+                } else {
+                    r#"{"data":{"users":[{"__typename":"User","id":"u1","currency":"USD","a":{"__typename":"Item","id":"1"},"b":null},{"__typename":"User","id":"u2","currency":"EUR","a":null,"b":{"c":{"__typename":"Item","id":"2"}}}]}}"#
+                }
+            },
+        );
+        let mut values = Vec::new();
+        for body in sent.iter().filter(|b| b.contains("_entities")) {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            for (k, value) in v["variables"].as_object().unwrap() {
+                if k.starts_with("__context") {
+                    values.push(value.as_str().unwrap().to_string());
+                }
+            }
+        }
+        values.sort();
+        assert_eq!(values, ["EUR", "USD"], "{sent:#?}");
+    }
+
+    // the client takes the response key of a required contextual field: the aliased copy the
+    // requirement fetches still gets its @fromContext argument
+    #[test]
+    fn aliased_required_field_keeps_its_context_argument() {
+        let path = "fixture/tests/context-with-directives.supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap().replace(
+            "  value: Int @join__field(graph: A, contextArguments",
+            "  other: String @join__field(graph: A)\n  value: Int @join__field(graph: A, contextArguments",
+        );
+        let texts = request_texts(&sdl, "{ plan { discount offer { value: other } } }");
+        let text = texts
+            .iter()
+            .find(|t| t.contains("_entities") && t.contains(":value"))
+            .unwrap_or_else(|| panic!("{texts:#?}"));
+        assert!(
+            text.contains(":value(tier:$__context_0)") && text.contains("$__context_0:String"),
+            "{text}"
+        );
     }
 
     /// `request_texts` with `experimental_abstract_type_folding` on or off

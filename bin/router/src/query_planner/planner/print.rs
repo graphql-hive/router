@@ -1057,6 +1057,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                             head.push(':');
                             head.push_str(name);
                             push_min(head, args);
+                            if !s.ctx_args.is_empty() && ty != NONE {
+                                ctx_args(p, self.sg, &self.ctx, ty, *nm, head, &mut self.unlinked);
+                            }
                             *nm
                         }
                         _ => unreachable!(),

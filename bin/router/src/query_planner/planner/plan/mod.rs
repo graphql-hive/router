@@ -1778,22 +1778,32 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`.
-    /// One number per (field, argument, ancestor), counted over the fetches in order and
-    /// skipping names the operation already declares.
+    /// One number per (field, argument, ancestor, depth of the fetch), counted over the
+    /// fetches in order and skipping names the operation already declares. Copies at other
+    /// depths below the same ancestor are other entities, their values can differ.
     #[cold]
     pub fn ctx_name(&self, f: u32, k: usize) -> String {
-        let mut keys: Vec<(u32, u32, u32)> = Vec::new();
+        let depth = |mut n: u32| {
+            let mut d = 0u32;
+            while n != 0 {
+                d += 1;
+                n = self.paths.nodes[n as usize].0;
+            }
+            d
+        };
+        let key_of = |x: &Fetch, c: (u32, u32, u32)| (c.0, c.1, c.2, depth(x.path));
+        let mut keys: Vec<(u32, u32, u32, u32)> = Vec::new();
         for x in &self.fetches {
-            for key in &x.ctx {
-                if !keys.contains(key) {
-                    keys.push(*key);
+            for &c in &x.ctx {
+                let key = key_of(x, c);
+                if !keys.contains(&key) {
+                    keys.push(key);
                 }
             }
         }
-        let Some(at) = keys
-            .iter()
-            .position(|key| *key == self.fetches[f as usize].ctx[k])
-        else {
+        let x = &self.fetches[f as usize];
+        let wanted = key_of(x, x.ctx[k]);
+        let Some(at) = keys.iter().position(|key| *key == wanted) else {
             return String::new();
         };
         let mut c = 0usize;

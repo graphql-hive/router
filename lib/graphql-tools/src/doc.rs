@@ -274,12 +274,16 @@ impl std::fmt::Debug for Parsed {
 
 // graphql-tools stops at 50 brackets open at once
 const MAX_DEPTH: u32 = 50;
+// the router's own printed requests inline fragments, so they nest deeper than the client's
+// text did (validation lets that reach 256 with fragments counted); still stack-safe
+const MAX_PRINTED_DEPTH: u32 = 512;
 
 struct P<'a> {
     lx: Lex<'a>,
     doc: Doc<'a>,
     stack: Vec<Sel>,
     depth: u32,
+    max_depth: u32,
 }
 
 /// Why a text doesn't parse, and where: the token it stopped at, line and column from 1,
@@ -322,8 +326,17 @@ pub fn parse(src: &str) -> Result<Doc<'_>, ParseError> {
     parse_with_limit(src, u32::MAX)
 }
 
+/// `parse` for text the router printed itself, like a subgraph request. Never for client input.
+pub fn parse_printed(src: &str) -> Result<Doc<'_>, ParseError> {
+    parse_inner(src, u32::MAX, MAX_PRINTED_DEPTH)
+}
+
 /// `parse`, turning down a text with more than `max_tokens` tokens (every token counts once)
 pub fn parse_with_limit(src: &str, max_tokens: u32) -> Result<Doc<'_>, ParseError> {
+    parse_inner(src, max_tokens, MAX_DEPTH)
+}
+
+fn parse_inner(src: &str, max_tokens: u32, max_depth: u32) -> Result<Doc<'_>, ParseError> {
     let mut p = P {
         lx: Lex::with_limit(src, max_tokens),
         doc: Doc {
@@ -332,6 +345,7 @@ pub fn parse_with_limit(src: &str, max_tokens: u32) -> Result<Doc<'_>, ParseErro
         },
         stack: Vec::new(),
         depth: 0,
+        max_depth,
     };
     let done = p.document();
     // past the limit the rest reads as the end of the text, so it may even look complete
@@ -363,7 +377,7 @@ impl<'a> P<'a> {
     fn open(&mut self, c: u8) -> Result<(), String> {
         self.lx.expect(c)?;
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > self.max_depth {
             return Err("recursion limit exceeded".into());
         }
         Ok(())
@@ -889,7 +903,7 @@ fn print_directives(out: &mut String, document: &Doc<'_>, dirs: Range) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, parse_with_limit, ParseError};
+    use super::{parse, parse_printed, parse_with_limit, ParseError};
 
     fn limited(text: &str, max: u32) -> ParseError {
         parse_with_limit(text, max).err().expect("an error")
@@ -977,6 +991,16 @@ mod tests {
         assert!(parse("{ a(x: 5true) }").is_err());
         assert!(parse("{ a(x: [1\"s\", 2]) }").is_ok());
         assert!(parse("{ a(x: [1\u{feff}, 2]) }").is_ok());
+    }
+
+    /// The router's own printed text may nest deeper than a client's
+    #[test]
+    fn printed_text_nests_deeper() {
+        let deep = format!("{}a{}", "{ a ".repeat(100), " }".repeat(100));
+        assert!(parse(&deep).is_err());
+        assert!(parse_printed(&deep).is_ok());
+        let too_deep = format!("{}a{}", "{ a ".repeat(600), " }".repeat(600));
+        assert!(parse_printed(&too_deep).is_err());
     }
 
     /// Every token counts once, strings and numbers too, and the error points at the first

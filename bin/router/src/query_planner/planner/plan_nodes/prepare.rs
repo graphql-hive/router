@@ -60,7 +60,7 @@ fn root_response_keys(text: &str) -> Box<[String]> {
             }
         }
     }
-    let Ok(doc) = doc::parse(text) else {
+    let Ok(doc) = doc::parse_printed(text) else {
         return Box::default();
     };
     let mut out = Vec::new();

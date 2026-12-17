@@ -2,7 +2,7 @@
 // as written, no inlining.
 
 use super::doc::{self, Def, Doc, OpKind};
-use super::lex::{FxMap, Interner};
+use super::lex::{FxMap, Interner, Lex, Tk};
 use super::schema::{Schema, NONE};
 
 #[derive(Clone, Copy, Debug)]
@@ -179,6 +179,9 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
         cons: FxMap::default(),
         small: FxMap::default(),
         spread_names: Vec::new(),
+        written: FxMap::default(),
+        scratch: String::new(),
+        arg_starts: Vec::new(),
     };
     for &def in &doc.defs {
         let o = match def {
@@ -238,6 +241,11 @@ struct Build<'s, 'd, 'a> {
     /// with `cons`.
     small: FxMap<[u64; 3], u32>,
     spread_names: Vec<&'a str>,
+    /// Signature texts written with separators or arguments out of order, the way they'd be
+    /// written plain, to the first text written that way
+    written: FxMap<Box<str>, &'a str>,
+    scratch: String,
+    arg_starts: Vec<usize>,
 }
 
 impl<'a> Build<'_, '_, 'a> {
@@ -274,6 +282,36 @@ impl<'a> Build<'_, '_, 'a> {
         *self.small.entry(k).or_insert(n)
     }
 
+    /// The signature of `raw`, the same for texts that only differ in whitespace, commas,
+    /// comments or, with `args` (where its `(...)` sits in `raw`), argument order
+    fn sig(&mut self, op: &mut Op<'a>, raw: &'a str, args: Option<(usize, usize)>) -> u32 {
+        let plain = args.is_none()
+            && !raw
+                .bytes()
+                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#'));
+        // a text with no separators is already written the one way
+        if plain {
+            let raw = match self.written.get(raw) {
+                Some(&first) => first,
+                None => raw,
+            };
+            return op.sigs.intern(raw);
+        }
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        canonical(&mut out, raw, args, &mut self.arg_starts);
+        let id = if let Some(&first) = self.written.get(out.as_str()) {
+            op.sigs.intern(first)
+        } else if let Some(id) = op.sigs.get(&out) {
+            id
+        } else {
+            self.written.insert(out.as_str().into(), raw);
+            op.sigs.intern(raw)
+        };
+        self.scratch = out;
+        id
+    }
+
     fn selection(&mut self, sel: doc::Sel, op: &mut Op<'a>) -> (Sel, u64) {
         let src = op.src;
         match sel {
@@ -282,7 +320,7 @@ impl<'a> Build<'_, '_, 'a> {
                 let name = span_of(src, s.name);
                 let dirs = drop_always(src, s.dirs_span);
                 let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
-                let code = 3 << 60 | op.sigs.intern(&src[name.0 as usize..end as usize]) as u64;
+                let code = 3 << 60 | self.sig(op, &src[name.0 as usize..end as usize], None) as u64;
                 self.spread_names.push(s.name);
                 op.spreads.push(Spread { frag: NONE, dirs });
                 (Sel::Spread(op.spreads.len() as u32 - 1), code)
@@ -293,7 +331,7 @@ impl<'a> Build<'_, '_, 'a> {
                 let dirs = drop_always(src, inl.dirs_span);
                 let set = self.set(inl.set, op);
                 let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
-                let d = op.sigs.intern(op.text(dirs)) as u64;
+                let d = self.sig(op, op.text(dirs), None) as u64;
                 let code = 2 << 60 | self.cons3([c, d, op.set_sig[set as usize] as u64]) as u64;
                 op.inlines.push(Inline { cond, dirs, set });
                 (Sel::Inline(op.inlines.len() as u32 - 1), code)
@@ -323,7 +361,12 @@ impl<'a> Build<'_, '_, 'a> {
             .map(|s| s.1)
             .max()
             .unwrap_or(name_span.1);
-        let sig = op.sigs.intern(&src[first.0 as usize..end as usize]);
+        // more than one argument: their order doesn't matter either
+        let sorted = (f.args.1 - f.args.0 > 1).then(|| {
+            let at = first.0 as usize;
+            (args.0 as usize - at, args.1 as usize - at)
+        });
+        let sig = self.sig(op, &src[first.0 as usize..end as usize], sorted);
         let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
             u64::MAX
@@ -347,6 +390,64 @@ impl<'a> Build<'_, '_, 'a> {
             Sel::Field(op.fields.len() as u32 - 1),
             1 << 60 | full as u64,
         )
+    }
+}
+
+/// `raw`'s tokens, a space only between two words, and with `args` (where its `(...)` sits in
+/// `raw`) the arguments sorted by name. `starts` is a scratch list.
+fn canonical(out: &mut String, raw: &str, args: Option<(usize, usize)>, starts: &mut Vec<usize>) {
+    let mut word = false;
+    let Some((a, b)) = args else {
+        push_tokens(out, raw, &mut word);
+        return;
+    };
+    push_tokens(out, &raw[..a], &mut word);
+    // where each argument starts: a name followed by `:` right inside the parentheses
+    let inner = &raw[a + 1..b - 1];
+    starts.clear();
+    let mut lx = Lex::new(inner);
+    let (mut depth, mut prev) = (0u32, 0);
+    while lx.tk != Tk::Eof {
+        match lx.tk {
+            Tk::P(b'(' | b'[' | b'{') => depth += 1,
+            Tk::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            Tk::P(b':') if depth == 0 => starts.push(prev),
+            _ => {}
+        }
+        prev = lx.start;
+        lx.bump();
+    }
+    let name = |s: usize| Lex::new(&inner[s..]).text();
+    let end = |s: usize, starts: &[usize]| {
+        starts
+            .iter()
+            .copied()
+            .filter(|&x| x > s)
+            .min()
+            .unwrap_or(inner.len())
+    };
+    starts.sort_by(|&x, &y| name(x).cmp(name(y)));
+    out.push('(');
+    word = false;
+    for &s in starts.iter() {
+        push_tokens(out, &inner[s..end(s, starts)], &mut word);
+    }
+    out.push(')');
+    word = false;
+    push_tokens(out, &raw[b..], &mut word);
+}
+
+/// The tokens of `text`, a space only between two words
+fn push_tokens(out: &mut String, text: &str, word: &mut bool) {
+    let mut lx = Lex::new(text);
+    while lx.tk != Tk::Eof {
+        let is_word = matches!(lx.tk, Tk::Name | Tk::Num);
+        if is_word && *word {
+            out.push(' ');
+        }
+        *word = is_word;
+        out.push_str(&text[lx.start..lx.end]);
+        lx.bump();
     }
 }
 

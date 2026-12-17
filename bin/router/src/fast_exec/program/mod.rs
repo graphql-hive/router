@@ -332,7 +332,7 @@ impl ExecutionProgram {
                 let mut json = r.body_prefix.to_vec();
                 json.extend_from_slice(b"}}");
                 let head: Head = sonic_rs::from_slice(&json).ok()?;
-                let doc = crate::query_planner::planner::doc::parse(&head.query).ok()?;
+                let doc = crate::query_planner::planner::doc::parse_printed(&head.query).ok()?;
                 let root = match r.kind {
                     RequestKind::Root => Some(&*self.root_type),
                     RequestKind::Query(_) => Some(s.query_type),

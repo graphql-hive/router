@@ -43,7 +43,7 @@ pub(super) fn subscription_scalar_paths(
     let schemas = supergraph.snapshot.schemas();
     let root = schemas.metadata.subscription_type_name?;
     let text: String = sonic_rs::get(body, &["query"]).ok()?.as_str()?.to_string();
-    let doc = crate::query_planner::planner::doc::parse(&text).ok()?;
+    let doc = crate::query_planner::planner::doc::parse_printed(&text).ok()?;
     crate::query_planner::planner::plan_nodes::custom_scalar_paths_for_document(
         &doc,
         Some(root),

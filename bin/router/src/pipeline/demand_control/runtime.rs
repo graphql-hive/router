@@ -250,7 +250,15 @@ impl DemandControlRuntime {
             let Some((_, text)) = body_query(&request.body_prefix) else {
                 continue;
             };
-            let Ok(document) = doc::parse(&text) else {
+            let Ok(document) = doc::parse_printed(&text) else {
+                // our own text should always read back; if it doesn't, price the fetch out
+                // of reach instead of letting it through for free
+                debug_assert!(false, "subgraph request text doesn't parse: {text}");
+                tracing::error!(text = %text, "demand control can't read a subgraph request");
+                nodes.push(FormulaPlanNode::Fetch(FormulaFetchNode {
+                    service_name: request.sg_name.to_string(),
+                    estimated_expr: CostExpr::Const(u64::MAX),
+                }));
                 continue;
             };
             let Some(op) = document.ops.first() else {
@@ -565,4 +573,58 @@ fn atom_groups(
             .collect();
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
+    use crate::query_planner::planner::doc::Parsed;
+
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { amount: Float label: String node: Node }
+type Node @join__type(graph: A) { id: ID next: Node }
+"#;
+
+    // inlining a fragment nests the printed request deeper than a client may write, it still
+    // gets priced (was 0, so enforcement let it through)
+    #[test]
+    fn deep_printed_request_is_priced() {
+        let nexts = |n| "next { ".repeat(n);
+        let closes = |n| "} ".repeat(n);
+        let query = format!(
+            "{{ amount label node {{ {}...Tail {}}} }} fragment Tail on Node {{ {}id {}}}",
+            nexts(28),
+            closes(28),
+            nexts(28),
+            closes(28)
+        );
+        let parsed = Parsed::new(query.into()).unwrap();
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer: false,
+        };
+        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let state = SupergraphState::new(&crate::sdl::parse(SDL).unwrap());
+        let config: DemandControlConfig = sonic_rs::from_str(
+            r#"{"enabled":true,"operation_cost":{"max":10,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
+        )
+        .unwrap();
+        let runtime =
+            DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
+        let plan = runtime.compile_program(&program, parsed.doc(), None, "Query", &state);
+        let variables = CoerceVariablesPayload {
+            variables_map: None,
+        };
+        let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
+        // node and 56 nexts, one each
+        assert_eq!(cost.estimated_cost, 57);
+    }
 }
