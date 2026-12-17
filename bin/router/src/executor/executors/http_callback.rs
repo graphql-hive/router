@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::config::subscriptions::SubgraphBufferConfig;
+use crate::executor::executors::subscription_buffer;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::logging::targets;
 use async_trait::async_trait;
@@ -11,7 +13,6 @@ use http::{HeaderMap, HeaderValue};
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use hyper::Version;
-use tokio::sync::mpsc;
 use tracing::{debug, error, trace};
 use ulid::Ulid;
 
@@ -32,7 +33,7 @@ pub const SUBSCRIPTION_PROTOCOL_HEADER: &str = "subscription-protocol";
 pub struct CallbackSubscription {
     pub subgraph_name: String,
     pub verifier: String,
-    pub sender: mpsc::Sender<CallbackMessage>,
+    pub sender: subscription_buffer::Sender<CallbackMessage>,
     // the subgraph sends an initial check before responding to the subscription POST, but under
     // load this can be arbitrarily delayed. we track created_at so the enforcer can still evict
     // subscriptions whose first check never arrives, using it as the reference point instead of
@@ -44,25 +45,12 @@ pub struct CallbackSubscription {
 }
 
 impl CallbackSubscription {
-    pub(crate) fn complete(self, failure: Option<CallbackFailure>) {
-        let sender = self.sender;
-        if let Err(mpsc::error::TrySendError::Full(message)) =
-            sender.try_send(CallbackMessage::Complete(failure))
-        {
-            // the subgraph can wait for this callback before answering the subscription post,
-            // and the router only starts draining the buffer after that answer
-            tokio::spawn(async move {
-                let _ = sender.send(message).await;
-            });
-        }
-    }
-
     pub fn record_heartbeat(&self) {
         *self.last_heartbeat.lock().unwrap() = Some(Instant::now());
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum CallbackMessage {
     Next { payload: Bytes },
     Complete(Option<CallbackFailure>),
@@ -101,10 +89,12 @@ pub struct HttpCallbackSubgraphExecutor {
     pub callback_base_url: String,
     pub heartbeat_interval_ms: u64,
     pub active_subscriptions: CallbackSubscriptionsMap,
+    pub buffer: SubgraphBufferConfig,
     pub telemetry_context: Arc<TelemetryContext>,
 }
 
 impl HttpCallbackSubgraphExecutor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         subgraph_name: String,
         endpoint: http::Uri,
@@ -112,6 +102,7 @@ impl HttpCallbackSubgraphExecutor {
         callback_base_url: String,
         heartbeat_interval_ms: u64,
         active_subscriptions: CallbackSubscriptionsMap,
+        buffer: SubgraphBufferConfig,
         telemetry_context: Arc<TelemetryContext>,
     ) -> Self {
         let mut header_map = HeaderMap::new();
@@ -136,6 +127,7 @@ impl HttpCallbackSubgraphExecutor {
             callback_base_url,
             heartbeat_interval_ms,
             active_subscriptions,
+            buffer,
             telemetry_context,
         }
     }
@@ -205,7 +197,7 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
         // which itself handles back-pressure by dropping old events when the buffer is full,
         // so we can use a small buffer here
         // TODO: do we thererefore need to buffer at all?
-        let (tx, mut rx) = mpsc::channel::<CallbackMessage>(16);
+        let (tx, mut rx) = subscription_buffer::channel(self.buffer);
 
         self.active_subscriptions.insert(
             subscription_id.clone(),

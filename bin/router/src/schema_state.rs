@@ -6,7 +6,9 @@ use crate::config::{
     supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
-use crate::executor::executors::http_callback::{CallbackFailure, CallbackSubscriptionsMap};
+use crate::executor::executors::http_callback::{
+    CallbackFailure, CallbackMessage, CallbackSubscriptionsMap,
+};
 use crate::executor::introspection::schema::SchemaWithMetadata;
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
@@ -1374,7 +1376,10 @@ impl BackgroundTask for CallbackHeartbeatEnforcerTask {
                 );
 
                 if let Some((_, sub)) = self.callback_subscriptions.remove(&id) {
-                    sub.complete(Some(CallbackFailure::HeartbeatTimeout));
+                    // don't wait for a slow client while other subscriptions need heartbeat checks
+                    sub.sender.finish(CallbackMessage::Complete(Some(
+                        CallbackFailure::HeartbeatTimeout,
+                    )));
                 }
             }
         }

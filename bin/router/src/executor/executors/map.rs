@@ -560,7 +560,7 @@ impl SubgraphExecutorMap {
                     schema: context.schema.clone(),
                     input_objects: input_objects.clone(),
                     telemetry_context: self.telemetry_context.clone(),
-                    buffer_capacity: self.config.subscriptions.subgraph_buffer_capacity,
+                    buffer: self.config.subscriptions.subgraph_buffer,
                 }),
             );
         }
@@ -1308,7 +1308,7 @@ impl SubgraphExecutorMap {
                     subgraph_config.dedupe_enabled,
                     self.in_flight_requests.clone(),
                     self.telemetry_context.clone(),
-                    self.config.subscriptions.subgraph_buffer_capacity,
+                    self.config.subscriptions.subgraph_buffer,
                     subgraph_config.compression.request,
                     subgraph_config.compression.response.accept_encoding,
                     subgraph_config.apq_enabled,
@@ -1356,7 +1356,7 @@ impl SubgraphExecutorMap {
                 let ws_executor = WsSubgraphExecutor::new(
                     target.clone(),
                     ws_tls_config,
-                    self.config.subscriptions.subgraph_buffer_capacity,
+                    self.config.subscriptions.subgraph_buffer,
                     self.telemetry_context.clone(),
                     // every websocket subscription executor contributes to the same pool so
                     // normal execution can reuse connections initialized by subscriptions
@@ -1399,6 +1399,7 @@ impl SubgraphExecutorMap {
                     callback_config.public_url.to_string(),
                     heartbeat_interval_ms,
                     self.callback_subscriptions.clone(),
+                    self.config.subscriptions.subgraph_buffer,
                     self.telemetry_context.clone(),
                 )
                 .to_boxed_arc();
