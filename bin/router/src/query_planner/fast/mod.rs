@@ -4360,6 +4360,28 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let c = texts.iter().find(|t| t.contains("cur")).expect("C request");
         assert!(c.contains("BoxA") && c.contains("BoxB"), "{texts:#?}");
     }
+
+    /// A named spread that becomes an inline fragment in a subgraph request keeps only its
+    /// `@include`/`@skip`: other directives may not fit an inline fragment
+    #[test]
+    fn spread_written_inline_keeps_only_its_conditions() {
+        use crate::query_planner::tests::testkit::build_query_plan_with_defaults;
+        use crate::query_planner::utils::parsing::parse_operation;
+        for query in [
+            "query ($t: Boolean!) { ...F @audit @include(if: $t) } fragment F on Query { products { id name } }",
+            "{ products { ...G @audit } } fragment G on Product { name isAvailable }",
+            "{ products { ...G @audit } product(id: 1) { ...G @audit } } fragment G on Product { name isAvailable }",
+        ] {
+            let plan = build_query_plan_with_defaults(
+                "fixture/tests/mutations.supergraph.graphql",
+                parse_operation(query),
+            )
+            .unwrap()
+            .to_string();
+            assert!(!plan.contains("@audit"), "{query}\n{plan}");
+            assert!(plan.contains("name"), "{query}\n{plan}");
+        }
+    }
 }
 
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as

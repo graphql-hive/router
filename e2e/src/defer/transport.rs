@@ -56,6 +56,24 @@ async fn accept_json_only_refused_up_front() {
     assert!(raw.starts_with("200 OK"), "{raw}");
 }
 
+/// The variables turn `@defer` on next to introspection that's off: refused for the transport,
+/// same as a literal `if: true`
+#[ntex::test]
+async fn accept_json_only_refused_before_introspection_check() {
+    let setup = start_full("supergraph.graphql", None, "introspection: false\n").await;
+    let query =
+        "query ($d: Boolean!) { __schema { queryType { name } } ... @defer(if: $d) { me { id } } }";
+    let raw = setup
+        .raw(
+            query,
+            Some(serde_json::json!({ "d": true })),
+            Some("application/json"),
+        )
+        .await;
+    assert!(raw.starts_with("406 Not Acceptable"), "{raw}");
+    assert!(raw.contains("DEFER_TRANSPORT_NOT_SUPPORTED"), "{raw}");
+}
+
 #[ntex::test]
 /// No `@defer`, but the client accepts multipart.
 /// One plain response, no `hasNext`.

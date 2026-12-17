@@ -1775,3 +1775,124 @@ fn mutation_with_every_field_skipped_has_an_empty_plan() -> Result<(), Box<dyn E
 
     Ok(())
 }
+
+fn plan_mutation(query: &str) -> Result<String, Box<dyn Error>> {
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/mutations.supergraph.graphql",
+        parse_operation(query),
+    )?;
+    Ok(format!("{plan}"))
+}
+
+/// The second copy sits right after a first one that always runs: it goes next to it, its
+/// fields too (here and in another subgraph)
+#[test]
+fn copy_right_after_an_unconditional_one_keeps_its_fields() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    insta::assert_snapshot!(plan_mutation(
+        r#"mutation { create: addProduct(input: { name: "new", price: 1 }) { id } create: addProduct(input: { name: "new", price: 1 }) { name } }"#
+    )?, @r#"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { create: addProduct(input: {name: "new", price: 1}) { id name } }
+      mutation
+    "#);
+    insta::assert_snapshot!(plan_mutation(
+        r#"mutation { create: addProduct(input: { name: "new", price: 1 }) { id } create: addProduct(input: { name: "new", price: 1 }) { isAvailable } }"#
+    )?, @r#"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { create: addProduct(input: {name: "new", price: 1}) { id __typename } }
+      mutation
+
+    [1] b   after [0]
+      merge
+        create
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { isAvailable }
+    "#);
+    insta::assert_snapshot!(plan_mutation(
+        r#"mutation { create: addProduct(input: { name: "new", price: 1 }) @include(if: true) { id } create: addProduct(input: { name: "new", price: 1 }) { name } }"#
+    )?, @r#"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { create: addProduct(input: {name: "new", price: 1}) { id name } }
+      mutation
+    "#);
+    insta::assert_snapshot!(plan_mutation(
+        r#"mutation ($t: Boolean!) { create: addProduct(input: { name: "new", price: 1 }) { id } create: addProduct(input: { name: "new", price: 1 }) @include(if: $t) { name } }"#
+    )?, @r#"
+    variables
+      $t: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
+          create: addProduct(input: {name: "new", price: 1}) { id }
+          create: addProduct(input: {name: "new", price: 1}) @include(if: $t) { name }
+        }
+      vars
+        $t
+      mutation
+    "#);
+    Ok(())
+}
+
+/// A fragment with a directive that isn't a condition doesn't change when its copy runs:
+/// `isAvailable` is read right after the first `create`, before `double`
+#[test]
+fn copy_in_a_fragment_with_other_directives_runs_with_the_first() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    insta::assert_snapshot!(plan_mutation(
+        r#"mutation { create: addProduct(input: { name: "new", price: 1 }) { id } double: multiply(by: 2) ... on Mutation @audit { create: addProduct(input: { name: "new", price: 1 }) { isAvailable } } }"#
+    )?, @r#"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               -
+
+    [0] a
+      out
+        {
+          create: addProduct(input: {name: "new", price: 1}) { id }
+          ... on Mutation @audit {
+            create: addProduct(input: {name: "new", price: 1}) { __typename id }
+          }
+        }
+      mutation
+
+    [1] b   after [0]
+      merge
+        create
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { ... on Product @audit { isAvailable } }
+
+    [2] a
+      out
+        { double: multiply(by: 2) }
+      mutation
+    "#);
+    Ok(())
+}

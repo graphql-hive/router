@@ -983,7 +983,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.sep(first);
                     self.out.push_str("...");
                     self.out.push_str(&self.defs[at].2);
-                    self.dirs(dirs);
+                    self.conds(dirs);
                     self.keys.push(KeyStep::Piece(root));
                 } else if dirs.0 == dirs.1 && fty == ty {
                     self.items(root, ty, seen, first);
@@ -991,7 +991,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.sep(first);
                     self.out.push_str("...on ");
                     self.out.push_str(s.type_name(fty));
-                    self.dirs(dirs);
+                    self.conds(dirs);
                     self.fragment_set(root, fty, undo, first);
                 }
                 continue;
@@ -1131,7 +1131,12 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.sep(first);
                     self.out.push_str("...");
                     self.on(ty);
-                    self.dirs(span);
+                    // a named spread written inline: its other directives don't fit there
+                    if op.spreads.iter().any(|sp| sp.dirs == span) {
+                        self.conds(span);
+                    } else {
+                        self.dirs(span);
+                    }
                     self.fragment_set(c, ty, undo, first);
                 }
                 SelectionKind::Not(span) => {
@@ -1173,6 +1178,15 @@ impl<'a, 'p> Printer<'a, 'p> {
         if ty != NONE {
             self.out.push_str("on ");
             self.out.push_str(self.p.s.type_name(ty));
+        }
+    }
+
+    /// Only the `@include`/`@skip` of a spread's directives
+    fn conds(&mut self, d: (u32, u32)) {
+        let text = self.p.op.text(d);
+        for (a, b) in super::plan::cond_dir_ranges(text) {
+            self.out.push(' ');
+            push_min(&mut self.out, &text[a..b]);
         }
     }
 

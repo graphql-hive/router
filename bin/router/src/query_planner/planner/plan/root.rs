@@ -199,11 +199,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let (node, conds) = self.in_place(place, wraps);
                 self.root_walk(place.0, node, root_ty, conds, fid);
             }
-            // ...and here only when none of those is included
-            if self.mut_keys[i].occurrences.iter().any(|o| o.is_empty()) {
-                return;
-            }
         }
+        // (before the check below: the copy it sits next to may always run)
         if let Some(i) = next_to {
             let dirs = op.fields[fid as usize].dirs;
             for p in self.mut_keys[i].run.clone() {
@@ -216,6 +213,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             let mine = cond_dirs(op, dirs);
             self.mut_keys[i].occurrences.push(mine);
             self.mut_keys[i].last = fid;
+            return;
+        }
+        // ...and here only when none of those is included
+        if seen.is_some_and(|i| self.mut_keys[i].occurrences.iter().any(|o| o.is_empty())) {
             return;
         }
         // a root fetch of another part: what can be fetched apart from here is deferred
@@ -345,8 +346,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (place `p` of key `i`, made for `fid` under `wraps`): the later ones' selections go
     /// there now, before the next root field can join its request. Planned when reached, the
     /// next field could already sit in the request, or go next to the fetches below. Later
-    /// ones inside an `@include`/`@skip` fragment go there under its directives; ones inside
-    /// a fragment with other directives wait for their turn.
+    /// ones inside a fragment go there under its directives (only `@include`/`@skip` decide
+    /// when it runs).
     fn walk_later_ones(&mut self, i: usize, p: usize, fid: u32, wraps: &[Span], root_ty: TypeId) {
         let op = self.op;
         let key = op.fields[fid as usize].key;
@@ -983,8 +984,8 @@ fn root_run_after(op: &Op, fid: u32) -> Vec<u32> {
 /// (fetch, node, the field's own directives, the conditions the node is under)
 type Place = (u32, u32, Span, u32);
 
-/// Root fields with response key `key` in `set`, through fragments without directives or with
-/// only `@include`/`@skip`, each with the directives of the fragments it's in (`wraps`)
+/// Root fields with response key `key` in `set`, through fragments, each with the directives
+/// of the fragments it's in (`wraps`)
 fn same_key_fields(
     op: &Op,
     set: u32,
@@ -1012,27 +1013,10 @@ fn same_key_fields(
             same_key_fields(op, inner, key, wraps, out);
             continue;
         }
-        if !only_conds(op, dirs) {
-            continue;
-        }
         wraps.push(dirs);
         same_key_fields(op, inner, key, wraps, out);
         wraps.pop();
     }
-}
-
-/// Nothing but `@include`/`@skip` in `dirs`
-fn only_conds(op: &Op, dirs: Span) -> bool {
-    use super::super::op::blank;
-    let text = op.text(dirs);
-    let mut rest = 0;
-    for (a, b) in super::cond_dir_ranges(text) {
-        if !blank(&text[rest..a]) {
-            return false;
-        }
-        rest = b;
-    }
-    rest > 0 && blank(&text[rest..])
 }
 
 /// A root-level `... @defer` fragment, planned after the rest of the root
