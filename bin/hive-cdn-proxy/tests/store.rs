@@ -51,13 +51,17 @@ async fn check(store: &Store) {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let cutoff = now();
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    store.touch(&a).await;
+    assert!(store.touch(&a).await, "a touch finds the record");
     store.sweep(cutoff).await;
     assert!(
         store.load(&a).await.is_some(),
         "read since the cutoff survives"
     );
     assert!(store.load(&b).await.is_none(), "unused is swept");
+    assert!(
+        !store.touch(&b).await,
+        "a touch says when the record is gone"
+    );
     assert!(store.load(&other).await.is_none(), "unused is swept");
 
     // a revoked key loses everything; other keys keep theirs

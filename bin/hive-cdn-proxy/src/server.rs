@@ -154,9 +154,12 @@ async fn drive(
     let store = settings.store.map(Arc::new);
     let writes = store.clone().map(|store| {
         let (writes, mut queue) = mpsc::unbounded_channel();
+        let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(action) = queue.recv().await {
-                run_store(&store, action).await;
+                if let Some(input) = run_store(&store, action).await {
+                    let _ = tx.send(Msg::Input(input));
+                }
             }
         });
         writes
@@ -297,8 +300,16 @@ async fn run_store(store: &Store, action: Action) -> Option<Input> {
             return Some(Input::StoreLoaded { key, record });
         }
         // the store times its own steps: a big record gets longer, waiting in line doesn't count
-        Action::StorePut { key, record } => store.put(&key, &record).await,
-        Action::StoreTouch { key } => store.touch(&key).await,
+        Action::StorePut { key, record } => {
+            if !store.put(&key, &record).await {
+                return Some(Input::StoreFailed { key });
+            }
+        }
+        Action::StoreTouch { key } => {
+            if !store.touch(&key).await {
+                return Some(Input::StoreFailed { key });
+            }
+        }
         // a delete is never cut short: a half-done one could leave a revoked copy behind
         Action::StoreDelete { key } => store.delete(&key).await,
         // listing a big bucket can take a while; nobody waits on these

@@ -115,10 +115,11 @@ impl Store {
     }
 
     /// Writes the record unless the store holds a newer one, and marks it as read.
-    /// Each request is timed on its own; waiting for the previous write isn't.
-    pub async fn put(&self, key: &Key, record: &Record) {
+    /// False when the store may not hold it. Each request is timed on its own;
+    /// waiting for the previous write isn't.
+    pub async fn put(&self, key: &Key, record: &Record) -> bool {
         let Some(data) = encode(record) else {
-            return;
+            return false;
         };
         let path = self.record(key);
         let _one_at_a_time = self.writes.lock().await;
@@ -126,7 +127,7 @@ impl Store {
             let mode = match timeout(STEP, self.stored_header(&path)).await {
                 Ok(Err(StoreError::NotFound { .. })) => PutMode::Create,
                 // can't see what's there, so don't risk replacing something newer
-                Err(_) | Ok(Err(_)) => return,
+                Err(_) | Ok(Err(_)) => return false,
                 Ok(Ok((seen, stored))) => {
                     if stored.is_some_and(|stored| !record.may_replace(&stored)) {
                         break;
@@ -136,16 +137,17 @@ impl Store {
             };
             let write = self.write(&path, data.clone(), mode);
             let Ok(written) = timeout(step_timeout(data.len()), write).await else {
-                return;
+                return false;
             };
             match written {
                 Ok(()) => break,
                 // another replica wrote in between: look again
                 Err(StoreError::Precondition { .. } | StoreError::AlreadyExists { .. }) => {}
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
         self.touch(key).await;
+        true
     }
 
     /// The stored record's version and header, without downloading its body.
@@ -187,9 +189,18 @@ impl Store {
         }
     }
 
-    pub async fn touch(&self, key: &Key) {
+    /// Marks the record as read. False when that failed or the record is gone
+    /// (a sweep may have taken it after a touch failed).
+    pub async fn touch(&self, key: &Key) -> bool {
         let marker = self.marker(key);
-        let _ = timeout(STEP, self.objects.put(&marker, PutPayload::new())).await;
+        let marked = timeout(STEP, self.objects.put(&marker, PutPayload::new())).await;
+        if !matches!(marked, Ok(Ok(_))) {
+            return false;
+        }
+        matches!(
+            timeout(STEP, self.objects.head(&self.record(key))).await,
+            Ok(Ok(_))
+        )
     }
 
     pub async fn delete(&self, key: &Key) {

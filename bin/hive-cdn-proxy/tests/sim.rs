@@ -30,7 +30,8 @@
 //! - no sweep during an outage, and a sweep that didn't fail leaves nothing unused
 //! - every request to a live replica is answered exactly once
 //!
-//! Checked at the end: after the calm phase every router runs the latest version.
+//! Checked at the end: after the calm phase every router runs the latest version,
+//! and the store (if any) holds it.
 //!
 //! `SIM_SEEDS=n` runs n seeds (default 200), `SIM_SEED=s` runs one seed with a trace.
 
@@ -818,8 +819,16 @@ impl World {
                 );
                 return;
             }
-            StoreOp::Put(key, record) => self.rt.block_on(store.put(&key, &record)),
-            StoreOp::Touch(key) => self.rt.block_on(store.touch(&key)),
+            StoreOp::Put(key, record) => {
+                if !self.rt.block_on(store.put(&key, &record)) {
+                    self.store_failed(rep, gen, key);
+                }
+            }
+            StoreOp::Touch(key) => {
+                if !self.rt.block_on(store.touch(&key)) {
+                    self.store_failed(rep, gen, key);
+                }
+            }
             StoreOp::Delete(key) => self.rt.block_on(store.delete(&key)),
             StoreOp::DeleteCred(cred) => self.rt.block_on(store.delete_cred(&cred)),
             StoreOp::Sweep(before) => {
@@ -828,6 +837,12 @@ impl World {
             }
         }
         self.track_store();
+    }
+
+    fn store_failed(&mut self, rep: usize, gen: u64, key: Key) {
+        let lat = self.rng.range(0, self.p.store_lat);
+        let input = Input::StoreFailed { key };
+        self.after(lat, Ev::ToReplica { rep, gen, input });
     }
 
     /// A sweep that didn't fail leaves no record unused since `before`.
@@ -1082,6 +1097,19 @@ impl World {
             if have != Some(want) {
                 self.fail(format!(
                     "after the calm phase router {r} runs {have:?}, latest is v{want}"
+                ));
+            }
+            if self.p.persistence == Persistence::MemoryOnly {
+                continue;
+            }
+            // a write that failed was made again by a later sync
+            let key = Key::new(&target_path(router.target), &router.cdn_key);
+            self.objects.state.lock().unwrap().fail = 0.0;
+            let stored = self.rt.block_on(self.store.load(&key)).map(|r| r.etag);
+            let latest = format!("t{}-v{want}", router.target);
+            if stored.as_ref().map(ETag::as_str) != Some(latest.as_str()) {
+                self.fail(format!(
+                    "after the calm phase the store holds {stored:?} for router {r}, latest is {latest}"
                 ));
             }
         }

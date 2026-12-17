@@ -240,6 +240,11 @@ pub enum Input {
         key: Key,
         record: Option<Record>,
     },
+    /// A `StorePut` or `StoreTouch` that didn't make it, or found the record gone.
+    /// The next sync writes the version again.
+    StoreFailed {
+        key: Key,
+    },
     Tick,
 }
 
@@ -298,6 +303,8 @@ struct Entry {
     touched_at: Time,
     /// Older ETags, oldest first.
     history: VecDeque<ETag>,
+    /// The last write of `version` to the store failed.
+    unsaved: bool,
 }
 
 impl Entry {
@@ -430,6 +437,11 @@ impl Proxy {
                 self.on_upstream(now, key, fetch, result, &mut out)
             }
             Input::StoreLoaded { key, record } => self.on_store_loaded(now, key, record, &mut out),
+            Input::StoreFailed { key } => {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.unsaved = true;
+                }
+            }
             Input::Tick => self.on_tick(now, &mut out),
         }
         out
@@ -643,13 +655,7 @@ impl Proxy {
         match result {
             Upstream::Failed => Verdict::Unconfirmed,
             Upstream::Ok(version) => self.apply_version(sent, key, cdn_key, version, out),
-            Upstream::NotModified => {
-                let Some(entry) = self.entries.get_mut(key) else {
-                    return Verdict::Unconfirmed;
-                };
-                entry.validity = Validity::Confirmed(sent);
-                Verdict::Confirmed
-            }
+            Upstream::NotModified => self.confirm(sent, key, out),
             Upstream::NotFound => {
                 self.evict(|k, _| k == key);
                 if self.persistence == Persistence::Store {
@@ -688,16 +694,36 @@ impl Proxy {
         if entry.history.contains(&version.etag) && !republished(&version, &entry.version) {
             return Verdict::Unconfirmed;
         }
-        entry.history.retain(|etag| *etag != version.etag);
-        entry.validity = Validity::Confirmed(sent);
-        if entry.version.etag == version.etag {
-            return Verdict::Confirmed;
+        // Same for one we don't remember (a restart, or it fell out of history)
+        // but that's dated before ours.
+        if republished(&entry.version, &version) {
+            return Verdict::Unconfirmed;
         }
+        entry.history.retain(|etag| *etag != version.etag);
+        if entry.version.etag == version.etag {
+            return self.confirm(sent, key, out);
+        }
+        entry.validity = Validity::Confirmed(sent);
+        entry.unsaved = false;
         self.bytes = self.bytes - entry.version.body.len() + version.body.len();
         let old = std::mem::replace(&mut entry.version, version);
         entry.history.push_back(old.etag);
         while entry.history.len() > self.cfg.history {
             entry.history.pop_front();
+        }
+        let version = entry.version.clone();
+        self.put(key, &version, out);
+        Verdict::Confirmed
+    }
+
+    /// The CDN still serves ours. A write of it that failed goes out again.
+    fn confirm(&mut self, sent: Time, key: &Key, out: &mut Vec<Action>) -> Verdict {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return Verdict::Unconfirmed;
+        };
+        entry.validity = Validity::Confirmed(sent);
+        if !std::mem::take(&mut entry.unsaved) {
+            return Verdict::Confirmed;
         }
         let version = entry.version.clone();
         self.put(key, &version, out);
@@ -834,6 +860,7 @@ impl Proxy {
             used_at: now,
             touched_at: now,
             history: VecDeque::new(),
+            unsaved: false,
         };
         self.entries.insert(key, entry);
     }

@@ -27,9 +27,13 @@ struct Test {
 
 impl Test {
     fn new() -> Test {
+        Test::with(Config::default())
+    }
+
+    fn with(cfg: Config) -> Test {
         let cfg = Config {
             fresh: Duration::from_secs(1),
-            ..Config::default()
+            ..cfg
         };
         Test {
             proxy: Proxy::new(cfg, Persistence::MemoryOnly),
@@ -104,4 +108,20 @@ fn a_lagging_edge_is_ignored() {
     // an edge still on v1, with v1's date: nobody goes back
     assert_eq!(t.poll(Some(&v2), Upstream::Ok(v1)), Reply::NotModified);
     assert_eq!(t.cached(), Some(&v2.etag));
+}
+
+#[test]
+fn a_lagging_edge_is_ignored_after_history_forgot_it() {
+    let mut t = Test::with(Config {
+        history: 1,
+        ..Config::default()
+    });
+    let (v1, v2, v3) = (version(1, 10), version(2, 20), version(3, 30));
+    t.poll(None, Upstream::Ok(v1.clone()));
+    t.poll(Some(&v1), Upstream::Ok(v2.clone()));
+    t.poll(Some(&v2), Upstream::Ok(v3.clone()));
+
+    // v1 is out of history, but its date still says it's older
+    assert_eq!(t.poll(Some(&v3), Upstream::Ok(v1)), Reply::NotModified);
+    assert_eq!(t.cached(), Some(&v3.etag));
 }
