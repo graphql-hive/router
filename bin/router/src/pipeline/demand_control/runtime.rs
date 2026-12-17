@@ -8,7 +8,7 @@ use crate::config::demand_control::{
 };
 use crate::executor::execution::demand_control::{
     compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
-    doc_conditions, CompiledActualCostPlan, DemandControlEvaluation,
+    doc_conditions, CompiledActualCostPlan, CostOptions, DemandControlEvaluation,
     DemandControlExecutionActualCostContext, DemandControlExecutionContext,
     DemandControlExecutionOperationContext, DemandControlExecutionSubgraphsContext,
 };
@@ -234,7 +234,8 @@ impl DemandControlRuntime {
 
     /// The cost formula of every subgraph request the program sends, read from its text, and
     /// how the actual cost is counted. Made once per plan, cached with it.
-    pub(crate) fn compile_program(
+    #[doc(hidden)]
+    pub fn compile_program(
         &self,
         program: &ExecutionProgram,
         doc: &Doc,
@@ -244,6 +245,7 @@ impl DemandControlRuntime {
     ) -> DemandControlFormulaPlan {
         let by_subgraph = self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph;
         let variables = ProgramVariables::from(program);
+        let options = CostOptions::from(&self.config);
         let mut actual_by_request = AHashMap::new();
         let mut nodes = Vec::with_capacity(program.requests.len());
         for (i, request) in program.requests.iter().enumerate() {
@@ -272,6 +274,7 @@ impl DemandControlRuntime {
                     root_type,
                     supergraph_state,
                     variables,
+                    options,
                 );
                 actual_by_request.insert(i as u64, plan);
             }
@@ -311,6 +314,7 @@ impl DemandControlRuntime {
                     supergraph_state,
                     variables,
                     &program.masked,
+                    options,
                 ),
             )
         };
@@ -318,6 +322,7 @@ impl DemandControlRuntime {
         DemandControlFormulaPlan {
             root: FormulaPlanNode::Aggregate(nodes),
             actual_cost_plan: Arc::new(actual_cost_plan),
+            input_object_cost: options.default_costs.input_object,
         }
     }
 
@@ -341,6 +346,7 @@ impl DemandControlRuntime {
                 mutation,
                 supergraph_state,
                 default_list_size,
+                CostOptions::from(&self.config),
             )
         };
         let items = document.set(document.ops[0].set);

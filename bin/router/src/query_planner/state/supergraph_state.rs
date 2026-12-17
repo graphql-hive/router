@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Display, sync::Arc};
+use std::{borrow::Cow, cell::LazyCell, fmt::Display, sync::Arc};
 
 use ahash::{HashMap, HashMapExt, HashSet};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,8 @@ pub struct ProgressiveOverrides {
 }
 
 type DefinitionMap<'s> = HashMap<&'s str, SupergraphDefinition<'s>>;
+/// Finds an input object type by name
+type FindInput<'f, 'd, 's> = &'f dyn Fn(&str) -> Option<&'d TypeDef<'s>>;
 
 /// Which auth specs the supergraph links: their directives count only then
 struct LinkedSpecifications {
@@ -144,6 +146,13 @@ impl<'s> SupergraphState<'s> {
             }
         };
 
+        // only a nested `@listSize` slicing argument needs it, most supergraphs have none
+        let input_objects = LazyCell::new(|| {
+            let inputs = document.type_defs().filter(|t| t.kind == Kind::InputObject);
+            inputs.map(|t| (t.name, t)).collect::<HashMap<_, _>>()
+        });
+        let find_input = |name: &str| input_objects.get(name).copied();
+
         let mut definitions = DefinitionMap::new();
         let mut known_scalars: HashSet<&'s str> = BUILTIN_SCALARS.into_iter().collect();
         let mut implementations: HashMap<&'s str, HashSet<&'s str>> = HashMap::new();
@@ -188,7 +197,7 @@ impl<'s> SupergraphState<'s> {
                 .flatten();
             definitions.insert(
                 ty.name,
-                SupergraphDefinition::new(ty, root_type, &linked_specs),
+                SupergraphDefinition::new(ty, root_type, &linked_specs, &find_input),
             );
         }
         for ty in document.type_defs().filter(|t| t.kind == Kind::Interface) {
@@ -374,16 +383,20 @@ pub struct SupergraphDefinition<'s> {
 }
 
 impl<'s> SupergraphDefinition<'s> {
-    fn new(
-        ty: &TypeDef<'s>,
+    fn new<'d>(
+        ty: &'d TypeDef<'s>,
         root_type: Option<OperationKind>,
         linked_specs: &LinkedSpecifications,
+        find_input: FindInput<'_, 'd, 's>,
     ) -> Self {
         let fields = match ty.kind {
             Kind::Object | Kind::Interface => ty
                 .fields
                 .iter()
-                .map(|field| (field.name, SupergraphField::new(field, linked_specs)))
+                .map(|field| {
+                    let built = SupergraphField::new(field, linked_specs, find_input);
+                    (field.name, built)
+                })
                 .collect(),
             Kind::InputObject => ty
                 .inputs
@@ -490,11 +503,22 @@ impl Directives {
 }
 
 impl<'s> SupergraphField<'s> {
-    fn new(field: &crate::sdl::Field<'s>, linked_specs: &LinkedSpecifications) -> Self {
+    fn new<'d>(
+        field: &'d crate::sdl::Field<'s>,
+        linked_specs: &LinkedSpecifications,
+        find_input: FindInput<'_, 'd, 's>,
+    ) -> Self {
         let mut directives = linked_specs
             .directives(&field.dirs)
             .map(|d| *d)
             .unwrap_or_default();
+        let slicing = directives
+            .list_size
+            .as_mut()
+            .and_then(|size| size.slicing_arguments.as_mut());
+        for path in slicing.into_iter().flatten() {
+            Arc::make_mut(path).resolve(&field.args, find_input);
+        }
         directives.cost_by_arguments = field
             .args
             .iter()

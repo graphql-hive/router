@@ -1,12 +1,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::config::demand_control::{
-    DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
+    DemandControlAbstractTypes, DemandControlActualCostMode, DemandControlConfig,
+    DemandControlDefaultCosts, DemandControlExposeHeadersConfig, DemandControlMode,
 };
 use crate::executor::plugins::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::CoercedVariables;
 use crate::pipeline::demand_control::formula::{
-    is_input_object_typed, CostGroup, InputCost, ProgramVariables,
+    is_input_object_typed, CostGroup, CostVariable, InputCost, ProgramVariables,
 };
 use crate::query_planner::planner::doc::{
     Dir as DocDir, Doc, Field as DocField, Sel as DocSel, Value as DocValue,
@@ -20,11 +21,30 @@ use crate::telemetry::{
 };
 use ahash::{HashMap as AHashMap, HashSet as AHashSet};
 use http::HeaderValue;
+use merged_selection::{set_key, MergedField, Scoped, SelectionGroups, Selections, SetKey};
 
 use crate::executor::{
     headers::{plan::HeaderAggregationStrategy, response::ResponseHeaderAggregator},
     response::value::Value,
 };
+
+pub(crate) mod merged_selection;
+
+/// How the config says to cost what the schema leaves open
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CostOptions {
+    pub default_costs: DemandControlDefaultCosts,
+    pub abstract_types: DemandControlAbstractTypes,
+}
+
+impl From<&DemandControlConfig> for CostOptions {
+    fn from(config: &DemandControlConfig) -> Self {
+        Self {
+            default_costs: config.default_costs,
+            abstract_types: config.abstract_types,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct DemandControlEvaluation {
@@ -170,11 +190,15 @@ pub enum CompiledActualCostPlan {
 #[derive(Debug)]
 pub struct CompiledSubgraphActualCostPlan {
     root: CompiledActualCostRootPlan,
+    /// `default_costs.input_object`, for the input objects in variables
+    input_object_cost: u64,
 }
 
 #[derive(Debug)]
 pub struct CompiledResponseShapeActualCostPlan {
     root: CompiledSelectionSetActualCostPlan,
+    /// `default_costs.input_object`, for the input objects in variables
+    input_object_cost: u64,
 }
 
 #[derive(Debug)]
@@ -209,6 +233,20 @@ struct CompiledSelectionSetActualCostPlan {
 enum CompiledSelectionItemActualCostPlan {
     Field(CompiledFieldActualCostPlan),
     InlineFragment(CompiledInlineFragmentActualCostPlan),
+    /// `abstract_types: max`, what an object gets on top for its type
+    PerType(Box<CompiledTypeGroups>),
+    /// `abstract_types: max`, a selection set compiled once and used in several places
+    Shared(Arc<CompiledSelectionSetActualCostPlan>),
+}
+
+/// The fields of an abstract selection by the type of the object
+#[derive(Debug)]
+struct CompiledTypeGroups {
+    /// `(type name, index in groups)`, sorted by name
+    group_by_type: Box<[(Box<str>, usize)]>,
+    groups: Box<[CompiledSelectionSetActualCostPlan]>,
+    /// For a type none of them lists
+    fallback: CompiledSelectionSetActualCostPlan,
 }
 
 #[derive(Debug)]
@@ -242,17 +280,30 @@ pub fn compile_actual_subgraph_cost_plan(
     root_type_name: &str,
     supergraph_state: &SupergraphState,
     variables: ProgramVariables<'_>,
+    options: CostOptions,
 ) -> CompiledSubgraphActualCostPlan {
-    let walk = ActualCostWalk {
-        doc,
-        schema: supergraph_state,
-        variables,
-        masked: &[],
-    };
+    CompiledSubgraphActualCostPlan {
+        root: compile_actual_subgraph_cost_root(
+            doc,
+            root_type_name,
+            supergraph_state,
+            variables,
+            options,
+        ),
+        input_object_cost: options.default_costs.input_object,
+    }
+}
+
+fn compile_actual_subgraph_cost_root(
+    doc: &Doc,
+    root_type_name: &str,
+    supergraph_state: &SupergraphState,
+    variables: ProgramVariables<'_>,
+    options: CostOptions,
+) -> CompiledActualCostRootPlan {
+    let mut walk = ActualCostWalk::new(doc, supergraph_state, variables, &[], options);
     let Some(op) = doc.ops.first() else {
-        return CompiledSubgraphActualCostPlan {
-            root: CompiledActualCostRootPlan::SelectionSet(Default::default()),
-        };
+        return CompiledActualCostRootPlan::SelectionSet(Default::default());
     };
     let entity_fields: Option<Vec<&DocField>> = doc
         .set(op.set)
@@ -264,13 +315,11 @@ pub fn compile_actual_subgraph_cost_plan(
         .collect();
     // only `_entities` at the root, one or one per alias (`_e0: _entities`, ...)
     let Some(entity_fields) = entity_fields.filter(|fields| !fields.is_empty()) else {
-        return CompiledSubgraphActualCostPlan {
-            root: CompiledActualCostRootPlan::SelectionSet(walk.set(
-                &[(ConditionGroup::default(), doc.set(op.set))],
-                root_type_name,
-                SetLevel::Nested,
-            )),
-        };
+        return CompiledActualCostRootPlan::SelectionSet(walk.set(
+            &[(ConditionGroup::default(), doc.set(op.set))],
+            root_type_name,
+            SetLevel::Nested,
+        ));
     };
     let groups = entity_fields
         .into_iter()
@@ -284,7 +333,11 @@ pub fn compile_actual_subgraph_cost_plan(
                 })
                 .map(|ty| {
                     let plan = CompiledEntityTypePlan {
-                        type_cost: demand_control_definition_cost(supergraph_state, ty),
+                        type_cost: demand_control_definition_cost(
+                            supergraph_state,
+                            ty,
+                            &options.default_costs,
+                        ),
                         selections: walk.set(
                             &[(ConditionGroup::default(), doc.set(field.set))],
                             ty,
@@ -300,9 +353,7 @@ pub fn compile_actual_subgraph_cost_plan(
             }
         })
         .collect();
-    CompiledSubgraphActualCostPlan {
-        root: CompiledActualCostRootPlan::EntityGroups(groups),
-    }
+    CompiledActualCostRootPlan::EntityGroups(groups)
 }
 
 pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
@@ -311,14 +362,14 @@ pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
     variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
+    let counter = ActualCostCounter {
+        variables: variable_values,
+        schema: supergraph,
+        input_object_cost: plan.input_object_cost,
+    };
     match &plan.root {
         CompiledActualCostRootPlan::SelectionSet(selection_set) => {
-            evaluate_selection_set_actual_cost_plan(
-                selection_set,
-                response_data,
-                variable_values,
-                supergraph,
-            )
+            counter.set(selection_set, response_data)
         }
         CompiledActualCostRootPlan::EntityGroups(groups) => {
             let mut total = 0_u64;
@@ -371,12 +422,7 @@ pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
                     // entity (mirrors the per-item cost of a list field),
                     // then add the cost of walking its selections.
                     total = total.saturating_add(entity_plan.type_cost);
-                    total = total.saturating_add(evaluate_selection_set_actual_cost_plan(
-                        &entity_plan.selections,
-                        entity,
-                        variable_values,
-                        supergraph,
-                    ));
+                    total = total.saturating_add(counter.set(&entity_plan.selections, entity));
                 }
             }
 
@@ -391,7 +437,12 @@ pub fn estimate_actual_response_shape_cost_with_compiled_plan(
     variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
-    evaluate_selection_set_actual_cost_plan(&plan.root, response_data, variable_values, supergraph)
+    let counter = ActualCostCounter {
+        variables: variable_values,
+        schema: supergraph,
+        input_object_cost: plan.input_object_cost,
+    };
+    counter.set(&plan.root, response_data)
 }
 
 /// `compile_actual_response_shape_cost_plan` from the client's text as parsed. Like
@@ -407,13 +458,9 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
     variables: ProgramVariables<'_>,
     // name positions of the fields authorization or a plugin's filter took out, sorted
     masked: &[u32],
+    options: CostOptions,
 ) -> CompiledResponseShapeActualCostPlan {
-    let walk = ActualCostWalk {
-        doc,
-        schema: supergraph_state,
-        variables,
-        masked,
-    };
+    let mut walk = ActualCostWalk::new(doc, supergraph_state, variables, masked, options);
     let root = doc
         .ops
         .iter()
@@ -426,13 +473,16 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
             )
         })
         .unwrap_or_default();
-    CompiledResponseShapeActualCostPlan { root }
+    CompiledResponseShapeActualCostPlan {
+        root,
+        input_object_cost: options.default_costs.input_object,
+    }
 }
 
 /// The fields of one selection set by response key and conditions, each copy with them
 pub(crate) type DocFields<'d> = Vec<(&'d str, Vec<(ConditionGroup, &'d DocField<'d>)>)>;
 /// Fragments by type, each set with its conditions
-pub(crate) type DocFragments<'d> = Vec<(&'d str, Vec<(ConditionGroup, &'d [DocSel])>)>;
+pub(crate) type DocFragments<'d> = Vec<(&'d str, Vec<Scoped<'d>>)>;
 
 /// Works out how the actual cost of a document's selections is counted
 struct ActualCostWalk<'d> {
@@ -441,36 +491,165 @@ struct ActualCostWalk<'d> {
     variables: ProgramVariables<'d>,
     /// Name positions of fields taken out (`ExecutionProgram::masked`), sorted
     masked: &'d [u32],
+    options: CostOptions,
+    /// Selection sets compiled under `max`, by what they're compiled from
+    compiled: AHashMap<SetKey<'d>, Arc<CompiledSelectionSetActualCostPlan>>,
+    /// Compiling the fields of an abstract type's groups, which can share sub-selections.
+    /// Nothing else compiles a selection set twice, so only then is it looked up.
+    grouped: bool,
 }
 
 impl<'d> ActualCostWalk<'d> {
-    /// `sets`, each read under its conditions, as one selection set: what the response has
-    fn set(
-        &self,
-        sets: &[(ConditionGroup, &'d [DocSel])],
-        parent: &str,
+    fn selections(&self) -> Selections<'d> {
+        Selections {
+            doc: self.doc,
+            schema: self.schema,
+            masked: self.masked,
+        }
+    }
+
+    fn new(
+        doc: &'d Doc<'d>,
+        schema: &'d SupergraphState<'d>,
+        variables: ProgramVariables<'d>,
+        masked: &'d [u32],
+        options: CostOptions,
+    ) -> Self {
+        Self {
+            doc,
+            schema,
+            variables,
+            masked,
+            options,
+            compiled: Default::default(),
+            grouped: false,
+        }
+    }
+
+    /// `set` under `max`
+    fn merged_set(
+        &mut self,
+        sets: &[Scoped<'d>],
+        parent: &'d str,
         level: SetLevel,
     ) -> CompiledSelectionSetActualCostPlan {
+        if !self.grouped {
+            return self.set_by_type(sets, parent, level);
+        }
+        if sets.is_empty() {
+            return Default::default();
+        }
+        let key = set_key(sets, parent);
+        let compiled = match self.compiled.get(&key) {
+            Some(compiled) => compiled.clone(),
+            None => {
+                let compiled = Arc::new(self.set_by_type(sets, parent, level));
+                self.compiled.insert(key, compiled.clone());
+                compiled
+            }
+        };
+        CompiledSelectionSetActualCostPlan {
+            items: vec![CompiledSelectionItemActualCostPlan::Shared(compiled)],
+        }
+    }
+
+    fn set_by_type(
+        &mut self,
+        sets: &[Scoped<'d>],
+        parent: &'d str,
+        level: SetLevel,
+    ) -> CompiledSelectionSetActualCostPlan {
+        let SelectionGroups {
+            shared,
+            mut groups,
+            fallback,
+        } = self.selections().by_type(sets, parent, level);
+        let Some(fallback) = fallback else {
+            let fields = groups.pop().map(|group| group.fields).unwrap_or_default();
+            return self.merged_fields(fields);
+        };
+        let grouped = std::mem::replace(&mut self.grouped, true);
+        let mut group_by_type: Vec<(Box<str>, usize)> = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            group_by_type.extend(group.types.iter().map(|ty| ((*ty).into(), i)));
+        }
+        group_by_type.sort_unstable();
+        let per_type = CompiledTypeGroups {
+            group_by_type: group_by_type.into(),
+            groups: groups
+                .into_iter()
+                .map(|group| self.merged_fields(group.fields))
+                .collect(),
+            fallback: self.merged_fields(fallback),
+        };
+        let mut set = self.merged_fields(shared);
+        self.grouped = grouped;
+        set.items
+            .push(CompiledSelectionItemActualCostPlan::PerType(Box::new(
+                per_type,
+            )));
+        set
+    }
+
+    fn merged_fields(
+        &mut self,
+        fields: Vec<MergedField<'d>>,
+    ) -> CompiledSelectionSetActualCostPlan {
+        let items = fields
+            .into_iter()
+            .map(|merged| {
+                let when = match merged.alternatives.as_slice() {
+                    [] => CostGroup::new(),
+                    [when] => self.variables.conditions(when),
+                    any => {
+                        let groups = any.iter().map(|when| self.variables.conditions(when));
+                        vec![(CostVariable::AnyOf(groups.collect()), true)]
+                    }
+                };
+                CompiledSelectionItemActualCostPlan::Field(self.field(
+                    merged.key,
+                    merged.field,
+                    when,
+                    &merged.sets,
+                    merged.parent,
+                ))
+            })
+            .collect();
+        CompiledSelectionSetActualCostPlan { items }
+    }
+
+    /// `sets`, each read under its conditions, as one selection set: what the response has
+    fn set(
+        &mut self,
+        sets: &[Scoped<'d>],
+        parent: &'d str,
+        level: SetLevel,
+    ) -> CompiledSelectionSetActualCostPlan {
+        if self.options.abstract_types == DemandControlAbstractTypes::Max {
+            return self.merged_set(sets, parent, level);
+        }
         let doc = self.doc;
+        let selections = self.selections();
         let mut fields: DocFields = Vec::new();
         let mut fragments: DocFragments = Vec::new();
         for (on, set) in sets {
-            gather(
-                doc,
-                set,
-                parent,
-                level,
-                on,
-                &mut fields,
-                &mut fragments,
-                self.masked,
-            );
+            selections.gather(set, parent, level, on, &mut fields, &mut fragments);
         }
         let mut items = Vec::with_capacity(fields.len() + fragments.len());
         for (key, copies) in fields {
-            items.push(CompiledSelectionItemActualCostPlan::Field(
-                self.field(key, copies, parent),
-            ));
+            let when = self.variables.conditions(&copies[0].0);
+            // the conditions are the field's own, so what's under it needs no more
+            let sets: Vec<Scoped> = copies
+                .iter()
+                .map(|(_, f)| (ConditionGroup::default(), doc.set(f.set)))
+                .collect();
+            items.push(CompiledSelectionItemActualCostPlan::Field(self.field(
+                key,
+                copies[0].1,
+                when,
+                &sets,
+                parent,
+            )));
         }
         for (condition, sets) in fragments {
             items.push(CompiledSelectionItemActualCostPlan::InlineFragment(
@@ -496,16 +675,16 @@ impl<'d> ActualCostWalk<'d> {
         types
     }
 
-    /// The plan of the response field `key`, whose `copies` all have the same conditions
+    /// The plan of the response field `key`, there under `when`, with its copies' `sets`
     fn field(
-        &self,
+        &mut self,
         key: &str,
-        copies: Vec<(ConditionGroup, &'d DocField<'d>)>,
-        parent: &str,
+        field: &'d DocField<'d>,
+        when: CostGroup,
+        sets: &[Scoped<'d>],
+        parent: &'d str,
     ) -> CompiledFieldActualCostPlan {
         let doc = self.doc;
-        let (when, field) = (&copies[0].0, copies[0].1);
-        let when = self.variables.conditions(when);
         // `__typename` is a String the parent type's `fields()` don't have. Read as an unknown
         // field it would cost what its parent does, but it's free.
         if field.name == "__typename" {
@@ -520,8 +699,8 @@ impl<'d> ActualCostWalk<'d> {
             };
         }
 
-        let definition = self
-            .schema
+        let schema = self.schema;
+        let definition = schema
             .definitions
             .get(parent)
             .and_then(|definition| definition.fields().get(field.name));
@@ -536,8 +715,15 @@ impl<'d> ActualCostWalk<'d> {
                 // `@cost` on input object fields counts too, like in the estimated cost.
                 // It depends on the value, so it's worked out per request.
                 if let Some(ty) = definition.argument_type(arg.name) {
-                    if is_input_object_typed(ty, self.schema) {
-                        let cost = InputCost::of(&arg.value, ty, self.schema, self.variables);
+                    if is_input_object_typed(ty, schema) {
+                        let input_object_cost = self.options.default_costs.input_object;
+                        let cost = InputCost::of(
+                            &arg.value,
+                            ty,
+                            schema,
+                            self.variables,
+                            input_object_cost,
+                        );
                         input_object_arguments.push(cost);
                     }
                 }
@@ -548,19 +734,18 @@ impl<'d> ActualCostWalk<'d> {
             (parent, 0)
         };
 
-        // the conditions are the field's own, so what's under it needs no more
-        let child_sets: Vec<_> = copies
-            .iter()
-            .map(|(_, f)| (ConditionGroup::default(), doc.set(f.set)))
-            .collect();
         CompiledFieldActualCostPlan {
             response_key: key.to_string(),
             field_base_cost,
             input_object_arguments,
-            return_type_cost: demand_control_definition_cost(self.schema, return_type_name),
+            return_type_cost: demand_control_definition_cost(
+                schema,
+                return_type_name,
+                &self.options.default_costs,
+            ),
             list_depth,
             when,
-            child: self.set(&child_sets, return_type_name, SetLevel::Nested),
+            child: self.set(sets, return_type_name, SetLevel::Nested),
         }
     }
 }
@@ -574,70 +759,15 @@ pub(crate) enum SetLevel {
     Nested,
 }
 
-/// The selections of `sels` the way the response has them: fields by response key and
-/// conditions (copies under different conditions count apart, like each copy's own), a fragment
-/// on `parent`'s own type (or on no type) merged into it, other fragments by type. Each field
-/// and fragment set keeps its conditions: `on`, its fragments' `@include`/`@skip` and its own.
-/// A literal condition that leaves a selection out drops it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn gather<'d>(
-    doc: &'d Doc<'d>,
-    sels: &'d [DocSel],
-    parent: &str,
-    level: SetLevel,
-    on: &ConditionGroup,
-    fields: &mut DocFields<'d>,
-    fragments: &mut DocFragments<'d>,
-    masked: &[u32],
-) {
-    for &sel in sels {
-        let Some(own) = doc_conditions(doc, doc.sel_dirs(sel)) else {
-            continue;
-        };
-        // `@include(if: $a)` inside `@skip(if: $a)` is never there
-        let Some(when) = on.and(&own) else {
-            continue;
-        };
-        let (condition, inner) = match sel {
-            DocSel::Field(i) => {
-                let field = &doc.fields[i as usize];
-                if level == SetLevel::Root && (field.name == "__schema" || field.name == "__type") {
-                    continue;
-                }
-                // authorization or a plugin's filter took it out: nothing comes back to count
-                let at = (field.name.as_ptr() as usize - doc.src.as_ptr() as usize) as u32;
-                if masked.binary_search(&at).is_ok() {
-                    continue;
-                }
-                let key = field.alias.unwrap_or(field.name);
-                match fields
-                    .iter_mut()
-                    .find(|(k, copies)| *k == key && copies[0].0 == when)
-                {
-                    Some((_, copies)) => copies.push((when, field)),
-                    None => fields.push((key, vec![(when, field)])),
-                }
-                continue;
-            }
-            DocSel::Inline(i) => {
-                let inline = &doc.inlines[i as usize];
-                (inline.cond, doc.set(inline.set))
-            }
-            DocSel::Spread(i) => {
-                let name = doc.spreads[i as usize].name;
-                let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) else {
-                    continue;
-                };
-                (Some(fragment.cond), doc.set(fragment.set))
-            }
-        };
-        match condition.filter(|c| *c != parent) {
-            None => gather(doc, inner, parent, level, &when, fields, fragments, masked),
-            Some(c) => match fragments.iter_mut().find(|(t, _)| *t == c) {
-                Some((_, sets)) => sets.push((when, inner)),
-                None => fragments.push((c, vec![(when, inner)])),
-            },
+impl SetLevel {
+    /// Whether `field` costs nothing whatever comes back: the router answers it itself, or
+    /// authorization or a plugin's filter took it out (its name's position is in `masked`)
+    fn is_left_out(self, doc: &Doc, field: &DocField, masked: &[u32]) -> bool {
+        if self == SetLevel::Root && (field.name == "__schema" || field.name == "__type") {
+            return true;
         }
+        let at = (field.name.as_ptr() as usize - doc.src.as_ptr() as usize) as u32;
+        masked.binary_search(&at).is_ok()
     }
 }
 
@@ -664,129 +794,109 @@ pub(crate) fn doc_conditions(doc: &Doc, dirs: &[DocDir]) -> Option<ConditionGrou
     ConditionGroup::new(include_if, skip_if)
 }
 
-fn evaluate_selection_set_actual_cost_plan(
-    plan: &CompiledSelectionSetActualCostPlan,
-    parent_value: &Value<'_>,
-    variable_values: &CoercedVariables,
-    supergraph: &SupergraphState,
-) -> u64 {
-    let mut total_cost = 0_u64;
+/// Counts what a response costs, with a compiled plan
+struct ActualCostCounter<'a> {
+    variables: &'a CoercedVariables,
+    schema: &'a SupergraphState<'a>,
+    input_object_cost: u64,
+}
 
-    for item in &plan.items {
-        match item {
-            CompiledSelectionItemActualCostPlan::Field(field) => {
-                total_cost = total_cost.saturating_add(evaluate_field_actual_cost_plan(
-                    field,
-                    parent_value,
-                    variable_values,
-                    supergraph,
-                ));
-            }
-            CompiledSelectionItemActualCostPlan::InlineFragment(fragment) => {
-                if !inline_fragment_applies(parent_value, fragment.applies_to.as_ref()) {
-                    continue;
+impl ActualCostCounter<'_> {
+    fn set(&self, plan: &CompiledSelectionSetActualCostPlan, parent_value: &Value<'_>) -> u64 {
+        plan.items.iter().fold(0_u64, |total, item| {
+            let cost = match item {
+                CompiledSelectionItemActualCostPlan::Field(field) => {
+                    self.field(field, parent_value)
                 }
+                CompiledSelectionItemActualCostPlan::InlineFragment(fragment) => {
+                    if !inline_fragment_applies(parent_value, fragment.applies_to.as_ref()) {
+                        return total;
+                    }
+                    self.set(&fragment.child, parent_value)
+                }
+                CompiledSelectionItemActualCostPlan::PerType(per_type) => {
+                    self.set(per_type.of(parent_value), parent_value)
+                }
+                CompiledSelectionItemActualCostPlan::Shared(set) => self.set(set, parent_value),
+            };
+            total.saturating_add(cost)
+        })
+    }
 
-                total_cost = total_cost.saturating_add(evaluate_selection_set_actual_cost_plan(
-                    &fragment.child,
-                    parent_value,
-                    variable_values,
-                    supergraph,
-                ));
-            }
+    fn field(&self, field: &CompiledFieldActualCostPlan, parent_value: &Value<'_>) -> u64 {
+        if !field
+            .when
+            .iter()
+            .all(|(var, wanted)| var.holds(self.variables) == *wanted)
+        {
+            return 0;
+        }
+
+        let field_base_cost =
+            field
+                .input_object_arguments
+                .iter()
+                .fold(field.field_base_cost, |cost, input| {
+                    cost.saturating_add(input.eval(
+                        self.schema,
+                        self.variables,
+                        self.input_object_cost,
+                    ))
+                });
+
+        let value = parent_value
+            .as_object()
+            .and_then(|obj| response_object_get(obj, field.response_key.as_str()));
+
+        if field.list_depth > 0 {
+            let Some(Value::Array(items)) = value else {
+                return field_base_cost;
+            };
+            return field_base_cost.saturating_add(self.list_items(field, items, field.list_depth));
+        }
+
+        match value {
+            Some(value) if !value.is_null() => field_base_cost
+                .saturating_add(field.return_type_cost)
+                .saturating_add(self.set(&field.child, value)),
+            _ => field_base_cost,
         }
     }
 
-    total_cost
+    /// The items of a list `depth` lists deep, like 2 for `[[Product]]`. Only the innermost
+    /// items cost, the lists around them are free, and so is a `null`, in place of an inner list
+    /// or of an item, like a `null` field outside a list.
+    fn list_items(
+        &self,
+        field: &CompiledFieldActualCostPlan,
+        items: &[Value<'_>],
+        depth: usize,
+    ) -> u64 {
+        items.iter().fold(0_u64, |total, item| {
+            let cost = match item {
+                Value::Array(inner) if depth > 1 => self.list_items(field, inner, depth - 1),
+                _ if depth > 1 => 0,
+                Value::Null => 0,
+                item => field
+                    .return_type_cost
+                    .saturating_add(self.set(&field.child, item)),
+            };
+            total.saturating_add(cost)
+        })
+    }
 }
 
-fn evaluate_field_actual_cost_plan(
-    field: &CompiledFieldActualCostPlan,
-    parent_value: &Value<'_>,
-    variable_values: &CoercedVariables,
-    supergraph: &SupergraphState,
-) -> u64 {
-    if !field
-        .when
-        .iter()
-        .all(|(var, wanted)| var.holds(variable_values) == *wanted)
-    {
-        return 0;
-    }
-
-    let field_base_cost = field
-        .input_object_arguments
-        .iter()
-        .fold(field.field_base_cost, |cost, input| {
-            cost.saturating_add(input.eval(supergraph, variable_values))
+impl CompiledTypeGroups {
+    /// The fields an object like `value` gets for its type
+    fn of(&self, value: &Value<'_>) -> &CompiledSelectionSetActualCostPlan {
+        let group = typename(value).and_then(|ty| {
+            let at = self
+                .group_by_type
+                .binary_search_by(|(name, _)| (**name).cmp(ty));
+            self.groups.get(self.group_by_type[at.ok()?].1)
         });
-
-    let value = parent_value
-        .as_object()
-        .and_then(|obj| response_object_get(obj, field.response_key.as_str()));
-
-    if field.list_depth > 0 {
-        let Some(Value::Array(items)) = value else {
-            return field_base_cost;
-        };
-
-        return field_base_cost.saturating_add(evaluate_list_items_actual_cost(
-            field,
-            items,
-            field.list_depth,
-            variable_values,
-            supergraph,
-        ));
+        group.unwrap_or(&self.fallback)
     }
-
-    let Some(value) = value else {
-        return field_base_cost;
-    };
-
-    if value.is_null() {
-        return field_base_cost;
-    }
-
-    let child =
-        evaluate_selection_set_actual_cost_plan(&field.child, value, variable_values, supergraph);
-
-    field_base_cost
-        .saturating_add(field.return_type_cost)
-        .saturating_add(child)
-}
-
-/// The items of a list `depth` lists deep, like 2 for `[[Product]]`. Only the innermost items
-/// cost, the lists around them are free, and so is a `null`, in place of an inner list or of an
-/// item, like a `null` field outside a list.
-fn evaluate_list_items_actual_cost(
-    field: &CompiledFieldActualCostPlan,
-    items: &[Value<'_>],
-    depth: usize,
-    variable_values: &CoercedVariables,
-    supergraph: &SupergraphState,
-) -> u64 {
-    items.iter().fold(0_u64, |total, item| {
-        let cost = match item {
-            Value::Array(inner) if depth > 1 => evaluate_list_items_actual_cost(
-                field,
-                inner,
-                depth - 1,
-                variable_values,
-                supergraph,
-            ),
-            _ if depth > 1 => 0,
-            Value::Null => 0,
-            item => field
-                .return_type_cost
-                .saturating_add(evaluate_selection_set_actual_cost_plan(
-                    &field.child,
-                    item,
-                    variable_values,
-                    supergraph,
-                )),
-        };
-        total.saturating_add(cost)
-    })
 }
 
 fn inline_fragment_applies(
@@ -796,11 +906,11 @@ fn inline_fragment_applies(
     let Some(applies_to) = applies_to else {
         return true;
     };
-    parent_value
-        .as_object()
-        .and_then(|obj| response_object_get(obj, "__typename"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|typename| applies_to.contains(typename))
+    typename(parent_value).is_some_and(|typename| applies_to.contains(typename))
+}
+
+fn typename<'v>(value: &'v Value<'_>) -> Option<&'v str> {
+    response_object_get(value.as_object()?, "__typename")?.as_str()
 }
 
 #[inline]
@@ -808,16 +918,34 @@ fn response_object_get<'a>(obj: &'a [(&'a str, Value<'a>)], key: &str) -> Option
     obj.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
-pub fn demand_control_definition_cost(supergraph_state: &SupergraphState, type_name: &str) -> u64 {
-    let Some(definition) = supergraph_state.definitions.get(type_name) else {
-        return 0;
+pub fn demand_control_definition_cost(
+    supergraph_state: &SupergraphState,
+    type_name: &str,
+    default_costs: &DemandControlDefaultCosts,
+) -> u64 {
+    let definitions = &supergraph_state.definitions;
+    let Some(definition) = definitions.get(type_name) else {
+        // built-in scalars aren't in the supergraph
+        return match type_name {
+            "String" | "Int" | "Float" | "Boolean" | "ID" => default_costs.scalar,
+            _ => 0,
+        };
     };
 
     let cost = definition.cost().map(|cost| cost.weight);
     match definition.kind {
         Kind::Object => cost.unwrap_or(1),
-        Kind::Interface | Kind::Union => 1,
-        Kind::Enum | Kind::Scalar => cost.unwrap_or(0),
+        // as costly as the costliest of its types that has a `@cost`, a type without one doesn't
+        // count, 1 when none has one
+        Kind::Interface | Kind::Union => supergraph_state
+            .all_possible_types(type_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|type_name| Some(definitions.get(type_name)?.cost()?.weight))
+            .max()
+            .unwrap_or(1),
+        Kind::Enum => cost.unwrap_or(default_costs.enum_value),
+        Kind::Scalar => cost.unwrap_or(default_costs.scalar),
         Kind::InputObject => 0,
     }
 }
@@ -830,6 +958,8 @@ mod tests {
         compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
         estimate_actual_response_shape_cost_with_compiled_plan,
         estimate_actual_subgraph_response_cost_with_compiled_plan,
+        CompiledSelectionItemActualCostPlan, CompiledSelectionSetActualCostPlan, CostOptions,
+        DemandControlAbstractTypes, DemandControlDefaultCosts,
     };
     use crate::executor::program::Var;
     use crate::executor::response::value::Value;
@@ -846,10 +976,27 @@ mod tests {
     }
 
     const FIXTURE: &str = "fixture/tests/abstract-types.supergraph.graphql";
+    const ABSTRACT: &str = "fixture/tests/demand-control-abstract.supergraph.graphql";
+
+    const SUM: CostOptions = with_types(DemandControlAbstractTypes::Sum);
+    const MAX: CostOptions = with_types(DemandControlAbstractTypes::Max);
+
+    const fn with_types(abstract_types: DemandControlAbstractTypes) -> CostOptions {
+        CostOptions {
+            default_costs: DemandControlDefaultCosts {
+                mutation: 10,
+                scalar: 0,
+                enum_value: 0,
+                input_object: 1,
+            },
+            abstract_types,
+        }
+    }
 
     fn response_shape_plan(
         supergraph: &SupergraphState,
         query: &str,
+        options: CostOptions,
     ) -> super::CompiledResponseShapeActualCostPlan {
         let doc = crate::query_planner::planner::doc::parse(query).unwrap();
         compile_actual_response_shape_cost_plan_from_doc(
@@ -859,11 +1006,12 @@ mod tests {
             supergraph,
             declared().as_slice().into(),
             &[],
+            options,
         )
     }
 
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's operation
-    fn response_shape_cost(query: &str) -> u64 {
+    fn response_shape_cost(query: &str, options: CostOptions) -> u64 {
         let supergraph = read_supergraph_state(FIXTURE);
         let variables = CoercedVariables::unchecked(r#"{"a":true}"#);
         let json: sonic_rs::Value = sonic_rs::from_str(
@@ -874,7 +1022,7 @@ mod tests {
         )
         .unwrap();
         estimate_actual_response_shape_cost_with_compiled_plan(
-            &response_shape_plan(&supergraph, query),
+            &response_shape_plan(&supergraph, query, options),
             &Value::from(json.as_ref()),
             &variables,
             &supergraph,
@@ -883,7 +1031,7 @@ mod tests {
 
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's
     /// operation and with the subgraph's
-    fn actual_costs(query: &str) -> (u64, u64) {
+    fn actual_costs(query: &str, options: CostOptions) -> (u64, u64) {
         let supergraph = read_supergraph_state(FIXTURE);
         let variables = CoercedVariables::unchecked(r#"{"a":true}"#);
         let json: sonic_rs::Value = sonic_rs::from_str(
@@ -895,7 +1043,7 @@ mod tests {
         .unwrap();
         let data = Value::from(json.as_ref());
 
-        let by_response_shape = response_shape_cost(query);
+        let by_response_shape = response_shape_cost(query, options);
 
         let sdl = read_supergraph(FIXTURE);
         let query_plan = PlannerSchemas::new(&sdl)
@@ -912,6 +1060,7 @@ mod tests {
             "Query",
             &supergraph,
             declared().as_slice().into(),
+            options,
         );
         let by_subgraph = estimate_actual_subgraph_response_cost_with_compiled_plan(
             &plan,
@@ -927,22 +1076,26 @@ mod tests {
     /// a `Product`, so its fields count
     #[test]
     fn conditional_fragment_on_an_interface_counts_its_fields() {
-        let plain = actual_costs("{ products { dimensions { size } } }");
-        assert_eq!(plain, (4, 4));
-        assert_eq!(
-            actual_costs(
-                "query($a: Boolean!) { products { ... on Product @include(if: $a) { dimensions { size } } } }"
-            ),
-            plain
-        );
+        for options in [SUM, MAX] {
+            let plain = actual_costs("{ products { dimensions { size } } }", options);
+            assert_eq!(plain, (4, 4));
+            assert_eq!(
+                actual_costs(
+                    "query($a: Boolean!) { products { ... on Product @include(if: $a) { dimensions { size } } } }",
+                    options
+                ),
+                plain
+            );
+        }
     }
 
     /// What the plan from the parse does: a field written twice costs once, spreads count,
     /// fragments on the parent's type merge, literal conditions apply, introspection is out
     #[test]
     fn plan_from_the_parse_merges_like_the_response() {
-        let plain = response_shape_cost("{ products { dimensions { size } } }");
-        assert_eq!(plain, 4);
+        let query = "{ products { dimensions { size } } }";
+        assert_eq!(response_shape_cost(query, SUM), 4);
+        assert_eq!(response_shape_cost(query, MAX), 4);
         for query in [
             "{ products { dimensions { size } } products { dimensions { size } } }",
             "{ products { ...P } } fragment P on Product { dimensions { size } }",
@@ -951,7 +1104,8 @@ mod tests {
             "{ products @include(if: true) { dimensions { size } } __schema { queryType { name } } }",
             "{ products { ... on Book { dimensions { size } } ... on Book { dimensions { size } } ... on Magazine { dimensions { size } } } }",
         ] {
-            assert_eq!(response_shape_cost(query), plain, "{query}");
+            assert_eq!(response_shape_cost(query, SUM), 4, "{query}");
+            assert_eq!(response_shape_cost(query, MAX), 4, "{query}");
         }
     }
 
@@ -961,7 +1115,7 @@ mod tests {
         let supergraph = read_supergraph_state(FIXTURE);
         let query = "{ products { dimensions { size } } }";
         let doc = crate::query_planner::planner::doc::parse(query).unwrap();
-        let cost = |masked: &[u32]| {
+        let cost = |masked: &[u32], options| {
             let plan = compile_actual_response_shape_cost_plan_from_doc(
                 &doc,
                 None,
@@ -969,6 +1123,7 @@ mod tests {
                 &supergraph,
                 declared().as_slice().into(),
                 masked,
+                options,
             );
             let json: sonic_rs::Value = sonic_rs::from_str(
                 r#"{"products":[{"__typename":"Book","dimensions":{"size":"1"}}]}"#,
@@ -981,9 +1136,11 @@ mod tests {
                 &supergraph,
             )
         };
-        let all = cost(&[]);
-        let without = cost(&[query.find("dimensions").unwrap() as u32]);
-        assert!(without < all, "{without} vs {all}");
+        for options in [SUM, MAX] {
+            let all = cost(&[], options);
+            let without = cost(&[query.find("dimensions").unwrap() as u32], options);
+            assert!(without < all, "{without} vs {all}");
+        }
     }
 
     /// A `@fromContext` request sent in waves answers under `_entities_0`, `_entities_1`, ...:
@@ -1000,6 +1157,7 @@ mod tests {
             "Query",
             &supergraph,
             declared().as_slice().into(),
+            Default::default(),
         );
         let cost = |data: &str| {
             let json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
@@ -1059,6 +1217,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
                 &supergraph,
                 declared().as_slice().into(),
                 &[],
+                Default::default(),
             );
             estimate_actual_response_shape_cost_with_compiled_plan(
                 &plan,
@@ -1103,6 +1262,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
             &supergraph,
             declared().as_slice().into(),
             &[],
+            Default::default(),
         );
         assert_eq!(
             estimate_actual_response_shape_cost_with_compiled_plan(
@@ -1133,6 +1293,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
                 "Query",
                 &supergraph,
                 declared().as_slice().into(),
+                Default::default(),
             );
             estimate_actual_subgraph_response_cost_with_compiled_plan(
                 &plan,
@@ -1150,13 +1311,148 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
         );
     }
 
+    /// `type` on the interface and in `... on Point` is one field of the response, `max` counts
+    /// it once and `sum` twice. A `Polygon` doesn't get `coordinates`.
+    #[test]
+    fn a_field_selected_twice() {
+        use DemandControlAbstractTypes::{Max, Sum};
+        let query =
+            "{ channels { geoLocation { type ... on Point { __typename type coordinates } } } }";
+        // 2 channels + 2 geoLocations + the Point's type and coordinates + the Polygon's type
+        field_selected_twice(Max, query, None, 2 + 2 + 2 + 1);
+        // and the Point's type again
+        field_selected_twice(Sum, query, None, 2 + 2 + 3 + 1);
+
+        // the Point's `type` counts once either way, the Polygon's only when `$a` is true
+        let query = "query($a: Boolean!) {
+          channels { geoLocation { type @include(if: $a) ... on Point { __typename type coordinates } } }
+        }";
+        field_selected_twice(Max, query, Some(true), 2 + 2 + 2 + 1);
+        field_selected_twice(Max, query, Some(false), 2 + 2 + 2);
+    }
+
+    /// Under `max`, fragments that repeat fields at every level compile to a plan that grows
+    /// with the depth, each level adding as much, not to one that grows exponentially
+    #[test]
+    fn nested_overlapping_fragments_compile_linearly() {
+        /// How many selection sets the plan holds, a shared one counted once
+        fn sets(
+            set: &CompiledSelectionSetActualCostPlan,
+            seen: &mut ahash::AHashSet<*const CompiledSelectionSetActualCostPlan>,
+        ) -> usize {
+            let items = set.items.iter().map(|item| match item {
+                CompiledSelectionItemActualCostPlan::Field(field) => sets(&field.child, seen),
+                CompiledSelectionItemActualCostPlan::InlineFragment(f) => sets(&f.child, seen),
+                CompiledSelectionItemActualCostPlan::PerType(per_type) => {
+                    let groups = per_type.groups.iter().chain([&per_type.fallback]);
+                    groups.map(|group| sets(group, seen)).sum()
+                }
+                CompiledSelectionItemActualCostPlan::Shared(shared) => {
+                    if !seen.insert(std::sync::Arc::as_ptr(shared)) {
+                        return 0;
+                    }
+                    sets(shared, seen)
+                }
+            });
+            1 + items.sum::<usize>()
+        }
+
+        let level = "id ... on NodeA { id @include(if: $a) next { id } } ... on NodeB { id @include(if: $a) next { id } }";
+        let supergraph = read_supergraph_state(ABSTRACT);
+        let size = |depth: usize| {
+            let mut query = format!("query($a: Boolean!) {{ node {{ {level} NEXT }} }}");
+            for _ in 0..depth {
+                query = query.replace("NEXT", &format!("next {{ {level} NEXT }}"));
+            }
+            let query = query.replace("NEXT", "");
+            let plan = response_shape_plan(&supergraph, &query, MAX);
+            sets(&plan.root, &mut Default::default())
+        };
+        assert_eq!(size(12) - size(11), size(11) - size(10));
+    }
+
+    /// A fragment that's skipped costs nothing, `bbox` costs 5 on a `Point`
+    #[test]
+    fn a_skipped_fragment_costs_nothing() {
+        use DemandControlAbstractTypes::{Max, Sum};
+        let query = "query($a: Boolean!) {
+          channels { geoLocation { __typename ... on Point @include(if: $a) { bbox } } }
+        }";
+        for abstract_types in [Sum, Max] {
+            // 2 channels + 2 geoLocations
+            field_selected_twice(abstract_types, query, Some(false), 2 + 2);
+            // and the Point's `bbox`, missing from the response, so only its own cost
+            field_selected_twice(abstract_types, query, Some(true), 2 + 2 + 5);
+        }
+    }
+
+    /// The actual cost of `query` for a `Point` and a `Polygon`, with `$a` as `a`, the client's
+    /// operation and the subgraph's
+    fn field_selected_twice(
+        abstract_types: DemandControlAbstractTypes,
+        query: &str,
+        a: Option<bool>,
+        expected: u64,
+    ) {
+        let options = CostOptions {
+            default_costs: sonic_rs::from_str(r#"{ "scalar": 1 }"#).unwrap(),
+            abstract_types,
+        };
+        let supergraph = read_supergraph_state(ABSTRACT);
+        let variables = a.map_or("{}".to_string(), |a| format!(r#"{{"a":{a}}}"#));
+        let variables = CoercedVariables::unchecked(&variables);
+        let json: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"channels":[
+              {"geoLocation":{"__typename":"Point","type":"Point","coordinates":"1,2"}},
+              {"geoLocation":{"__typename":"Polygon","type":"Polygon"}}
+            ]}"#,
+        )
+        .unwrap();
+        let data = Value::from(json.as_ref());
+        let plan = response_shape_plan(&supergraph, query, options);
+        assert_eq!(
+            estimate_actual_response_shape_cost_with_compiled_plan(
+                &plan,
+                &data,
+                &variables,
+                &supergraph
+            ),
+            expected
+        );
+
+        let query_plan = PlannerSchemas::new(&read_supergraph(ABSTRACT))
+            .unwrap()
+            .plan(query, &supergraph, 0)
+            .unwrap();
+        let Some(PlanNode::Fetch(fetch)) = query_plan.node() else {
+            panic!("expected a single fetch, got {query_plan}");
+        };
+        let text = fetch.operation.document_str.to_string();
+        let plan = compile_actual_subgraph_cost_plan(
+            &crate::query_planner::planner::doc::parse(&text).unwrap(),
+            "Query",
+            &supergraph,
+            declared().as_slice().into(),
+            options,
+        );
+        assert_eq!(
+            estimate_actual_subgraph_response_cost_with_compiled_plan(
+                &plan,
+                &data,
+                &variables,
+                &supergraph
+            ),
+            expected
+        );
+    }
+
     /// Every `Product` in `[[Product]]` costs, and so do its own `reviews`, not every inner list
     #[test]
     fn list_of_lists_costs_every_object() {
         let supergraph =
             read_supergraph_state("fixture/tests/nested-entity-lists.supergraph.graphql");
         let cost = |query: &str, data: &str| {
-            let plan = response_shape_plan(&supergraph, query);
+            let plan = response_shape_plan(&supergraph, query, Default::default());
             let json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
             estimate_actual_response_shape_cost_with_compiled_plan(
                 &plan,

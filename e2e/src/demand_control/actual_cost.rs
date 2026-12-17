@@ -1198,18 +1198,21 @@ mod actual_cost_tests {
     /// A fragment with a type condition counts by the object's type, `__typename` asked for or not
     #[ntex::test]
     async fn response_shape_cost_counts_type_conditioned_fragments() {
+        for abstract_types in ["sum", "max"] {
+            check_type_conditioned_fragments(abstract_types).await;
+        }
+    }
+
+    async fn check_type_conditioned_fragments(abstract_types: &str) {
         let subgraphs = crate::testkit::TestSubgraphs::builder()
             .with_on_request(crate::testkit::mock_subgraphs::mock_subgraphs(
                 serde_json::json!({
-                    "products": {
+                    "main": {
                         "query": {
-                            "someUnion": {
-                                "__typename": "FirstObjectType",
-                                "field1": 7,
-                                "innerList": [
-                                    { "__typename": "SecondObjectType", "field1": 1 },
-                                    { "__typename": "SecondObjectType", "field1": 2 }
-                                ]
+                            "node": {
+                                "__typename": "NodeA",
+                                "id": "7",
+                                "next": { "__typename": "NodeB", "id": "8" }
                             }
                         }
                     }
@@ -1224,7 +1227,11 @@ mod actual_cost_tests {
                 r#"
                 supergraph:
                     source: file
-                    path: "{e2e}/fixtures/demand_control/basic_supergraph_schema.graphql"
+                    path: "{e2e}/../bin/router/fixture/tests/demand-control-abstract.supergraph.graphql"
+                override_subgraph_urls:
+                    subgraphs:
+                        main:
+                            url: "{subgraphs}/main"
                 demand_control:
                     enabled: true
                     operation_cost:
@@ -1236,8 +1243,10 @@ mod actual_cost_tests {
                     subgraphs_budget:
                         mode: measure
                     actual_cost_mode: by_response_shape
+                    abstract_types: {abstract_types}
                 "#,
                 e2e = env!("CARGO_MANIFEST_DIR"),
+                subgraphs = subgraphs.url(),
             ))
             .build()
             .start()
@@ -1246,27 +1255,22 @@ mod actual_cost_tests {
         // the cost walk reads each object's own `__typename`, written ahead of the client's
         // fields: one the client asks for too doesn't change it
         for query in [
-            "{ someUnion { ... on FirstObjectType { innerList { field1 } } } }",
-            "{ someUnion { __typename ... on FirstObjectType { innerList { field1 } } } }",
+            "{ node { ... on NodeA { next { id } } } }",
+            "{ node { __typename ... on NodeA { next { id } } } }",
         ] {
             let res = router.send_graphql_request(query, None, None).await;
             let actual = res.cost_header("x-cost-actual");
-            assert_eq!(actual, Some(3), "{query}");
+            assert_eq!(actual, Some(2), "{abstract_types}: {query}");
         }
 
         // a field aliased `__typename`: the router's own `__typename` goes under another key
-        let res = router
-            .send_graphql_request(
-                "{ someUnion { ... on FirstObjectType { __typename: field1 innerList { field1 } } } }",
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(res.cost_header("x-cost-actual"), Some(3));
+        let query = "{ node { ... on NodeA { __typename: id next { id } } } }";
+        let res = router.send_graphql_request(query, None, None).await;
+        let actual = res.cost_header("x-cost-actual");
+        assert_eq!(actual, Some(2), "{abstract_types}");
         let body = res.json_body().await;
-        assert_eq!(
-            body,
-            sonic_rs::json!({"data": {"someUnion": {"__typename": 7, "innerList": [{"field1": 1}, {"field1": 2}]}}})
-        );
+        let expected =
+            sonic_rs::json!({"data": {"node": {"__typename": "7", "next": {"id": "8"}}}});
+        assert_eq!(body, expected);
     }
 }
