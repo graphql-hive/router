@@ -582,7 +582,7 @@ fn collect<'e>(
                     continue;
                 }
                 seen.push(name);
-                let Some(fragment) = doc.frags.iter().find(|f| f.name == name) else {
+                let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) else {
                     continue;
                 };
                 fragment.set

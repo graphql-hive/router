@@ -10,7 +10,7 @@ pub(crate) fn primary<'p>(
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
 ) -> PartWriteResult<'p> {
-    let mut w = PartWriter::new(run, rejected, NONE, Vec::new());
+    let mut w = PartWriter::new(run, rejected, NONE, None, Vec::new());
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
         return w.done();
@@ -48,11 +48,13 @@ pub(super) fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch>
 
 /// A deferred part's `data`, its object's fields
 /// `patches`: what plugins changed in the primary part, from the root. `path`: a buffer for the
-/// writer's path, kept between parts
+/// writer's path, kept between parts. `went_out`: the parts written with data before this one,
+/// in an earlier payload or earlier in this one: (block, its object)
 pub(crate) fn part<'p>(
     run: &OperationRun<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
+    went_out: &rustc_hash::FxHashSet<(u32, u32)>,
     at: &DeferInstance,
     path: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -60,7 +62,7 @@ pub(crate) fn part<'p>(
     let mut buf = std::mem::take(path);
     buf.clear();
     buf.extend_from_slice(&at.path);
-    let mut w = PartWriter::new(run, rejected, at.block, buf);
+    let mut w = PartWriter::new(run, rejected, at.block, Some(went_out), buf);
     // the objects above the part's own, its own goes on when it's written
     w.objects
         .extend_from_slice(&at.objects[..at.objects.len().saturating_sub(1)]);
@@ -84,12 +86,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         run: &'r OperationRun<'p, 's>,
         rejected: Option<&'r Trie<'r>>,
         ctx: u32,
+        went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
         path: Vec<u8>,
     ) -> Self {
         PartWriter {
             run,
             rejected,
             ctx,
+            went_out,
             path,
             found: Vec::new(),
             owned: 0,
@@ -155,14 +159,20 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    /// Whether part `o` went out before this one: the primary part, or a part this one is
-    /// nested in
+    /// Whether part `o` went out before this one: the primary part, a part this one is
+    /// nested in, or another part written before it
     pub(super) fn is_ancestor_part(&self, candidate_part: u32) -> bool {
         if self.ctx == NONE {
             return false;
         }
         if candidate_part == NONE {
             return true;
+        }
+        // another part written before, at an object this one is in
+        if let Some(out) = self.went_out.filter(|s| !s.is_empty()) {
+            if (self.objects.iter()).any(|&f| out.contains(&(candidate_part, f))) {
+                return true;
+            }
         }
         let blocks = &self.run.program.blocks;
         let mut b = blocks[self.ctx as usize].parent;
@@ -290,16 +300,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let mut written = WrittenKeys::new(l.duplicate_slot_count);
         let mut dirty = false;
         if self.ctx != NONE && l.duplicate_slot_count > 0 {
-            // only what an earlier part has for sure: no type condition or variable on it
-            for e in l
-                .entries
-                .iter()
-                .filter(|e| e.duplicate_slot != NO_DUP && e.type_guard == 0)
-            {
-                let plain = program.conds[e.cond as usize]
-                    .iter()
-                    .all(|a| a.0 >= DEFER_ATOM);
-                if plain && self.field_delivery(e, ty) == FieldDelivery::Sent {
+            // every place of a key walks the same child, so the sent copy is the one to walk:
+            // a null under it then fails the part instead of overwriting what went out
+            for e in l.entries.iter().filter(|e| e.duplicate_slot != NO_DUP) {
+                if self.field_delivery(e, ty) == FieldDelivery::Sent {
                     sent.set(e.duplicate_slot as usize);
                 }
             }
@@ -450,6 +454,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             Cell::Missing | Cell::Null => start(self, out),
             Cell::List { start: first, len } if level < e.list_depth => {
                 let mark = out.len();
+                // the parts the items before a null announced go with it
+                let found_mark = self.found.len();
                 let mut dirty = false;
                 out.push(b'[');
                 for i in 0..len {
@@ -485,6 +491,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                         W::Null if sent => return W::Null,
                         W::Null => {
                             out.truncate(mark);
+                            self.found.truncate(found_mark);
                             return null(out, true);
                         }
                     }

@@ -1,6 +1,6 @@
 // OverlappingFieldsCanBeMerged, step for step what graphql-tools does (it follows graphql-js),
-// so the conflicts and their order come out the same. Two of its quirks stay: a nested conflict
-// points at the first field twice, and only the first side's sub-field positions are kept.
+// so the conflicts and their order come out the same. One of its quirks stays: a nested conflict
+// keeps only the first side's sub-field positions.
 
 use super::doc::{Range, Sel, Ty};
 use super::fmt::same_value;
@@ -158,7 +158,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
             return None;
         }
         let mut left = vec![f1.pos];
-        let mut right = vec![f1.pos];
+        let mut right = vec![f2.pos];
         for c in &sub {
             left.extend(&c.left);
             right.extend(&c.left);

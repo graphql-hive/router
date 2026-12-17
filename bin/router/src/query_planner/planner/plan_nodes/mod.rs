@@ -458,7 +458,7 @@ fn collect_custom_scalar_path_state(
             }
             Sel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
-                if let Some(frag) = doc.frags.iter().find(|f| f.name == name) {
+                if let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) {
                     collect_custom_scalar_path_state(node, frag.cond, doc, frag.set, supergraph);
                 }
             }
@@ -496,7 +496,7 @@ pub fn custom_scalar_paths_for_document(
                 }
                 Sel::Spread(i) => {
                     let name = doc.spreads[i as usize].name;
-                    match doc.frags.iter().find(|f| f.name == name) {
+                    match doc.frags.iter().rfind(|f| f.name == name) {
                         Some(f) => (f.cond, f.set),
                         None => continue,
                     }

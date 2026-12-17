@@ -288,8 +288,9 @@ impl<'a> Build<'_, '_, 'a> {
         let plain = args.is_none()
             && !raw
                 .bytes()
-                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#'));
-        // a text with no separators is already written the one way
+                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | 0xEF));
+        // a text with no separators is already written the one way (0xEF: a BOM maybe,
+        // which the lexer skips like whitespace)
         if plain {
             let raw = match self.written.get(raw) {
                 Some(&first) => first,

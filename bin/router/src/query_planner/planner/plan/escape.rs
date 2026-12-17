@@ -1035,9 +1035,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             return false;
         }
         let (rel, _) = self.child_pos(c, fid, fd);
+        // under the parent field's conditions too, like any escape replayed here
+        let conds = self.chain_onto(child.conds, c.conds);
         let e = Escape {
             rel,
-            conds: child.conds,
+            conds,
             key: 0,
             query: true,
             at: q,

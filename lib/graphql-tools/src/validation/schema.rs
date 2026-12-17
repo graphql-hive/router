@@ -179,8 +179,7 @@ impl<'s> Schema<'s> {
                             .locations
                             .iter()
                             .filter_map(|l| loc(l))
-                            .map(Loc::bit)
-                            .sum(),
+                            .fold(0, |bits, l| bits | l.bit()),
                     });
                 }
                 _ => {}

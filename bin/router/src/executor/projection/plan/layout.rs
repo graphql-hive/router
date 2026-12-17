@@ -64,7 +64,7 @@ pub struct FieldLayout {
     pub type_guard: u32,
     /// A key written at its first place that holds: the slot that says it's written
     pub duplicate_slot: u16,
-    /// `Children` index of an object, enum index of an enum
+    /// `Children` index of an object, enum index of an enum, 1 for a custom scalar
     pub child: u32,
     pub long_key: Option<Box<[u8]>>,
 }
@@ -825,7 +825,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         }
                     };
                 }
-                None => e.kind = EntryKind::Scalar,
+                None => {
+                    e.kind = EntryKind::Scalar;
+                    let name = s.type_name(ret);
+                    let builtin = matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID");
+                    e.child = (!builtin) as u32;
+                }
             },
         }
         Some(e)

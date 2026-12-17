@@ -317,11 +317,14 @@ impl<'a> Incremental<'a> {
                 run,
                 self.rejected,
                 self.patches.as_ref(),
+                &self.went_out,
                 &p.at,
                 path,
                 &mut datas,
             ) {
                 Ok(written) => {
+                    // the parts after it in this payload see what it delivered
+                    self.went_out.insert((p.at.block, p.at.first));
                     let nulls = self.null_errors(run, written.nulls, &[&p.errors], &p.at.objects);
                     p.errors.extend(nulls);
                     let first_child = self.pending.len();

@@ -671,6 +671,9 @@ fn run_end_hooks<'exec>(
     for callback in callbacks {
         let result = callback(payload);
         payload = result.payload;
+        // errors a plugin set with a null go in the list the next one reads
+        let data_errors = payload.data.take_errors();
+        payload.errors.extend(data_errors);
         if let EndControlFlow::EndWithResponse(response) = result.control_flow {
             early = Some(response);
             break;

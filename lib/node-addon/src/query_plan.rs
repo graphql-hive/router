@@ -338,12 +338,15 @@ fn selection(
     if children.ty == NONE {
         return None;
     }
-    let types = schema.possible_all(children.ty);
+    let types = schema.written_types(children.ty);
     let visible = |t: &&u32| !schema.ty(**t).hidden;
     let name = |t: &u32| schema.type_name(*t).to_string();
     let (object_type, possible_types, abstract_type) = match types {
-        [only] => (Some(name(only)), Vec::new(), None),
-        // an interface object subgraph names the interface itself
+        // an object type (or an interface only an interface object answers for): that one,
+        // null when it's @inaccessible
+        [only] if *only == children.ty => (visible(&only).then(|| name(only)), Vec::new(), None),
+        // a union or interface, even with one member: the data's `__typename` has to name one
+        // (an interface object subgraph names the interface itself)
         _ => (
             None,
             types.iter().filter(visible).map(name).collect(),

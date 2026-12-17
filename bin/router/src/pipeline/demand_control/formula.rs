@@ -325,9 +325,18 @@ pub(crate) const MISSING_TRUE: &str = "?";
 /// Same, and `null` reads `true` too: the conditions `@defer(if:)` makes. Not a name's
 /// character either, so no client variable looks like these.
 pub(crate) const NULL_OR_MISSING_TRUE: &str = "??";
+/// A router variable the client doesn't send, spelled out: `~+a,-b` is true unless `$a` is true
+/// and `$b` isn't. Kept as one name so a condition with many of them stays one group.
+pub(crate) const NONE_OF: &str = "~";
 
 /// A variable of a condition group, as the run reads it
 fn condition_var_true(variables: &CoerceVariablesPayload, name: &str) -> bool {
+    if let Some(atoms) = name.strip_prefix(NONE_OF) {
+        return !atoms.split(',').all(|atom| {
+            let (sign, name) = atom.split_at(1);
+            condition_var_true(variables, name) == (sign == "+")
+        });
+    }
     if let Some(name) = name.strip_prefix(NULL_OR_MISSING_TRUE) {
         return variables
             .variable(name)
@@ -501,7 +510,7 @@ impl<'d> CostWalk<'d> {
                     if self.visited.contains(&name) {
                         continue;
                     }
-                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                    let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
                         continue;
                     };
                     self.visited.push(name);

@@ -116,7 +116,7 @@ async fn sibling_defers_with_overlapping_fields() {
     let setup = start(user_contact_mocks()).await;
     assert_snapshot!(setup.run(TWO_SIBLINGS_QUERY, None, Plain::Stripped).await, @r#"
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"contact"},{"id":"1","path":["user"],"label":"location"}],"hasNext":true}
-    {"incremental":[{"id":"1","data":{"email":"ada@example.com","address":"1 Main St"}}],"completed":[{"id":"1"}]}
+    {"incremental":[{"id":"1","data":{"address":"1 Main St"}}],"completed":[{"id":"1"}]}
     {"incremental":[{"id":"0","data":{"email":"ada@example.com"}}],"completed":[{"id":"0"}]}
     accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email address}}} {"representations":[{"__typename":"User","id":"1"}]}
@@ -432,7 +432,7 @@ async fn defer_under_a_type_condition_on_an_abstract_parent() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"node":{"__typename":"Product","id":"1","name":"Desk","brand":"Acme","color":"Oak"}},"pending":[{"id":"0","path":["node"],"label":"details"},{"id":"1","path":["node"],"label":"variants"}],"hasNext":true}
-    {"incremental":[{"id":"0","data":{"name":"Desk","description":"A sturdy desk"}}],"completed":[{"id":"0"}]}
+    {"incremental":[{"id":"0","data":{"description":"A sturdy desk"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"variants":{"edges":[{"node":{"id":"11","name":"Small","__typename":"Variant"},"cursor":"cursor-11"},{"node":{"id":"12","name":"Medium","__typename":"Variant"},"cursor":"cursor-12"},{"node":{"id":"13","name":"Large","__typename":"Variant"},"cursor":"cursor-13"}],"totalCount":3}}}],"completed":[{"id":"1"}]}
     inventory: query($representations:[_Any!]!,$_v0:Int){_entities(representations:$representations){...on Product{...on Product{variants(first:$_v0){edges{node{id name __typename} cursor} totalCount}}}}} {"_v0":10,"representations":[{"__typename":"Product","id":"1"}]}
     products: query($id:ID!){node(id:$id){__typename id ...on Product{__typename id} ...on Product{name brand color} ...on Product{id __typename}}} {"id":"1"}

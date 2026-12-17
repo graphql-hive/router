@@ -204,7 +204,7 @@ impl<'exec> DocContext<'exec> {
                 }
                 DocSel::Spread(i) => {
                     let name = doc.spreads[i as usize].name;
-                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                    let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
                         continue;
                     };
                     (Some(frag.cond), frag.set)
@@ -412,7 +412,7 @@ impl<'exec> DocContext<'exec> {
                 DocSel::Inline(i) => doc.inlines[i as usize].set,
                 DocSel::Spread(i) => {
                     let name = doc.spreads[i as usize].name;
-                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                    let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
                         continue;
                     };
                     frag.set
@@ -469,7 +469,9 @@ impl<'exec> DocContext<'exec> {
             .map(|m| (m.0, m.1))
             .collect();
         for &(path, defer_id, i, _) in &self.merged {
-            if gone.contains(&(path, defer_id)) {
+            // a deferred copy goes with the primary one too, there's nothing left to fill in.
+            // Not the other way around, a deferred failure never takes the primary one down.
+            if gone.contains(&(path, defer_id)) || gone.contains(&(path, 0)) {
                 self.out[i as usize] = true;
             } else {
                 self.kept[i as usize] = true;
@@ -598,7 +600,7 @@ fn repeated_key(doc: &Doc<'_>, sels: &[DocSel], seen: &mut u64, depth: u8) -> bo
             DocSel::Inline(i) => doc.inlines[i as usize].set,
             DocSel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
-                let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
                     continue;
                 };
                 frag.set

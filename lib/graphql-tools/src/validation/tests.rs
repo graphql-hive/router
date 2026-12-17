@@ -628,3 +628,31 @@ fn many_variables_same_errors() {
         ["There can only be one variable named \"$v3\"."]
     );
 }
+
+// a nested conflict points at both fields, not the first one twice
+#[test]
+fn nested_conflict_points_at_both_fields() {
+    let sdl_text = "type Query { a: T b: T } type T { x: Int y: Int }";
+    let ast = sdl::parse(sdl_text).unwrap();
+    let schema = super::Schema::new(&ast);
+    let doc = super::parse("{\n  f: a { v: x }\n  f: a { v: y }\n}").unwrap();
+    let errors = super::validate(&schema, &doc, &Options::default());
+    let locs: Vec<_> = errors
+        .into_iter()
+        .filter(|e| e.code == "OverlappingFieldsCanBeMerged")
+        .map(|e| e.locations)
+        .collect();
+    assert_eq!(locs, vec![vec![(2, 3), (2, 10), (3, 3), (2, 10)]]);
+}
+
+// a location listed twice counts once
+#[test]
+fn repeated_directive_location_still_allows_it() {
+    let errors = run(
+        "directive @d on FIELD | FIELD type Query { a: Int }",
+        "{ a @d }",
+        &Options::default(),
+        "KnownDirectives",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}

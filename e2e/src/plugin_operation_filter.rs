@@ -501,6 +501,111 @@ mod plugin_operation_filter_e2e_tests {
         );
     }
 
+    // nulls `User.name` with an error, and tries the same on `__typename` (it stays, no error)
+    #[derive(Default)]
+    struct NullWithErrorPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for NullWithErrorPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_null_with_error"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            payload.on_end(|mut payload| {
+                let mut root = payload.data.root_mut().unwrap();
+                let mut me = root.field_mut("me").unwrap();
+                let mut me = me.as_object_mut().unwrap();
+                me.field_mut("__typename")
+                    .unwrap()
+                    .set_null_with_error("typename");
+                me.field_mut("name").unwrap().set_null_with_error("private");
+                payload.proceed()
+            })
+        }
+    }
+
+    // says which errors its end hook sees
+    #[derive(Default)]
+    struct SeenErrorsPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SeenErrorsPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_seen_errors"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            payload.on_end(|mut payload| {
+                let seen: Vec<String> = payload.errors.iter().map(|e| e.message.clone()).collect();
+                payload.add_extension("seen_errors", seen);
+                payload.proceed()
+            })
+        }
+    }
+
+    // a null set with an error on `__typename` does nothing, and an error a plugin adds that
+    // way is in the errors the next plugin's end hook reads
+    #[ntex::test]
+    async fn errors_with_nulls_reach_the_next_plugin() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_null_with_error:
+                        enabled: true
+                    test_seen_errors:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<NullWithErrorPlugin>()
+            .register_plugin::<SeenErrorsPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_graphql_request("{ me { __typename name } }", None, None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(
+            body["data"],
+            json!({ "me": { "__typename": "User", "name": null } }),
+            "{body}"
+        );
+        assert_eq!(body["errors"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["errors"][0]["message"], "private", "{body}");
+        assert_eq!(
+            body["extensions"]["seen_errors"],
+            json!(["private"]),
+            "{body}"
+        );
+    }
+
     // takes out `Product.weight`, which the router still fetches for `shippingEstimate`, and
     // reads it in on_execute's end
     #[derive(Default)]

@@ -89,6 +89,7 @@ impl<'a> OperationView<'a> {
                 schema,
                 variables,
                 doc: Some(doc),
+                vars: doc.vars(op.vars),
                 without_introspection,
             },
         };
@@ -121,6 +122,7 @@ impl<'a> OperationView<'a> {
                 schema,
                 variables: None,
                 doc: None,
+                vars: &[],
                 without_introspection: true,
             },
         }
@@ -645,6 +647,8 @@ struct Ctx<'a> {
     variables: Option<&'a VariablesMap>,
     /// The router's parse of the client's text, for `Source::Parsed`
     doc: Option<&'a Doc<'a>>,
+    /// The operation's variable definitions, for the defaults of the ones not sent
+    vars: &'a [DocVarDef<'a>],
     /// Leave out `__schema` and `__type`: the operation the router runs doesn't plan them
     without_introspection: bool,
 }
@@ -664,7 +668,20 @@ impl<'a> Ctx<'a> {
         directives.iter().all(|directive| {
             let condition = || {
                 let arg = doc.args(directive.args).iter().find(|a| a.name == "if")?;
-                InputValueRef::doc(self.variables, Strings::Operation(doc), &arg.value).as_bool()
+                let mut value = &arg.value;
+                // a variable not sent reads as its default
+                if let DocValue::Var(name) = value {
+                    let sent = self.variables.is_some_and(|v| v.contains_key(*name));
+                    if !sent {
+                        value = self
+                            .vars
+                            .iter()
+                            .find(|d| d.name == *name)?
+                            .default
+                            .as_ref()?;
+                    }
+                }
+                InputValueRef::doc(self.variables, Strings::Operation(doc), value).as_bool()
             };
             match directive.name {
                 "skip" => condition() != Some(true),
@@ -754,6 +771,20 @@ mod tests {
         let mut seen = Vec::new();
         view.walk_fields(|field| seen.push(format!("{}.{}", field.parent_type(), field.name())));
         assert_eq!(seen, ["Query.node", "User.friends", "User.id"]);
+    }
+
+    // a condition variable not sent reads as its default
+    #[test]
+    fn condition_variables_fall_back_to_their_defaults() {
+        with_operation(
+            "query($inc: Boolean! = true, $sk: Boolean = true) { a: node(id: 1) @include(if: $inc) { id } b: node(id: 2) @skip(if: $sk) { id } }",
+            "{}",
+            |operation| {
+                let mut included = Vec::new();
+                operation.walk_fields(|field| included.push(field.is_included()));
+                assert_eq!(included, [true, true, false, false]);
+            },
+        );
     }
 
     // `@include(if: null)` leaves the field out, same as when it runs

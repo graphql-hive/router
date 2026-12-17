@@ -601,14 +601,20 @@ impl<'s, 'o> Planner<'s, 'o> {
         true
     }
 
-    /// Closes the range of fetches `replayed` noted for this list, when it opened it
-    fn replayed_end(&mut self, e: &Escape, fp: u32, fetch: u32, conds: u32, start: u32) {
+    /// Closes the range of fetches `replayed` noted for this list, when it opened it.
+    /// `ctx`: it linked @fromContext values, which hang off this branch's own path, so
+    /// another branch has to plan it again to link its own.
+    fn replayed_end(&mut self, e: &Escape, fp: u32, fetch: u32, conds: u32, start: u32, ctx: bool) {
         let key = Self::replay_key(e, fp, fetch, conds);
         let end = self.replays.narrowed.len() as u32;
         let multi = self.multi_at();
-        if let Some(d) = self.replays.done.get_mut(&key).filter(|d| d.start == start) {
-            d.end = end;
-            d.multi.1 = multi;
+        let Some(d) = self.replays.done.get_mut(&key).filter(|d| d.start == start) else {
+            return;
+        };
+        d.end = end;
+        d.multi.1 = multi;
+        if ctx {
+            d.start = NONE;
         }
     }
 
@@ -690,8 +696,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 self.replays.filters.truncate(mark);
             } else {
                 let start = self.replays.narrowed.len() as u32;
+                let links = self.replays.ctx_links;
                 self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
-                self.replayed_end(&e, fp, c.fetch, econds, start);
+                let ctx = self.replays.ctx_links != links;
+                self.replayed_end(&e, fp, c.fetch, econds, start, ctx);
             }
         }
     }

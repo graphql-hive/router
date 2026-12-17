@@ -62,7 +62,7 @@ pub(super) fn ctx_template(
 }
 
 /// `text`, an entity request, without the `... on T` parts for the types of `all` other
-/// than `name` (quoted) and without definitions of the variables that leaves unused.
+/// than `name` (quoted) and without the fragments and variable definitions that leaves unused.
 pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
     let call = format!("_entities(representations:${reps}){{");
     let at = text.find(&call)? + call.len();
@@ -98,7 +98,8 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
     // drop definitions of what's no longer used
     let rest = body.strip_prefix("query(")?;
     let end = matching(rest, b'(', b')')?;
-    let after = &rest[end + 1..];
+    let after = used_fragments(&rest[end + 1..])?;
+    let after = after.as_str();
     let defs: Vec<&str> = split_top(&rest[..end], b',')
         .into_iter()
         .filter(|d| {
@@ -111,6 +112,63 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
     } else {
         format!("query({}){after}", defs.join(","))
     })
+}
+
+/// `s`, an operation's selection set and the fragment definitions after it, without the
+/// fragments nothing spreads any more (an unused one makes the request invalid)
+fn used_fragments(s: &str) -> Option<String> {
+    let op_end = 2 + matching(s.get(1..)?, b'{', b'}')?;
+    let (op, mut rest) = s.split_at(op_end);
+    // (name, definition with the space in front of it)
+    let mut defs = Vec::new();
+    while !rest.trim_start().is_empty() {
+        let start = rest.len() - rest.trim_start().len();
+        let open = start + rest[start..].find('{')?;
+        let close = open + 1 + matching(&rest[open + 1..], b'{', b'}')?;
+        let name = rest[start..].strip_prefix("fragment ")?.split(' ').next()?;
+        defs.push((name, &rest[..=close]));
+        rest = &rest[close + 1..];
+    }
+    // what the operation reaches, through the fragments it reaches too
+    let mut kept = vec![false; defs.len()];
+    let mut reached = vec![op];
+    while let Some(from) = reached.pop() {
+        for (i, &(name, def)) in defs.iter().enumerate() {
+            if !kept[i] && spreads(from, name) {
+                kept[i] = true;
+                reached.push(def);
+            }
+        }
+    }
+    let mut out = op.to_string();
+    for (&(_, def), _) in defs.iter().zip(&kept).filter(|(_, &k)| k) {
+        out.push_str(def);
+    }
+    Some(out)
+}
+
+/// Whether `text` has `...name` (the whole name); one inside a string isn't one
+fn spreads(text: &str, name: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            i = skip_string(b, i) + 1;
+            continue;
+        }
+        if !b[i..].starts_with(b"...") {
+            i += 1;
+            continue;
+        }
+        let rest = text[i + 3..].trim_start();
+        let whole =
+            |after: &str| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if rest.strip_prefix(name).is_some_and(whole) {
+            return true;
+        }
+        i += 3;
+    }
+    false
 }
 
 /// Whether `text` has `$name` (the whole name); a `$` inside a string (`"$s"`) isn't one
@@ -453,6 +511,24 @@ mod tests {
         assert!(super::ctx_template(text, &grouped).is_some());
         let clash = text.replace("$s", "$representations_0");
         assert!(super::ctx_template(&clash, &grouped).is_none(), "{clash}");
+    }
+
+    // dropping a type's part drops the fragments only it spread, and the variables only they
+    // read: an unused fragment makes the request invalid
+    #[test]
+    fn only_types_drops_fragments_left_unused() {
+        let text = "query($r:[_Any!]!,$c:String!,$s:Int){_entities(representations:$r){...on Book{price(ctx:$c)} ...on Movie{a:related{...MF} b:related{...MF}}}} fragment MF on Movie{title(s:$s) ...ID} fragment ID on Movie{id}";
+        let all: [&[u8]; 2] = [b"\"Book\"", b"\"Movie\""];
+        let book = super::only_types(text, "r", all[0], &all).unwrap();
+        assert_eq!(
+            book,
+            "query($r:[_Any!]!,$c:String!){_entities(representations:$r){...on Book{price(ctx:$c)}}}"
+        );
+        let movie = super::only_types(text, "r", all[1], &all).unwrap();
+        assert_eq!(
+            movie,
+            "query($r:[_Any!]!,$s:Int){_entities(representations:$r){...on Movie{a:related{...MF} b:related{...MF}}}} fragment MF on Movie{title(s:$s) ...ID} fragment ID on Movie{id}"
+        );
     }
 
     #[test]

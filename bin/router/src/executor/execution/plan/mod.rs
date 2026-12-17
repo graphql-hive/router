@@ -327,6 +327,8 @@ impl RunBuffers {
         self.errors_before = false;
         self.failed_requests.clear();
         self.seen.clear();
+        self.sources.clear();
+        self.reuse_found.clear();
         self.parts.clear();
         self.parts_left.clear();
         self.found.clear();
@@ -335,8 +337,22 @@ impl RunBuffers {
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
+        // a map's slot is its entry plus a control byte
+        let map = |cap: usize, entry: usize| cap * (entry + 1);
+        // the per-alias lists are cleared, their own lists stay: one pass over the requests
+        let targets: usize = self.targets.iter().map(Vec::capacity).sum();
+        let cells = self.found.capacity()
+            + self.frontier.capacity()
+            + self.next.capacity()
+            + self.reuse_found.capacity();
         self.errors.capacity()
-            + (self.found.capacity() + self.frontier.capacity() + self.next.capacity()) * 16
+            + cells * size_of::<Cell>()
+            + map(self.seen.capacity(), size_of::<(u64, u32)>())
+            + map(self.sources.capacity(), size_of::<(u64, u64)>())
+            + (self.targets.capacity() + targets) * size_of::<Vec<(u32, u32)>>()
+            + self.var_spans.capacity() * size_of::<Option<(u32, u32)>>()
+            + self.failed_requests.capacity() * 4
+            + self.parts.capacity() * size_of::<(u32, Group)>()
     }
 }
 

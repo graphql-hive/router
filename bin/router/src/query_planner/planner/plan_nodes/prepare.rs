@@ -53,7 +53,7 @@ fn root_response_keys(text: &str) -> Box<[String]> {
                 Sel::Inline(i) => collect(doc, doc.inlines[i as usize].set, out),
                 Sel::Spread(i) => {
                     let name = doc.spreads[i as usize].name;
-                    if let Some(frag) = doc.frags.iter().find(|f| f.name == name) {
+                    if let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) {
                         collect(doc, frag.set, out)
                     }
                 }

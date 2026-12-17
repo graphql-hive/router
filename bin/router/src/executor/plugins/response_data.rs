@@ -111,6 +111,12 @@ impl<'exec> ResponseData<'exec> {
         }
     }
 
+    /// Takes the errors `set_null_with_error` added so far, so the next plugin sees them in
+    /// its payload's errors
+    pub(crate) fn take_errors(&mut self) -> Vec<GraphQLError> {
+        std::mem::take(&mut self.edits.errors)
+    }
+
     /// The run back, with the changes for the writer and the errors plugins attached
     pub(crate) fn into_parts(
         self,
@@ -778,10 +784,11 @@ impl<'a> ValueMut<'a> {
             EntryKind::Enum => self.run.program.enums[e.child as usize]
                 .iter()
                 .any(|v| **v == *json),
-            // an object where one is now: a custom scalar, or the root's introspection
+            // a custom scalar takes any JSON, and the root's introspection an object where one
+            // is now
             _ => {
                 !matches!(json.first(), Some(b'{' | b'['))
-                    || is_custom(self.val.cell)
+                    || e.child == 1
                     || matches!(self.val.cell, Cell::Raw(span) if self.run.arena.json(span).first() == Some(&b'{'))
             }
         };
@@ -806,8 +813,11 @@ impl<'a> ValueMut<'a> {
     }
 
     /// [`set_null`](Self::set_null), and adds `error` to the response's errors with the path
-    /// of this value
+    /// of this value. On `__typename` it does nothing, no error either.
     pub fn set_null_with_error(&mut self, error: impl Into<GraphQLError>) {
+        if self.val.e.kind == EntryKind::Typename {
+            return;
+        }
         self.set_null();
         let mut error = error.into();
         error.path = Some(self.path());
@@ -867,9 +877,4 @@ impl<'a> ValueMut<'a> {
         let list = self.view().as_list()?;
         Some((list.start, list.len))
     }
-}
-
-/// A custom scalar the subgraph sent as an object or a list: it takes any JSON
-fn is_custom(cell: Cell) -> bool {
-    matches!(cell, Cell::List { .. } | Cell::Object { .. })
 }

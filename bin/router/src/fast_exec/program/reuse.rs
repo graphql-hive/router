@@ -355,7 +355,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if node.first_child != NONE {
             return None;
         }
-        let owned = |name: u32| ty != NONE && s.field(ty, name).is_some_and(|f| s.owns(f, sg));
+        let owns = |t: TypeId, name: u32| s.field(t, name).is_some_and(|f| s.owns(f, sg));
+        // on an interface or union the objects decide: one with the field external (only
+        // there through `@provides`) doesn't resolve it itself
+        let owned = |name: u32| {
+            ty != NONE
+                && owns(ty, name)
+                && (!s.is_abstract(ty)
+                    || (s.possible_all(ty).iter()).all(|&t| !s.in_sg(t, sg) || owns(t, name)))
+        };
         match node.kind {
             SelectionKind::Field(fid) => {
                 let f = &op.fields[fid as usize];

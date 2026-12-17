@@ -103,7 +103,8 @@ pub fn any_of_for<'o>(
 /// for)? Such a fetch only has to run when one that needs it does.
 pub fn keys_only(p: &Plan<'_, '_>, n: u32) -> bool {
     p.children(n).all(|c| match p.nodes[c as usize].kind {
-        SelectionKind::Added(_) => true,
+        // `Req` is a planner-added field too, just aliased or with arguments
+        SelectionKind::Added(_) | SelectionKind::Req(_) => true,
         SelectionKind::Inline(_)
         | SelectionKind::On(_)
         | SelectionKind::Cond(_)

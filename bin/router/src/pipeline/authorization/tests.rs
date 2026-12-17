@@ -1375,34 +1375,7 @@ mod mutations {
             type Product { id: ID! @authenticated name: String }
         "#,
         );
-        let rejected = |query: &'static str, defer: bool| {
-            let mut payload = supergraph_data.normalize(query);
-            payload.may_defer = defer;
-            let user_context = UserAuthContext::from_jwt(
-                &JwtRequestDetails::Unauthenticated,
-                &supergraph_data.auth_metadata,
-            );
-            let variables = Default::default();
-            let output = filter_unauthorized(
-                &payload,
-                &supergraph_data.auth_metadata,
-                &supergraph_data.schema_metadata,
-                &variables,
-                &user_context,
-                true,
-            )
-            .unwrap()
-            .unwrap();
-            let fields = &payload.parsed.doc().fields;
-            let names = output
-                .rejected_fields
-                .iter()
-                .map(|&i| fields[i as usize].name)
-                .collect::<Vec<_>>();
-            let mut names = names;
-            names.sort_unstable();
-            names.join(",")
-        };
+        let rejected = |query, defer| rejected_fields(&supergraph_data, query, defer);
         let split = "mutation { create { name } create { id } }";
         assert_eq!(rejected(split, false), "create,create,id");
         let merged = "mutation { create { name id } }";
@@ -1410,6 +1383,64 @@ mod mutations {
         // the deferred copy goes, the primary one stays
         let deferred = "mutation { create { name } ... @defer { create { id } } }";
         assert_eq!(rejected(deferred, true), "create,id");
+    }
+
+    // the primary `user` is nulled, so the deferred copy has nothing to fill in: out of the
+    // requests too
+    #[test]
+    fn deferred_copy_goes_with_the_primary_one() {
+        let supergraph_data = build_supergraph_data(
+            r#"
+            type Query { user: User }
+            type User { secret: String! @authenticated public: String }
+        "#,
+        );
+        let query = "{ user { secret } ... @defer { user { public } } }";
+        assert_eq!(
+            rejected_fields(&supergraph_data, query, true),
+            "secret,user,user"
+        );
+    }
+
+    // with validation skipped only the last fragment of a name was checked for cycles, so
+    // the walk has to pick that one too. The first `F` spreads itself.
+    #[test]
+    fn duplicate_fragment_names_use_the_last_one() {
+        let supergraph_data = build_supergraph_data(
+            r#"
+            type Query { user: User }
+            type User { id: ID friends: [User] secret: String @authenticated }
+        "#,
+        );
+        let query = "query { user { ...F secret } } fragment F on User { friends { ...F } } fragment F on User { id }";
+        assert_eq!(rejected_fields(&supergraph_data, query, false), "secret");
+    }
+
+    /// The written fields left out of the requests for an unauthenticated user, sorted
+    fn rejected_fields(data: &SupergraphTestData, query: &'static str, defer: bool) -> String {
+        let mut payload = data.normalize(query);
+        payload.may_defer = defer;
+        let user_context =
+            UserAuthContext::from_jwt(&JwtRequestDetails::Unauthenticated, &data.auth_metadata);
+        let variables = Default::default();
+        let output = filter_unauthorized(
+            &payload,
+            &data.auth_metadata,
+            &data.schema_metadata,
+            &variables,
+            &user_context,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let fields = &payload.parsed.doc().fields;
+        let mut names = output
+            .rejected_fields
+            .iter()
+            .map(|&i| fields[i as usize].name)
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.join(",")
     }
 
     static MUTATION_SCHEMA: &str = r#"

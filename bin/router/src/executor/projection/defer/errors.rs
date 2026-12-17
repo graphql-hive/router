@@ -52,7 +52,7 @@ impl<'a> Incremental<'a> {
     /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
     /// list indexes on the way counted
     pub(super) fn matched_len(run: &OperationRun, layout: u32, part: u32, path: &[Seg]) -> usize {
-        let w = PartWriter::new(run, None, part, Vec::new());
+        let w = PartWriter::new(run, None, part, None, Vec::new());
         Self::match_from(&w, Some(layout), part, path, 0)
     }
 

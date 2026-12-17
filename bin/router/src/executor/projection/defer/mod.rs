@@ -13,7 +13,7 @@ use crate::executor::projection::response::{
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, ExecutionProgram, DEFER_ATOM, NO_FIELD};
+use crate::fast_exec::program::{json_string, ExecutionProgram, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
@@ -123,6 +123,8 @@ struct PartWriter<'r, 'p, 's> {
     rejected: Option<&'r Trie<'r>>,
     /// The part being written, `NONE` for the primary one
     ctx: u32,
+    /// The parts written with data before this one: (block, its object)
+    went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
     path: Vec<u8>,
     found: Vec<DeferInstance>,
     /// Entries this part wrote so far
@@ -175,6 +177,8 @@ pub(crate) struct Incremental<'a> {
     /// together
     ready_at: Vec<u64>,
     steps: u64,
+    /// The parts written with data so far: (block, its object)
+    went_out: rustc_hash::FxHashSet<(u32, u32)>,
     /// Errors of the parts out so far
     pub(crate) error_count: usize,
     /// Masking, applied as errors go out (after the plugins' hooks saw them)
@@ -235,6 +239,7 @@ impl<'a> Incremental<'a> {
             errors: all,
             ready_at: vec![u64::MAX; blocks + 1],
             steps: 0,
+            went_out: Default::default(),
             error_count: 0,
             masking: None,
             record: None,

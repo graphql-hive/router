@@ -605,7 +605,7 @@ fn gather<'d>(
             }
             DocSel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
-                let Some(fragment) = doc.frags.iter().find(|f| f.name == name) else {
+                let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) else {
                     continue;
                 };
                 (Some(fragment.cond), fragment.set)

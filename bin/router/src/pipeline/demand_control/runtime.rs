@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::formula::{MISSING_TRUE, NULL_OR_MISSING_TRUE};
+use super::formula::{MISSING_TRUE, NONE_OF, NULL_OR_MISSING_TRUE};
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlConfig, DemandControlExposeHeadersConfig,
     DemandControlMode,
@@ -432,7 +432,7 @@ fn path_groups<'d>(
             }
             doc::Sel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
-                if let Some(fr) = doc.frags.iter().find(|fr| fr.name == name) {
+                if let Some(fr) = doc.frags.iter().rfind(|fr| fr.name == name) {
                     path_groups(doc, fr.set, keys, on, out, depth + 1);
                 }
             }
@@ -496,7 +496,7 @@ fn router_vars(program: &ExecutionProgram, expr: CostExpr) -> CostExpr {
                     return;
                 };
                 let side = |wanted: bool, e: &CostExpr| CostExpr::AnyOf {
-                    groups: atom_groups(program, var as u16, wanted, false),
+                    groups: atom_groups(program, var as u16, wanted),
                     expr: Box::new(e.clone()),
                 };
                 *expr = CostExpr::Add(vec![side(true, if_true), side(false, if_false)]);
@@ -511,17 +511,19 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
     let Some(ids) = when else {
         return expr;
     };
+    // one group per condition: a router variable stays one name, so many of them in one
+    // condition don't multiply the groups
     let mut groups = Vec::new();
     for &id in ids.iter() {
-        let mut cond = vec![ConditionGroup::default()];
+        let (mut include_if, mut skip_if) = (Vec::new(), Vec::new());
         for &(var, wanted) in program.conds[id as usize].iter() {
-            let atom = atom_groups(program, var, wanted, false);
-            cond = cond
-                .iter()
-                .flat_map(|a| atom.iter().filter_map(move |b| a.and(b)))
-                .collect();
+            let name = cond_name(program, var, false);
+            match wanted {
+                true => include_if.push(name),
+                false => skip_if.push(name),
+            }
         }
-        groups.extend(cond);
+        groups.extend(ConditionGroup::new(include_if, skip_if));
     }
     CostExpr::AnyOf {
         groups,
@@ -529,50 +531,42 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
     }
 }
 
-/// When variable `var` is `wanted`, as groups of the client's variables (any of them). The
-/// router's own variables aren't in the request: one is `true` when not all of its `none_of`
-/// hold. `defer_none`: it's an atom of a `none_of` made by `@defer(if:)`.
-fn atom_groups(
-    program: &ExecutionProgram,
-    var: u16,
-    wanted: bool,
-    defer_none: bool,
-) -> Vec<ConditionGroup> {
+/// When variable `var` is `wanted`, as groups of the client's variables (any of them)
+fn atom_groups(program: &ExecutionProgram, var: u16, wanted: bool) -> Vec<ConditionGroup> {
+    let name = cond_name(program, var, false);
+    let (include_if, skip_if) = match wanted {
+        true => (vec![name], vec![]),
+        false => (vec![], vec![name]),
+    };
+    ConditionGroup::new(include_if, skip_if)
+        .into_iter()
+        .collect()
+}
+
+/// How a condition group names variable `var`. The router's own variables aren't in the
+/// request: one is true when not all of its `none_of` hold, written out as `NONE_OF`.
+/// `defer_none`: it's an atom of a `none_of` made by `@defer(if:)`.
+fn cond_name(program: &ExecutionProgram, var: u16, defer_none: bool) -> String {
     let v = &program.vars[var as usize];
     let Some(atoms) = &v.none_of else {
         // read like the run does: a `@defer(if: $d)` variable not sent is true (its default),
         // and sent as null it's true too in the conditions `@defer(if:)` makes
         let defer_var = program.blocks.iter().any(|b| b.var == Some(var));
-        let name = match (defer_none && defer_var, v.default_bool == Some(true)) {
+        return match (defer_none && defer_var, v.default_bool == Some(true)) {
             (true, _) => format!("{NULL_OR_MISSING_TRUE}{}", v.name),
             (false, true) => format!("{MISSING_TRUE}{}", v.name),
             (false, false) => v.name.to_string(),
         };
-        let (include_if, skip_if) = match wanted {
-            true => (vec![name], vec![]),
-            false => (vec![], vec![name]),
-        };
-        return ConditionGroup::new(include_if, skip_if)
-            .into_iter()
-            .collect();
     };
-    if wanted {
-        // one of them doesn't hold
-        return atoms
-            .iter()
-            .flat_map(|&(a, w)| atom_groups(program, a, !w, v.defer_none))
-            .collect();
+    let mut name = NONE_OF.to_string();
+    for (i, &(a, w)) in atoms.iter().enumerate() {
+        if i > 0 {
+            name.push(',');
+        }
+        name.push(if w { '+' } else { '-' });
+        name.push_str(&cond_name(program, a, v.defer_none));
     }
-    // all of them hold
-    let mut all = vec![ConditionGroup::default()];
-    for &(a, w) in atoms.iter() {
-        let atom = atom_groups(program, a, w, v.defer_none);
-        all = all
-            .iter()
-            .flat_map(|g| atom.iter().filter_map(move |b| g.and(b)))
-            .collect();
-    }
-    all
+    name
 }
 
 #[cfg(test)]
@@ -626,5 +620,99 @@ type Node @join__type(graph: A) { id: ID next: Node }
         let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
         // node and 56 nexts, one each
         assert_eq!(cost.estimated_cost, 57);
+    }
+
+    /// The estimated cost of `query` on `sdl` for each of `variables`
+    fn estimates(sdl: &str, query: &str, variables: &[String]) -> Vec<u64> {
+        let parsed = Parsed::new(query.to_string().into()).unwrap();
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer: false,
+        };
+        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let state = SupergraphState::new(&crate::sdl::parse(sdl).unwrap());
+        let config: DemandControlConfig = sonic_rs::from_str(
+            r#"{"enabled":true,"operation_cost":{"max":1000,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
+        )
+        .unwrap();
+        let runtime =
+            DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
+        let plan = runtime.compile_program(&program, parsed.doc(), None, "Mutation", &state);
+        variables
+            .iter()
+            .map(|v| {
+                let variables = CoerceVariablesPayload {
+                    variables_map: Some(sonic_rs::from_str(v).unwrap()),
+                };
+                evaluate_formula_plan(&plan, &state, &variables)
+                    .unwrap()
+                    .estimated_cost
+            })
+            .collect()
+    }
+
+    const MUTATION_SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { x: Int }
+type Mutation @join__type(graph: A) { m: Int }
+"#;
+
+    fn repeated_mutation(n: usize) -> String {
+        let vars: String = (0..n)
+            .map(|k| format!("$a{k}: Boolean! $b{k}: Boolean! "))
+            .collect();
+        let fields: String = (0..n)
+            .map(|k| format!("m @include(if: $a{k}) @skip(if: $b{k}) "))
+            .collect();
+        format!("mutation({vars}) {{ {fields} }}")
+    }
+
+    // each copy of a conditional mutation field is guarded by "none of the earlier ones ran":
+    // those guards stay one name each, they used to double the condition groups per copy
+    #[test]
+    fn repeated_conditional_mutation_stays_linear() {
+        let started = std::time::Instant::now();
+        let n = 26;
+        let all_off: String = (0..n)
+            .map(|k| format!("\"a{k}\":false,\"b{k}\":false,"))
+            .collect();
+        let costs = estimates(
+            MUTATION_SDL,
+            &repeated_mutation(n),
+            &[format!("{{{}}}", all_off.trim_end_matches(','))],
+        );
+        assert_eq!(costs, [0]);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+
+        // and still exact: it costs when any copy runs, nothing otherwise
+        let n = 3;
+        let assignments: Vec<u32> = (0..1 << (2 * n)).collect();
+        let variables: Vec<String> = assignments
+            .iter()
+            .map(|bits| {
+                let flags: Vec<String> = (0..2 * n)
+                    .map(|i| {
+                        let name = format!("{}{}", if i % 2 == 0 { 'a' } else { 'b' }, i / 2);
+                        format!("\"{name}\":{}", bits >> i & 1 == 1)
+                    })
+                    .collect();
+                format!("{{{}}}", flags.join(","))
+            })
+            .collect();
+        let costs = estimates(MUTATION_SDL, &repeated_mutation(n), &variables);
+        let runs =
+            |bits: u32| (0..n).any(|k| bits >> (2 * k) & 1 == 1 && bits >> (2 * k + 1) & 1 == 0);
+        let one = costs[1];
+        assert!(one > 0);
+        for (bits, cost) in assignments.iter().zip(costs) {
+            let expected = if runs(*bits) { one } else { 0 };
+            assert_eq!(cost, expected, "{bits:b}");
+        }
     }
 }

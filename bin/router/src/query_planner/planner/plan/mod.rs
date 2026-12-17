@@ -1142,6 +1142,9 @@ struct Replays {
     filters: Vec<(TypeId, TypeId)>,
     /// first pass: every escape placed into an entity fetch (see `skipped`)
     placed: Vec<(u32, SelectionContext, Escape)>,
+    /// @fromContext values linked so far (`ctx_link_at`): a list that linked some is planned
+    /// again for each branch, see `replayed_end`
+    ctx_links: u32,
 }
 
 impl Replays {
@@ -1155,6 +1158,7 @@ impl Replays {
             skipped: Vec::new(),
             filters: Vec::new(),
             placed: Vec::new(),
+            ctx_links: 0,
         }
     }
 }

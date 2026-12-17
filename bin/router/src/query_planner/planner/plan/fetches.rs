@@ -689,11 +689,16 @@ impl<'s, 'o> Planner<'s, 'o> {
         while c != NONE {
             let next = self.plan.nodes[c as usize].next_sibling;
             let kind = self.plan.nodes[c as usize].kind;
-            match self
+            let found = self
                 .plan
                 .children(dst)
-                .find(|&d| self.plan.nodes[d as usize].kind == kind)
-            {
+                .find(|&d| self.plan.nodes[d as usize].kind == kind);
+            if let SelectionKind::Unit(u, _) = kind {
+                if !self.plan.unit_objs.is_empty() {
+                    self.move_unit_objs(dst, src, u, found.is_some());
+                }
+            }
+            match found {
                 Some(d) => self.graft(d, c),
                 None => {
                     self.plan.nodes[c as usize].next_sibling = NONE;
@@ -707,6 +712,34 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
             }
             c = next;
+        }
+    }
+
+    /// Unit `u` moves from under `src` to under `dst` (`in_dst`: it's there already): the
+    /// object types it's asked for go along. No entry means all of them.
+    fn move_unit_objs(&mut self, dst: u32, src: u32, u: u32, in_dst: bool) {
+        let from = self.plan.unit_objs.remove(&(src, u));
+        if !in_dst {
+            if let Some(o) = from {
+                self.plan.unit_objs.insert((dst, u), o);
+            }
+            return;
+        }
+        // already asked for on all types under `dst`
+        let Some(to) = self.plan.unit_objs.get_mut(&(dst, u)) else {
+            return;
+        };
+        let Some(o) = from.filter(|o| !o.is_empty()) else {
+            to.clear(); // asked for on all types under `src`
+            return;
+        };
+        if to.is_empty() {
+            return;
+        }
+        for t in o {
+            if !to.contains(&t) {
+                to.push(t);
+            }
         }
     }
 

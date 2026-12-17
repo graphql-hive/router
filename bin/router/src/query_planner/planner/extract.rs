@@ -137,7 +137,7 @@ impl<'d, 'a> Extractor<'d, 'a> {
                         continue;
                     }
                     self.seen.push(name);
-                    if let Some(fragment) = doc.frags.iter().find(|f| f.name == name) {
+                    if let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) {
                         self.set(fragment.set, fragment.cond);
                     }
                 }

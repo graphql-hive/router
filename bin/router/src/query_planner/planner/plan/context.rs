@@ -390,6 +390,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         rf: u32,
     ) {
         let s = self.s;
+        self.replays.ctx_links += 1;
         for (j, a) in s.ctx_args[&(fd, sg)].iter().enumerate() {
             let (anc, t) = self.ctx_anc(rel, a.ctx);
             if anc == NONE {
