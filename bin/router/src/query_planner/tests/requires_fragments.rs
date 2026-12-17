@@ -98,23 +98,13 @@ fn requires_with_union_type_condition() -> Result<(), Box<dyn Error>> {
 
     [0] catalog
       out
-        {
-          products {
-            __typename
-            id
-            book { __typename ... on Media { __typename ... on Book { title } } }
-          }
-        }
+        { products { __typename id book { title } } }
 
     [1] pricing   after [0]
       merge
         products.@
       in
-        ... on Product {
-          __typename
-          id
-          book { __typename ... on Media { __typename ... on Book { title } } }
-        }
+        ... on Product { __typename id book { title } }
       out
         ... on Product { price }
     ");
@@ -152,7 +142,7 @@ fn requires_root_fragment_on_inapplicable_type() -> Result<(), Box<dyn Error>> {
       merge
         products.@
       in
-        ... on Product { __typename upc __typename ... on Product { price } ... on Other { price } }
+        ... on Product { __typename upc price }
       out
         ... on Product { isExpensive }
     ");

@@ -1053,6 +1053,7 @@ fn finish<'a>(
     for (fid, g, r, tid) in p.requires {
         let sel = parse_key(s, r)?;
         known_fields(s, tid, &sel)?;
+        let sel = inline_on(s, tid, sel);
         s.requires.insert((fid, g), sel);
     }
     for (fid, g, text) in p.ctx_args {
@@ -1215,6 +1216,46 @@ fn read_field_set<'l, 'a>(
         return Err(format!("malformed field set \"{text}\""));
     }
     Ok(sel)
+}
+
+/// `... on U { }` on an object `t` that `U` covers becomes `t`'s own fields, and one that can't
+/// match goes: the representation has no `__typename` to test it with at such a place
+fn inline_on(s: &Schema<'_>, t: TypeId, sel: KeySel) -> KeySel {
+    let KeySel { fields, fargs, on, args } = sel;
+    let mut out = KeySel { fields: Vec::new(), fargs: Vec::new(), on: Vec::new(), args };
+    for ((n, sub), a) in fields.into_iter().zip(fargs) {
+        let ret = s.field(t, n).map_or(NONE, |f| s.fields[f as usize].ret);
+        let sub = if ret == NONE { sub } else { inline_on(s, ret, sub) };
+        add_field(&mut out, n, a, sub);
+    }
+    let obj = s.is_object(t);
+    for (tn, sub) in on {
+        let u = s.type_of_name[&tn];
+        if !obj {
+            out.on.push((tn, inline_on(s, u, sub)));
+        } else if u == t || s.types[u as usize].possible.iter().any(|&(o, _)| o == t) {
+            let sub = inline_on(s, t, sub);
+            for ((n, f), a) in sub.fields.into_iter().zip(sub.fargs) {
+                add_field(&mut out, n, a, f);
+            }
+        }
+    }
+    out
+}
+
+/// Adds field `n` to `sel`, merged into one already there with the same arguments
+fn add_field(sel: &mut KeySel, n: u32, a: String, sub: KeySel) {
+    let Some(i) = sel.fields.iter().zip(&sel.fargs).position(|((m, _), b)| *m == n && *b == a) else {
+        sel.fields.push((n, sub));
+        sel.fargs.push(a);
+        return;
+    };
+    let prev = &mut sel.fields[i].1;
+    prev.args |= sub.args;
+    for ((m, f), b) in sub.fields.into_iter().zip(sub.fargs) {
+        add_field(prev, m, b, f);
+    }
+    prev.on.extend(sub.on);
 }
 
 /// Every field a key / @requires / @provides field set names is on its type: one that isn't
