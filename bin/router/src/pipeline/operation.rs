@@ -424,14 +424,18 @@ pub(crate) async fn execute_operation<'exec>(
             shared_state
                 .in_flight_requests
                 .claim(fp)
-                .get_or_try_init_with_guard(|guard| exec(Some(guard)))
+                .get_or_try_init_with_guard(
+                    |guard| exec(Some(guard)),
+                    SharedRouterResponse::try_join,
+                )
                 .await?
         } else {
-            shared_state
+            let (response, role) = shared_state
                 .in_flight_requests
                 .claim(fp)
                 .get_or_try_init(|| exec(None))
-                .await?
+                .await?;
+            (Arc::unwrap_or_clone(response), role)
         };
         if role == InFlightRole::Joiner {
             shared_state
@@ -440,7 +444,7 @@ pub(crate) async fn execute_operation<'exec>(
                 .request_dedupe
                 .record_joined(normalize_payload.operation_kind.as_str());
         }
-        Arc::unwrap_or_clone(shared_response)
+        shared_response
     } else {
         exec(None).await?
     };
