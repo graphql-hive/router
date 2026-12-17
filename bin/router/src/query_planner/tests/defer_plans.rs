@@ -698,44 +698,19 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
     fetches
       fetch               after
       [0] Subgraph1       -
-      [1] Subgraph3       [0]
-      [2] Subgraph2       [0]
-      [3] Subgraph1       [0]
-      [4] Subgraph2       [0]
-      [5] Subgraph3       [0]
-      [6] Subgraph3       [3]
+      [1] Subgraph2       [0]
+      [2] Subgraph1       [0]
+      [3] Subgraph2       [0]
+      [4] Subgraph3       [2]
+      [5] Subgraph3       [2]
 
     [0] Subgraph1
       out
-        {
-          t {
-            x
-            ... on T @include(if: $__none_0) { __typename id }
-            ... on T @include(if: $__none_2) {
-              u { a ... on U @include(if: $__none_0) { __typename id } __typename id }
-            }
-            __typename
-            id
-          }
-        }
+        { t { x ... on T @include(if: $__none_0) { __typename id } __typename id } }
 
-    [1] Subgraph3   after [0]
+    [1] Subgraph2   after [0]
       defer
-        [0] at t.u
-      merge
-        t.u
-      in
-        ... on U { __typename id }
-      out
-        ... on U {
-          ... on U @include(if: $__none_2) { ... on U @include(if: $__none_1) { ..._u32 } }
-          ... on U @include(if: $__none_3) { ... on U @include(if: $__none_1) { ..._u32 } }
-        }
-        fragment _u32 on U { b }
-
-    [2] Subgraph2   after [0]
-      defer
-        [1] at t
+        [0] at t
       merge
         t
       in
@@ -743,21 +718,17 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
       out
         ... on T { ... on T @include(if: $__none_1) { y } }
 
-    [3] Subgraph1   after [0]
+    [2] Subgraph1   after [0]
       defer
-        [2] at t
+        [1] at t
       merge
         t
       in
         ... on T { __typename id }
       out
-        ... on T {
-          ... on T @include(if: $__none_3) {
-            u { a ... on U @include(if: $__none_0) { __typename id } __typename id }
-          }
-        }
+        ... on T { u { a ... on U @include(if: $__none_0) { __typename id } __typename id } }
 
-    [4] Subgraph2   after [0]
+    [3] Subgraph2   after [0]
       merge
         t
       in
@@ -765,23 +736,25 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
       out
         ... on T { ... on T @include(if: $__none_0) { y } }
 
-    [5] Subgraph3   after [0]
-      merge
-        t.u
-      in
-        ... on U { __typename id }
-      out
-        ... on U { ... on U @include(if: $__none_2) { ... on U @include(if: $__none_0) { b } } }
-
-    [6] Subgraph3   after [3]
+    [4] Subgraph3   after [2]
       defer
-        [2] at t
+        [1] at t
       merge
         t.u
       in
         ... on U { __typename id }
       out
-        ... on U { ... on U @include(if: $__none_3) { ... on U @include(if: $__none_0) { b } } }
+        ... on U { ... on U @include(if: $__none_0) { b } }
+
+    [5] Subgraph3   after [2]
+      defer
+        [2] at t.u
+      merge
+        t.u
+      in
+        ... on U { __typename id }
+      out
+        ... on U { ... on U @include(if: $__none_1) { b } }
     ");
     Ok(())
 }

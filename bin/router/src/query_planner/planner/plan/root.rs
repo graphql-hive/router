@@ -1054,7 +1054,7 @@ fn same_key_fields(
 /// A root-level `... @defer` fragment, planned after the rest of the root
 impl<'s, 'o> Planner<'s, 'o> {
     /// Is there a `... @defer` anywhere in `set`, through fragments too?
-    fn defers_inside(&self, set: u32) -> bool {
+    pub(super) fn defers_inside(&self, set: u32) -> bool {
         let op = self.op;
         op.set(set).iter().any(|&sel| match sel {
             Sel::Field(fid) => {

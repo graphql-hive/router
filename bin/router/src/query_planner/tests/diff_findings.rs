@@ -428,3 +428,191 @@ fn root_defer_if_with_a_nested_defer_keeps_its_root_fetch() -> Result<(), Box<dy
     ");
     Ok(())
 }
+
+
+fn plan_gaps(query: &str) -> Result<String, Box<dyn Error>> {
+    init_logger();
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/defer-gaps.supergraph.graphql",
+        parse_operation(query),
+    )?;
+    Ok(format!("{}", plan))
+}
+
+/// `@defer(if: $v)` below the root with a `@defer` nested in it: the nested fetch waited on
+/// the not-deferred copy's fetch, which doesn't run when `$v`, and `likes` came back null
+#[test]
+fn defer_if_with_a_nested_defer_keeps_the_nested_fetch_behind_its_parent(
+) -> Result<(), Box<dyn Error>> {
+    let q = "query($v: Boolean!) { me { id ... @defer(if: $v) { posts { id ... @defer { likes } } } } }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [1]
+
+    [0] a
+      out
+        { me { id __typename } }
+
+    [1] b   after [0]
+      defer
+        [0] at me
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { posts { id __typename } }
+
+    [2] a   after [1]
+      defer
+        [1] at me.posts.@
+      merge
+        me.posts.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { likes }
+    ");
+    Ok(())
+}
+
+/// a deferred `@requires` field the primary part fetches for other objects only: Admins
+/// weren't sent to that fetch
+#[test]
+fn deferred_requires_field_fetched_for_other_objects() -> Result<(), Box<dyn Error>> {
+    let q = "{ accounts { title ... on Admin @defer { credit } ... on Guest { credit } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] b               [0]
+
+    [0] a
+      out
+        {
+          accounts {
+            title
+            ... on Admin { __typename id tier }
+            ... on Guest { __typename id tier }
+            __typename
+          }
+        }
+
+    [1] b   after [0]
+      defer
+        [0] at accounts.@
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id tier }
+      out
+        ... on Account { credit }
+
+    [2] b   after [0]
+      merge
+        accounts.@
+      in
+        ... on Guest { __typename id tier }
+      out
+        ... on Account { credit }
+    ");
+    Ok(())
+}
+
+/// a deferred list field another object's entity fetch has: Admins go into that fetch
+#[test]
+fn deferred_list_field_fetched_for_other_objects() -> Result<(), Box<dyn Error>> {
+    let q = "{ accounts { title ... on Admin @defer { items { price } } ... on Guest { items { id } } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [1]
+
+    [0] a
+      out
+        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        accounts.@
+      in
+        ... on Guest { __typename id } ... on Admin { __typename id }
+      out
+        ... on Account { items { id __typename } }
+
+    [2] a   after [1]
+      defer
+        [0] at accounts.@
+      merge
+        accounts.@.items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { price }
+    ");
+    Ok(())
+}
+
+/// the primary's subgraph keys `Row`, but the deferred field's subgraph has no key for it:
+/// planning failed
+#[test]
+fn deferred_root_field_its_subgraph_cant_be_keyed_into() -> Result<(), Box<dyn Error>> {
+    let q = "{ rows(n: 1) { x } ... @defer { rows(n: 1) { y } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               -
+
+    [0] b
+      defer
+        [0] at (root)
+      out
+        { rows(n: 1) { y } }
+
+    [1] a
+      out
+        { rows(n: 1) { x } }
+    ");
+    Ok(())
+}
+
+/// a deferred named fragment on an interface narrowing another interface: planned like the
+/// inline fragment, deferred (it went out with the primary part)
+#[test]
+fn deferred_spread_on_an_interface_narrowing_an_interface() -> Result<(), Box<dyn Error>> {
+    let inline = plan_gaps("{ nodes { id ... on Named @defer { name } } }")?;
+    for q in [
+        "{ nodes { id ...F @defer } } fragment F on Named { name }",
+        "{ nodes { id ... @defer { ...F } } } fragment F on Named { name }",
+    ] {
+        assert_eq!(plan_gaps(q)?, inline, "{q}");
+    }
+    insta::assert_snapshot!(inline, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { nodes { id ... on Named { __typename ... on User { __typename id } } __typename } }
+
+    [1] b   after [0]
+      defer
+        [0] at nodes.@
+      merge
+        nodes.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
+    Ok(())
+}

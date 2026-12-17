@@ -64,6 +64,15 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
             return c;
         };
+        // ponytail: a nested `@defer` in it would share its deferred copy's fetches, which
+        // wait on that copy's fetch: then only the deferred copy, as for a root one
+        let set = match id & SPREAD {
+            0 => self.op.inlines[id as usize].set,
+            _ => self.op.frags[self.op.spreads[(id & !SPREAD) as usize].frag as usize].set,
+        };
+        if self.defers_inside(set) {
+            return c;
+        }
         self.plan.defer_ifs = true;
         let atom = |want| cond::Atom { var: v, want };
         let (off, on) = (
@@ -113,12 +122,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
         let b = self.defer_walk.cur;
         let primary = self.primary_with(fid).filter(|&(f, _)| {
-            // only when that subgraph can get the deferred selection: a keyed type, or its
-            // own fields all the way down (nothing to jump from to another subgraph)
+            // only when that subgraph can get the deferred selection, by itself or through
+            // keys it can select
             let g = self.plan.fetches[f as usize].sg;
             let set = self.op.fields[fid as usize].set;
             let t = self.s.fields[fd as usize].ret;
-            set == NONE || self.key_for(t, g, g).is_some() || self.local_set(g, t, set)
+            set == NONE || self.reach(g, t, set)
         });
         if let Some((f, n)) = primary {
             // spelled another way: still that field, its selection goes in there
@@ -205,16 +214,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         let set = self.op.frags[self.op.spreads[sid as usize].frag as usize].set;
         match self.applies(c, t) {
             Apply::Skip => {}
-            // a fragment on an object type narrowing an abstract place (`...F` on `User` at a
-            // `Node`): deferred under `... on User`, like the inline fragment would be
-            Apply::Plain(_) if t != c.ty && self.s.is_object(t) => {
+            // a fragment narrowing an abstract place (`...F` on `User` or `Named` at a `Node`):
+            // deferred under `... on F's type`, like the inline fragment would be
+            Apply::Plain(ty) if t != c.ty => {
                 let node = self.get_or_append_child(c.node, SelectionKind::On(t));
-                let (root_obj, on) = (self.root_of(c, t), self.branch_on(c, t));
+                let outer = if self.s.is_object(t) { t } else { c.outer };
+                let (root_obj, on) = (self.root_of(c, ty), self.branch_on(c, t));
                 self.walk_set(
                     SelectionContext {
                         node,
-                        ty: t,
-                        outer: t,
+                        ty,
+                        outer,
                         root_obj,
                         on,
                         ..c
@@ -222,8 +232,6 @@ impl<'s, 'o> Planner<'s, 'o> {
                     set,
                 );
             }
-            // ponytail: one on an interface or union still goes out with the primary part
-            Apply::Plain(_) if t != c.ty => return false,
             Apply::Plain(_) => self.walk_set(c, set),
             Apply::Direct(o) => {
                 let node = if o == c.ty {
@@ -285,9 +293,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .any(|(n, sub)| *n == f.name && sub.fields.is_empty())
     }
 
-    /// Does subgraph `sg` own every field of `set` at `t`, down to the leaves or a type it can
-    /// key? A fragment goes by its own type condition
-    fn local_set(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
+    /// Can subgraph `sg` get every field of `set` at `t`: its own, or from an owner it can
+    /// jump to with a key it selects, all the way down? A fragment goes by its own type
+    fn reach(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
         let (s, op) = (self.s, self.op);
         op.set(set).iter().all(|&sel| match sel {
             Sel::Field(fid) => {
@@ -295,25 +303,30 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if f.name == s.typename {
                     return true;
                 }
-                let Some(fd) = s.field(t, f.name).filter(|&fd| s.owns(fd, sg)) else {
+                let Some(fd) = s.field(t, f.name) else {
                     return false;
                 };
                 let r = s.fields[fd as usize].ret;
-                f.set == NONE || self.key_for(r, sg, sg).is_some() || self.local_set(sg, r, f.set)
+                let below = |g| f.set == NONE || self.reach(g, r, f.set);
+                if s.owns(fd, sg) {
+                    return below(sg);
+                }
+                s.owners(fd)
+                    .iter()
+                    .any(|&o| self.key_for(t, o, sg).is_some() && below(o))
             }
             Sel::Inline(i) => {
                 let inl = &op.inlines[i as usize];
-                self.local_frag(sg, t, inl.cond, inl.set)
+                self.reach_frag(sg, t, inl.cond, inl.set)
             }
             Sel::Spread(sp) => {
                 let fr = &op.frags[op.spreads[sp as usize].frag as usize];
-                self.local_frag(sg, t, Some(fr.cond), fr.set)
+                self.reach_frag(sg, t, Some(fr.cond), fr.set)
             }
         })
     }
 
-    /// `local_set` for a fragment: on its own type, which `sg` may key
-    fn local_frag(&self, sg: SubgraphId, t: TypeId, cond: Option<Span>, set: u32) -> bool {
+    fn reach_frag(&self, sg: SubgraphId, t: TypeId, cond: Option<Span>, set: u32) -> bool {
         let t = match cond {
             Some(cs) => match self.s.type_by_name(self.op.text(cs)) {
                 Some(c) => c,
@@ -321,7 +334,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             },
             None => t,
         };
-        self.key_for(t, sg, sg).is_some() || self.local_set(sg, t, set)
+        self.reach(sg, t, set)
     }
 
     /// Is nothing in `set` on object `t` for `sg` but its key? Then the field
@@ -425,6 +438,15 @@ impl<'s, 'o> Planner<'s, 'o> {
         let b = self.block(c, e);
         if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
             self.plan.defer_reads.push((b, pf));
+        }
+        // an entity fetch there for other objects only (`... on Guest` next to this
+        // `... on Admin`, one entity type): these go in too, and the field runs for them
+        if pf != c.fetch && !e.req && !e.hop {
+            self.add_rep(pf, e.ty, e.key, NONE, e.at);
+            let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
+            if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
+                self.note_unit_objs(node, unit, e.at);
+            }
         }
         // what's below the field now reads the items this fetch got, it mustn't move
         self.unsplit.insert(pf);
@@ -662,7 +684,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // the part has it unconditionally: a condition on the deferred copy changes nothing
-        if e.multi {
+        // a `@requires` or hop fetch may be there for other objects only, and their
+        // representations aren't added here: the deferred copy gets its own fetch
+        if e.multi || e.req || e.hop {
             return false;
         }
         let path = self.fetch_path(e.rel);
@@ -673,20 +697,22 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
         let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
-        let found = self.part_fetches(e.sg, path, c.fetch).filter(in_part).find(|&f| {
+        let found = self.part_fetches(e.sg, path, c.fetch).filter(in_part).find_map(|f| {
             let root = self.plan.fetches[f as usize].root;
             self.plan
                 .children(root)
                 .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))
-                .is_some_and(|n| self.same_field.contains_key(&(n, unit | 1 << 30)))
+                .filter(|&n| self.same_field.contains_key(&(n, unit | 1 << 30)))
+                .map(|n| (f, n))
         });
-        let Some(f) = found else {
+        let Some((f, n)) = found else {
             return false;
         };
         // it may be there for other objects only (`... on Guest` next to this `... on Admin`,
-        // one entity type): these go in too
-        if !e.req && !e.hop && !e.query {
-            self.add_rep(f, e.ty, e.key, NONE, e.at);
+        // one entity type): these go in too, and the field runs for them
+        self.add_rep(f, e.ty, e.key, NONE, e.at);
+        if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
+            self.note_unit_objs(n, unit, e.at);
         }
         true
     }

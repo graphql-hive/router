@@ -747,7 +747,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// `at` (NONE: an abstract position, all of them). Only narrowed units get an entry: one
     /// placed here before without an entry was asked for on all types.
     #[inline]
-    fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
+    pub(super) fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
         if let Some(objs) = self.plan.unit_objs.get_mut(&(node, unit)) {
             if at == NONE {
                 objs.clear();
