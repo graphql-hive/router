@@ -64,7 +64,7 @@ use crate::executor::{
     execution_context::ExecutionContext,
     executors::{
         common::{FetchVariable, SubgraphExecutionRequest},
-        map::{ConnectorOperationState, SubgraphExecutorMap},
+        map::{ConnectorOperationState, SubgraphExecutorMap, SubgraphSubscription},
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
@@ -381,19 +381,43 @@ pub async fn execute_query_plan<'exec>(
             );
         }
 
-        let mut response_stream = opts
+        let subscription = opts
             .executors
-            .subscribe_with_events(
+            .subscribe(
                 &fetch_node.service_name,
                 subgraph_request,
                 &opts.client_request,
                 &request_context,
+                opts.plugin_req_state.as_ref(),
             )
             .await
             .with_plan_context(LazyPlanContext {
                 subgraph_name: || Some(fetch_node.service_name.to_string()),
                 affected_path: || None,
             })?;
+        let mut response_stream = match subscription {
+            SubgraphSubscription::Stream(stream) => stream,
+            SubgraphSubscription::Response(response) => {
+                // a plugin response can borrow the request, so finish this event before returning the stream
+                if let Some(errors) = response.errors {
+                    opts.initial_errors.extend(errors);
+                }
+                let opts = QueryPlanExecutionOpts {
+                    query_plan: &query_plan,
+                    variable_values: opts.variable_values.clone(),
+                    plugin_req_state: None,
+                    graphql_error_recorder: None,
+                    extensions: ExecutionResultExtensions::default(),
+                    ..opts
+                };
+                let result =
+                    execute_query_plan_with_data(response.data, opts, &request_context).await?;
+                return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
+                    body: futures::stream::once(ready(result.body)).boxed(),
+                    error_count: result.error_count,
+                }));
+            }
+        };
         // clone all necessary data from the context for usage in the stream.
         // the stream will move all of these values inside its closure
         let subgraph_name: String = fetch_node.service_name.clone();

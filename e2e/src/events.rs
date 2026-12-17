@@ -7,6 +7,15 @@ use hive_router::executor::executors::{
     websocket_client::WsClient,
 };
 use hive_router::executor::response::subgraph_response::SubgraphResponse;
+use hive_router::plugins::{
+    hooks::{
+        on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+        on_subgraph_execute::{
+            OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+        },
+    },
+    plugin_trait::{RouterPlugin, StartHookPayload},
+};
 use serde_json::{json, Value};
 use sonic_rs::JsonValueTrait;
 use tokio::time::timeout;
@@ -44,6 +53,62 @@ async fn publish_when_ready(router: &TestRouter<Started>, channel: &str, message
 
 fn payload(response: SubgraphResponse<'_>) -> Value {
     serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap()
+}
+
+#[derive(Default)]
+struct RewriteChannel;
+
+#[hive_router::async_trait]
+impl RouterPlugin for RewriteChannel {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "rewrite_channel"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin_with_defaults()
+    }
+
+    async fn on_subgraph_execute<'exec>(
+        &'exec self,
+        mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+    ) -> OnSubgraphExecuteStartHookResult<'exec> {
+        assert_eq!(payload.subgraph_name, "events");
+        assert_eq!(payload.executor.executor_name(), "events");
+        payload.execution_request.query = "subscription { updates(ids: [8]) { id } }";
+        payload.proceed()
+    }
+}
+
+#[ntex::test]
+async fn subscription_plugin_hooks_can_change_the_event_channel() {
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "{CONFIG}\nplugins:\n  rewrite_channel: {{ enabled: true }}"
+        ))
+        .register_plugin::<RewriteChannel>()
+        .build()
+        .start()
+        .await;
+    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut stream = client
+        .subscribe(
+            SubscribePayload {
+                query: "subscription { updates(ids: [7]) { id } }".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    publish_when_ready(&router, "quote:8", Bytes::from_static(br#"{"id":8}"#)).await;
+    let response = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload(response), json!({"data":{"updates":{"id":"8"}}}));
 }
 
 #[ntex::test]

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -12,7 +12,8 @@ use serde_json::{Map, Value};
 use crate::{
     executor::{
         executors::error::SubgraphExecutorError as Error, introspection::schema::SchemaMetadata,
-        request_context::SharedRequestContext, response::subgraph_response::SubgraphResponse,
+        plugin_context::PluginRequestState, request_context::SharedRequestContext,
+        response::subgraph_response::SubgraphResponse,
     },
     query_planner::{
         connectors::mapping::{ChannelError, Variables},
@@ -23,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    common::SubgraphExecutionRequest,
+    common::{SubgraphExecutionRequest, SubgraphExecutor},
     connector::{
         context_variables,
         operation::{Operation, Untyped},
@@ -75,8 +76,27 @@ impl Operation<'_> {
     }
 }
 
-impl EventExecutor {
-    pub(super) async fn subscribe<'a>(
+#[async_trait::async_trait]
+impl SubgraphExecutor for EventExecutor {
+    fn executor_name(&self) -> &str {
+        "events"
+    }
+
+    fn endpoint(&self) -> &http::Uri {
+        static ENDPOINT: LazyLock<http::Uri> = LazyLock::new(http::Uri::default);
+        &ENDPOINT
+    }
+
+    async fn execute<'a>(
+        &self,
+        _request: SubgraphExecutionRequest<'a>,
+        _timeout: Option<Duration>,
+        _plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    ) -> Result<SubgraphResponse<'static>, Error> {
+        Err(Error::EventInvalidOperation)
+    }
+
+    async fn subscribe<'a>(
         &self,
         mut request: SubgraphExecutionRequest<'a>,
         timeout: Option<Duration>,
