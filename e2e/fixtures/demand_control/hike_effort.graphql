@@ -1,0 +1,6 @@
+query PlanSaturday {
+  hikes(day: "Saturday") {
+    code
+    effort { minutes }
+  }
+}
