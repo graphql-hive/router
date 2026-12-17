@@ -176,11 +176,19 @@ impl<'s, 'o> Planner<'s, 'o> {
         } else {
             None
         };
+        // right after the previous copy at the root, nothing between: it runs at the same
+        // position, so it goes next to that copy's places as is (a subgraph merges the two)
+        let next_to = seen.filter(|&i| root_prev_same_key(op, fid) == Some(self.mut_keys[i].last));
         if let Some(i) = seen {
             // merged into each place it may run already (skipping the ones it was walked
-            // into up front, see `walk_later_ones`)...
+            // into up front, see `walk_later_ones`, and the places of its own run: the copy
+            // next to them covers those)...
             let places = self.mut_keys[i].places.clone();
+            let run = self.mut_keys[i].run.start;
             for (p, place) in places.into_iter().enumerate() {
+                if next_to.is_some() && p >= run {
+                    continue;
+                }
                 let done = self.mut_keys[i]
                     .prewalked
                     .iter()
@@ -195,6 +203,20 @@ impl<'s, 'o> Planner<'s, 'o> {
             if self.mut_keys[i].occurrences.iter().any(|o| o.is_empty()) {
                 return;
             }
+        }
+        if let Some(i) = next_to {
+            let dirs = op.fields[fid as usize].dirs;
+            for p in self.mut_keys[i].run.clone() {
+                let (fetch, node, _, conds) = self.mut_keys[i].places[p];
+                self.root_walk(fetch, node, root_ty, conds, fid);
+                self.mut_keys[i].places.push((fetch, node, dirs, conds));
+                let q = self.mut_keys[i].places.len() - 1;
+                self.walk_later_ones(i, q, fid, wraps, root_ty);
+            }
+            let mine = cond_dirs(op, dirs);
+            self.mut_keys[i].occurrences.push(mine);
+            self.mut_keys[i].last = fid;
+            return;
         }
         // a root fetch of another part: what can be fetched apart from here is deferred
         let mut defer = NONE;
@@ -261,6 +283,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 occurrences: vec![mine],
                 places: vec![(fetch, node, dirs, conds)],
                 prewalked: Vec::new(),
+                run: 0..1,
+                last: fid,
             });
             self.root_walk(fetch, node, root_ty, conds, fid);
             let i = self.mut_keys.len() - 1;
@@ -305,6 +329,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             leaves = next;
         }
+        let start = self.mut_keys[i].places.len();
+        self.mut_keys[i].run = start..start + leaves.len();
+        self.mut_keys[i].last = fid;
         for (n, c) in leaves {
             self.root_walk(fetch, n, root_ty, c, fid);
             self.mut_keys[i].places.push((fetch, n, dirs, c));
@@ -335,6 +362,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             None => later.retain(|x| !me(x)),
         }
         later.retain(|(f, _)| !op.masked(*f));
+        // the copies right after it at the root go next to it when they're reached
+        let run = root_run_after(op, fid);
+        later.retain(|(f, w)| !(w.is_empty() && run.contains(f)));
         if later.is_empty() {
             return;
         }
@@ -911,6 +941,43 @@ pub(super) struct MutationKey {
     places: Vec<Place>,
     /// later occurrences already walked into a place: (place, field, its fragments' directives)
     prewalked: Vec<(usize, u32, Vec<Span>)>,
+    /// the places of the last occurrence that isn't right after another one: the copies
+    /// right after it go next to these
+    run: std::ops::Range<usize>,
+    /// the last occurrence walked
+    last: u32,
+}
+
+/// The root field just before `fid` at the top of the operation, when it has the same key
+fn root_prev_same_key(op: &Op, fid: u32) -> Option<u32> {
+    let set = op.set(op.root);
+    let at = set
+        .iter()
+        .position(|s| matches!(s, Sel::Field(f) if *f == fid))?;
+    let key = op.fields[fid as usize].key;
+    match set[..at].last()? {
+        Sel::Field(f) if op.fields[*f as usize].key == key => Some(*f),
+        _ => None,
+    }
+}
+
+/// The root fields right after `fid` at the top of the operation with its key
+fn root_run_after(op: &Op, fid: u32) -> Vec<u32> {
+    let set = op.set(op.root);
+    let Some(at) = set
+        .iter()
+        .position(|s| matches!(s, Sel::Field(f) if *f == fid))
+    else {
+        return Vec::new();
+    };
+    let key = op.fields[fid as usize].key;
+    set[at + 1..]
+        .iter()
+        .map_while(|s| match s {
+            Sel::Field(f) if op.fields[*f as usize].key == key => Some(*f),
+            _ => None,
+        })
+        .collect()
 }
 
 /// (fetch, node, the field's own directives, the conditions the node is under)

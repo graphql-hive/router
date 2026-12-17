@@ -1348,6 +1348,81 @@ fn field_selected_under_many_conditions() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn adjacent_creates(n: usize) -> String {
+    let variables: Vec<String> = (0..n)
+        .map(|i| format!("$a{i}: Boolean!, $b{i}: Boolean!"))
+        .collect();
+    let selections: String = (0..n)
+        .map(|i| {
+            format!(
+                r#"create: addProduct(input: {{ name: "new", price: 1 }}) @include(if: $a{i}) @skip(if: $b{i}) {{ id }} "#
+            )
+        })
+        .collect();
+    format!("mutation ({}) {{ {selections} }}", variables.join(", "))
+}
+
+/// Copies written one after another, nothing between: they run at the same position, so
+/// they go out side by side and the subgraph merges them
+#[test]
+fn adjacent_copies_of_a_field_go_out_side_by_side() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/mutations.supergraph.graphql",
+        parse_operation(&adjacent_creates(3)),
+    )?;
+    insta::assert_snapshot!(format!("{query_plan}"), @r#"
+    variables
+      $a0: Boolean!, $b0: Boolean!, $a1: Boolean!, $b1: Boolean!, $a2: Boolean!, $b2: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
+          create: addProduct(input: {name: "new", price: 1}) @include(if: $a0) @skip(if: $b0) { ..._s2 }
+          create: addProduct(input: {name: "new", price: 1}) @include(if: $a1) @skip(if: $b1) { ..._s2 }
+          create: addProduct(input: {name: "new", price: 1}) @include(if: $a2) @skip(if: $b2) { ..._s2 }
+        }
+        fragment _s2 on Product { id }
+      vars
+        $a0, $b0, $a1, $b1, $a2, $b2
+      mutation
+    "#);
+    Ok(())
+}
+
+/// The request stays linear in the number of copies (each place used to repeat every later
+/// copy, nested one level deeper)
+#[test]
+fn many_adjacent_copies_stay_linear() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let small = format!(
+        "{}",
+        build_query_plan_with_defaults(
+            "fixture/tests/mutations.supergraph.graphql",
+            parse_operation(&adjacent_creates(10)),
+        )?
+    );
+    let big = format!(
+        "{}",
+        build_query_plan_with_defaults(
+            "fixture/tests/mutations.supergraph.graphql",
+            parse_operation(&adjacent_creates(30)),
+        )?
+    );
+    assert!(!big.contains("__none"), "{big}");
+    assert!(
+        big.len() < small.len() * 4,
+        "{} vs {}",
+        big.len(),
+        small.len()
+    );
+    Ok(())
+}
+
 /// The two `create`s sit in root fragments with the same condition, `count` between them.
 /// Merging the fragments into the first would run the second `create` before `count`, so they
 /// stay apart, and `create` runs before `count` only when its first selection is on.
