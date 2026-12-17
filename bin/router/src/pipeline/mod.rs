@@ -780,11 +780,12 @@ pub async fn execute_pipeline<'exec>(
         &variable_payload,
         request_context,
     )?;
-    let unauthorized = unauthorized.map(|(paths, errors, fields)| {
+    let unauthorized = unauthorized.and_then(|(paths, errors, fields)| {
         rejected_fields.extend(fields);
         rejected_fields.sort_unstable();
         rejected_fields.dedup();
-        (paths, errors)
+        // only skipped fields left out of the plan: nothing for the writer
+        (!errors.is_empty() || !paths.is_empty()).then_some((paths, errors))
     });
     // authorization's errors first, then the plugins'
     let rejected = match (unauthorized, plugin_filtered) {
@@ -1023,7 +1024,10 @@ fn authorize(
     else {
         return Ok(None);
     };
-    if router_config.authorization.directives.unauthorized.mode == UnauthorizedMode::Reject {
+    // only fields this request skips anyway: nothing to reject
+    if router_config.authorization.directives.unauthorized.mode == UnauthorizedMode::Reject
+        && !output.errors.is_empty()
+    {
         tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
         let errors = output.errors.iter().map(AuthorizationError::from).collect();
         return Err(ClientPipelineError::AuthorizationFailed(errors).into());

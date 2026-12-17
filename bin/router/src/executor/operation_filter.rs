@@ -103,6 +103,7 @@ impl<'exec> OperationFilterOutput<'exec> {
 /// are followed into their fragments, a fragment on the type it's already in is see-through, nested fragments fold into the most specific type, and a field reached twice
 /// gets one error. A rejected path names concrete types only, the ones the writer checks objects
 /// against, so a fragment on an interface or union stands for each of its object types.
+#[allow(clippy::too_many_arguments)]
 pub fn filter_doc<'exec>(
     schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
@@ -111,6 +112,9 @@ pub fn filter_doc<'exec>(
     variable_payload: &'exec CoerceVariablesPayload,
     // `@defer` counts only when the router defers: off, a null goes right through it
     defer: bool,
+    // also walk what `@skip`/`@include` leave out of this request, so a field rejected there
+    // is in `rejected_fields` (with no error or path): the plan doesn't depend on variables
+    walk_skipped: bool,
     mut visitor: impl FnMut(&Selection<'exec>) -> FilterDecision,
 ) -> Result<OperationFilterOutput<'exec>, OperationFilterError> {
     let Some(op) = doc
@@ -137,6 +141,8 @@ pub fn filter_doc<'exec>(
         defers: 0,
         copies: has_repeated_keys(doc),
         merged: Vec::new(),
+        quiet: false,
+        walk_skipped,
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
     ctx.keep_typed_ones();
@@ -177,6 +183,11 @@ struct DocContext<'exec> {
     /// Fields with a selection, per visit: (path, defer id, field, gone). Copies at one
     /// response path are one response field, so if one goes they all go
     merged: Vec<(u64, u32, u32, bool)>,
+    /// in a selection `@skip`/`@include` leaves out of this request: a denied field is still
+    /// out of the plan (plans don't depend on variable values), but nothing is reported or
+    /// nulled, and nothing counts as kept
+    quiet: bool,
+    walk_skipped: bool,
 }
 
 impl<'exec> DocContext<'exec> {
@@ -191,36 +202,51 @@ impl<'exec> DocContext<'exec> {
         for &sel in sels {
             let dirs = doc.sel_dirs(sel);
             if self.is_ignored(dirs) {
-                continue;
-            }
-            let (cond, inner) = match sel {
-                DocSel::Field(i) => {
-                    out = out.or(self.field(i, parent, visitor)?);
+                if !self.walk_skipped {
                     continue;
                 }
-                DocSel::Inline(i) => {
-                    let inl = &doc.inlines[i as usize];
-                    (inl.cond, inl.set)
-                }
-                DocSel::Spread(i) => {
-                    let name = doc.spreads[i as usize].name;
-                    let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
-                        continue;
-                    };
-                    (Some(frag.cond), frag.set)
-                }
-            };
-            let deferred = self.is_deferred(dirs);
-            let outer = self.defer_id;
-            if deferred {
-                self.defers += 1;
-                self.defer_id = self.defers;
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                self.sel(sel, dirs, parent, visitor)?;
+                self.quiet = quiet;
+                continue;
             }
-            let w = self.fragment(cond, doc.set(inner), parent, deferred, visitor);
-            self.defer_id = outer;
-            out = out.or(w?);
+            out = out.or(self.sel(sel, dirs, parent, visitor)?);
         }
         Ok(out)
+    }
+
+    #[inline(always)]
+    fn sel(
+        &mut self,
+        sel: DocSel,
+        dirs: &'exec [DocDir<'exec>],
+        parent: &'exec str,
+        visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
+    ) -> Result<NullPropagation, OperationFilterError> {
+        let doc = self.doc;
+        let (cond, inner) = match sel {
+            DocSel::Field(i) => return self.field(i, parent, visitor),
+            DocSel::Inline(i) => {
+                let inl = &doc.inlines[i as usize];
+                (inl.cond, inl.set)
+            }
+            DocSel::Spread(i) => {
+                let name = doc.spreads[i as usize].name;
+                let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
+                    return Ok(NullPropagation::None);
+                };
+                (Some(frag.cond), frag.set)
+            }
+        };
+        let deferred = self.is_deferred(dirs);
+        let outer = self.defer_id;
+        if deferred {
+            self.defers += 1;
+            self.defer_id = self.defers;
+        }
+        let w = self.fragment(cond, doc.set(inner), parent, deferred, visitor);
+        self.defer_id = outer;
+        w
     }
 
     fn fragment(
@@ -345,14 +371,16 @@ impl<'exec> DocContext<'exec> {
                 })))
                 .clone(),
         };
-        let merged =
-            self.copies && field.set.0 != field.set.1 && matches!(decision, FilterDecision::Keep);
+        let merged = !self.quiet
+            && self.copies
+            && field.set.0 != field.set.1
+            && matches!(decision, FilterDecision::Keep);
         self.path.push(PathSegment::Field(response_key));
         let gone = match decision {
             FilterDecision::Reject { error } => {
                 self.reject_here();
                 self.error(error);
-                if !self.schema_metadata.is_object_type(parent) {
+                if !self.quiet && !self.schema_metadata.is_object_type(parent) {
                     self.abstract_out.push((self.path.clone(), parent));
                 }
                 true
@@ -373,7 +401,7 @@ impl<'exec> DocContext<'exec> {
                 w.is_propagate()
             }
         };
-        if !gone && self.path.len() >= 2 {
+        if !gone && !self.quiet && self.path.len() >= 2 {
             if let PathSegment::Fragment(t) = self.path[self.path.len() - 2] {
                 if self.schema_metadata.is_object_type(t) {
                     self.kept_typed.insert(self.path_key());
@@ -385,7 +413,7 @@ impl<'exec> DocContext<'exec> {
             // settled later
         } else if gone {
             self.out[i as usize] = true;
-        } else {
+        } else if !self.quiet {
             self.kept[i as usize] = true;
         }
         Ok(if gone && is_non_null {
@@ -484,6 +512,9 @@ impl<'exec> DocContext<'exec> {
     }
 
     fn reject_here(&mut self) {
+        if self.quiet {
+            return;
+        }
         let mut paths: Vec<Vec<PathSegment<'exec>>> = vec![Vec::with_capacity(self.path.len())];
         for &segment in &self.path {
             let possible = match segment {
@@ -512,6 +543,9 @@ impl<'exec> DocContext<'exec> {
 
     /// An error for what the path ends at, a field or a fragment
     fn error(&mut self, mut error: GraphQLError) {
+        if self.quiet {
+            return;
+        }
         if !self.seen.insert(self.path.clone()) {
             return;
         }

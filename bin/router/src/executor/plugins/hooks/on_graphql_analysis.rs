@@ -113,6 +113,8 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
             root_type_name,
             self.variable_payload,
             defer,
+            // plugins' visitors see only what the request selects
+            false,
             |selection| {
                 for visitor in visitors.iter_mut() {
                     if let FilterDecision::Reject { error } = visitor(selection) {

@@ -1443,6 +1443,61 @@ mod mutations {
         names.join(",")
     }
 
+    // A copy `@skip`/`@include` leaves out of this request is still a denied field: out of the
+    // plan like the other copy, so the subgraph isn't asked for it. Only the copy that's in
+    // gets an error and a nulled path.
+    #[test]
+    fn skipped_copy_of_a_denied_field_is_out_of_the_plan() {
+        let supergraph_data = build_supergraph_data(
+            r#"
+            type Query { me: User }
+            type User { id: ID name: String @authenticated }
+        "#,
+        );
+        let filter = |query: &'static str| {
+            let payload = supergraph_data.normalize(query);
+            let user_context = UserAuthContext::from_jwt(
+                &JwtRequestDetails::Unauthenticated,
+                &supergraph_data.auth_metadata,
+            );
+            let variables = Default::default();
+            let output = filter_unauthorized(
+                &payload,
+                &supergraph_data.auth_metadata,
+                &supergraph_data.schema_metadata,
+                &variables,
+                &user_context,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let fields = &payload.parsed.doc().fields;
+            let names: Vec<_> = output
+                .rejected_fields
+                .iter()
+                .map(|&i| fields[i as usize].name)
+                .collect();
+            (
+                names.join(","),
+                output.errors.len(),
+                output.rejected_paths.len(),
+            )
+        };
+        assert_eq!(
+            filter("{ me { name @skip(if: true) name } }"),
+            ("name,name".into(), 1, 1)
+        );
+        // only the skipped copy: out of the plan, nothing to report or null
+        assert_eq!(
+            filter("{ me { id name @include(if: false) } }"),
+            ("name".into(), 0, 0)
+        );
+        assert_eq!(
+            filter("{ me { id ... @skip(if: true) { name } } }"),
+            ("name".into(), 0, 0)
+        );
+    }
+
     static MUTATION_SCHEMA: &str = r#"
         type Query {
             posts: [Post!]

@@ -97,7 +97,55 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         "#);
     }
 
-    /// The exposed plan is the plan the request runs: the denied `me` isn't asked of accounts
+    /// A denied field the request skips isn't asked of the subgraph either: with only the
+    /// skipped copy nothing is reported, with another copy that one gets the error
+    #[ntex::test]
+    async fn skipped_copy_of_a_denied_field_is_not_fetched() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .file_config("configs/jwt_auth.directives.router.yaml")
+            .build()
+            .start()
+            .await;
+        let send = |query: &'static str| {
+            let router = &router;
+            async move {
+                router
+                    .send_graphql_request(query, Some(json!({ "s": true })), None)
+                    .await
+            }
+        };
+        let reviews_asked_for_body = || {
+            subgraphs
+                .get_requests_log("reviews")
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    let body = r.body.as_deref().unwrap_or_default();
+                    String::from_utf8_lossy(body).contains("body")
+                })
+        };
+
+        let res = send("query($s: Boolean!) { users { reviews { id body @skip(if: $s) } } }").await;
+        assert!(res.status().is_success());
+        let json = res.json_body_string_pretty().await;
+        assert!(!json.contains("body") && !json.contains("errors"), "{json}");
+        assert!(!reviews_asked_for_body());
+
+        let res =
+            send("query($s: Boolean!) { users { reviews { id body @skip(if: $s) body } } }").await;
+        assert!(res.status().is_success());
+        let json = res.json_body_string_pretty().await;
+        assert!(json.contains("\"body\": null"), "{json}");
+        assert_eq!(
+            json.matches("UNAUTHORIZED_FIELD_OR_TYPE").count(),
+            1,
+            "{json}"
+        );
+        assert!(!reviews_asked_for_body());
+    }
+
     #[ntex::test]
     async fn exposed_plan_leaves_out_denied_fields() {
         let subgraphs = TestSubgraphs::builder().build().start().await;

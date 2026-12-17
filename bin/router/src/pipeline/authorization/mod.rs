@@ -185,6 +185,8 @@ pub fn collect_required_policies(
         &normalized_payload.root_type_name,
         variable_payload,
         normalized_payload.may_defer,
+        // a skipped field's policy isn't needed by this request
+        false,
         |selection| {
             match selection {
                 Selection::Field(field) => {
@@ -251,6 +253,7 @@ pub fn filter_unauthorized<'op>(
         &normalized_payload.root_type_name,
         variable_payload,
         normalized_payload.may_defer,
+        true,
         |selection| match selection {
             Selection::Field(field) => {
                 if !checker.parent_has_auth(field.parent_type_name) {
@@ -281,7 +284,11 @@ pub fn filter_unauthorized<'op>(
         },
     )?;
 
-    if operation_filter_output.errors.is_empty() {
+    // without errors there can still be fields to leave out of the plan: denied ones that
+    // `@skip`/`@include` leave out of this request
+    if operation_filter_output.errors.is_empty()
+        && operation_filter_output.rejected_fields.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(operation_filter_output))
