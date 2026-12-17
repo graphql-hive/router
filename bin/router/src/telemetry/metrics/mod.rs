@@ -9,6 +9,7 @@ pub mod graphql_metrics;
 pub mod http_client_metrics;
 pub mod http_server_metrics;
 pub mod persisted_documents_metrics;
+pub mod provider_metrics;
 pub mod request_dedupe_metrics;
 pub mod setup;
 pub mod subscription_metrics;

@@ -82,6 +82,15 @@ event_providers:
 - The router checks that the selection can produce the fields the event subgraph declares on the return type. Use `selection: "$"` for messages that already match the schema. Map `__typename` for abstract types.
 - Events that cannot be decoded or mapped are skipped. The router logs a debug message without the payload and increments `hive.router.subscriptions.subgraphs.dropped_events_total` for the subgraph.
 
+## Provider metrics
+
+Metrics under `hive.router.event_providers.*` use `event_provider.name`, never channel names.
+
+- `channels.active` counts distinct channels. `listeners.active` counts each subscription once per channel. Divide listeners by channels to get average fan-out.
+- `messages.received_total` counts messages before fan-out. `messages.dropped_total` counts losses per listener by `reason`. For `memory`, `reason=lagged` counts messages skipped when a listener falls behind the channel buffer.
+- `subscribe.duration` and `unsubscribe.duration` measure seconds by `outcome` (`success` or `error`).
+- `connected` (1 or 0) and `reconnects_total` apply only to providers with a connection. The `memory` provider emits neither.
+
 ## Errors
 
 Subscription setup failures use the router's standard error response. Errors from an established stream include the event subgraph name in `extensions.service`.
