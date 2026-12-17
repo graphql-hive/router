@@ -15,6 +15,8 @@ use hive_cdn_proxy::server::{serve, Settings};
 struct Cdn {
     version: AtomicU32,
     down: AtomicBool,
+    /// An edge or firewall block: 403 with no word about the key.
+    blocked: AtomicBool,
     hits: AtomicU32,
 }
 
@@ -23,13 +25,19 @@ async fn cdn(State(cdn): State<Arc<Cdn>>, req: Request) -> Response {
     if cdn.down.load(Ordering::SeqCst) {
         return StatusCode::BAD_GATEWAY.into_response();
     }
+    if cdn.blocked.load(Ordering::SeqCst) {
+        return (StatusCode::FORBIDDEN, "blocked").into_response();
+    }
     if req
         .headers()
         .get("x-hive-cdn-key")
         .and_then(|v| v.to_str().ok())
         != Some("good")
     {
-        return StatusCode::FORBIDDEN.into_response();
+        // what the CDN sends for a bad key
+        let body =
+            r#"{"code":"INVALID_AUTH_KEY","error":"Hive CDN authentication key is invalid"}"#;
+        return (StatusCode::FORBIDDEN, body).into_response();
     }
     let etag = format!("\"v{}\"", cdn.version.load(Ordering::SeqCst));
     if req
@@ -149,4 +157,37 @@ async fn serves_caches_survives_an_outage_and_a_restart() {
     assert_eq!(get(&bare, "good", None).await.0, 503);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn only_a_bad_key_counts_as_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cdn, cdn_url) = start_cdn().await;
+    let (proxy, _server) = start_proxy(&cdn_url, dir.path()).await;
+    assert_eq!(get(&proxy, "good", None).await.0, 200);
+
+    // a 403 that isn't about the key is an outage: the copy stays
+    cdn.blocked.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (status, _, body) = get(&proxy, "good", None).await;
+    assert_eq!((status, body.as_str()), (200, "sdl v1"));
+
+    // the CDN's bad-key answer is passed on as a 401
+    cdn.blocked.store(false, Ordering::SeqCst);
+    assert_eq!(get(&proxy, "bad", None).await.0, 401);
+}
+
+#[tokio::test]
+async fn only_reads_are_proxied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cdn, cdn_url) = start_cdn().await;
+    let (proxy, _server) = start_proxy(&cdn_url, dir.path()).await;
+    let post = reqwest::Client::new()
+        .post(format!("{proxy}/artifacts/v1/target/supergraph"))
+        .header("x-hive-cdn-key", "good")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status().as_u16(), 405);
+    assert_eq!(cdn.hits.load(Ordering::SeqCst), 0);
 }

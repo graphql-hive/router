@@ -3,8 +3,18 @@
 //! Every run is driven by one seed: the CDN goes down and comes back, answers
 //! 5xx or never answers, publishes new versions and revokes a key; replicas
 //! restart and lose their memory; the store fails reads and writes; router pods
-//! restart, reconnect to other replicas and fall back to the CDN. Each run ends
-//! with a calm phase where nothing fails.
+//! restart and reconnect to other replicas. Routers only ever talk to the proxy.
+//! Each run ends with a calm phase where nothing fails.
+//!
+//! The store is the real `Store` code on object_store's in-memory backend, with
+//! failures from the seed and modified times from the simulation's clock.
+//!
+//! Swarm: the seed switches each fault fully off in about half the runs, and
+//! scales it by 1/4 to 4 otherwise, so rare combinations come up too. A failing
+//! seed prints its switches.
+//!
+//! Every seed runs twice, and both runs must see the same events and actions: a
+//! seed that isn't a repro is a bug (a walk over a `HashMap`, say).
 //!
 //! Checked on every step:
 //! - no rollback: a router never gets a version older than the one it holds
@@ -17,21 +27,32 @@
 //! - bounded lag: while the CDN works, whichever replica a router asks leaves it at
 //!   most `fresh` plus one CDN round trip behind the latest publish
 //! - dedup: one CDN request per key per replica at a time
-//! - no sweep during an outage
+//! - no sweep during an outage, and a sweep that didn't fail leaves nothing unused
 //! - every request to a live replica is answered exactly once
 //!
 //! Checked at the end: after the calm phase every router runs the latest version.
 //!
-//! `SIM_SEEDS=n` runs n seeds (default 300), `SIM_SEED=s` runs one seed with a trace.
+//! `SIM_SEEDS=n` runs n seeds (default 200), `SIM_SEED=s` runs one seed with a trace.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::hash::{DefaultHasher, Hasher};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use hive_cdn_proxy::core::{
     Action, CdnKey, Config, Cred, ETag, FetchId, Input, Key, Persistence, Proxy, Record, Reply,
     ReqId, Time, Upstream,
+};
+use hive_cdn_proxy::store::Store;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 /// The simulation's clock: milliseconds from the start of the run.
@@ -44,6 +65,7 @@ fn ms(d: Duration) -> Millis {
 /// Set by the first failing seed, so the other threads stop instead of running on.
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[derive(Debug)]
 struct Rng(u64);
 
 impl Rng {
@@ -70,20 +92,6 @@ impl Rng {
 }
 
 #[derive(Clone, Debug)]
-enum Origin {
-    Replica {
-        rep: usize,
-        gen: u64,
-        key: Key,
-        fetch: FetchId,
-    },
-    Router {
-        r: usize,
-        req: u64,
-    },
-}
-
-#[derive(Clone, Debug)]
 enum StoreOp {
     Load(Key),
     Put(Key, Record),
@@ -106,18 +114,15 @@ enum Ev {
         req: u64,
         reply: Reply,
     },
-    CdnReply {
-        r: usize,
-        req: u64,
-        result: Upstream,
-    },
     RouterTimeout {
         r: usize,
         req: u64,
     },
     CdnArrive {
-        origin: Origin,
-        path: String,
+        rep: usize,
+        gen: u64,
+        key: Key,
+        fetch: FetchId,
         cdn_key: CdnKey,
         etag: Option<ETag>,
     },
@@ -133,19 +138,14 @@ enum Ev {
     Revoke(usize),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Stage {
-    Proxy,
-    Cdn,
-}
-
 struct Router {
     target: usize,
     cdn_key: CdnKey,
     /// (etag, version) of the supergraph it runs.
     held: Option<(ETag, u32)>,
     replica: Option<usize>,
-    pending: Option<(u64, Stage)>,
+    /// The request it waits on.
+    pending: Option<u64>,
 }
 
 struct Params {
@@ -154,6 +154,8 @@ struct Params {
     targets: usize,
     persistence: Persistence,
     store_fail: f64,
+    /// Most a store request takes to arrive.
+    store_lat: Millis,
     cdn_fail: f64,
     cdn_lost: f64,
     /// Share of CDN answers that take almost the whole upstream timeout.
@@ -166,6 +168,14 @@ struct Params {
     pod_restart: f64,
     /// Worst case for consistency: every poll goes to a different replica.
     hop_every_poll: bool,
+    cdn_outages: bool,
+    replica_restarts: bool,
+    /// Some routers use a spare key, which gets revoked.
+    revoke: bool,
+    /// One in a while a router uses a key the CDN never knew.
+    bogus: bool,
+    /// The swarm switches, printed with a failure.
+    swarm: String,
     lat_max: Millis,
     upstream_timeout: Millis,
     router_timeout: Millis,
@@ -199,12 +209,22 @@ struct World {
     /// Revocation time of each target's spare key.
     revoked_at: Vec<Option<Millis>>,
 
-    /// Each record with when it was last written or marked as read.
-    store: HashMap<Key, (Record, Millis)>,
-    /// When each key last left the store, so availability isn't blamed on a delete.
-    store_deleted_at: HashMap<Key, Millis>,
+    /// The real store, on objects shared by every replica, like one bucket.
+    store: Store,
+    objects: Arc<SimObjects>,
+    /// Runs the store's async code; it never waits, since the objects are in memory.
+    rt: tokio::runtime::Runtime,
+    /// When each replica's last store write arrives: they go out in order, like
+    /// the server's write queue.
+    store_next: Vec<Millis>,
+    /// Every key a router can ask for.
+    keys: Vec<Key>,
     /// Since when each key has been in the store without a break.
     store_since: HashMap<Key, Millis>,
+    /// A running hash of every event, input and action, to compare two runs.
+    hash: DefaultHasher,
+    /// Every line that went into the hash, when looking for where two runs part.
+    lines: Option<Vec<String>>,
     req_arrived: HashMap<u64, Millis>,
 
     cores: Vec<Proxy>,
@@ -236,48 +256,81 @@ fn parse_body(body: &Bytes) -> (usize, u32) {
 impl World {
     fn new(seed: u64, verbose: bool) -> World {
         let mut rng = Rng(seed);
+        let mut swarm = Swarm::default();
+        let tiny_bytes = swarm.on(&mut rng, "tiny_bytes");
         let cfg = Config {
             fresh: rng.millis(1_000, 10_000),
             idle: rng.millis(20_000, 300_000),
             history: rng.range(1, 4) as usize,
-            max_bytes: if rng.chance(0.3) { 20 } else { 1 << 20 },
+            max_bytes: if tiny_bytes { 20 } else { 1 << 20 },
             store_touch_every: rng.millis(5_000, 60_000),
             store_idle: rng.millis(60_000, 600_000),
             sweep_every: rng.millis(5_000, 60_000),
             sweep_only_if_cdn_answered_within: rng.millis(5_000, 60_000),
             retry_min: Duration::from_secs(1),
             retry_max: rng.millis(2_000, 30_000),
+            max_revoked: 10_000,
         };
         let lat_max = rng.range(1, 300);
         let upstream_timeout = [1_000, 5_000, 15_000][rng.pick(3)];
+        let persistence = if swarm.on(&mut rng, "persistence") {
+            Persistence::Store
+        } else {
+            Persistence::MemoryOnly
+        };
         let mut p = Params {
             replicas: rng.range(1, 3) as usize,
-            hop_every_poll: false,
+            hop_every_poll: swarm.on(&mut rng, "hop_every_poll"),
             routers: rng.range(2, 10) as usize,
             targets: rng.range(1, 3) as usize,
-            persistence: if rng.chance(0.6) {
-                Persistence::Store
+            persistence,
+            store_fail: swarm.rate(&mut rng, "store_fail", 0.2),
+            store_lat: swarm.rate(&mut rng, "store_lat", lat_max as f64) as Millis,
+            cdn_fail: swarm.rate(&mut rng, "cdn_fail", 0.1),
+            cdn_lost: swarm.rate(&mut rng, "cdn_lost", 0.05),
+            cdn_slow: swarm.rate(&mut rng, "cdn_slow", 0.1),
+            cdn_outages: swarm.on(&mut rng, "cdn_outages"),
+            replica_restarts: swarm.on(&mut rng, "replica_restarts"),
+            revoke: swarm.on(&mut rng, "revoke"),
+            bogus: swarm.on(&mut rng, "bogus"),
+            publish_every: if swarm.on(&mut rng, "publish_bursts") {
+                2_000
             } else {
-                Persistence::MemoryOnly
+                [20_000, 120_000][rng.pick(2)]
             },
-            store_fail: if rng.chance(0.5) { 0.0 } else { 0.2 },
-            cdn_fail: [0.0, 0.1, 0.4][rng.pick(3)],
-            cdn_lost: [0.0, 0.05][rng.pick(2)],
-            cdn_slow: [0.0, 0.1, 0.3][rng.pick(3)],
-            publish_every: [2_000, 20_000, 120_000][rng.pick(3)],
             poll: [(5_000, 10_000), (500, 2_000)][rng.pick(2)],
-            pod_restart: [0.02, 0.2][rng.pick(2)],
+            pod_restart: swarm.rate(&mut rng, "pod_restart", 0.05),
             lat_max,
             upstream_timeout,
             router_timeout: 2 * upstream_timeout + 4 * lat_max,
             duration: 30 * 60_000,
             calm: 3 * 60_000,
+            swarm: String::new(),
             cfg,
         };
-        if rng.chance(0.3) {
+        if p.hop_every_poll {
             p.replicas = 2;
-            p.hop_every_poll = true;
         }
+        // a forgotten revocation is only safe once its stored copies are gone,
+        // which a failed delete can prevent: see `Config::max_revoked`
+        if p.persistence == Persistence::MemoryOnly && swarm.on(&mut rng, "tiny_revoked") {
+            p.cfg.max_revoked = 1;
+        }
+        // every target has a router on its main key, which must end on the latest version
+        p.routers = p.routers.max(p.targets);
+        p.swarm = swarm.line();
+        // the records under a prefix with or without its slash, or none
+        let prefix = ["", "proxy/", "proxy"][rng.pick(3)];
+        let objects = Arc::new(SimObjects {
+            inner: InMemory::new(),
+            state: Arc::new(Mutex::new(StoreState {
+                rng: Rng(seed ^ 0x5eed),
+                fail: 0.0,
+                now: 0,
+                failed: false,
+                written: HashMap::new(),
+            })),
+        });
         let mut w = World {
             seed,
             rng,
@@ -295,9 +348,17 @@ impl World {
             req_sent: HashMap::new(),
             must_answer: HashMap::new(),
             revoked_at: vec![None; p.targets],
-            store: HashMap::new(),
-            store_deleted_at: HashMap::new(),
+            store: Store::new(objects.clone(), prefix),
+            objects,
+            rt: tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+            store_next: vec![0; p.replicas],
+            keys: Vec::new(),
             store_since: HashMap::new(),
+            hash: DefaultHasher::new(),
+            lines: None,
             req_arrived: HashMap::new(),
             cores: (0..p.replicas)
                 .map(|_| Proxy::new(p.cfg.clone(), p.persistence))
@@ -313,15 +374,23 @@ impl World {
             answered: HashSet::new(),
             p,
         };
+        if verbose {
+            println!("{}", w.p.swarm);
+        }
         for r in 0..w.p.routers {
-            let target = w.rng.pick(w.p.targets);
-            // a few routers use the spare key, which gets revoked; one in a while uses a bogus key
+            let target = if r < w.p.targets {
+                r
+            } else {
+                w.rng.pick(w.p.targets)
+            };
             let cdn_key = match w.rng.range(0, 9) {
-                0 => format!("bogus-{r}"),
-                1 | 2 => format!("spare-t{target}"),
+                _ if r < w.p.targets => format!("main-t{target}"),
+                0 if w.p.bogus => format!("bogus-{r}"),
+                1 | 2 if w.p.revoke => format!("spare-t{target}"),
                 _ => format!("main-t{target}"),
             };
             let cdn_key = CdnKey::new(cdn_key);
+            w.keys.push(Key::new(&target_path(target), &cdn_key));
             w.routers.push(Router {
                 target,
                 cdn_key,
@@ -332,12 +401,16 @@ impl World {
             let at = w.rng.range(0, 20_000);
             w.at(at, Ev::RouterPoll(r));
         }
+        w.keys.sort();
+        w.keys.dedup();
         for rep in 0..w.p.replicas {
             w.at(1_000, Ev::Tick(rep));
         }
-        for t in 0..w.p.targets {
-            let at = w.rng.range(60_000, w.p.duration - w.p.calm);
-            w.at(at, Ev::Revoke(t));
+        if w.p.revoke {
+            for t in 0..w.p.targets {
+                let at = w.rng.range(60_000, w.p.duration - w.p.calm);
+                w.at(at, Ev::Revoke(t));
+            }
         }
         // chaos, scheduled up front, all before the calm phase
         let chaos_end = w.p.duration - w.p.calm;
@@ -348,9 +421,10 @@ impl World {
                 break;
             }
             let ev = match w.rng.range(4, 9) {
-                4..=5 => Ev::CdnUp(false),
-                6 => Ev::CdnUp(true),
-                _ => Ev::Restart(w.rng.pick(w.p.replicas)),
+                4..=5 if w.p.cdn_outages => Ev::CdnUp(false),
+                6 if w.p.cdn_outages => Ev::CdnUp(true),
+                7.. if w.p.replica_restarts => Ev::Restart(w.rng.pick(w.p.replicas)),
+                _ => continue,
             };
             w.at(t, ev);
         }
@@ -399,9 +473,10 @@ impl World {
         FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
         let trace: Vec<&String> = self.trace.iter().collect();
         panic!(
-            "seed {} at {}ms: {msg}\nrerun with SIM_SEED={} for the full trace\nlast events:\n{}",
+            "seed {} at {}ms: {msg}\n{}\nrerun with SIM_SEED={} for the full trace\nlast events:\n{}",
             self.seed,
             self.now,
+            self.p.swarm,
             self.seed,
             trace
                 .iter()
@@ -411,7 +486,24 @@ impl World {
         );
     }
 
-    fn run(&mut self) {
+    /// Feeds a line into the run's hash; keeps it too when looking for a difference.
+    fn note(&mut self, line: fmt::Arguments) {
+        struct Into<'a>(&'a mut DefaultHasher);
+        impl fmt::Write for Into<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0.write(s.as_bytes());
+                Ok(())
+            }
+        }
+        let _ = fmt::Write::write_fmt(&mut Into(&mut self.hash), line);
+        self.hash.write_u8(0xff);
+        if let Some(lines) = &mut self.lines {
+            lines.push(line.to_string());
+        }
+    }
+
+    /// Runs to the end and returns the hash of everything that happened.
+    fn run(&mut self) -> u64 {
         while let Some(Reverse((at, id))) = self.queue.pop() {
             if at > self.p.duration {
                 break;
@@ -423,9 +515,11 @@ impl World {
                 self.cdn_down_last = Some(at);
             }
             let ev = self.events.remove(&id).unwrap();
+            self.note(format_args!("{at} {ev:?}"));
             self.step(ev);
         }
         self.check_end();
+        self.hash.finish()
     }
 
     fn step(&mut self, ev: Ev) {
@@ -433,25 +527,22 @@ impl World {
             Ev::RouterPoll(r) => self.router_poll(r),
             Ev::ToReplica { rep, gen, input } => self.deliver(rep, gen, input),
             Ev::ProxyReply { r, req, reply } => self.proxy_reply(r, req, reply),
-            Ev::CdnReply { r, req, result } => self.cdn_reply(r, req, result),
             Ev::RouterTimeout { r, req } => {
-                if self.routers[r].pending == Some((req, Stage::Proxy)) {
+                if self.routers[r].pending == Some(req) {
                     self.check_answered(req, "timed out");
-                    self.log(format!(
-                        "router {r} req {req}: proxy timed out, trying the CDN"
-                    ));
+                    self.log(format!("router {r} req {req}: proxy timed out"));
                     self.routers[r].replica = None;
-                    self.router_to_cdn(r, req);
-                } else if self.routers[r].pending == Some((req, Stage::Cdn)) {
                     self.routers[r].pending = None;
                 }
             }
             Ev::CdnArrive {
-                origin,
-                path,
+                rep,
+                gen,
+                key,
+                fetch,
                 cdn_key,
                 etag,
-            } => self.cdn_arrive(origin, path, cdn_key, etag),
+            } => self.cdn_arrive(rep, gen, key, fetch, cdn_key, etag),
             Ev::StoreArrive { rep, gen, op } => self.store_arrive(rep, gen, op),
             Ev::Tick(rep) => {
                 let gen = self.gens[rep];
@@ -502,7 +593,7 @@ impl World {
         self.req_sent.insert(req, self.now);
         let rep = self.routers[r].replica.unwrap();
         let gen = self.gens[rep];
-        self.routers[r].pending = Some((req, Stage::Proxy));
+        self.routers[r].pending = Some(req);
         let input = Input::Request {
             id: ReqId(req),
             path: target_path(self.routers[r].target),
@@ -564,6 +655,7 @@ impl World {
                 "replica {rep} <- req {id} {path} inm={if_none_match:?} has={has}"
             ));
         }
+        self.note(format_args!("{rep} <- {input:?}"));
         let actions = self.cores[rep].handle(Time::from_millis(self.now), input);
         if let Some((id, true)) = immediate {
             self.must_answer.insert(id, rep);
@@ -574,6 +666,7 @@ impl World {
     }
 
     fn act(&mut self, rep: usize, gen: u64, action: Action) {
+        self.note(format_args!("{rep} -> {action:?}"));
         match action {
             Action::Reply { id, reply } => {
                 let id = id.0;
@@ -612,10 +705,7 @@ impl World {
                         ));
                     }
                 }
-                let r = self
-                    .routers
-                    .iter()
-                    .position(|ro| ro.pending.is_some_and(|p| p.0 == id));
+                let r = self.routers.iter().position(|ro| ro.pending == Some(id));
                 self.log(format!("replica {rep} -> req {id}: {}", short(&reply)));
                 if let Some(r) = r {
                     let lat = self.lat();
@@ -645,12 +735,6 @@ impl World {
                 self.log(format!(
                     "replica {rep} fetch {fetch:?} {path} etag={etag:?}"
                 ));
-                let origin = Origin::Replica {
-                    rep,
-                    gen,
-                    key: key.clone(),
-                    fetch,
-                };
                 if !self.calm() && self.rng.chance(self.p.cdn_lost) {
                     let timeout = self.p.upstream_timeout;
                     self.after(
@@ -671,8 +755,10 @@ impl World {
                 self.after(
                     lat,
                     Ev::CdnArrive {
-                        origin,
-                        path,
+                        rep,
+                        gen,
+                        key,
+                        fetch,
                         cdn_key,
                         etag,
                     },
@@ -700,20 +786,28 @@ impl World {
     }
 
     fn store_op(&mut self, rep: usize, gen: u64, op: StoreOp) {
-        let lat = self.lat();
-        self.after(lat, Ev::StoreArrive { rep, gen, op });
+        let mut at = self.now + self.rng.range(0, self.p.store_lat);
+        // loads are spawned, writes queue up in order, like the server's write queue
+        if !matches!(op, StoreOp::Load(_)) {
+            at = at.max(self.store_next[rep]);
+            self.store_next[rep] = at;
+        }
+        self.at(at, Ev::StoreArrive { rep, gen, op });
     }
 
+    /// Runs one store request to the end, against the real store code.
     fn store_arrive(&mut self, rep: usize, gen: u64, op: StoreOp) {
-        let failed = !self.calm() && self.rng.chance(self.p.store_fail);
+        {
+            let mut state = self.objects.state.lock().unwrap();
+            state.now = self.now;
+            state.fail = if self.calm() { 0.0 } else { self.p.store_fail };
+            state.failed = false;
+        }
+        let store = &self.store;
         match op {
             StoreOp::Load(key) => {
-                let record = if failed {
-                    None
-                } else {
-                    self.store.get(&key).map(|(record, _)| record.clone())
-                };
-                let lat = self.lat();
+                let record = self.rt.block_on(store.load(&key));
+                let lat = self.rng.range(0, self.p.store_lat);
                 self.after(
                     lat,
                     Ev::ToReplica {
@@ -722,53 +816,69 @@ impl World {
                         input: Input::StoreLoaded { key, record },
                     },
                 );
+                return;
             }
-            _ if failed => {}
-            StoreOp::Put(key, record) => {
-                self.store_since.entry(key.clone()).or_insert(self.now);
-                // the same rule the real store applies: never replace a newer version
-                let entry = self.store.entry(key).or_insert((record.clone(), self.now));
-                if record.may_replace(&entry.0) {
-                    entry.0 = record;
-                }
-                entry.1 = self.now;
-            }
-            // like the store's own modified time: the latest mark wins, whatever order
-            StoreOp::Touch(key) => {
-                if let Some((_, used)) = self.store.get_mut(&key) {
-                    *used = self.now;
-                }
-            }
-            StoreOp::Delete(key) => {
-                self.store.remove(&key);
-                self.store_since.remove(&key);
-                self.store_deleted_at.insert(key, self.now);
-            }
-            StoreOp::DeleteCred(cred) => {
-                let gone: Vec<Key> = self
-                    .store
-                    .keys()
-                    .filter(|k| k.cred == cred)
-                    .cloned()
-                    .collect();
-                for key in gone {
-                    self.store.remove(&key);
-                    self.store_since.remove(&key);
-                    self.store_deleted_at.insert(key, self.now);
-                }
-            }
+            StoreOp::Put(key, record) => self.rt.block_on(store.put(&key, &record)),
+            StoreOp::Touch(key) => self.rt.block_on(store.touch(&key)),
+            StoreOp::Delete(key) => self.rt.block_on(store.delete(&key)),
+            StoreOp::DeleteCred(cred) => self.rt.block_on(store.delete_cred(&cred)),
             StoreOp::Sweep(before) => {
-                let gone: Vec<Key> = self
-                    .store
-                    .iter()
-                    .filter(|(_, (_, used))| *used < before.as_millis())
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in gone {
-                    self.store.remove(&key);
-                    self.store_since.remove(&key);
-                    self.store_deleted_at.insert(key, self.now);
-                }
+                self.rt.block_on(store.sweep(before));
+                self.check_swept(before);
+            }
+        }
+        self.track_store();
+    }
+
+    /// A sweep that didn't fail leaves no record unused since `before`.
+    fn check_swept(&mut self, before: Time) {
+        if self.objects.state.lock().unwrap().failed {
+            return;
+        }
+        let found = self.objects_now();
+        let mut last_used: HashMap<&str, Millis> = HashMap::new();
+        for (name, at) in &found {
+            let record = name.strip_suffix(".used").unwrap_or(name);
+            let latest = last_used.entry(record).or_insert(*at);
+            *latest = (*latest).max(*at);
+        }
+        let mut left: Vec<&str> = last_used
+            .into_iter()
+            .filter(|(_, at)| *at < before.as_millis())
+            .map(|(name, _)| name)
+            .collect();
+        left.sort_unstable();
+        if !left.is_empty() {
+            self.fail(format!(
+                "a sweep left records unused since before {}ms: {left:?}",
+                before.as_millis()
+            ));
+        }
+    }
+
+    /// Every object in the store with when it was last written, past the faults.
+    fn objects_now(&self) -> Vec<(String, Millis)> {
+        let listed = self.objects.inner.list(None).try_collect::<Vec<_>>();
+        let found = self.rt.block_on(listed).unwrap();
+        let state = self.objects.state.lock().unwrap();
+        found
+            .into_iter()
+            .map(|meta| {
+                let name = meta.location.to_string();
+                let at = state.written[&name];
+                (name, at)
+            })
+            .collect()
+    }
+
+    /// Notes which keys the store holds a readable record for, and since when.
+    fn track_store(&mut self) {
+        self.objects.state.lock().unwrap().fail = 0.0;
+        for key in &self.keys {
+            if self.rt.block_on(self.store.load(key)).is_some() {
+                self.store_since.entry(key.clone()).or_insert(self.now);
+            } else {
+                self.store_since.remove(key);
             }
         }
     }
@@ -790,11 +900,19 @@ impl World {
         None
     }
 
-    fn cdn_arrive(&mut self, origin: Origin, path: String, cdn_key: CdnKey, etag: Option<ETag>) {
+    fn cdn_arrive(
+        &mut self,
+        rep: usize,
+        gen: u64,
+        key: Key,
+        fetch: FetchId,
+        cdn_key: CdnKey,
+        etag: Option<ETag>,
+    ) {
         let result = if !self.cdn_up || (!self.calm() && self.rng.chance(self.p.cdn_fail)) {
             Upstream::Failed
         } else {
-            match self.authorized(&cdn_key, &path) {
+            match self.authorized(&cdn_key, &key.path) {
                 None => Upstream::Unauthorized,
                 Some(t) => {
                     let current = format!("t{t}-v{}", self.latest[t]);
@@ -816,73 +934,44 @@ impl World {
         if !self.calm() && self.rng.chance(self.p.cdn_slow) {
             lat += self.rng.range(0, self.p.upstream_timeout - self.p.lat_max);
         }
-        match origin {
-            Origin::Replica {
-                rep,
-                gen,
-                key,
-                fetch,
-            } => self.after(
-                lat,
-                Ev::ToReplica {
-                    rep,
-                    gen,
-                    input: Input::Upstream { key, fetch, result },
-                },
-            ),
-            Origin::Router { r, req } => self.after(lat, Ev::CdnReply { r, req, result }),
-        }
-    }
-
-    fn router_to_cdn(&mut self, r: usize, req: u64) {
-        self.routers[r].pending = Some((req, Stage::Cdn));
-        let path = target_path(self.routers[r].target);
-        let cdn_key = self.routers[r].cdn_key.clone();
-        let etag = self.routers[r].held.as_ref().map(|h| h.0.clone());
-        let lat = self.lat();
         self.after(
             lat,
-            Ev::CdnArrive {
-                origin: Origin::Router { r, req },
-                path,
-                cdn_key,
-                etag,
+            Ev::ToReplica {
+                rep,
+                gen,
+                input: Input::Upstream { key, fetch, result },
             },
         );
     }
 
-    fn accept(&mut self, r: usize, from: &str, etag: ETag, body: Bytes) {
+    fn accept(&mut self, r: usize, etag: ETag, body: Bytes) {
         let (t, v) = parse_body(&body);
         let router = &self.routers[r];
         if t != router.target {
             self.fail(format!(
-                "router {r} (t{}) got t{t}'s supergraph from {from}",
+                "router {r} (t{}) got t{t}'s supergraph",
                 router.target
             ));
         }
         if router.cdn_key.as_str().starts_with("bogus") {
-            self.fail(format!(
-                "router {r} with a bogus key got a body from {from}"
-            ));
+            self.fail(format!("router {r} with a bogus key got a body"));
         }
         if let Some((_, held)) = &router.held {
             if v < *held {
-                self.fail(format!(
-                    "router {r} rolled back from v{held} to v{v} via {from}"
-                ));
+                self.fail(format!("router {r} rolled back from v{held} to v{v}"));
             }
         }
-        self.log(format!("router {r} runs t{t} v{v} (from {from})"));
+        self.log(format!("router {r} runs t{t} v{v}"));
         self.routers[r].held = Some((etag, v));
     }
 
     fn proxy_reply(&mut self, r: usize, req: u64, reply: Reply) {
-        if self.routers[r].pending != Some((req, Stage::Proxy)) {
+        if self.routers[r].pending != Some(req) {
             return; // it already timed out and moved on
         }
         match reply {
             Reply::Ok(version) => {
-                self.accept(r, "proxy", version.etag, version.body);
+                self.accept(r, version.etag, version.body);
                 self.routers[r].pending = None;
                 self.check_lag(r, req);
             }
@@ -900,8 +989,9 @@ impl World {
                 if matches!(reply, Reply::Unavailable) && self.routers[r].held.is_none() {
                     self.check_unavailable(r, req);
                 }
+                // no fallback: it keeps what it has and asks again on its next poll
                 self.routers[r].replica = None;
-                self.router_to_cdn(r, req);
+                self.routers[r].pending = None;
             }
         }
     }
@@ -914,7 +1004,12 @@ impl World {
         if !reliable_cdn || !self.routers[r].cdn_key.as_str().starts_with("main") {
             return;
         }
-        let bound = ms(self.p.cfg.fresh) + self.p.upstream_timeout;
+        // A copy holds what the CDN had when it was asked. It's asked again once
+        // the copy is stale (at the next tick, every second) or, with a slow CDN,
+        // once the last answer is in; that answer can take a timeout too. Polls in
+        // between get the copy as it is: never waiting costs up to two timeouts.
+        let fresh = ms(self.p.cfg.fresh) + 1_000;
+        let bound = fresh.max(self.p.upstream_timeout) + self.p.upstream_timeout;
         let Some(since) = self.req_sent[&req].checked_sub(bound) else {
             return;
         };
@@ -977,16 +1072,6 @@ impl World {
         }
     }
 
-    fn cdn_reply(&mut self, r: usize, req: u64, result: Upstream) {
-        if self.routers[r].pending != Some((req, Stage::Cdn)) {
-            return;
-        }
-        self.routers[r].pending = None;
-        if let Upstream::Ok(version) = result {
-            self.accept(r, "cdn", version.etag, version.body);
-        }
-    }
-
     fn check_end(&mut self) {
         for (r, router) in self.routers.iter().enumerate() {
             if !router.cdn_key.as_str().starts_with("main") {
@@ -1015,6 +1100,169 @@ impl World {
     }
 }
 
+/// The swarm switches of one run.
+#[derive(Default)]
+struct Swarm {
+    off: Vec<&'static str>,
+    on: Vec<String>,
+}
+
+impl Swarm {
+    fn on(&mut self, rng: &mut Rng, name: &'static str) -> bool {
+        let on = rng.chance(0.5);
+        if on {
+            self.on.push(name.into());
+        } else {
+            self.off.push(name);
+        }
+        on
+    }
+
+    /// Off, or `usual` times 1/4, 1/2, 1, 2 or 4.
+    fn rate(&mut self, rng: &mut Rng, name: &'static str, usual: f64) -> f64 {
+        if !rng.chance(0.5) {
+            self.off.push(name);
+            return 0.0;
+        }
+        let scale = [0.25, 0.5, 1.0, 2.0, 4.0][rng.pick(5)];
+        self.on.push(format!("{name} x{scale}"));
+        usual * scale
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "swarm: off {} | on {}",
+            self.off.join(" "),
+            self.on.join(", ")
+        )
+    }
+}
+
+/// The store's objects: object_store's own in-memory backend, failing as the seed
+/// says, with modified times from the simulation's clock (the sweep reads them).
+#[derive(Debug)]
+struct SimObjects {
+    inner: InMemory,
+    state: Arc<Mutex<StoreState>>,
+}
+
+#[derive(Debug)]
+struct StoreState {
+    rng: Rng,
+    /// Chance that a request fails.
+    fail: f64,
+    now: Millis,
+    /// Whether a request failed since the simulation last cleared it.
+    failed: bool,
+    /// When each object was last written.
+    written: HashMap<String, Millis>,
+}
+
+impl SimObjects {
+    fn fault(&self) -> object_store::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let fail = state.fail;
+        if !state.rng.chance(fail) {
+            return Ok(());
+        }
+        state.failed = true;
+        Err(object_store::Error::Generic {
+            store: "sim",
+            source: "injected failure".into(),
+        })
+    }
+}
+
+fn failed<T: Send + 'static>(
+    e: object_store::Error,
+) -> BoxStream<'static, object_store::Result<T>> {
+    stream::once(async move { Err(e) }).boxed()
+}
+
+impl fmt::Display for SimObjects {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SimObjects")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SimObjects {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.fault()?;
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        let mut state = self.state.lock().unwrap();
+        let now = state.now;
+        state.written.insert(location.to_string(), now);
+        Ok(put)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &ObjectPath,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        unimplemented!("the store never uploads in parts")
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.fault()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        if let Err(e) = self.fault() {
+            return failed(e);
+        }
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Err(e) = self.fault() {
+            return failed(e);
+        }
+        let state = self.state.clone();
+        self.inner
+            .list(prefix)
+            .map_ok(move |mut meta| {
+                let at = state.lock().unwrap().written[meta.location.as_ref()];
+                meta.last_modified = chrono::DateTime::from_timestamp_millis(at as i64).unwrap();
+                meta
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        unimplemented!("the store never lists by folder")
+    }
+
+    async fn copy_opts(
+        &self,
+        _: &ObjectPath,
+        _: &ObjectPath,
+        _: CopyOptions,
+    ) -> object_store::Result<()> {
+        unimplemented!("the store never copies")
+    }
+}
+
 fn short(reply: &Reply) -> String {
     match reply {
         Reply::Ok(version) => format!("200 {}", version.etag.as_str()),
@@ -1028,13 +1276,15 @@ fn short(reply: &Reply) -> String {
 #[test]
 fn simulation() {
     if let Ok(seed) = std::env::var("SIM_SEED") {
-        World::new(seed.parse().unwrap(), true).run();
+        let seed = seed.parse().unwrap();
+        World::new(seed, true).run();
+        check_repeatable(seed);
         return;
     }
     let seeds: u64 = std::env::var("SIM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
+        .unwrap_or(200);
     let next = std::sync::atomic::AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     // each seed is its own world, so seeds run on all cores; a panic in any of them fails the test
@@ -1045,8 +1295,35 @@ fn simulation() {
                 if seed >= seeds || FAILED.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                World::new(seed, false).run();
+                check_repeatable(seed);
             });
         }
     });
+}
+
+/// Runs a seed twice; both runs must see the same events, inputs and actions.
+fn check_repeatable(seed: u64) {
+    let first = World::new(seed, false).run();
+    if World::new(seed, false).run() == first {
+        return;
+    }
+    // again, keeping every line this time, to show where they part
+    let lines = || {
+        let mut w = World::new(seed, false);
+        w.lines = Some(Vec::new());
+        w.run();
+        (w.lines.take().unwrap(), w.p.swarm.clone())
+    };
+    let ((a, swarm), (b, _)) = (lines(), lines());
+    FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Some(at) = (0..a.len().max(b.len())).find(|i| a.get(*i) != b.get(*i)) else {
+        panic!("seed {seed} is not deterministic, though two traced runs matched\n{swarm}");
+    };
+    let from = at.saturating_sub(5);
+    panic!(
+        "seed {seed} is not deterministic\n{swarm}\nfirst difference at line {at}:\n  first:  {:?}\n  second: {:?}\nlines before it:\n{}",
+        a.get(at),
+        b.get(at),
+        a[from..at].join("\n")
+    );
 }

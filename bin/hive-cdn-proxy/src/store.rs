@@ -18,8 +18,9 @@
 //! a miss, a failed write leaves the old record, and the core copes with both.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -27,22 +28,33 @@ use object_store::aws::AmazonS3;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion,
+    Error as StoreError, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
+    UpdateVersion,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 use crate::core::{Cred, ETag, Key, Record, Time};
 
 pub struct Store {
     objects: Arc<dyn ObjectStore>,
     prefix: String,
-    /// One record write at a time from this process. The local backend can't
-    /// make a write conditional, so this is what keeps its read-then-write safe.
+    /// One record write or delete at a time from this process. The local backend
+    /// can't make a write conditional, so this is what keeps its read-then-write
+    /// safe, and a delete can't land in the middle of one.
     writes: Mutex<()>,
 }
 
 const FORMAT: u32 = 1;
+/// Enough to hold a record's header; a write only needs to see the stored date.
+const HEADER_BYTES: u64 = 4096;
+/// How long one store request may take, plus a second per MiB it carries.
+const STEP: Duration = Duration::from_secs(2);
+
+fn step_timeout(bytes: usize) -> Duration {
+    STEP + Duration::from_secs((bytes / (1024 * 1024)) as u64)
+}
 const USED: &str = ".used";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -62,18 +74,24 @@ impl Store {
         let fs = LocalFileSystem::new_with_prefix(dir)
             .map_err(std::io::Error::other)?
             .with_automatic_cleanup(true);
-        Ok(Store {
-            objects: Arc::new(fs),
-            prefix: String::new(),
-            writes: Mutex::new(()),
-        })
+        Ok(Store::new(Arc::new(fs), ""))
     }
 
     /// Records in a bucket, under `prefix` (e.g. `hive-cdn-proxy/`).
     pub fn s3(s3: AmazonS3, prefix: impl Into<String>) -> Store {
+        Store::new(Arc::new(s3), prefix)
+    }
+
+    /// Records in any object store, under `prefix`.
+    pub fn new(objects: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Store {
+        // records live under `<prefix><cred>/`, and a sweep lists `<prefix>` as a folder
+        let mut prefix = prefix.into();
+        if !prefix.is_empty() && !prefix.ends_with('/') {
+            prefix.push('/');
+        }
         Store {
-            objects: Arc::new(s3),
-            prefix: prefix.into(),
+            objects,
+            prefix,
             writes: Mutex::new(()),
         }
     }
@@ -97,6 +115,7 @@ impl Store {
     }
 
     /// Writes the record unless the store holds a newer one, and marks it as read.
+    /// Each request is timed on its own; waiting for the previous write isn't.
     pub async fn put(&self, key: &Key, record: &Record) {
         let Some(data) = encode(record) else {
             return;
@@ -104,23 +123,22 @@ impl Store {
         let path = self.record(key);
         let _one_at_a_time = self.writes.lock().await;
         loop {
-            let mode = match self.objects.get(&path).await {
-                Err(StoreError::NotFound { .. }) => PutMode::Create,
+            let mode = match timeout(STEP, self.stored_header(&path)).await {
+                Ok(Err(StoreError::NotFound { .. })) => PutMode::Create,
                 // can't see what's there, so don't risk replacing something newer
-                Err(_) => return,
-                Ok(found) => {
-                    let seen = UpdateVersion {
-                        e_tag: found.meta.e_tag.clone(),
-                        version: found.meta.version.clone(),
-                    };
-                    let stored = found.bytes().await.ok().and_then(decode);
+                Err(_) | Ok(Err(_)) => return,
+                Ok(Ok((seen, stored))) => {
                     if stored.is_some_and(|stored| !record.may_replace(&stored)) {
                         break;
                     }
                     PutMode::Update(seen)
                 }
             };
-            match self.write(&path, data.clone(), mode).await {
+            let write = self.write(&path, data.clone(), mode);
+            let Ok(written) = timeout(step_timeout(data.len()), write).await else {
+                return;
+            };
+            match written {
                 Ok(()) => break,
                 // another replica wrote in between: look again
                 Err(StoreError::Precondition { .. } | StoreError::AlreadyExists { .. }) => {}
@@ -128,6 +146,24 @@ impl Store {
             }
         }
         self.touch(key).await;
+    }
+
+    /// The stored record's version and header, without downloading its body.
+    async fn stored_header(
+        &self,
+        path: &ObjectPath,
+    ) -> object_store::Result<(UpdateVersion, Option<Record>)> {
+        let first_bytes = GetOptions {
+            range: Some(GetRange::Bounded(0..HEADER_BYTES)),
+            ..GetOptions::default()
+        };
+        let found = self.objects.get_opts(path, first_bytes).await?;
+        let seen = UpdateVersion {
+            e_tag: found.meta.e_tag.clone(),
+            version: found.meta.version.clone(),
+        };
+        // the body in it is cut short; only the date is used
+        Ok((seen, decode(found.bytes().await?)))
     }
 
     /// A single PUT is atomic: readers see the old object or the new one.
@@ -152,16 +188,19 @@ impl Store {
     }
 
     pub async fn touch(&self, key: &Key) {
-        let _ = self.objects.put(&self.marker(key), PutPayload::new()).await;
+        let marker = self.marker(key);
+        let _ = timeout(STEP, self.objects.put(&marker, PutPayload::new())).await;
     }
 
     pub async fn delete(&self, key: &Key) {
+        let _one_at_a_time = self.writes.lock().await;
         let _ = self.objects.delete(&self.record(key)).await;
         let _ = self.objects.delete(&self.marker(key)).await;
     }
 
     /// Everything stored under a revoked key.
     pub async fn delete_cred(&self, cred: &Cred) {
+        let _one_at_a_time = self.writes.lock().await;
         let dir = ObjectPath::from(format!("{}{}", self.prefix, cred.as_str()));
         let Ok(found) = self.objects.list(Some(&dir)).try_collect::<Vec<_>>().await else {
             return;
@@ -179,8 +218,8 @@ impl Store {
         let Ok(found) = self.objects.list(root).try_collect::<Vec<_>>().await else {
             return;
         };
-        // the last write of either object, per record
-        let mut last_used: HashMap<&str, i64> = HashMap::new();
+        // the last write of either object, per record, in name order so a sweep is a repro
+        let mut last_used: BTreeMap<&str, i64> = BTreeMap::new();
         for meta in &found {
             let name = meta.location.as_ref();
             let record = name.strip_suffix(USED).unwrap_or(name);

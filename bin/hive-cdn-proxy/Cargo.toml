@@ -19,6 +19,8 @@ sha2 = "0.10"
 tokio = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+chrono = "0.4"
 reqwest = { workspace = true }
 s3s = "0.14"
 s3s-fs = "0.14"

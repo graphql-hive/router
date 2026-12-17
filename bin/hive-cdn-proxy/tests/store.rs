@@ -151,7 +151,7 @@ async fn s3() {
             ));
         axum::serve(listener, app).await
     });
-    let connect = || {
+    let connect = |prefix: &str| {
         let s3 = AmazonS3Builder::new()
             .with_endpoint(&url)
             .with_allow_http(true)
@@ -161,9 +161,11 @@ async fn s3() {
             .with_secret_access_key("test-secret")
             .build()
             .unwrap();
-        Store::s3(s3, "proxy/")
+        Store::s3(s3, prefix)
     };
-    check(&connect()).await;
+    check(&connect("proxy/")).await;
+    // without the trailing slash the sweep still finds the records
+    check(&connect("other")).await;
     // two replicas sharing the bucket: only the conditional write keeps them in order
-    check_order(&connect(), &connect()).await;
+    check_order(&connect("proxy/"), &connect("proxy/")).await;
 }

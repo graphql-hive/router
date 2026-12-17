@@ -4,11 +4,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,10 @@ pub struct Settings {
 /// A slow store must not hold routers up: a load that takes longer is a miss,
 /// and the CDN is asked instead.
 const STORE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Writes, deletes and marks, in the order the core asked for them, so a delete
+/// can't be undone by a write the core asked for earlier.
+type StoreWrites = mpsc::UnboundedSender<Action>;
 
 enum Msg {
     Request {
@@ -53,13 +58,21 @@ pub async fn serve(listener: tokio::net::TcpListener, settings: Settings) -> std
 }
 
 async fn handle(State(tx): State<mpsc::UnboundedSender<Msg>>, req: Request) -> Response {
+    // HEAD is answered like GET, without the body
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let headers = req.headers();
     let Some(cdn_key) = header(headers, "x-hive-cdn-key") else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let (reply_tx, reply_rx) = oneshot::channel();
     let msg = Msg::Request {
-        path: req.uri().path().to_string(),
+        path: req
+            .uri()
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .to_string(),
         cdn_key: CdnKey::new(cdn_key),
         if_none_match: header(headers, "if-none-match").map(ETag::new),
         tx: reply_tx,
@@ -99,11 +112,19 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name)?.to_str().ok().map(str::to_string)
 }
 
+/// A clock that never goes back. It reads as the wall clock at startup and then
+/// moves with a monotonic one, so a clock step can't stretch freshness or backoff.
+/// It's compared with the store's timestamps only for the 30-day sweep, where
+/// drift since startup doesn't matter.
 fn now() -> Time {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    Time::from_millis(since_epoch.as_millis() as u64)
+    static START: LazyLock<(Instant, u64)> = LazyLock::new(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (Instant::now(), wall.as_millis() as u64)
+    });
+    let (started, wall) = *START;
+    Time::from_millis(wall + started.elapsed().as_millis() as u64)
 }
 
 /// Everything the core's actions need to run.
@@ -111,6 +132,7 @@ struct Shell {
     upstream: Url,
     client: reqwest::Client,
     store: Option<Arc<Store>>,
+    writes: Option<StoreWrites>,
     tx: mpsc::UnboundedSender<Msg>,
     pending: HashMap<ReqId, oneshot::Sender<Reply>>,
 }
@@ -129,10 +151,21 @@ async fn drive(
         .timeout(settings.upstream_timeout)
         .build()
         .expect("http client");
+    let store = settings.store.map(Arc::new);
+    let writes = store.clone().map(|store| {
+        let (writes, mut queue) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(action) = queue.recv().await {
+                run_store(&store, action).await;
+            }
+        });
+        writes
+    });
     let mut shell = Shell {
         upstream: settings.upstream,
         client,
-        store: settings.store.map(Arc::new),
+        store,
+        writes,
         tx,
         pending: HashMap::new(),
     };
@@ -186,6 +219,14 @@ impl Shell {
                     let _ = tx.send(Msg::Input(Input::Upstream { key, fetch, result }));
                 });
             }
+            action @ (Action::StorePut { .. }
+            | Action::StoreTouch { .. }
+            | Action::StoreDelete { .. }
+            | Action::StoreDeleteCred { .. }) => {
+                if let Some(writes) = &self.writes {
+                    let _ = writes.send(action);
+                }
+            }
             action => {
                 let Some(store) = self.store.clone() else {
                     return;
@@ -208,7 +249,14 @@ async fn fetch_upstream(req: reqwest::RequestBuilder) -> Upstream {
     match resp.status().as_u16() {
         304 => Upstream::NotModified,
         404 => Upstream::NotFound,
-        401 | 403 => Upstream::Unauthorized,
+        401 => Upstream::Unauthorized,
+        // The CDN rejects a bad key with 403 INVALID_AUTH_KEY. Any other 403 (an edge
+        // or firewall block) says nothing about the key, so it's a failure, not a
+        // revocation that would delete the key's copies.
+        403 => match resp.text().await {
+            Ok(body) if body.contains("INVALID_AUTH_KEY") => Upstream::Unauthorized,
+            _ => Upstream::Failed,
+        },
         200 => {
             let etag = header(resp.headers(), "etag");
             let published = header(resp.headers(), "last-modified")
@@ -248,15 +296,11 @@ async fn run_store(store: &Store, action: Action) -> Option<Input> {
                 .flatten();
             return Some(Input::StoreLoaded { key, record });
         }
-        Action::StorePut { key, record } => {
-            let _ = timeout(STORE_TIMEOUT, store.put(&key, &record)).await;
-        }
-        Action::StoreTouch { key } => {
-            let _ = timeout(STORE_TIMEOUT, store.touch(&key)).await;
-        }
-        Action::StoreDelete { key } => {
-            let _ = timeout(STORE_TIMEOUT, store.delete(&key)).await;
-        }
+        // the store times its own steps: a big record gets longer, waiting in line doesn't count
+        Action::StorePut { key, record } => store.put(&key, &record).await,
+        Action::StoreTouch { key } => store.touch(&key).await,
+        // a delete is never cut short: a half-done one could leave a revoked copy behind
+        Action::StoreDelete { key } => store.delete(&key).await,
         // listing a big bucket can take a while; nobody waits on these
         Action::StoreDeleteCred { cred } => store.delete_cred(&cred).await,
         Action::StoreSweep { unused_before } => store.sweep(unused_before).await,
