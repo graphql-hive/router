@@ -306,6 +306,115 @@ coprocessor:
 }
 
 #[ntex::test]
+async fn should_isolate_operation_contexts_on_one_websocket() {
+    let mut coprocessor = TestCoprocessor::new().await;
+    let upgrade = coprocessor
+        .mock_stage("router.request")
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({"version":1,"control":"continue","context":{"tenant":"acme"}}).to_string(),
+        )
+        .expect(1)
+        .create();
+    let (tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let patch = coprocessor
+        .mock_stage("graphql.request")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let context = &body["context"];
+            let user = &context["hive::operation::name"];
+            let mut patch = json!({"userId":user});
+            if user == "alice" {
+                patch["tenant"] = json!("other");
+                patch["hive::authentication::jwt_scopes"] = json!(["read:price"]);
+            } else {
+                tx.send(context.clone()).unwrap();
+            }
+            serde_json::to_vec(&json!({"version":1,"control":"continue","context":patch})).unwrap()
+        })
+        .expect(3)
+        .create();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"{CONFIG}
+coprocessor:
+  url: http://{}/coprocessor
+  protocol: http1
+  stages:
+    router:
+      request:
+        include: {{ context: true }}
+    graphql:
+      request:
+        include: {{ context: true }}
+"#,
+            coprocessor.host_with_port()
+        ))
+        .build()
+        .start()
+        .await;
+    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let request = |user: &str| SubscribePayload {
+        query: format!("subscription {user} {{ quote(instrumentId: 7) {{ id }} }}"),
+        ..Default::default()
+    };
+    let event = |id| {
+        rmp_serde::to_vec_named(&json!({"payload":{"id":id}}))
+            .unwrap()
+            .into()
+    };
+    timeout(Duration::from_secs(5), async {
+        let mut alice = client.subscribe(request("alice"), None).await.unwrap();
+        publish_when_ready(&router, "user:alice", vec![0xc1].into()).await;
+        let mut bob = client.subscribe(request("bob"), None).await.unwrap();
+        publish_when_ready(&router, "user:bob", event(1)).await;
+        publish_when_ready(&router, "user:alice", event(2)).await;
+        assert_eq!(
+            payload(bob.next().await.unwrap().unwrap())["data"]["quote"]["id"],
+            "1"
+        );
+        assert_eq!(
+            payload(alice.next().await.unwrap().unwrap())["data"]["quote"]["id"],
+            "2"
+        );
+
+        drop(alice);
+        let runtime = router.schema_state().configured_runtime().unwrap();
+        while runtime
+            .subgraph_executor_map
+            .publish_event("bus", "user:alice", Bytes::new())
+        {
+            tokio::task::yield_now().await;
+        }
+        let mut later = client
+            .subscribe(
+                SubscribePayload {
+                    query: "query bob { __typename }".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        later.next().await.unwrap().unwrap();
+        for _ in 0..2 {
+            let context = observed.try_recv().unwrap();
+            assert_eq!(context["tenant"], "acme");
+            assert!(context.get("userId").is_none(), "{context}");
+            assert!(
+                context.get("hive::authentication::jwt_scopes").is_none(),
+                "{context}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    upgrade.assert_async().await;
+    patch.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
     let mut main = mockito::Server::new_async().await;
     let gate = Gate::default();

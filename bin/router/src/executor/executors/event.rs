@@ -375,6 +375,33 @@ mod tests {
     }
 
     #[ntex::test]
+    async fn captures_context_when_subscribing() {
+        use crate::executor::response::value::Value as ResponseValue;
+
+        let (mut executor, request) = subscription(TestProvider::Online);
+        let graph = Arc::get_mut(&mut executor.graph).unwrap();
+        let field = Arc::get_mut(&mut graph.fields.get_mut("asset").unwrap().0).unwrap();
+        field.selection = Selection::parse("__typename id: $context.userId", V0_4).unwrap();
+        field.context_keys.insert("userId".into());
+        let set_user = |user: &str| {
+            executor
+                .context
+                .update(|ctx| {
+                    ctx.custom
+                        .apply("userId", ResponseValue::String(user.into()));
+                })
+                .unwrap();
+        };
+
+        set_user("alice");
+        let mut stream = executor.subscribe(request, None).await.unwrap();
+        set_user("bob");
+        let response = stream.next().await.unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["data"]["asset"]["id"], "alice");
+    }
+
+    #[ntex::test]
     async fn keeps_supplied_and_default_variables_for_event_projection() {
         let (executor, mut request) = subscription(TestProvider::Online);
         request.query = "subscription($hide: Boolean!, $show: Boolean = false) {
