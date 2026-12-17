@@ -1060,6 +1060,67 @@ type Details @join__type(graph: A) { name: String }
         (String::from_utf8(run.finish().0).unwrap(), sent)
     }
 
+    // a fragment spread under @include whose fields come from another subgraph (back at the
+    // root, or a shared object split across two): with the condition false they're not
+    // asked for (the root ones not even sent), with it true they come
+    #[test]
+    fn a_skipped_spread_sends_nothing_for_its_lifted_fields() {
+        let shapes = include_str!("../../../fixture/tests/diff-shapes.supergraph.graphql");
+        const WRAP: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) {
+  wrap: Wrap @join__field(graph: A) @join__field(graph: B)
+  user: User @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  wrap: Wrap @join__field(graph: A) @join__field(graph: B)
+}
+type Wrap @join__type(graph: A) @join__type(graph: B) {
+  aField: String @join__field(graph: A)
+  bField: String @join__field(graph: B)
+}
+"#;
+        let cases = [
+            (shapes, "query($c: Boolean!) { node { ...X @include(if: $c) } } fragment X on Query { bField }"),
+            (shapes, "query($c: Boolean!) { node { ... on Query @include(if: $c) { ...X } } } fragment X on Query { bField }"),
+            (WRAP, "query($c: Boolean!) { wrap { aField ...X @include(if: $c) } user { wrap { aField ...X @include(if: $c) } } } fragment X on Wrap { bField }"),
+        ];
+        let answer = |body: &str| -> &'static str {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"wrap":{"bField":"b"}}]}}"#
+            } else if body.contains("node") {
+                r#"{"data":{"node":{"__typename":"Query"}}}"#
+            } else if body.contains("user") {
+                r#"{"data":{"wrap":{"aField":"a"},"user":{"__typename":"User","id":"1","wrap":{"aField":"a"}}}}"#
+            } else if body.contains("wrap") {
+                r#"{"data":{"wrap":{"bField":"b"}}}"#
+            } else {
+                r#"{"data":{"bField":"b"}}"#
+            }
+        };
+        for (sdl, query) in cases {
+            let (response, sent) = run_with_vars(sdl, query, br#"{"c":false}"#, answer);
+            // the shared object's field is sent under the condition, like an inline fragment's
+            let asked = |b: &&String| {
+                b.contains("bField") && (sdl == shapes || !b.contains("@include(if:$c)"))
+            };
+            assert!(
+                !sent.iter().any(|b| asked(&b)) && !response.contains("bField"),
+                "{query}\n{response}\n{sent:#?}"
+            );
+            let (response, sent) = run_with_vars(sdl, query, br#"{"c":true}"#, answer);
+            assert!(
+                response.contains(r#""bField":"b""#),
+                "{query}\n{response}\n{sent:#?}"
+            );
+        }
+    }
+
     // one entity under two `@context` ancestors: its nested object gets each one's
     // `@fromContext` value, not the last one twice
     #[test]
@@ -2522,6 +2583,20 @@ type T @join__type(graph: A) { a: Int b: Int }
             .collect()
     }
 
+    // a block string with a blank line shorter than the indent is the same value as the plain
+    // one: the two aliases may share a selection, but it prints that value, not `"x\n \ny"`
+    #[test]
+    fn a_short_blank_line_in_a_block_string_goes_out_empty() {
+        let shapes = include_str!("../../../fixture/tests/diff-shapes.supergraph.graphql");
+        let q = "query($v: Int) {\n  a: me { count(filter: { a: $v, s: \"\"\"\n  x\n \n  y\n\"\"\" }) }\n  b: me { count(filter: { a: $v, s: \"x\\n\\ny\" }) }\n}";
+        let texts = request_texts(shapes, q);
+        assert!(texts.iter().all(|t| !t.contains(r#"x\n \ny"#)), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains(r#"s:"x\n\ny""#)),
+            "{texts:?}"
+        );
+    }
+
     const SHARED_LIST: &str = r#"
 schema { query: Query }
 enum join__Graph {
@@ -3806,6 +3881,93 @@ type B implements Valued @join__type(graph: A, key: "id") @join__type(graph: B, 
             assert_eq!(texts.len(), 1, "{q}\n{texts:#?}");
             assert_eq!(texts[0].matches("{val}").count(), 1, "{q}\n{texts:#?}");
         }
+    }
+
+    /// The alias `text` gives `name` (`<alias>:name`), panics when it isn't aliased
+    fn alias_of<'t>(text: &'t str, name: &str) -> &'t str {
+        let end = text
+            .find(&format!(":{name}}}"))
+            .unwrap_or_else(|| panic!("{name} not aliased in {text}"));
+        let start = text[..end].rfind(['{', ' ']).unwrap() + 1;
+        &text[start..end]
+    }
+
+    // the key `User` adds is `ID!`, the interface's own `id` next to it is `ID`: one gets an alias
+    #[test]
+    fn added_key_aliased_next_to_interface_field() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { node: Node @join__field(graph: A) }
+interface Node @join__type(graph: A) { id: ID }
+type User implements Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__implements(graph: A, interface: "Node") { id: ID! extra: String @join__field(graph: B) }
+"#;
+        for (q, want) in [
+            (
+                "{ node { id ... on User { extra } } }",
+                r#"{"data":{"node":{"id":"1","extra":"x"}}}"#,
+            ),
+            (
+                "{ node { ... on User { extra } id } }",
+                r#"{"data":{"node":{"extra":"x","id":"1"}}}"#,
+            ),
+        ] {
+            let texts = request_texts(SDL, q);
+            let a = texts.iter().find(|t| t.contains("node")).unwrap();
+            let alias = alias_of(a, "id").to_string();
+            assert!(a.contains("{id ") || a.contains(" id "), "{q}\n{texts:#?}");
+            let answer: &'static str =
+                format!(r#"{{"data":{{"node":{{"__typename":"User","id":"1","{alias}":"1"}}}}}}"#)
+                    .leak();
+            let (resp, sent) = run_with(SDL, q, |b| {
+                if b.contains("_entities") {
+                    r#"{"data":{"_entities":[{"extra":"x"}]}}"#
+                } else {
+                    answer
+                }
+            });
+            assert_eq!(resp, want, "{q}");
+            let ents = sent.iter().find(|b| b.contains("_entities")).unwrap();
+            assert!(ents.contains(r#""id":"1""#), "{q}\n{ents}");
+        }
+    }
+
+    // B types `User.id` as `ID!`, `Admin.id` is `ID` there: the key added for `User` gets an alias
+    #[test]
+    fn added_key_aliased_where_its_subgraph_types_it_apart() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: B) { accounts: [Account!]! @join__field(graph: B) }
+union Account @join__type(graph: B) @join__unionMember(graph: B, member: "User") @join__unionMember(graph: B, member: "Admin") = User | Admin
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID @join__field(graph: A) @join__field(graph: B, type: "ID!") extra: String @join__field(graph: A) }
+type Admin @join__type(graph: B) { id: ID }
+"#;
+        let q = "{ accounts { ... on Admin { id } ... on User { extra } } }";
+        let texts = request_texts(SDL, q);
+        let b = texts.iter().find(|t| t.contains("accounts")).unwrap();
+        let alias = alias_of(b, "id").to_string();
+        assert!(b.contains("...on Admin{id}"), "{texts:#?}");
+        let answer: &'static str = format!(
+            r#"{{"data":{{"accounts":[{{"__typename":"Admin","id":"a"}},{{"__typename":"User","{alias}":"u"}}]}}}}"#
+        )
+        .leak();
+        let (resp, sent) = run_with(SDL, q, |b| {
+            if b.contains("_entities") {
+                r#"{"data":{"_entities":[{"extra":"x"}]}}"#
+            } else {
+                answer
+            }
+        });
+        assert_eq!(resp, r#"{"data":{"accounts":[{"id":"a"},{"extra":"x"}]}}"#);
+        let ents = sent.iter().find(|b| b.contains("_entities")).unwrap();
+        assert!(ents.contains(r#""id":"u""#), "{ents}");
     }
 
     // A's own `Node` has no `tag`: folding into `... on Node { tag }` would be invalid there

@@ -221,3 +221,49 @@ fn argument_entries_keep_apart() -> Result<(), Box<dyn Error>> {
     ");
     Ok(())
 }
+
+// a spread of a fragment that came out empty, inside an inline fragment: the field still
+// gets `__typename` (`a0: node {}` isn't valid)
+#[test]
+fn reentered_query_through_a_fragment_in_an_inline_fragment() -> Result<(), Box<dyn Error>> {
+    let q = "{ me { id } a0: node { ... on Query { ...X } } } fragment X on Query { bField }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { me { id } a0: node { __typename } }
+
+    [1] b   after [0]
+      merge
+        a0
+      out
+        { bField }
+    ");
+    let q = "query($c: Boolean!) { me { id } a0: node { ... on Query @include(if: $c) { ...X } } } fragment X on Query { bField }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { me { id } a0: node { __typename } }
+
+    [1] b   after [0]
+      merge
+        a0
+      out
+        { ... on Query @include(if: $c) { bField } }
+      vars
+        $c
+    ");
+    Ok(())
+}

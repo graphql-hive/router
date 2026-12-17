@@ -102,8 +102,9 @@ pub struct Schema<'a> {
     pub requires: FxMap<(u32, SubgraphId), KeySel>,
     /// (field, subgraph) -> parsed @provides field set
     pub provides: FxMap<(u32, SubgraphId), KeySel>,
-    /// (field, subgraph) where the subgraph's type for the field differs
-    pub sg_typed: FxMap<(u32, SubgraphId), ()>,
+    /// (field, subgraph) where the subgraph's type for the field differs -> its
+    /// non-null levels and list depth there
+    pub sg_typed: FxMap<(u32, SubgraphId), (u16, u8)>,
     /// (field, subgraph) -> the named type the subgraph returns, where it isn't the
     /// supergraph's (`media: [Book]` in a subgraph, `[Media]` in the supergraph)
     pub sg_ret: FxMap<(u32, SubgraphId), TypeId>,
@@ -153,6 +154,14 @@ impl<'a> Schema<'a> {
     }
     pub fn owns(&self, f: u32, sg: SubgraphId) -> bool {
         self.owners(f).contains(&sg)
+    }
+    /// `f`'s response shape in subgraph `sg`: (named type, non-null levels, list depth)
+    pub fn shape_in(&self, f: u32, sg: SubgraphId) -> (TypeId, u16, u8) {
+        let x = &self.fields[f as usize];
+        match self.sg_typed.get(&(f, sg)) {
+            Some(&(nn, depth)) => (self.sg_ret.get(&(f, sg)).copied().unwrap_or(x.ret), nn, depth),
+            None => (x.ret, x.non_null, x.flags >> LIST_SHIFT),
+        }
     }
     pub fn ty(&self, t: TypeId) -> &TypeDef {
         &self.types[t as usize]
@@ -234,8 +243,8 @@ impl<'a> Schema<'a> {
         })
     }
 
-    /// Do object types that can sit side by side give field `name` different types? Two
-    /// of them in one selection set need an alias then.
+    /// Do types that can sit side by side give field `name` different types (an interface
+    /// and its object, or in some subgraph)? Two of them in one selection set need an alias then.
     #[inline]
     pub fn typed_apart(&self, name: u32) -> bool {
         bit(&self.typed_apart, name)
@@ -619,15 +628,30 @@ fn mark_typed_apart(s: &mut Schema) {
     let mut seen: FxMap<u32, (TypeId, u16, u8)> = FxMap::default();
     let mut bits: Vec<u64> = Vec::new();
     let mut fields: Vec<u64> = Vec::new();
+    let sig = |f: u32| {
+        let fd = &s.fields[f as usize];
+        (fd.ret, fd.non_null, fd.flags >> LIST_SHIFT)
+    };
     for t in 0..s.types.len() as TypeId {
-        if s.is_object(t) || s.objects[t as usize].len() < 2 {
+        if s.is_object(t) {
+            continue;
+        }
+        // an interface's own field typed unlike an object's (`id: ID` next to `id: ID!`)
+        for &(n, f) in &by_ty[t as usize] {
+            let apart = s.objects[t as usize]
+                .iter()
+                .any(|&o| s.field_map.get(&(o, n)).is_some_and(|&g| sig(g) != sig(f)));
+            if apart {
+                set_bit(&mut bits, n);
+            }
+        }
+        if s.objects[t as usize].len() < 2 {
             continue;
         }
         seen.clear();
         for &o in s.objects[t as usize].iter() {
             for &(n, f) in &by_ty[o as usize] {
-                let fd = &s.fields[f as usize];
-                let sig = (fd.ret, fd.non_null, fd.flags >> LIST_SHIFT);
+                let sig = sig(f);
                 let first = *seen.entry(n).or_insert(sig);
                 if first == sig {
                     continue;
@@ -642,6 +666,10 @@ fn mark_typed_apart(s: &mut Schema) {
                 }
             }
         }
+    }
+    // a subgraph's own type can clash there too
+    for &(f, _) in s.sg_typed.keys() {
+        set_bit(&mut bits, s.fields[f as usize].name);
     }
     s.typed_apart = bits;
     s.field_apart = fields;
@@ -928,11 +956,10 @@ fn parse_fields<'a>(
                 p.provides.push((fid, g, pr));
             }
             // this subgraph declares another type (e.g. nullable where the supergraph isn't)
-            if d.args
-                .ty
-                .is_some_and(|t| t.split_whitespace().collect::<String>() != written)
-            {
-                s.sg_typed.insert((fid, g), ());
+            let sg_written = d.args.ty.map(|t| t.split_whitespace().collect::<String>());
+            if let Some(w) = sg_written.filter(|w| *w != written) {
+                let depth = w.bytes().take_while(|&c| c == b'[').count() as u8;
+                s.sg_typed.insert((fid, g), (non_null_bits(&w, depth), depth));
                 let named = d.args.ty.unwrap_or_default().trim_matches(|c: char| {
                     c == '[' || c == ']' || c == '!' || c.is_whitespace()
                 });

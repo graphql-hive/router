@@ -45,42 +45,57 @@ pub fn unquote(raw: &str) -> Cow<'_, str> {
 }
 
 fn unquote_block(raw: &str) -> String {
-    let lines = raw[3..raw.len() - 3].lines();
-    let mut common_indent = usize::MAX;
-    let mut first = None;
-    let mut last = 0;
-    for (idx, line) in lines.clone().enumerate() {
-        let indent = line.len() - line.trim_start().len();
-        if indent == line.len() {
-            continue;
-        }
-        first.get_or_insert(idx);
-        last = idx;
-        if idx != 0 {
-            common_indent = common_indent.min(indent);
-        }
-    }
-    let Some(first) = first else {
-        return String::new();
-    };
-    let mut out = String::new();
-    let picked = lines
+    block_value(&raw[3..raw.len() - 3])
+}
+
+/// What a block string's inside stands for: `\"""` is `"""`, lines split on `\n`, `\r\n` or a
+/// lone `\r`, the common indent (spaces and tabs only, over the lines after the first that
+/// aren't blank) goes from every line after the first, so do blank lines at the start and end
+pub fn block_value(raw: &str) -> String {
+    let raw = raw
+        .replace("\\\"\"\"", "\"\"\"")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let common = lines[1..]
+        .iter()
+        .filter(|l| indent(l) < l.len())
+        .map(|l| indent(l))
+        .min()
+        .unwrap_or(0);
+    let lines: Vec<&str> = lines
+        .iter()
         .enumerate()
-        .skip(first)
-        .take(last - first + 1)
-        .map(|(idx, line)| {
-            if idx != 0 && line.len() >= common_indent {
-                &line[common_indent..]
-            } else {
-                line
-            }
-        })
-        .map(|x| x.replace(r#"\""""#, r#"""""#));
-    for (n, line) in picked.enumerate() {
-        if n > 0 {
-            out.push('\n');
-        }
-        out.push_str(&line);
+        .map(|(n, l)| if n == 0 { l } else { &l[common.min(l.len())..] })
+        .collect();
+    let blank = |l: &&str| l.trim_matches([' ', '\t']).is_empty();
+    let first = lines.iter().position(|l| !blank(l)).unwrap_or(lines.len());
+    let last = lines
+        .iter()
+        .rposition(|l| !blank(l))
+        .map_or(first, |n| n + 1);
+    lines[first..last].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unquote;
+
+    #[test]
+    fn block_string_splits_on_a_lone_cr() {
+        assert_eq!(unquote("\"\"\"\n  x\r  y\n\"\"\""), "x\ny");
     }
-    out
+
+    // a whitespace-only line shorter than the common indent comes out empty
+    #[test]
+    fn block_string_short_blank_line_goes_empty() {
+        assert_eq!(unquote("\"\"\"\n  x\n \n  y\n\"\"\""), "x\n\ny");
+    }
+
+    // only spaces and tabs are indent: a no-break space isn't, so nothing's common here
+    #[test]
+    fn block_string_keeps_unicode_whitespace() {
+        assert_eq!(unquote("\"\"\"\n  x\n\u{a0} y\n\"\"\""), "  x\n\u{a0} y");
+    }
 }

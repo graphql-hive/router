@@ -435,7 +435,7 @@ impl ArgBytes<'_> {
             return;
         }
         let value = if block {
-            Some(block_value(inner))
+            Some(graphql_tools::block_value(inner))
         } else {
             super::schema::unescape(inner)
         };
@@ -470,7 +470,7 @@ pub(crate) fn canonical_string(token: &str) -> Option<String> {
     let len = string_len(&token.as_bytes()[q..], block)?;
     let inner = &token[q..q + len];
     let value = if block {
-        block_value(inner)
+        graphql_tools::block_value(inner)
     } else {
         super::schema::unescape(inner)?
     };
@@ -500,35 +500,6 @@ fn string_len(b: &[u8], block: bool) -> Option<usize> {
             _ => j += 1,
         }
     }
-}
-
-/// What a block string's inside stands for: `\"""` is `"""`, the common indent and the
-/// blank first and last lines go
-fn block_value(raw: &str) -> String {
-    let raw = raw
-        .replace("\\\"\"\"", "\"\"\"")
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let lines: Vec<&str> = raw.split('\n').collect();
-    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
-    let common = lines[1..]
-        .iter()
-        .filter(|l| indent(l) < l.len())
-        .map(|l| indent(l))
-        .min()
-        .unwrap_or(0);
-    let lines: Vec<&str> = lines
-        .iter()
-        .enumerate()
-        .map(|(n, l)| if n == 0 { l } else { &l[common.min(l.len())..] })
-        .collect();
-    let blank = |l: &&str| l.trim_matches([' ', '\t']).is_empty();
-    let first = lines.iter().position(|l| !blank(l)).unwrap_or(lines.len());
-    let last = lines
-        .iter()
-        .rposition(|l| !blank(l))
-        .map_or(first, |n| n + 1);
-    lines[first..last].join("\n")
 }
 
 #[derive(Clone, Copy)]
@@ -1275,6 +1246,9 @@ struct Planner<'s, 'o> {
     /// (written parent field, keyless escape it lifts)
     chains: Vec<(u32, u32)>,
     chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
+    /// (escape, conditions above it) -> its copy under them, or for a list the conditions
+    /// its escapes are under, see `keyless_conds`
+    cond_copies: FxMap<(u32, u32), u32>,
     /// spots of units planned only to compare owners (see `unkeyed`)
     stashed: FxMap<u32, Vec<PlanningIssue>>,
     /// how many issues `root_cost` found planning a piece, by its root node, for when it's
@@ -1462,6 +1436,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             unit_memo: FxMap::default(),
             chains: Vec::new(),
             chain_memo: FxMap::default(),
+            cond_copies: FxMap::default(),
             stashed: FxMap::default(),
             root_issues: FxMap::default(),
             keyless: 0,

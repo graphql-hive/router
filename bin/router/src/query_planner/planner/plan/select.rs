@@ -7,6 +7,16 @@ const WRITTEN: u32 = NONE - 1;
 /// Walks of a node's children longer than this are remembered (`Planner::ensured`)
 const LONG_WALK: u32 = 16;
 
+/// `check_apart`'s walk down to its owners, see `find_levels`
+struct LevelWalk {
+    /// sorted
+    owners: Vec<u32>,
+    /// piece roots walked deep already
+    walked: Vec<bool>,
+    /// (what holds the selection set, its type, subgraph) per owner found
+    levels: Vec<(u32, TypeId, SubgraphId)>,
+}
+
 impl<'s, 'o> Planner<'s, 'o> {
     /// A planner-added field object types side by side type differently: may need an
     /// alias next to its sibling, which it doesn't get, so the plan isn't run
@@ -31,28 +41,31 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mut owners = std::mem::take(&mut self.apart_at);
         owners.sort_unstable();
         owners.dedup();
-        for n in owners.iter_mut() {
-            // up through `... on` and conditions, to what holds the selection set
-            while matches!(
-                self.plan.nodes[*n as usize].kind,
-                SelectionKind::On(_)
-                    | SelectionKind::Cond(_)
-                    | SelectionKind::Not(_)
-                    | SelectionKind::NoneOf(_)
-                    | SelectionKind::Inline(_)
-            ) {
-                let Some(up) = self.parent_of(*n) else { break };
-                *n = up;
-            }
+        // what holds each owner's selection set, with its type and the subgraph it's sent to
+        let mut w = LevelWalk {
+            owners,
+            walked: vec![false; self.plan.nodes.len()],
+            levels: Vec::new(),
+        };
+        for x in &self.plan.fetches {
+            let ty = if x.is_entity() {
+                NONE
+            } else if x.is_nested_query {
+                self.s.query
+            } else {
+                self.plan.root_ty()
+            };
+            self.find_levels(x.root, (x.root, ty, x.sg), ty, true, &mut w);
         }
-        owners.sort_unstable();
-        owners.dedup();
+        let mut levels = w.levels;
+        levels.sort_unstable();
+        levels.dedup();
         let mut seen = Vec::new();
         let mut clashed = Vec::new();
-        for n in owners {
+        for (n, ty, sg) in levels {
             seen.clear();
             clashed.clear();
-            self.apart_level(n, NONE, &mut seen, &mut clashed);
+            self.apart_level(n, ty, sg, &mut seen, &mut clashed);
             for &(name, sig, node) in &seen {
                 if node != NONE && clashed.contains(&name) {
                     self.alias_apart(node, name, sig);
@@ -80,29 +93,78 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.plan.nodes[node as usize].kind = SelectionKind::Req(id);
     }
 
-    /// `n`'s parent: made before it, with `n` among its children (which are in id order).
-    /// ponytail: a scan back, short since a parent is usually made just before; keep parents
-    /// if this shows up
-    fn parent_of(&self, n: u32) -> Option<u32> {
-        (0..n).rev().find(|&m| {
-            let x = &self.plan.nodes[m as usize];
-            if x.first_child == NONE || x.first_child > n || x.last_child < n {
-                return false;
+    /// The level (`at`: what holds the selection set, its type, the subgraph) of each of
+    /// `w.owners` under `n`, which is in type `ty`. Walks down through `... on`, conditions
+    /// and pieces; a field starts a level of its own. A piece's fields are walked once (`deep`
+    /// off after that), only its top is walked again for each place it's used.
+    fn find_levels(
+        &self,
+        n: u32,
+        at: (u32, TypeId, SubgraphId),
+        ty: TypeId,
+        deep: bool,
+        w: &mut LevelWalk,
+    ) {
+        if w.owners.binary_search(&n).is_ok() {
+            w.levels.push(at);
+        }
+        let (s, op) = (self.s, self.op);
+        for c in self.plan.children(n) {
+            let name = match self.plan.nodes[c as usize].kind {
+                SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
+                    op.fields[fid as usize].name
+                }
+                SelectionKind::Added(name) => name,
+                SelectionKind::Req(id) => self.plan.reqf[id as usize].0,
+                SelectionKind::On(t) => {
+                    self.find_levels(c, at, t, deep, w);
+                    continue;
+                }
+                SelectionKind::Inline(iid) => {
+                    let t = op.inlines[iid as usize]
+                        .cond
+                        .and_then(|cs| s.type_by_name(op.text(cs)))
+                        .unwrap_or(ty);
+                    self.find_levels(c, at, t, deep, w);
+                    continue;
+                }
+                SelectionKind::Cond(_) | SelectionKind::Not(_) | SelectionKind::NoneOf(_) => {
+                    self.find_levels(c, at, ty, deep, w);
+                    continue;
+                }
+                SelectionKind::Spread(v, _) => {
+                    let x = &self.plan.variants[v as usize];
+                    let deep = deep && !std::mem::replace(&mut w.walked[x.root as usize], true);
+                    self.find_levels(x.root, at, x.ty, deep, w);
+                    continue;
+                }
+                SelectionKind::Shared(root, t) | SelectionKind::Unit(root, t) => {
+                    let deep = deep && !std::mem::replace(&mut w.walked[root as usize], true);
+                    self.find_levels(root, at, t, deep, w);
+                    continue;
+                }
+                SelectionKind::Root => continue,
+            };
+            if !deep || self.plan.nodes[c as usize].first_child == NONE {
+                continue;
             }
-            let mut c = x.first_child;
-            while c != NONE && c < n {
-                c = self.plan.nodes[c as usize].next_sibling;
-            }
-            c == n
-        })
+            let t = if ty == NONE {
+                NONE
+            } else {
+                s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
+            };
+            self.find_levels(c, (c, t, at.2), t, true, w);
+        }
     }
 
-    /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type, the node
-    /// when planner-added). Names an added field clashes on go to `clashed`.
+    /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type in
+    /// subgraph `sg`, the node when planner-added). Names an added field clashes on go to
+    /// `clashed`.
     fn apart_level(
         &mut self,
         n: u32,
         ty: TypeId,
+        sg: SubgraphId,
         seen: &mut Vec<(u32, (TypeId, u16, u8), u32)>,
         clashed: &mut Vec<u32>,
     ) {
@@ -110,16 +172,16 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mut c = self.plan.nodes[n as usize].first_child;
         while c != NONE {
             let (name, added) = match self.plan.nodes[c as usize].kind {
-                SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
+                SelectionKind::Field(fid) => {
                     let f = &op.fields[fid as usize];
                     // an aliased one has its own response key
                     let name = if f.alias.is_none() { f.name } else { NONE };
                     (name, false)
                 }
                 SelectionKind::Added(name) => (name, true),
-                SelectionKind::Req(_) => (NONE, false),
+                SelectionKind::Req(_) | SelectionKind::Typed(..) => (NONE, false),
                 SelectionKind::On(t) => {
-                    self.apart_level(c, t, seen, clashed);
+                    self.apart_level(c, t, sg, seen, clashed);
                     (NONE, false)
                 }
                 SelectionKind::Inline(iid) => {
@@ -127,11 +189,11 @@ impl<'s, 'o> Planner<'s, 'o> {
                         .cond
                         .and_then(|cs| s.type_by_name(op.text(cs)))
                         .unwrap_or(ty);
-                    self.apart_level(c, t, seen, clashed);
+                    self.apart_level(c, t, sg, seen, clashed);
                     (NONE, false)
                 }
                 SelectionKind::Cond(_) | SelectionKind::Not(_) | SelectionKind::NoneOf(_) => {
-                    self.apart_level(c, ty, seen, clashed);
+                    self.apart_level(c, ty, sg, seen, clashed);
                     (NONE, false)
                 }
                 SelectionKind::Spread(v, _) => {
@@ -139,11 +201,11 @@ impl<'s, 'o> Planner<'s, 'o> {
                         self.plan.variants[v as usize].root,
                         self.plan.variants[v as usize].ty,
                     );
-                    self.apart_level(root, t, seen, clashed);
+                    self.apart_level(root, t, sg, seen, clashed);
                     (NONE, false)
                 }
                 SelectionKind::Shared(root, t) | SelectionKind::Unit(root, t) => {
-                    self.apart_level(root, t, seen, clashed);
+                    self.apart_level(root, t, sg, seen, clashed);
                     (NONE, false)
                 }
                 SelectionKind::Root => (NONE, false),
@@ -151,8 +213,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // only names some sibling types type differently can clash
             if name != NONE && ty != NONE && s.typed_apart(name) {
                 if let Some(fd) = s.field(ty, name) {
-                    let x = &s.fields[fd as usize];
-                    let sig = (x.ret, x.non_null, x.flags >> LIST_SHIFT);
+                    let sig = s.shape_in(fd, sg);
                     let clash = seen
                         .iter()
                         .any(|&(m, g, a)| m == name && g != sig && (a != NONE || added));

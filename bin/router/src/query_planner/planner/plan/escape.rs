@@ -929,7 +929,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn lift(&mut self, c: SelectionContext, fid: u32, fd: u32, range: (u32, u32)) {
         let s = self.s;
         let mut found = Vec::new();
-        self.keyless_in(range, &mut found);
+        self.keyless_conds(range, NONE, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
             let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
@@ -1117,6 +1117,53 @@ impl<'s, 'o> Planner<'s, 'o> {
         ci
     }
 
+    /// `keyless_in` for planning them: one inside a fragment spread under
+    /// @skip/@include comes back as a copy with those conditions on top of its
+    /// own, so whatever fetches it is under them too.
+    fn keyless_conds(&mut self, (a, b): (u32, u32), conds: u32, out: &mut Vec<u32>) {
+        for i in a..b {
+            let e = self.escapes[i as usize];
+            let list = e.field == Item::LIST;
+            if e.rel != 0 || !list && e.key != NONE {
+                continue;
+            }
+            if !list && conds == NONE {
+                out.push(i);
+                continue;
+            }
+            if list && (e.conds == NONE || conds == NONE) {
+                let inner = if conds == NONE { e.conds } else { conds };
+                self.keyless_conds(e.range, inner, out);
+                continue;
+            }
+            // memo by (escape, conditions above): the same copy every time, so
+            // chains and units of it are shared too
+            let at = match self.cond_copies.get(&(i, conds)) {
+                Some(&at) => at,
+                None => {
+                    let at = self.under_conds(e, conds);
+                    self.cond_copies.insert((i, conds), at);
+                    at
+                }
+            };
+            if list {
+                self.keyless_conds(e.range, at, out);
+            } else {
+                out.push(at);
+            }
+        }
+    }
+
+    /// A list's conditions under `conds`, or a copy of escape `e` under them.
+    fn under_conds(&mut self, e: Escape, conds: u32) -> u32 {
+        let merged = self.chain_onto(e.conds, conds);
+        if e.field == Item::LIST {
+            return merged;
+        }
+        self.escapes.push(Escape { conds: merged, ..e });
+        self.escapes.len() as u32 - 1
+    }
+
     /// Keyless escapes right at the root of an escape list.
     pub(super) fn keyless_in(&self, (a, b): (u32, u32), out: &mut Vec<u32>) {
         for i in a..b {
@@ -1139,7 +1186,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     fn unlifted(&mut self, c: SelectionContext, e: &Escape, a: u32, b: u32, ef: u32, node: u32) {
         let s = self.s;
         let mut found = Vec::new();
-        self.keyless_in((a, b), &mut found);
+        self.keyless_conds((a, b), NONE, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
             let pfd = e
@@ -1342,7 +1389,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // split again below: the same root field from yet another owner
         let fid = self.chains[ci as usize].0;
         let mut found = Vec::new();
-        self.keyless_in(range, &mut found);
+        self.keyless_conds(range, NONE, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
             match child.field.chain_index() {

@@ -26,15 +26,25 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// No children, or only spreads of fragments that came out empty (all
-    /// their fields went to other subgraphs), which print as nothing.
+    /// their fields went to other subgraphs), which print as nothing. Also
+    /// through inline fragments and conditions around them: empty ones print
+    /// as nothing too.
     pub(super) fn prints_nothing(&self, node: u32) -> bool {
         let mut c = self.plan.nodes[node as usize].first_child;
         while c != NONE {
             let n = &self.plan.nodes[c as usize];
-            let SelectionKind::Spread(v, _) = n.kind else {
-                return false;
+            let empty = match n.kind {
+                SelectionKind::Spread(v, _) => {
+                    self.prints_nothing(self.plan.variants[v as usize].root)
+                }
+                SelectionKind::Inline(_)
+                | SelectionKind::On(_)
+                | SelectionKind::Cond(_)
+                | SelectionKind::Not(_)
+                | SelectionKind::NoneOf(_) => self.prints_nothing(c),
+                _ => false,
             };
-            if !self.prints_nothing(self.plan.variants[v as usize].root) {
+            if !empty {
                 return false;
             }
             c = n.next_sibling;

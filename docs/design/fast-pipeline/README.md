@@ -488,6 +488,8 @@ Spec over parity:
   rejected children null, each with its error. A null goes up only from a rejected non-null
   field, by the spec's field-error rule.
 - Float exponents follow the spec: any digits, with or without a sign, so `1e0` and `1e9` parse.
+- Block strings decode by the spec: a lone `\r` ends a line, only spaces and tabs count as
+  indent, and a blank line shorter than the common indent comes out empty.
 
 Other choices:
 
