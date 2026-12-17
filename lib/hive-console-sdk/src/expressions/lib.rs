@@ -17,11 +17,22 @@ use crate::expressions::{
 };
 
 static VRL_FUNCTIONS: LazyLock<Vec<Box<dyn Function>>> = LazyLock::new(|| {
-    let mut funcs = vrl::stdlib::all();
+    let mut funcs = stdlib_functions();
     // Our custom functions:
     funcs.push(Box::new(Env));
     funcs
 });
+
+/// The functions of the VRL standard library, compiled in with the `vrl-stdlib` feature.
+#[cfg(feature = "vrl-stdlib")]
+fn stdlib_functions() -> Vec<Box<dyn Function>> {
+    vrl::stdlib::all()
+}
+
+#[cfg(not(feature = "vrl-stdlib"))]
+fn stdlib_functions() -> Vec<Box<dyn Function>> {
+    Vec::new()
+}
 static VRL_TIMEZONE: LazyLock<VrlTimeZone> = LazyLock::new(VrlTimeZone::default);
 
 /// This trait provides a unified way to convert VRL values to specific Rust types.
@@ -43,7 +54,8 @@ pub trait ToVrlValue {
 /// This trait provides a convenient method to compile expressions directly on string types.
 pub trait CompileExpression {
     /// Compile a VRL expression string into an executable program
-    /// - `functions` - Optional custom functions; if None, uses standard VRL functions
+    /// - `functions` - Optional custom functions; if None, uses `env` and, with the `vrl-stdlib`
+    ///   feature, the functions of the VRL standard library
     fn compile_expression(
         &self,
         functions: Option<&[Box<dyn Function>]>,
@@ -263,5 +275,28 @@ impl<'a, 'b> VrlObjectBuilder<'a, 'b> {
         }
 
         ChildState::Explore(child)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompileExpression;
+
+    #[test]
+    fn env_is_available() {
+        assert!(r#"env("HOME")"#.compile_expression(None).is_ok());
+    }
+
+    #[cfg(feature = "vrl-stdlib")]
+    #[test]
+    fn stdlib_functions_are_available_with_vrl_stdlib() {
+        assert!(r#"upcase("a")"#.compile_expression(None).is_ok());
+    }
+
+    #[cfg(not(feature = "vrl-stdlib"))]
+    #[test]
+    fn stdlib_functions_are_undefined_without_vrl_stdlib() {
+        let err = r#"upcase("a")"#.compile_expression(None).unwrap_err();
+        assert!(err.diagnostics.contains("undefined function"), "{err}");
     }
 }

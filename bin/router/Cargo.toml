@@ -23,7 +23,9 @@ name = "config_schema_generator"
 path = "src/config/config_schema_generator.rs"
 
 [features]
-default = ["aws-lc-rs"]
+default = ["aws-lc-rs", "vrl-stdlib"]
+# The functions of the VRL standard library in expressions, see `hive-console-sdk`'s feature
+vrl-stdlib = ["hive-console-sdk/vrl-stdlib"]
 # The crypto backends compiled into the router, named as rustls names them: the one
 # `init_rustls_crypto_provider` installs, and the one that signs S3 requests and hashes persisted
 # queries. One of the two has to be on. With both, AWS-LC is the one used.
@@ -84,7 +86,7 @@ harness = false
 
 
 [dependencies]
-hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
+hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24", default-features = false }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
 
 tokio = { workspace = true }
