@@ -62,6 +62,16 @@ The router's TLS is [rustls](https://docs.rs/rustls), and the crate has a featur
 
 One of the two has to be on. `init_rustls_crypto_provider()` installs the one the crate is built with, and AWS-LC when it's built with both. An application can install another rustls provider instead, and the router's TLS uses it.
 
+## VRL standard library
+
+Expressions in the router's configuration can call `env` and the functions of the [VRL standard library](https://vrl.dev/functions). The standard library comes with the `vrl-stdlib` feature, on by default. Without it, expressions can still read values, compare them, branch with `if` and call `env`, and the build leaves out the standard library and its dependencies:
+
+```toml
+hive-router = { version = "0.6", default-features = false, features = ["aws-lc-rs"] }
+```
+
+An expression that calls a function of the standard library then fails to compile when the configuration is loaded, with `call to undefined function`.
+
 - To learn more about the router itself, see the [router documentation](https://the-guild.dev/graphql/hive/docs/router).
 - To learn how to extend the router, see the [extensibility guide](https://the-guild.dev/graphql/hive/docs/router/guides/extending-the-router).
 - To learn more about the plugin system API, see the [API reference](https://the-guild.dev/graphql/hive/docs/router/plugin-system).

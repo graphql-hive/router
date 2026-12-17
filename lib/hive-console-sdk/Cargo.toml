@@ -9,6 +9,13 @@ repository = "https://github.com/graphql-hive/router"
 homepage = "https://github.com/graphql-hive/router"
 authors = ["The Guild"]
 
+[features]
+default = ["vrl-stdlib"]
+# The functions of the VRL standard library (https://vrl.dev/functions), available to expressions
+# next to `env`. Without it, expressions can call `env` only, and none of the dependencies of the
+# standard library is compiled in.
+vrl-stdlib = ["vrl/stdlib"]
+
 [dependencies]
 graphql-tools =  { path = "../graphql-tools", version = "0.5.15" }
 

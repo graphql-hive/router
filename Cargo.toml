@@ -80,7 +80,9 @@ reqwest-retry = "0.8.0"
 reqwest-middleware = "0.4.2"
 rustls = { version = "0.23.40", default-features = false }
 retry-policies = "0.5.2"
-vrl = { version = "0.33.1", features = ["compiler", "parser", "value", "diagnostic", "stdlib", "core"] }
+# Without its defaults, so that the standard library of functions is only compiled in with the
+# `vrl-stdlib` features of `hive-console-sdk` and `hive-router`
+vrl = { version = "0.33.1", default-features = false, features = ["compiler", "parser", "value", "diagnostic", "core"] }
 regex-automata = "0.4.10"
 bytes = "1.11.1"
 ahash = "0.8.12"
