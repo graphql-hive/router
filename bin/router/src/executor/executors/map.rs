@@ -19,6 +19,7 @@ use crate::query_planner::planner::plan_nodes::{
     dependencies::plan_fetches, ParsedFetch, ParsedFetches, PlanNode, QueryPlan,
 };
 use crate::telemetry::logging::{summary, targets};
+use crate::telemetry::metrics::provider_metrics::ProviderMetrics;
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{
     CompileExpression, DurationOrProgram, ExecutableProgram, ExpressionCompileError, ProgramHints,
@@ -536,16 +537,17 @@ impl SubgraphExecutorMap {
                 let config = context.options.event_providers.get(key).ok_or_else(|| {
                     ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
                 })?;
-                let provider = providers
-                    .entry(key.clone())
-                    .or_insert_with(|| match config {
+                let provider = providers.entry(key.clone()).or_insert_with(|| {
+                    let metrics = ProviderMetrics::new(self.telemetry_context.meter(), key);
+                    match config {
                         EventProviderConfig::Memory {} => {
-                            let bus = MemoryProvider::default();
+                            let bus = MemoryProvider::new(metrics);
                             #[cfg(feature = "testing")]
                             self.memory_providers.insert(key.clone(), bus.clone());
                             Arc::new(bus)
                         }
-                    });
+                    }
+                });
                 fields.insert(field.clone(), (definition.clone(), provider.clone()));
             }
             self.register_subgraph_timeout(name)?;

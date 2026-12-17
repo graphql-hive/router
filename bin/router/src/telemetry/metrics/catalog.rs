@@ -152,6 +152,9 @@ pub mod labels {
     pub const SUBGRAPH_NAME: &str = "subgraph.name";
     pub const CONNECTOR_SOURCE_NAME: &str = "connector.source.name";
     pub const SUPERGRAPH_NAME: &str = "supergraph.name";
+    pub const EVENT_PROVIDER_NAME: &str = "event_provider.name";
+    pub const OUTCOME: &str = "outcome";
+    pub const REASON: &str = "reason";
     pub const SUBSCRIPTION_TRANSPORT: &str = "subscription.transport";
     pub const SUBSCRIPTION_END_REASON: &str = "subscription.end_reason";
     pub const HTTP_REQUEST_METHOD: &str = "http.request.method";
@@ -181,6 +184,8 @@ pub mod units {
     pub const SUBSCRIPTIONS: &str = "{subscription}";
     pub const CONNECTIONS: &str = "{connection}";
     pub const MESSAGES: &str = "{message}";
+    pub const CHANNELS: &str = "{channel}";
+    pub const LISTENERS: &str = "{listener}";
 }
 
 pub mod names {
@@ -252,6 +257,20 @@ pub mod names {
         "hive.router.subscriptions.clients.lagged_messages_total";
     pub const SUBSCRIPTIONS_CLIENTS_SENT_MESSAGES_TOTAL: &str =
         "hive.router.subscriptions.clients.sent_messages_total";
+    pub const EVENT_PROVIDERS_CONNECTED: &str = "hive.router.event_providers.connected";
+    pub const EVENT_PROVIDERS_RECONNECTS_TOTAL: &str =
+        "hive.router.event_providers.reconnects_total";
+    pub const EVENT_PROVIDERS_CHANNELS_ACTIVE: &str = "hive.router.event_providers.channels.active";
+    pub const EVENT_PROVIDERS_LISTENERS_ACTIVE: &str =
+        "hive.router.event_providers.listeners.active";
+    pub const EVENT_PROVIDERS_MESSAGES_RECEIVED_TOTAL: &str =
+        "hive.router.event_providers.messages.received_total";
+    pub const EVENT_PROVIDERS_MESSAGES_DROPPED_TOTAL: &str =
+        "hive.router.event_providers.messages.dropped_total";
+    pub const EVENT_PROVIDERS_SUBSCRIBE_DURATION: &str =
+        "hive.router.event_providers.subscribe.duration";
+    pub const EVENT_PROVIDERS_UNSUBSCRIBE_DURATION: &str =
+        "hive.router.event_providers.unsubscribe.duration";
     pub const WEBSOCKET_POOL_CONNECTIONS_ACTIVE: &str =
         "hive.router.websocket_pool.connections.active";
     pub const WEBSOCKET_POOL_CONNECTION_INITIALIZATIONS_TOTAL: &str =
@@ -299,6 +318,38 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
     (
         names::WEBSOCKET_POOL_OPERATIONS_STARTED_TOTAL,
         &[labels::SUBGRAPH_NAME, labels::WEBSOCKET_POOL_OPERATION_TYPE],
+    ),
+    (
+        names::EVENT_PROVIDERS_CONNECTED,
+        &[labels::EVENT_PROVIDER_NAME],
+    ),
+    (
+        names::EVENT_PROVIDERS_RECONNECTS_TOTAL,
+        &[labels::EVENT_PROVIDER_NAME],
+    ),
+    (
+        names::EVENT_PROVIDERS_CHANNELS_ACTIVE,
+        &[labels::EVENT_PROVIDER_NAME],
+    ),
+    (
+        names::EVENT_PROVIDERS_LISTENERS_ACTIVE,
+        &[labels::EVENT_PROVIDER_NAME],
+    ),
+    (
+        names::EVENT_PROVIDERS_MESSAGES_RECEIVED_TOTAL,
+        &[labels::EVENT_PROVIDER_NAME],
+    ),
+    (
+        names::EVENT_PROVIDERS_MESSAGES_DROPPED_TOTAL,
+        &[labels::EVENT_PROVIDER_NAME, labels::REASON],
+    ),
+    (
+        names::EVENT_PROVIDERS_SUBSCRIBE_DURATION,
+        &[labels::EVENT_PROVIDER_NAME, labels::OUTCOME],
+    ),
+    (
+        names::EVENT_PROVIDERS_UNSUBSCRIBE_DURATION,
+        &[labels::EVENT_PROVIDER_NAME, labels::OUTCOME],
     ),
     (
         names::SUBSCRIPTIONS_SUBGRAPHS_ACTIVE,
