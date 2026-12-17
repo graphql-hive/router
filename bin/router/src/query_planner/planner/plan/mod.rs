@@ -891,11 +891,17 @@ fn sels_clash(a: &KeySel, b: &KeySel) -> bool {
         || b.on.iter().any(|(_, y)| sels_clash(a, y))
 }
 
-/// Every field of `want` (nested) is in `have`.
+/// Every field of `want` (nested, `... on T` parts too) is in `have`.
 fn covers(have: &KeySel, want: &KeySel) -> bool {
-    want.fields
+    let fields = want
+        .fields
         .iter()
-        .all(|(n, w)| have.fields.iter().any(|(m, h)| m == n && covers(h, w)))
+        .all(|(n, w)| have.fields.iter().any(|(m, h)| m == n && covers(h, w)));
+    fields
+        && want
+            .on
+            .iter()
+            .all(|(t, w)| have.on.iter().any(|(u, h)| u == t && covers(h, w)))
 }
 
 fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
@@ -1203,6 +1209,9 @@ struct Planner<'s, 'o> {
     hold: bool,
     /// the field an escape unit is being planned for (see `split_off`)
     unit_root: u32,
+    /// the field an escape unit is planned for, split or not: it sits next to other
+    /// types' units in `_entities` (see `needs_alias`)
+    unit_top: u32,
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
@@ -1381,6 +1390,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             held: Vec::new(),
             hold: false,
             unit_root: NONE,
+            unit_top: NONE,
             extra_ids: FxMap::default(),
             variant_memo: FxMap::default(),
             scopes: Vec::new(),

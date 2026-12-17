@@ -258,7 +258,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some(args) = s.ctx_args.get(&(fd, e.sg)) else {
             return NONE;
         };
-        if !s.requires[&(fd, e.sg)].fields.is_empty() {
+        if !s.requires[&(fd, e.sg)].is_empty() {
             return NONE;
         }
         let fp = self.plan.paths.plain[x.path as usize];

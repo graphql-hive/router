@@ -436,7 +436,7 @@ async fn defer_under_a_type_condition_on_an_abstract_parent() {
     {"incremental":[{"id":"1","data":{"variants":{"edges":[{"node":{"id":"11","name":"Small","__typename":"Variant"},"cursor":"cursor-11"},{"node":{"id":"12","name":"Medium","__typename":"Variant"},"cursor":"cursor-12"},{"node":{"id":"13","name":"Large","__typename":"Variant"},"cursor":"cursor-13"}],"totalCount":3}}}],"completed":[{"id":"1"}]}
     inventory: query($representations:[_Any!]!,$_v0:Int){_entities(representations:$representations){...on Product{...on Product{variants(first:$_v0){edges{node{id name __typename} cursor} totalCount}}}}} {"_v0":10,"representations":[{"__typename":"Product","id":"1"}]}
     products: query($id:ID!){node(id:$id){__typename id ...on Product{__typename id} ...on Product{name brand color} ...on Product{id __typename}}} {"id":"1"}
-    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name description}}} {"representations":[{"__typename":"Product","id":"1"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name__Product:name description}}} {"representations":[{"__typename":"Product","id":"1"}]}
     "#);
 }
 

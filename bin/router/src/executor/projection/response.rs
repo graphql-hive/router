@@ -676,7 +676,8 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             }
             if forced {
                 out.extend_from_slice(b"null");
-                if e.non_null_mask & 1 != 0 {
+                // the cost shape keeps the object around it, like any null there
+                if e.non_null_mask & 1 != 0 && !self.cost_shape {
                     out.truncate(mark);
                     return W::Null;
                 }

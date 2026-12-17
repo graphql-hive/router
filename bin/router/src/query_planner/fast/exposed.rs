@@ -155,6 +155,9 @@ pub(super) fn plan_nodes(
         // included: the planner gives it the wave after all of that
         if at_root && p.op.mutation {
             for (j, earlier) in requests[..i as usize].iter().enumerate() {
+                if !runs[j] {
+                    continue;
+                }
                 let j = id(j as u32);
                 if earlier.wave < r.wave && !depends_on.contains(&j) {
                     depends_on.push(j);
@@ -360,7 +363,8 @@ pub(super) fn subselection(op: &op::Op, set: u32, deferred: &[u32]) -> Option<St
     (!out.is_empty()).then(|| out.trim_start().to_string())
 }
 
-pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut String) {
+/// Gives back whether it wrote anything: everything in it can be deferred
+pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut String) -> bool {
     let mut body = String::new();
     for &sel in op.set(set) {
         let at = body.len();
@@ -375,7 +379,10 @@ pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut Strin
                 push_min(&mut body, op.text(f.name_span));
                 push_args(&mut body, op.text(f.args));
                 write_dirs(op, f.dirs, &mut body);
-                write_set(op, f.set, deferred, &mut body);
+                // a field whose whole selection is deferred isn't here at all
+                if !write_set(op, f.set, deferred, &mut body) && !op.set(f.set).is_empty() {
+                    body.truncate(at);
+                }
             }
             op::Sel::Inline(i) if deferred.contains(&i) => body.truncate(at),
             op::Sel::Inline(i) => {
@@ -386,7 +393,9 @@ pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut Strin
                     body.push_str(op.text(cond));
                 }
                 write_dirs(op, inline.dirs, &mut body);
-                write_set(op, inline.set, deferred, &mut body);
+                if !write_set(op, inline.set, deferred, &mut body) {
+                    body.truncate(at);
+                }
             }
             op::Sel::Spread(i) if deferred.contains(&(i + SPREAD)) => body.truncate(at),
             op::Sel::Spread(i) => {
@@ -395,16 +404,19 @@ pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut Strin
                 body.push_str("... on ");
                 body.push_str(op.text(frag.cond));
                 write_dirs(op, spread.dirs, &mut body);
-                write_set(op, frag.set, deferred, &mut body);
+                if !write_set(op, frag.set, deferred, &mut body) {
+                    body.truncate(at);
+                }
             }
         }
     }
     if body.is_empty() {
-        return;
+        return false;
     }
     out.push_str(" {");
     out.push_str(&body);
     out.push_str(" }");
+    true
 }
 
 /// Arguments as written, one space after each `:` (outside strings), like plans print them

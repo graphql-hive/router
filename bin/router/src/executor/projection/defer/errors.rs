@@ -52,30 +52,50 @@ impl<'a> Incremental<'a> {
     /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
     /// list indexes on the way counted
     pub(super) fn matched_len(run: &OperationRun, layout: u32, part: u32, path: &[Seg]) -> usize {
-        let program = run.program;
         let w = PartWriter::new(run, None, part, Vec::new());
-        let mut layout = Some(layout);
-        let mut matched = 0;
-        for (n, segment) in path.iter().enumerate() {
-            if let Seg::String(key) = segment {
-                let Some(l) = layout else { break };
-                let found = program.layouts[l as usize].entries.iter().find(|e| {
-                    entry_key(e) == key
-                        && match w.delivery_part(e.cond) {
-                            Some(o) if o == part => true,
-                            Some(o) => w.is_ancestor_part(o) && e.kind == EntryKind::Object,
-                            None => false,
-                        }
-                });
-                let Some(e) = found else { break };
-                layout = (e.kind == EntryKind::Object)
-                    .then(|| &program.children[e.child as usize])
-                    .filter(|c| c.ty != NONE)
-                    .map(|c| c.layout);
-            }
-            matched = n + 1;
+        Self::match_from(&w, Some(layout), part, path, 0)
+    }
+
+    /// `matched_len` from segment `n` on. A key can be in a layout more than once, under
+    /// different type conditions: the path doesn't say which, so each one gets a try
+    fn match_from(
+        w: &PartWriter,
+        mut layout: Option<u32>,
+        part: u32,
+        path: &[Seg],
+        mut n: usize,
+    ) -> usize {
+        let program = w.run.program;
+        // list indexes don't change the layout
+        while let Some(Seg::Index(_)) = path.get(n) {
+            n += 1;
         }
-        matched
+        let Some(Seg::String(key)) = path.get(n) else {
+            return n;
+        };
+        let Some(l) = layout.take() else {
+            return n;
+        };
+        let mut best = n;
+        let entries = program.layouts[l as usize].entries.iter().filter(|e| {
+            entry_key(e) == key
+                && match w.delivery_part(e.cond) {
+                    Some(o) if o == part => true,
+                    Some(o) => w.is_ancestor_part(o) && e.kind == EntryKind::Object,
+                    None => false,
+                }
+        });
+        for e in entries {
+            let child = (e.kind == EntryKind::Object)
+                .then(|| &program.children[e.child as usize])
+                .filter(|c| c.ty != NONE)
+                .map(|c| c.layout);
+            best = best.max(Self::match_from(w, child, part, path, n + 1));
+            if best == path.len() {
+                break;
+            }
+        }
+        best
     }
 
     /// How much of `error`'s path pending part `p` has, `None` when the path doesn't go
@@ -119,11 +139,13 @@ impl<'a> Incremental<'a> {
 
     /// The errors for the nulls a part found: each invalid enum value, and the nulls no error
     /// explains (`own`, the errors still waiting for any part, or a failed request)
+    /// `above`: the objects the part's own object is in, an earlier part wrote them
     pub(super) fn null_errors(
         &self,
         run: &OperationRun,
         found: Vec<Found>,
         own: &[&[GraphQLError]],
+        above: &[u32],
     ) -> Vec<GraphQLError> {
         if found.is_empty() {
             return Vec::new();
@@ -142,7 +164,8 @@ impl<'a> Incremental<'a> {
         found
             .iter()
             .filter(|f| {
-                f.field.is_none() || !explained(&f.path, f.objects.iter().copied(), &paths, &failed)
+                let objects = f.objects.iter().chain(above).copied();
+                f.field.is_none() || !explained(&f.path, objects, &paths, &failed)
             })
             .map(|f| f.error(run))
             .collect()

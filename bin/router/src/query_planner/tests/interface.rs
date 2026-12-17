@@ -840,9 +840,9 @@ fn nested_interface_field_with_redundant_inline_fragments_other_type_order(
     Ok(())
 }
 
-/// `Book` and `Movie` plan the same way, but only `Book` is in books, which has `Person.name`.
-/// `author` has selections, so a path through books can win for `name`, and `Movie`s can't go
-/// there: the two aren't planned together, and only `Book`s are sent to books as `Book`s.
+/// `Book` and `Movie` plan the same way, and only books has `Person.name`. Both authors are
+/// `Person`s keyed by id, so the one `name` fetch takes them all: a `Movie`'s author too, not
+/// only a `Book`'s.
 #[test]
 fn types_grouped_only_where_both_are_for_a_field_with_selections() -> Result<(), Box<dyn Error>> {
     init_logger();
@@ -867,7 +867,7 @@ fn types_grouped_only_where_both_are_for_a_field_with_selections() -> Result<(),
 
     [1] books   after [0]
       merge
-        media.@|[Book].author
+        media.@.author
       in
         ... on Person { __typename id }
       out

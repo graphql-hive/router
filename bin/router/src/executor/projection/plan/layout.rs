@@ -212,8 +212,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         } else {
             &self.guards[tset as usize]
         };
-        // both sorted: walk the shorter, look each up in the longer
-        let objs = self.s.possible_all(t);
+        // both sorted: walk the shorter, look each up in the longer. Written types, so an
+        // interface object interface nothing implements keeps itself
+        let objs = self.s.written_types(t);
         let (short, long) = if objs.len() < base.len() {
             (objs, base)
         } else {
@@ -371,6 +372,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if self.pos_types.is_empty() {
             by_key.clear();
         }
+        // `ret` isn't one of the types: an abstract type, its objects may come back as the
+        // type itself
+        let iface = self.pos_types.binary_search(&ret).is_err();
         let mut dups = 0u16;
         let mut g = 0;
         // per key: groups of types that get the same places and the same field definition
@@ -480,6 +484,32 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         }),
                     }
                 }
+                // an object only known as the interface (an interface object subgraph names
+                // it, or no `__typename` came back) gets the unguarded places, with the
+                // interface's own definition
+                if all != 0 && iface {
+                    let first = kg[all.trailing_zeros() as usize].1 as usize;
+                    let name = op.fields[occ[first].0 as usize].name;
+                    let dsig = if same_def {
+                        None
+                    } else {
+                        field_shape_signature(s, ret, name)
+                    };
+                    if same_def || dsig.is_some() {
+                        match parts
+                            .iter_mut()
+                            .find(|p| p.first_word == all && p.def == dsig)
+                        {
+                            Some(p) => p.types.push(ret),
+                            None => parts.push(Part {
+                                first_word: all,
+                                at: 0,
+                                def: dsig,
+                                types: vec![ret],
+                            }),
+                        }
+                    }
+                }
                 self.masks = masks;
                 self.named = named;
             } else {
@@ -494,7 +524,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
                 let any_all = masks.iter().any(|&v| v != 0);
-                for _ in 1..n {
+                // row `n`: an object only known as the interface, unguarded places only
+                for _ in 0..n {
                     masks.extend_from_within(0..w);
                 }
                 // the types a guarded place names; without unguarded places, the only ones
@@ -524,7 +555,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         .is_empty()
                 });
                 if leaf {
-                    for x in 0..n {
+                    for x in 0..=n {
                         let m = &mut masks[x * w..x * w + w];
                         if let Some(b) = first_always(m, kg, occ) {
                             clear_after(m, b);
@@ -570,6 +601,35 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         }
                     }
                 }
+                // the interface itself, as in the one word case
+                if any_all && iface {
+                    let mask = &masks[n * w..n * w + w];
+                    let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
+                    let first = kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize;
+                    let name = op.fields[occ[first].0 as usize].name;
+                    let dsig = if same_def {
+                        None
+                    } else {
+                        field_shape_signature(s, ret, name)
+                    };
+                    if same_def || dsig.is_some() {
+                        let found = parts.iter_mut().find(|p| {
+                            p.def == dsig && words[p.at as usize..p.at as usize + w] == *mask
+                        });
+                        match found {
+                            Some(p) => p.types.push(ret),
+                            None => {
+                                parts.push(Part {
+                                    first_word: mask[0],
+                                    at: words.len() as u32,
+                                    def: dsig,
+                                    types: vec![ret],
+                                });
+                                words.extend_from_slice(mask);
+                            }
+                        }
+                    }
+                }
                 self.masks = masks;
                 self.named = named;
             }
@@ -586,11 +646,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 } else {
                     &words[*at as usize..*at as usize + w]
                 };
-                let (guard, rep) = if types.is_empty() || types.len() == self.pos_types.len() {
+                // the interface itself (see above) doesn't count toward "every type"
+                let objs = types.iter().filter(|&&t| t != ret).count();
+                let (guard, rep) = if types.is_empty() || objs == self.pos_types.len() {
                     (0, self.pos_types[0])
                 } else {
-                    let t = types.clone().into_boxed_slice();
-                    let rep = t[0];
+                    // objects come first, the interface last
+                    let rep = types[0];
+                    let mut t = types.clone().into_boxed_slice();
+                    t.sort_unstable();
                     (self.guard(t), rep)
                 };
                 places.clear();

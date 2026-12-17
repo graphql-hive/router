@@ -83,6 +83,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             let (cond, dirs, inner) = match sel {
                 Sel::Field(fid) => {
                     self.root_field(fid, root_ty, wraps, conds, last_root);
+                    // fields below it with several owners get their fetches now: the next
+                    // field only joins its request when nothing comes after it
+                    if op.mutation {
+                        self.pick_owners();
+                    }
                     continue;
                 }
                 Sel::Inline(i) => {
@@ -172,15 +177,19 @@ impl<'s, 'o> Planner<'s, 'o> {
             None
         };
         if let Some(i) = seen {
-            // merged into each place it may run already (the first one already has it when
-            // it was walked there up front, see `walk_later_ones`)...
-            let skip = usize::from(self.mut_keys[i].prewalked.contains(&fid));
-            for (sf, sn, sd) in self.mut_keys[i].places.clone().into_iter().skip(skip) {
-                let mut node = sn;
-                for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
-                    node = self.get_or_append_child(node, SelectionKind::Cond(d));
+            // merged into each place it may run already (skipping the ones it was walked
+            // into up front, see `walk_later_ones`)...
+            let places = self.mut_keys[i].places.clone();
+            for (p, place) in places.into_iter().enumerate() {
+                let done = self.mut_keys[i]
+                    .prewalked
+                    .iter()
+                    .any(|(q, f, w)| *q == p && *f == fid && w.as_slice() == wraps);
+                if done {
+                    continue;
                 }
-                self.root_walk(sf, node, root_ty, conds, fid);
+                let (node, conds) = self.in_place(place, wraps);
+                self.root_walk(place.0, node, root_ty, conds, fid);
             }
             // ...and here only when none of those is included
             if self.mut_keys[i].occurrences.iter().any(|o| o.is_empty()) {
@@ -250,16 +259,19 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.mut_keys.push(MutationKey {
                 key: op.fields[fid as usize].key,
                 occurrences: vec![mine],
-                places: vec![(fetch, node, dirs)],
+                places: vec![(fetch, node, dirs, conds)],
                 prewalked: Vec::new(),
             });
             self.root_walk(fetch, node, root_ty, conds, fid);
-            return self.walk_later_ones(fid, root_ty);
+            let i = self.mut_keys.len() - 1;
+            return self.walk_later_ones(i, 0, fid, wraps, root_ty);
         };
         // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
         // directives or more would double the copies per occurrence, so those are one
         // condition the router works out per request (`SelectionKind::NoneOf`)
-        let mut leaves = vec![node];
+        // each with the conditions it's under, for the fetches below it: they run only when
+        // the copy there does (the field's data may come from another place)
+        let mut leaves = vec![(node, conds)];
         for o in self.mut_keys[i].occurrences.clone() {
             if o.len() >= 2 {
                 let mut atoms = Vec::new();
@@ -273,55 +285,90 @@ impl<'s, 'o> Planner<'s, 'o> {
                     break;
                 }
                 let k = self.none_of(atoms, false);
-                for l in leaves.iter_mut() {
+                for (l, c) in leaves.iter_mut() {
                     *l = self.get_or_append_child(*l, SelectionKind::NoneOf(k));
+                    *c = self.push_cond((NONE, k), *c);
                 }
                 continue;
             }
             let mut next = Vec::new();
-            for &l in &leaves {
+            for &(l, lc) in &leaves {
                 for j in 0..o.len() {
-                    let mut n = l;
+                    let (mut n, mut c) = (l, lc);
                     for &d in &o[..j] {
                         n = self.get_or_append_child(n, SelectionKind::Cond(d));
+                        c = self.push_cond(d, c);
                     }
-                    next.push(self.get_or_append_child(n, SelectionKind::Not(o[j])));
+                    let n = self.get_or_append_child(n, SelectionKind::Not(o[j]));
+                    next.push((n, self.not_cond(o[j], c)));
                 }
             }
             leaves = next;
         }
-        for n in leaves {
-            self.root_walk(fetch, n, root_ty, conds, fid);
-            self.mut_keys[i].places.push((fetch, n, dirs));
+        for (n, c) in leaves {
+            self.root_walk(fetch, n, root_ty, c, fid);
+            self.mut_keys[i].places.push((fetch, n, dirs, c));
+            let p = self.mut_keys[i].places.len() - 1;
+            self.walk_later_ones(i, p, fid, wraps, root_ty);
         }
         self.mut_keys[i].occurrences.push(mine);
     }
 
-    /// A mutation field the document repeats is one field at its first place: the later
-    /// ones' selections go there now, before the next root field can join its request. Planned
-    /// when reached, the next field could already sit in the request, or go next to the
-    /// fetches below. Later ones inside an `@include`/`@skip` fragment go there under its
-    /// directives; ones inside a fragment with other directives wait for their turn.
-    fn walk_later_ones(&mut self, fid: u32, root_ty: TypeId) {
+    /// A mutation field the document repeats is one field at each place it may run first
+    /// (place `p` of key `i`, made for `fid` under `wraps`): the later ones' selections go
+    /// there now, before the next root field can join its request. Planned when reached, the
+    /// next field could already sit in the request, or go next to the fetches below. Later
+    /// ones inside an `@include`/`@skip` fragment go there under its directives; ones inside
+    /// a fragment with other directives wait for their turn.
+    fn walk_later_ones(&mut self, i: usize, p: usize, fid: u32, wraps: &[Span], root_ty: TypeId) {
         let op = self.op;
         let key = op.fields[fid as usize].key;
         let mut later = Vec::new();
         same_key_fields(op, op.root, key, &mut Vec::new(), &mut later);
-        later.retain(|(f, _)| *f != fid && !op.masked(*f));
+        // the ones written after this one (all others when it's in a fragment that isn't
+        // listed)
+        let me = |(f, w): &(u32, Vec<Span>)| *f == fid && w.as_slice() == wraps;
+        match later.iter().position(me) {
+            Some(at) => {
+                later.drain(..=at);
+            }
+            None => later.retain(|x| !me(x)),
+        }
+        later.retain(|(f, _)| !op.masked(*f));
         if later.is_empty() {
             return;
         }
-        let i = self.mut_keys.len() - 1;
-        let (sf, sn, sd) = self.mut_keys[i].places[0];
+        let place = self.mut_keys[i].places[p];
         for (f, wraps) in &later {
-            let mut node = sn;
-            for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
-                node = self.get_or_append_child(node, SelectionKind::Cond(d));
-            }
-            let conds = wraps.iter().fold(NONE, |c, &d| self.push_cond(d, c));
-            self.root_walk(sf, node, root_ty, conds, *f);
+            let (node, conds) = self.in_place(place, wraps);
+            self.root_walk(place.0, node, root_ty, conds, *f);
         }
-        self.mut_keys[i].prewalked = later.into_iter().map(|(f, _)| f).collect();
+        let walked = later.into_iter().map(|(f, w)| (p, f, w));
+        self.mut_keys[i].prewalked.extend(walked);
+    }
+
+    /// Where a copy under fragments `wraps` goes in `place`, and the conditions it's under
+    fn in_place(&mut self, (_, node, dirs, conds): Place, wraps: &[Span]) -> (u32, u32) {
+        let (mut node, mut conds) = (node, conds);
+        for d in cond_dirs(self.op, dirs)
+            .into_iter()
+            .chain(wraps.iter().copied())
+        {
+            node = self.get_or_append_child(node, SelectionKind::Cond(d));
+            conds = self.push_cond(d, conds);
+        }
+        (node, conds)
+    }
+
+    /// `conds` and not `d` (a `nones` entry of its atoms)
+    fn not_cond(&mut self, d: Span, conds: u32) -> u32 {
+        let mut atoms = Vec::new();
+        // a literal: always on (`if: false`), or never, and then nothing below runs anyway
+        if !cond::push_dirs(self.op, d, false, &mut atoms) || atoms.is_empty() {
+            return conds;
+        }
+        let k = self.none_of(atoms, false);
+        self.push_cond((NONE, k), conds)
     }
 
     /// The `nones` entry for `atoms`, shared by equal ones made the same way (`defer`: by
@@ -859,11 +906,14 @@ pub(super) struct MutationKey {
     key: u32,
     /// the `@include`/`@skip` of each occurrence
     occurrences: Vec<Vec<Span>>,
-    /// where it may run: (fetch, node, the field's own directives)
-    places: Vec<(u32, u32, Span)>,
-    /// later occurrences already walked into the first place
-    prewalked: Vec<u32>,
+    /// where it may run
+    places: Vec<Place>,
+    /// later occurrences already walked into a place: (place, field, its fragments' directives)
+    prewalked: Vec<(usize, u32, Vec<Span>)>,
 }
+
+/// (fetch, node, the field's own directives, the conditions the node is under)
+type Place = (u32, u32, Span, u32);
 
 /// Root fields with response key `key` in `set`, through fragments without directives or with
 /// only `@include`/`@skip`, each with the directives of the fragments it's in (`wraps`)
@@ -877,7 +927,9 @@ fn same_key_fields(
     for &sel in op.set(set) {
         let (dirs, inner) = match sel {
             Sel::Field(f) => {
-                if op.fields[f as usize].key == key && !out.iter().any(|(x, _)| *x == f) {
+                // a fragment spread twice under other directives is two copies of its fields
+                let mine = op.fields[f as usize].key == key;
+                if mine && !out.iter().any(|(x, w)| *x == f && w == wraps) {
                     out.push((f, wraps.clone()));
                 }
                 continue;

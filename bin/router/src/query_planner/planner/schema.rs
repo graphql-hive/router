@@ -33,6 +33,11 @@ impl KeySel {
         !self.args && self.on.is_empty() && self.fields.iter().all(|(_, s)| s.plain())
     }
 
+    /// No fields and no `... on` parts: a leaf
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.on.is_empty()
+    }
+
     /// Fields in it, nested ones and `... on` parts included.
     fn size(&self) -> usize {
         self.fields.iter().chain(&self.on).map(|(_, s)| 1 + s.size()).sum()
@@ -903,10 +908,6 @@ fn parse_fields<'a>(
             let Some(&g) = d.args.graph.and_then(|g| graphs.get(g)) else {
                 continue;
             };
-            if let Some(pr) = d.args.provides {
-                flags |= F_PROVIDES;
-                p.provides.push((fid, g, pr));
-            }
             // with a label: the overriding subgraph (the one with `override:`)
             // owns it when the label is on, the overridden one when it's off
             if let Some(l) = d.args.label {
@@ -920,6 +921,11 @@ fn parse_fields<'a>(
             };
             if d.args.external || !owns {
                 continue;
+            }
+            // only a subgraph that resolves the field can provide below it
+            if let Some(pr) = d.args.provides {
+                flags |= F_PROVIDES;
+                p.provides.push((fid, g, pr));
             }
             // this subgraph declares another type (e.g. nullable where the supergraph isn't)
             if d.args

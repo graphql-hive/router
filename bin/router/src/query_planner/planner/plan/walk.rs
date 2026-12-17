@@ -561,10 +561,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             };
             // The same nested list at the same place was planned already. Only
             // for lists below the root, where the filter is fully in the key.
-            if !at_root && {
-                let fp = self.fpath(path);
-                !self.first_replay(&e, fp, c.fetch, econds)
-            } {
+            // Keyed by the typed path: under another type condition it's planned
+            // again, so the fetches it reaches take that branch's entities too
+            if !at_root && !self.first_replay(&e, path, c.fetch, econds) {
                 if !self.plan.stats.second_pass {
                     self.replays.skipped.push((c, e, path, econds));
                 }
@@ -671,7 +670,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if s.is_object(c.ty) {
             // @requires needs an entity fetch (even back into this subgraph)
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
-                let alias = c.outer != c.ty && self.typed_here(c.sg, fid, fd);
+                let alias = self.needs_alias(c, fid, fd);
                 self.local(c, fid, fd, alias);
             } else if c.prov != NONE && self.plan.has_req(fd, c.sg) && self.req_provided(c, fd) {
                 self.local_provided(c, fid, fd);
@@ -853,6 +852,34 @@ impl<'s, 'o> Planner<'s, 'o> {
             let e = &self.escapes[i as usize];
             e.defer != NONE || e.field == Item::LIST && self.any_deferred(e.range)
         })
+    }
+
+    /// Does object field `fd` go under an alias here: can a same-named field typed otherwise
+    /// end up next to it in the subgraph's selection set?
+    pub(super) fn needs_alias(&mut self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+        let s = self.s;
+        // the per-object copies of a split sit side by side
+        if s.field_apart(fd) && self.split_copy(c) {
+            return true;
+        }
+        // other objects only show up next to it when narrowed from an abstract type, or as a
+        // unit's own field in `_entities`, next to other types' units
+        let narrowed = c.outer != c.ty;
+        if !narrowed && (self.unit_top != fid || c.path != 0 || c.fetch != NONE) {
+            return false;
+        }
+        let sg_typed = s.sg_typed.contains_key(&(fd, c.sg));
+        if narrowed && sg_typed {
+            return true;
+        }
+        // in a unit it only meets a same-named field when written more than once
+        (s.field_apart(fd) || sg_typed) && self.key_shared(fid)
+    }
+
+    /// Is this one of the per-object copies of an abstract type condition the subgraph
+    /// doesn't know (`Apply::Split`)?
+    fn split_copy(&self, c: SelectionContext) -> bool {
+        c.on != NONE && c.on != c.ty && !self.s.is_object(c.on)
     }
 
     /// A field the subgraph types differently (say nullable) selected under a

@@ -45,6 +45,9 @@ pub(crate) struct DeferInstance {
     first: u32,
     /// Where its object is in the rejected paths, `None` when nothing under it is
     rejected_at: Option<PathIndex>,
+    /// The objects it's in, from the root, its own last: a failed request that would have
+    /// filled one of them explains a null in the part
+    objects: Vec<u32>,
 }
 
 impl DeferInstance {
@@ -130,6 +133,8 @@ struct PartWriter<'r, 'p, 's> {
     open: Vec<(u16, bool)>,
     /// The next null is one a plugin or authorization put there: not this writer's to explain
     forced: bool,
+    /// The objects being written, from the root (where their cells start)
+    objects: Vec<u32>,
 }
 
 const NULL_ERROR: &str = "Cannot return null for non-nullable field.";

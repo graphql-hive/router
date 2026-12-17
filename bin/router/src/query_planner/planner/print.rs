@@ -39,6 +39,9 @@ pub struct Request {
     pub pieces: Vec<(u32, Vec<KeyStep>)>,
     /// The operation's variables the text uses, by declaration order (index into `Op::vars`)
     pub vars: Vec<u16>,
+    /// a @fromContext argument in the text has no context value planned for it: its
+    /// variable isn't declared or sent, the request can't go
+    pub unlinked_ctx: bool,
 }
 
 /// Root fetches are their own request; entity fetches to the same subgraph in
@@ -101,6 +104,7 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
                     text: String::new(),
                     pieces: Vec::new(),
                     vars: Vec::new(),
+                    unlinked_ctx: false,
                 });
                 out.last_mut().unwrap()
             }
@@ -120,7 +124,8 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
             // the later fetch first, the order the other planner batches them in
             r.aliases.reverse();
         }
-        let (text, keys, pieces, vars) = print_request(p, &cls, r);
+        let (text, keys, pieces, vars, unlinked) = print_request(p, &cls, r);
+        r.unlinked_ctx = unlinked;
         r.text = text;
         r.pieces = pieces;
         r.vars = vars;
@@ -153,6 +158,7 @@ fn print_request(
     Vec<Vec<KeyStep>>,
     Vec<(u32, Vec<KeyStep>)>,
     Vec<u16>,
+    bool,
 ) {
     let mut pr = Printer::new(p, cls);
     let mut keys = Vec::with_capacity(r.aliases.len());
@@ -279,7 +285,8 @@ fn print_request(
     } else {
         format!("{kind}({})", vars.join(","))
     };
-    (format!("{head}{body}{frag_text}"), keys, pieces, var_ids)
+    let text = format!("{head}{body}{frag_text}");
+    (text, keys, pieces, var_ids, pr.unlinked)
 }
 
 /// Directives without `@defer(...)`: deferring is the gateway's business,
@@ -384,22 +391,29 @@ fn top_fields(sel: &str) -> Vec<&str> {
 /// The variable for @fromContext argument `j` of field `fd`: the plan's `__context_<n>` of the
 /// first fetch in `fetches` that reads it. Written straight away, never swapped in later by
 /// text, so a client's own `$contextualArgument_...` or a string holding it stays as it is.
-fn ctx_var(p: &Plan, fetches: &[u32], fd: u32, j: usize) -> String {
-    fetches
-        .iter()
-        .find_map(|&f| {
-            let k = p.fetches[f as usize]
-                .ctx
-                .iter()
-                .position(|&(d, jj, _)| d == fd && jj as usize == j)?;
-            Some(p.ctx_name(f, k))
-        })
-        .unwrap_or_else(|| format!("contextualArgument_{fd}_{j}"))
+/// None when no fetch has a value for it.
+fn ctx_var(p: &Plan, fetches: &[u32], fd: u32, j: usize) -> Option<String> {
+    fetches.iter().find_map(|&f| {
+        let k = p.fetches[f as usize]
+            .ctx
+            .iter()
+            .position(|&(d, jj, _)| d == fd && jj as usize == j)?;
+        Some(p.ctx_name(f, k))
+    })
 }
 
-/// Adds a field's @fromContext arguments (as variables) to what's written.
+/// Adds a field's @fromContext arguments (as variables) to what's written. `unlinked` goes
+/// up when one has no value planned for it.
 #[cold]
-fn ctx_args(p: &Plan, sg: SubgraphId, fetches: &[u32], ty: TypeId, name: u32, head: &mut String) {
+fn ctx_args(
+    p: &Plan,
+    sg: SubgraphId,
+    fetches: &[u32],
+    ty: TypeId,
+    name: u32,
+    head: &mut String,
+    unlinked: &mut bool,
+) {
     let Some(fd) = p.s.field(ty, name) else {
         return;
     };
@@ -409,7 +423,13 @@ fn ctx_args(p: &Plan, sg: SubgraphId, fetches: &[u32], ty: TypeId, name: u32, he
     let mut more: Vec<String> = args
         .iter()
         .enumerate()
-        .map(|(j, a)| format!("{}:${}", a.name, ctx_var(p, fetches, fd, j)))
+        .map(|(j, a)| {
+            let var = ctx_var(p, fetches, fd, j).unwrap_or_else(|| {
+                *unlinked = true;
+                format!("contextualArgument_{fd}_{j}")
+            });
+            format!("{}:${var}", a.name)
+        })
         .collect();
     if head.ends_with(')') {
         head.pop();
@@ -670,6 +690,8 @@ struct Printer<'a, 'p> {
     ctx: Vec<u32>,
     /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
+    /// a @fromContext argument was printed with no value for it (see `ctx_args`)
+    unlinked: bool,
 }
 
 /// A planned piece referenced from several places: (root, type, the kind it's named after,
@@ -719,6 +741,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             sg: 0,
             ctx: Vec::new(),
             keys: Vec::new(),
+            unlinked: false,
         }
     }
 
@@ -916,7 +939,8 @@ impl<'a, 'p> Printer<'a, 'p> {
                 let Some(nm) = s.names.get(name) else {
                     return false;
                 };
-                let Some(fi) = s.field(i, nm) else {
+                // the subgraph's own interface has to declare it too, not just the supergraph's
+                let Some(fi) = s.field(i, nm).filter(|&fi| s.owns(fi, sg)) else {
                     return false;
                 };
                 types.iter().all(|&t| {
@@ -1003,7 +1027,15 @@ impl<'a, 'p> Printer<'a, 'p> {
                             head.push_str(op.text(f.name_span));
                             push_min(head, op.text(f.args));
                             if !s.ctx_args.is_empty() && ty != NONE {
-                                ctx_args(p, self.sg, &self.ctx, ty, f.name, head);
+                                ctx_args(
+                                    p,
+                                    self.sg,
+                                    &self.ctx,
+                                    ty,
+                                    f.name,
+                                    head,
+                                    &mut self.unlinked,
+                                );
                             }
                             if f.dirs.0 != f.dirs.1 {
                                 head.push(' ');
@@ -1014,7 +1046,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         SelectionKind::Added(nm) => {
                             head.push_str(s.names.name(nm));
                             if !s.ctx_args.is_empty() && ty != NONE {
-                                ctx_args(p, self.sg, &self.ctx, ty, nm, head);
+                                ctx_args(p, self.sg, &self.ctx, ty, nm, head, &mut self.unlinked);
                             }
                             nm
                         }

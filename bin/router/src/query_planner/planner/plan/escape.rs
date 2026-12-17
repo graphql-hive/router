@@ -813,6 +813,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if !e.req && !e.hop && !e.query {
             self.add_rep(ef, e.ty, e.key, NONE, e.at);
         }
+        if !self.s.ctx_args.is_empty() && !here {
+            self.chain_ctx(c, &e, ef);
+        }
         let root = self.plan.fetches[ef as usize].root;
         let mut node = match () {
             _ if here && self.path_ty_is(e.rel, c, e.ty) => at,
@@ -899,6 +902,23 @@ impl<'s, 'o> Planner<'s, 'o> {
         // escapes below keep the conditions this one is under
         self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
         self.cur_unit = prev;
+    }
+
+    /// A parent field fetched again for a lifted child (a chain) can have @fromContext
+    /// arguments in that subgraph: their values come along like for the field itself.
+    #[cold]
+    #[inline(never)]
+    fn chain_ctx(&mut self, c: SelectionContext, e: &Escape, ef: u32) {
+        let Some(ci) = e.field.chain_index() else {
+            return;
+        };
+        let name = self.op.fields[self.chains[ci as usize].0 as usize].name;
+        let Some(fd) = self.s.field(e.ty, name) else {
+            return;
+        };
+        if self.reads_ctx(fd, e.sg) {
+            self.ctx_link_at(c.fetch, e.rel, e.sg, e.ty, fd, ef);
+        }
     }
 
     /// Escapes right under field `fid` with no key from here: fetched with
@@ -1297,16 +1317,20 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         };
         let (u, range) = self.escape_unit(Item::chain(ci), g, c.ty);
-        let root = self.plan.fetches[f as usize].root;
-        if self.same_field.insert((root, u | 1 << 30), u).is_some() {
+        // under the @skip/@include the field sits in, same as where it was written
+        let mut node = self.plan.fetches[f as usize].root;
+        for span in self.cond_list(c.conds) {
+            node = self.find_cond(node, span);
+        }
+        if self.same_field.insert((node, u | 1 << 30), u).is_some() {
             return;
         }
-        self.append_node(root, SelectionKind::Unit(u, c.ty));
-        let rc = SelectionContext::new(g, f, root, c.ty, 0);
+        self.append_node(node, SelectionKind::Unit(u, c.ty));
+        let rc = SelectionContext::new(g, f, node, c.ty, 0);
         // deeper down, what another owner of the whole path has: from its root
         let mut tops = Vec::new();
         let split = self.split_list(g, c.ty, range, &mut Vec::new(), &mut tops);
-        self.replay_one(rc, split.unwrap_or(range), 0, NONE, (c.ty, c.ty), NONE);
+        self.replay_one(rc, split.unwrap_or(range), 0, c.conds, (c.ty, c.ty), NONE);
         for (rf, k, g2) in tops {
             self.root_chain(c, rf, k, g2);
         }
@@ -1445,11 +1469,16 @@ impl<'s, 'o> Planner<'s, 'o> {
                 // a field with @requires is resolved right here, at the entity root
                 let fd = self.s.field(ty, self.op.fields[fid as usize].name);
                 let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
+                let top = std::mem::replace(&mut self.unit_top, fid);
                 match fd {
-                    Some(fd) if self.plan.has_req(fd, sg) => self.local(c, fid, fd, false),
+                    Some(fd) if self.plan.has_req(fd, sg) => {
+                        let alias = self.needs_alias(c, fid, fd);
+                        self.local(c, fid, fd, alias)
+                    }
                     _ => self.walk_field(c, fid),
                 }
                 self.unit_root = prev;
+                self.unit_top = top;
             }
             ItemKind::List => unreachable!("a unit is planned for what an escape fetches"),
         }

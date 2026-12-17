@@ -296,6 +296,12 @@ impl<'s, 'o> Planner<'s, 'o> {
             x.fetch = id[x.fetch as usize];
             x.fetch != NONE
         });
+        // a block waiting on a dropped fetch waits on nothing: a new one is noted when
+        // its list is placed again
+        self.plan.defer_reads.retain_mut(|(_, f)| {
+            *f = id[*f as usize];
+            *f != NONE
+        });
         self.from_unit.retain_mut(|x| {
             (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
             x.0 != NONE && x.1 != NONE
@@ -649,6 +655,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.plan.fetches[b as usize].root,
         );
         self.graft(ra, rb);
+        for (_, f) in &mut self.plan.defer_reads {
+            if *f == b {
+                *f = a;
+            }
+        }
         for x in &mut self.plan.fetches {
             if x.parent == b {
                 x.parent = a;

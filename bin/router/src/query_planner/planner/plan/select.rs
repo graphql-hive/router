@@ -263,7 +263,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.plan.is_alias(name) {
             return self.ensure_aliased(node, name, "", sub);
         }
-        let key = (node, name, sub.fields.is_empty());
+        let key = (node, name, sub.is_empty());
         // empty unless a node had many children: small operations never hash
         let known = if self.ensured.is_empty() {
             None
@@ -301,7 +301,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     let f = &self.op.fields[fid as usize];
                     let same = f.name == name && f.alias.is_none() && f.args.0 == f.args.1;
                     // one under @include / @skip may not be there
-                    if same && f.dirs.0 == f.dirs.1 && sub.fields.is_empty() {
+                    if same && f.dirs.0 == f.dirs.1 && sub.is_empty() {
                         if steps > LONG_WALK {
                             self.ensured.insert(key, WRITTEN);
                         }

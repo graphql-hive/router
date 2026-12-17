@@ -193,7 +193,7 @@ impl<'a> Incremental<'a> {
         let errors = std::mem::take(&mut self.errors[0]);
         let Some(hooks) = hooks else {
             let written = primary(run, self.rejected, None, &mut body);
-            let nulls = self.null_errors(run, written.nulls, &[&errors]);
+            let nulls = self.null_errors(run, written.nulls, &[&errors], &[]);
             self.announce(run, written.announced_parts);
             let mut errors = errors;
             errors.append(&mut self.orphans(run));
@@ -234,7 +234,7 @@ impl<'a> Incremental<'a> {
         let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
-        let nulls = self.null_errors(run, written.nulls, &[&errors, &later]);
+        let nulls = self.null_errors(run, written.nulls, &[&errors, &later], &[]);
         self.announce(run, written.announced_parts);
         // a later part's error whose object a plugin nulled stays here, like errors under a
         // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
@@ -322,7 +322,7 @@ impl<'a> Incremental<'a> {
                 &mut datas,
             ) {
                 Ok(written) => {
-                    let nulls = self.null_errors(run, written.nulls, &[&p.errors]);
+                    let nulls = self.null_errors(run, written.nulls, &[&p.errors], &p.at.objects);
                     p.errors.extend(nulls);
                     let first_child = self.pending.len();
                     self.announce(run, written.announced_parts);
@@ -342,7 +342,7 @@ impl<'a> Incremental<'a> {
                     delivered.push((p, Some(start..datas.len())));
                 }
                 Err(Failed(found)) => {
-                    let nulls = self.null_errors(run, found, &[&p.errors]);
+                    let nulls = self.null_errors(run, found, &[&p.errors], &p.at.objects);
                     p.errors.extend(nulls);
                     delivered.push((p, None));
                 }

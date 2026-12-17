@@ -4,14 +4,16 @@ use super::*;
 
 /// `,"name":value` of `alias`'s @fromContext variables and representations in one wave, each
 /// name with `_{suffix}` when there are copies. The values come from `values`, the entities
-/// from `part`; null values without a group, no entities without a part.
-pub(super) fn write_wave_vars(
+/// from `part`; null values without a group, no entities without a part. Variables already in
+/// `written` (another alias of the wave shares them) aren't written again.
+pub(super) fn write_wave_vars<'a>(
     out: &mut Vec<u8>,
-    alias: &Alias,
+    alias: &'a Alias,
     part: Option<&Part>,
     values: Option<&Part>,
     suffix: Option<usize>,
     only: Option<&[u16]>,
+    written: &mut Vec<&'a [u8]>,
 ) {
     let key = |out: &mut Vec<u8>, json_key: &[u8]| {
         out.push(b',');
@@ -31,6 +33,10 @@ pub(super) fn write_wave_vars(
         if only.is_some_and(|o| !o.contains(&(k as u16))) {
             continue;
         }
+        if written.contains(&&var.json_key[..]) {
+            continue;
+        }
+        written.push(&var.json_key);
         key(out, &var.json_key);
         match values.and_then(|p| {
             p.spans
@@ -115,7 +121,14 @@ impl<'p, 's> OperationRun<'p, 's> {
             let mut head = &r.body_prefix[..];
             for w in w0..w0 + n {
                 let suffix = (n > 1).then_some(w - w0);
-                for (a, alias) in aliases.iter().enumerate() {
+                // aliases can share a variable: the ones with entities in this wave go first,
+                // so a shared variable gets their value, not another alias's stand-in
+                let mut written = Vec::new();
+                let order = (0..n_aliases)
+                    .filter(|&a| per[a].get(w).is_some())
+                    .chain((0..n_aliases).filter(|&a| per[a].get(w).is_none()));
+                for a in order {
+                    let alias = &aliases[a];
                     let part = per[a].get(w);
                     let only = match part {
                         Some(p) if !by_type.is_empty() => {
@@ -128,7 +141,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                     // an alias with fewer groups than waves still has to send its variables, a
                     // `String!` can't be null: its first group's, with no entities
                     let values = part.or(per[a].first());
-                    write_wave_vars(&mut vars, alias, part, values, suffix, only);
+                    write_wave_vars(&mut vars, alias, part, values, suffix, only, &mut written);
                 }
             }
             let mut body = if n > 1 {

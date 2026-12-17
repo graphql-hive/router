@@ -88,8 +88,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if !s.is_object(o) {
             return Err(());
         }
+        // an owner with its own @requires is fine: `providers_of` fetches those first
         for &h in s.owners(f) {
-            if seen.contains(&h) || self.plan.has_req(f, h) {
+            if seen.contains(&h) {
                 continue;
             }
             seen.push(h);
@@ -542,6 +543,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             } else {
                 self.add_rep(hf, ty, k, NONE, obj);
             }
+            // a required field with @fromContext arguments: their values come along too
+            if self.reads_ctx(nfd, h) {
+                self.ctx_link_at(c.fetch, rel, h, ty, nfd, hf);
+            }
             let on = self
                 .get_or_append_child(self.plan.fetches[hf as usize].root, SelectionKind::On(ty));
             let on = self.under_req_conds(on);
@@ -624,39 +629,60 @@ impl<'s, 'o> Planner<'s, 'o> {
             for (kn, ks) in &s.ty(t).keys[k as usize].sel.fields {
                 self.ensure(node, *kn, ks);
             }
-            // what the owner requires goes in the representation too, even when the parent
-            // has it already (no provider needed)
-            let chained = self.plan.has_req(fd, g);
-            if chained {
-                self.select_required(node, t, fd, g, sg, 1);
-            }
-            if f == NONE {
+            let Some(ef) = self.owner_fetch(f, sg, node, path, t, fd, g, k, obj, false) else {
                 return; // selecting only, the hops come later
-            }
-            let ef = if chained {
-                // its own required fields first: their providers, then a fetch whose
-                // representation doesn't clash with theirs (see `req_fetch`)
-                self.check_required(t, fd, g, sg);
-                let c = SelectionContext::new(sg, f, node, t, path);
-                let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
-                let ef = self.req_fetch(g, path, f, t, fd, &more, false);
-                self.add_deps(ef, more);
-                ef
-            } else {
-                self.entity_fetch(g, path, f, false)
             };
-            self.add_rep(ef, t, k, if chained { fd } else { NONE }, obj);
             let on =
                 self.get_or_append_child(self.plan.fetches[ef as usize].root, SelectionKind::On(t));
             let on = self.under_req_conds(on);
             self.req_here(ef, g, on, path, fd, n, args, sub, deps);
-            if self.reads_ctx(fd, g) {
-                self.ctx_link_at(f, path, g, t, fd, ef);
-            }
             deps.push(ef);
             return;
         }
         self.req_here(f, sg, node, path, fd, n, args, sub, deps);
+    }
+
+    /// The fetch in owner `g` (keyed by `k`) that resolves required `fd` of `t` for fetch `f`
+    /// in `sg`. What `g` requires for it goes in the representation too, even when the parent
+    /// has it already, and its @fromContext arguments get linked. None while only selecting.
+    #[allow(clippy::too_many_arguments)]
+    fn owner_fetch(
+        &mut self,
+        f: u32,
+        sg: SubgraphId,
+        node: u32,
+        path: u32,
+        t: TypeId,
+        fd: u32,
+        g: SubgraphId,
+        k: u32,
+        obj: TypeId,
+        hop: bool,
+    ) -> Option<u32> {
+        let chained = self.plan.has_req(fd, g);
+        if chained {
+            self.select_required(node, t, fd, g, sg, 1);
+        }
+        if f == NONE {
+            return None;
+        }
+        let ef = if chained {
+            // its own required fields first: their providers, then a fetch whose
+            // representation doesn't clash with theirs (see `req_fetch`)
+            self.check_required(t, fd, g, sg);
+            let c = SelectionContext::new(sg, f, node, t, path);
+            let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
+            let ef = self.req_fetch(g, path, f, t, fd, &more, false);
+            self.add_deps(ef, more);
+            ef
+        } else {
+            self.entity_fetch(g, path, f, hop)
+        };
+        self.add_rep(ef, t, k, if chained { fd } else { NONE }, obj);
+        if self.reads_ctx(fd, g) {
+            self.ctx_link_at(f, path, g, t, fd, ef);
+        }
+        Some(ef)
     }
 
     /// `req_field` through a key `sg` doesn't have (`find_key_within_one_hop`): its fields
@@ -685,12 +711,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         for (kn, ks) in &s.ty(t).keys[k as usize].sel.fields {
             self.req_field(f, sg, node, path, t, *kn, "", ks, &mut kdeps);
         }
-        if f == NONE {
+        // the owner's own @requires / @fromContext, like `req_field`
+        let Some(ef) = self.owner_fetch(f, sg, node, path, t, fd, g, k, NONE, true) else {
             return; // selecting only, the hops come later
-        }
-        let ef = self.entity_fetch(g, path, f, true);
+        };
         self.add_deps(ef, kdeps.clone());
-        self.add_rep(ef, t, k, NONE, NONE);
         let on =
             self.get_or_append_child(self.plan.fetches[ef as usize].root, SelectionKind::On(t));
         let on = self.under_req_conds(on);

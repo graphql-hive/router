@@ -774,7 +774,7 @@ fn union_list_test() -> Result<(), Box<dyn Error>> {
 
     [1] b   after [0]
       merge
-        orders|[OrdersPageConnections].items.@.items.@|[PaperBook].product
+        orders.items.@.items.@.product
       in
         ... on Product { __typename id }
       out

@@ -61,6 +61,9 @@ pub(crate) fn part<'p>(
     buf.clear();
     buf.extend_from_slice(&at.path);
     let mut w = PartWriter::new(run, rejected, at.block, buf);
+    // the objects above the part's own, its own goes on when it's written
+    w.objects
+        .extend_from_slice(&at.objects[..at.objects.len().saturating_sub(1)]);
     let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
     let written = if rejected.is_some() || patch.is_some() {
@@ -93,6 +96,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             nulls: Vec::new(),
             open: Vec::new(),
             forced: false,
+            objects: Vec::new(),
         }
     }
 
@@ -244,6 +248,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     ty,
                     first,
                     rejected_at: at,
+                    objects: self.objects.clone(),
                 });
             }
         }
@@ -269,6 +274,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let l: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
+        self.objects.push(first);
         if !l.anchors.is_empty() {
             self.announce(l, layout, ty, first, at);
         }
@@ -382,6 +388,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 if result == W::Null {
                     out.truncate(mark);
                     self.found.truncate(found_mark);
+                    self.objects.pop();
                     return W::Null;
                 }
                 dirty = true;
@@ -399,6 +406,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             out[mark] = b'{';
         }
         out.push(b'}');
+        self.objects.pop();
         if dirty {
             W::Dirty
         } else {

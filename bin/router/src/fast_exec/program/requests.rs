@@ -250,7 +250,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .flat_map(|a| a.reps.iter().flat_map(|r| r.names.iter().map(|n| &n[..])))
             .collect();
-        if one_per_wave && aliases.len() == 1 && all.len() > 1 {
+        // a subgraph that has the type as an interface object gets every entity as the
+        // interface, under one `... on`: nothing to split by type
+        let as_interface = aliases
+            .iter()
+            .any(|a| a.reps.iter().any(|r| !r.send_as.is_empty()));
+        if one_per_wave && aliases.len() == 1 && all.len() > 1 && !as_interface {
             let alias = &aliases[0];
             for &ty in &all {
                 let Some(text) = only_types(text, &self.p.reps_name(), ty, &all) else {
