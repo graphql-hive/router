@@ -216,7 +216,7 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
         let f = doc
             .frags
             .iter()
-            .position(|f| f.name == *name)
+            .rposition(|f| f.name == *name)
             .ok_or_else(|| OpError::UnknownFragment(name.to_string()))?;
         op.spreads[i].frag = f as u32;
     }
@@ -245,7 +245,7 @@ struct Build<'s, 'd, 'a> {
     /// written plain, to the first text written that way
     written: FxMap<Box<str>, &'a str>,
     scratch: String,
-    arg_starts: Vec<usize>,
+    arg_starts: Vec<(usize, usize)>,
 }
 
 impl<'a> Build<'_, '_, 'a> {
@@ -362,8 +362,11 @@ impl<'a> Build<'_, '_, 'a> {
             .map(|s| s.1)
             .max()
             .unwrap_or(name_span.1);
-        // more than one argument: their order doesn't matter either
-        let sorted = (f.args.1 - f.args.0 > 1).then(|| {
+        // more than one argument, or an input object: the order of their fields doesn't
+        // matter either
+        let sorted = (f.args.1 - f.args.0 > 1
+            || src[args.0 as usize..args.1 as usize].contains('{'))
+        .then(|| {
             let at = first.0 as usize;
             (args.0 as usize - at, args.1 as usize - at)
         });
@@ -394,62 +397,122 @@ impl<'a> Build<'_, '_, 'a> {
     }
 }
 
-/// `raw`'s tokens, a space only between two words, and with `args` (where its `(...)` sits in
-/// `raw`) the arguments sorted by name. `starts` is a scratch list.
-fn canonical(out: &mut String, raw: &str, args: Option<(usize, usize)>, starts: &mut Vec<usize>) {
-    let mut word = false;
+/// `raw`'s tokens, a space only between two words or two strings, and with `args` (where its
+/// `(...)` sits in `raw`) the arguments and input object fields sorted by name. `entries` is a
+/// scratch list.
+fn canonical(
+    out: &mut String,
+    raw: &str,
+    args: Option<(usize, usize)>,
+    entries: &mut Vec<(usize, usize)>,
+) {
+    let mut last = Gap::Punct;
     let Some((a, b)) = args else {
-        push_tokens(out, raw, &mut word);
+        push_tokens(out, raw, &mut last);
         return;
     };
-    push_tokens(out, &raw[..a], &mut word);
-    // where each argument starts: a name followed by `:` right inside the parentheses
-    let inner = &raw[a + 1..b - 1];
-    starts.clear();
+    push_tokens(out, &raw[..a], &mut last);
+    out.push('(');
+    push_entries(out, &raw[a + 1..b - 1], entries);
+    out.push(')');
+    last = Gap::Punct;
+    push_tokens(out, &raw[b..], &mut last);
+}
+
+/// `name: value` entries (arguments or object fields) sorted by name, objects inside the values
+/// sorted too. Lists keep their order.
+fn push_entries(out: &mut String, inner: &str, entries: &mut Vec<(usize, usize)>) {
+    // where each entry starts: a name followed by `:` right inside the brackets
+    let base = entries.len();
     let mut lx = Lex::new(inner);
     let (mut depth, mut prev) = (0u32, 0);
     while lx.tk != Tk::Eof {
         match lx.tk {
             Tk::P(b'(' | b'[' | b'{') => depth += 1,
             Tk::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-            Tk::P(b':') if depth == 0 => starts.push(prev),
+            Tk::P(b':') if depth == 0 => entries.push((prev, inner.len())),
             _ => {}
         }
         prev = lx.start;
         lx.bump();
     }
-    let name = |s: usize| Lex::new(&inner[s..]).text();
-    let end = |s: usize, starts: &[usize]| {
-        starts
-            .iter()
-            .copied()
-            .filter(|&x| x > s)
-            .min()
-            .unwrap_or(inner.len())
-    };
-    starts.sort_by(|&x, &y| name(x).cmp(name(y)));
-    out.push('(');
-    word = false;
-    for &s in starts.iter() {
-        push_tokens(out, &inner[s..end(s, starts)], &mut word);
+    // each entry ends where the next one starts
+    for i in base + 1..entries.len() {
+        entries[i - 1].1 = entries[i].0;
     }
-    out.push(')');
-    word = false;
-    push_tokens(out, &raw[b..], &mut word);
+    let name = |s: usize| Lex::new(&inner[s..]).text();
+    entries[base..].sort_by(|x, y| name(x.0).cmp(name(y.0)));
+    // the nested calls push past `end` and truncate back, so indexing stays valid
+    let end = entries.len();
+    for i in base..end {
+        let (s, e) = entries[i];
+        push_value(out, &inner[s..e], entries);
+    }
+    entries.truncate(base);
 }
 
-/// The tokens of `text`, a space only between two words
-fn push_tokens(out: &mut String, text: &str, word: &mut bool) {
+/// The tokens of `text`, input objects in it with their fields sorted
+fn push_value(out: &mut String, text: &str, entries: &mut Vec<(usize, usize)>) {
     let mut lx = Lex::new(text);
+    let mut last = Gap::Punct;
     while lx.tk != Tk::Eof {
-        let is_word = matches!(lx.tk, Tk::Name | Tk::Num);
-        if is_word && *word {
-            out.push(' ');
+        if lx.tk != Tk::P(b'{') {
+            push_token(out, &text[lx.start..lx.end], lx.tk, &mut last);
+            lx.bump();
+            continue;
         }
-        *word = is_word;
-        out.push_str(&text[lx.start..lx.end]);
+        let open = lx.end;
+        let mut depth = 0u32;
+        loop {
+            match lx.tk {
+                Tk::P(b'(' | b'[' | b'{') => depth += 1,
+                Tk::P(b')' | b']' | b'}') => depth -= 1,
+                Tk::Eof => return,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            lx.bump();
+        }
+        out.push('{');
+        push_entries(out, &text[open..lx.start], entries);
+        out.push('}');
+        last = Gap::Punct;
         lx.bump();
     }
+}
+
+/// What the last token was, for whether the next needs a space before it
+#[derive(PartialEq)]
+enum Gap {
+    Punct,
+    Word,
+    Str,
+}
+
+/// The tokens of `text`, a space only between two words or two strings
+fn push_tokens(out: &mut String, text: &str, last: &mut Gap) {
+    let mut lx = Lex::new(text);
+    while lx.tk != Tk::Eof {
+        push_token(out, &text[lx.start..lx.end], lx.tk, last);
+        lx.bump();
+    }
+}
+
+/// One token. Two words, or two strings (`"" "a" ""` isn't `"""a"""`), get a space between
+/// them so they don't glue into something else.
+fn push_token(out: &mut String, token: &str, tk: Tk, last: &mut Gap) {
+    let gap = match tk {
+        Tk::Name | Tk::Num => Gap::Word,
+        Tk::Str => Gap::Str,
+        _ => Gap::Punct,
+    };
+    if gap != Gap::Punct && gap == *last {
+        out.push(' ');
+    }
+    out.push_str(token);
+    *last = gap;
 }
 
 /// Directives that leave the selection out whatever the variables.

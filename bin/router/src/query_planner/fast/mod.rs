@@ -749,6 +749,33 @@ type Node @join__type(graph: A) { id: ID next: Node }
         assert!(fast.plan(&deep_query(), &state, 0).is_some());
     }
 
+    // the printed entity requires of a deep key still read back: it's our own text, not a
+    // client's, so the client depth limit doesn't apply
+    #[test]
+    fn deep_key_plans() {
+        let key = format!("{}id{}", "n{".repeat(49), "}".repeat(49));
+        let sdl = format!(
+            r#"
+schema {{ query: Query }}
+enum join__Graph {{
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}}
+type Query @join__type(graph: A) {{ t: T @join__field(graph: A) }}
+type T @join__type(graph: A, key: "{key}") @join__type(graph: B, key: "{key}") {{
+  n: N
+  x: String @join__field(graph: B)
+}}
+type N @join__type(graph: A) @join__type(graph: B) {{ id: ID n: N }}
+"#
+        );
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(&sdl).unwrap(),
+        );
+        assert!(fast.plan("{ t { x } }", &state, 0).is_some());
+    }
+
     /// The response for `query` when every subgraph answers `answer`
     fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
         let fast = PlannerSchemas::new(sdl).unwrap();
@@ -2426,6 +2453,62 @@ type T @join__type(graph: A) { a: Int b: Int }
         one("{ f(x:1) { a } f(x: 1) { b } }");
         one("{ f(x:1,y:2) { a } f(y:2,x:1) { b } }");
         one("query($v: Boolean!) { f(x:1) @include(if:$v) { a } f(x:1) @include(if: $v) { b } }");
+    }
+
+    const ARGS_SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+input In { a: Int b: Int c: In }
+type Query @join__type(graph: A) {
+  f(tags: [String], filter: In, filters: [In]): T
+  secret: Int
+  public: Int
+  me: Query
+}
+type T @join__type(graph: A) { a: Int b: Int }
+"#;
+
+    // input object fields in another order are the same value, at any depth
+    #[test]
+    fn object_fields_in_another_order_merge() {
+        for q in [
+            "{ f(filter:{a:1,b:2}) { a } f(filter:{b:2,a:1}) { b } }",
+            "{ f(filter:{c:{a:1,b:2}}) { a } f(filter:{c:{b:2,a:1}}) { b } }",
+            "{ f(filters:[{a:1,b:2}]) { a } f(filters:[{b:2,a:1}]) { b } }",
+        ] {
+            let texts = request_texts(ARGS_SDL, q);
+            assert_eq!(texts.len(), 1, "{texts:?}");
+            assert_eq!(texts[0].matches("f(").count(), 1, "{texts:?}");
+        }
+    }
+
+    // `"" "abc" ""` is three strings, not the block string `"""abc"""`: the two `me`s don't
+    // share one subtree, each `f` keeps its own argument
+    #[test]
+    fn adjacent_strings_stay_apart() {
+        let q =
+            r#"{ a: me { f(tags: ["", "abc", ""]) { a } } b: me { f(tags: ["""abc"""]) { a } } }"#;
+        let texts = request_texts(ARGS_SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert_eq!(texts[0].matches("f(").count(), 2, "{texts:?}");
+    }
+
+    // with two fragments of one name (only when a plugin drops validation errors) the last one
+    // wins, like everywhere else
+    #[test]
+    fn duplicate_fragment_last_one_wins() {
+        let q = "{ ...F } fragment F on Query { secret } fragment F on Query { public }";
+        let texts = request_texts(ARGS_SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].contains("public") && !texts[0].contains("secret"),
+            "{texts:?}"
+        );
+        // the first `F` spreads itself, but it's never the one used
+        let q = "{ ...F } fragment F on Query { ...F } fragment F on Query { public }";
+        let texts = request_texts(ARGS_SDL, q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("public"), "{texts:?}");
     }
 
     /// The request texts the planner prints for `query`, deferred blocks too

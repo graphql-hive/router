@@ -349,7 +349,11 @@ impl GraphQLOperationSpan {
 
     /// `record_errors` for errors recorded in batches: the codes attribute is set again each
     /// time, so `codes` holds every batch's codes so far, not just this one's
-    pub fn record_error_batch(&self, errors: Vec<ObservedError>, codes: &[String]) {
+    pub fn record_error_batch(
+        &self,
+        errors_fn: impl FnOnce() -> Vec<ObservedError>,
+        codes: &[String],
+    ) {
         if self.is_disabled() {
             return;
         }
@@ -360,7 +364,7 @@ impl GraphQLOperationSpan {
             self.span
                 .record(attributes::HIVE_GRAPHQL_ERROR_CODES, codes.join(","));
         }
-        record_error_events_to_span(&self.span, errors);
+        record_error_events_to_span(&self.span, errors_fn());
     }
 
     pub fn record_details(

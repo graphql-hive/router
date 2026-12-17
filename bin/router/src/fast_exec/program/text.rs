@@ -65,7 +65,7 @@ pub(super) fn ctx_template(
 /// than `name` (quoted) and without the fragments and variable definitions that leaves unused.
 pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
     let call = format!("_entities(representations:${reps}){{");
-    let at = text.find(&call)? + call.len();
+    let at = find_outside_strings(text, &call)? + call.len();
     let close = at + matching(&text[at..], b'{', b'}')?;
     let quoted = |t: &str| format!("\"{t}\"");
     // `...on T{…}` has a space at the top: put the pieces back together
@@ -112,6 +112,24 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
     } else {
         format!("query({}){after}", defs.join(","))
     })
+}
+
+/// Where `pat` first shows up in `s`, skipping strings (a variable's default can hold the
+/// same text)
+fn find_outside_strings(s: &str, pat: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            i = skip_string(b, i) + 1;
+            continue;
+        }
+        if b[i..].starts_with(pat.as_bytes()) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// `s`, an operation's selection set and the fragment definitions after it, without the
@@ -528,6 +546,18 @@ mod tests {
         assert_eq!(
             movie,
             "query($r:[_Any!]!,$s:Int){_entities(representations:$r){...on Movie{a:related{...MF} b:related{...MF}}}} fragment MF on Movie{title(s:$s) ...ID} fragment ID on Movie{id}"
+        );
+    }
+
+    // a variable's default holding the same `_entities(...)` text isn't the call
+    #[test]
+    fn only_types_skips_the_call_text_inside_a_default() {
+        let text = r#"query($r:[_Any!]!,$n:String="_entities(representations:$r){...on Movie{x}}"){_entities(representations:$r){...on Book{a(n:$n)} ...on Movie{b(n:$n)}}}"#;
+        let all: [&[u8]; 2] = [b"\"Book\"", b"\"Movie\""];
+        let book = super::only_types(text, "r", all[0], &all).unwrap();
+        assert_eq!(
+            book,
+            r#"query($r:[_Any!]!,$n:String="_entities(representations:$r){...on Movie{x}}"){_entities(representations:$r){...on Book{a(n:$n)}}}"#
         );
     }
 

@@ -337,13 +337,20 @@ pub(crate) fn record_found_errors(
     }
     recorded.count += errors.len();
     span.record_error_count(recorded.count);
+    if let Some(recorder) = recorder {
+        recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
+    }
+    // tracing off: no codes to keep, no error events to build
+    if span.is_disabled() {
+        return;
+    }
     for code in errors.iter().filter_map(|e| e.extensions.code.as_deref()) {
         if !recorded.codes.iter().any(|c| c == code) {
             recorded.codes.push(code.to_owned());
         }
     }
-    span.record_error_batch(errors.iter().map(|e| e.into()).collect(), &recorded.codes);
-    if let Some(recorder) = recorder {
-        recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
-    }
+    span.record_error_batch(
+        || errors.iter().map(|e| e.into()).collect(),
+        &recorded.codes,
+    );
 }

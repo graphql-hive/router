@@ -655,7 +655,8 @@ pub(super) fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<RequiresSelect
         }
     }
     let text = format!("{{{}}}", parts.join(" "));
-    let parsed = doc::parse(&text).ok()?;
+    // our own text: a deep key nests past what a client's text may
+    let parsed = doc::parse_printed(&text).ok()?;
     let op = parsed.ops.first()?;
     RequiresSelectionSet::from_doc(&parsed, op.set)
 }

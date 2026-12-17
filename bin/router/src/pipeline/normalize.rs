@@ -321,7 +321,7 @@ impl<'d> SelectionWalker<'d> {
                 self.doc
                     .frags
                     .iter()
-                    .find(|f| f.name == name)
+                    .rfind(|f| f.name == name)
                     .map(|f| f.set)
             }
         }
