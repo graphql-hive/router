@@ -589,7 +589,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// can get from a subgraph it can key.
     /// `kt`: the type whose keys are used (an interface object's interface),
     /// `o`: the type their fields are fetched on (the object at the position).
-    fn hop_key(
+    pub(super) fn hop_key(
         &self,
         kt: TypeId,
         o: TypeId,
@@ -1473,14 +1473,15 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Written fields `x` and `y` are one field in a response: same response key, name,
-    /// arguments and directives, however they're spelled
+    /// arguments and `@include`/`@skip`, however they're spelled. Other directives stay in
+    /// the router, they don't make it another field
     pub(super) fn same_written(&self, x: u32, y: u32) -> bool {
         let (op, fx, fy) = (
             self.op,
             &self.op.fields[x as usize],
             &self.op.fields[y as usize],
         );
-        fx.key == fy.key && op.text(fx.dirs) == op.text(fy.dirs) && self.same_args(x, y)
+        fx.key == fy.key && same_conds(op.text(fx.dirs), op.text(fy.dirs)) && self.same_args(x, y)
     }
 
     /// Keyed by the field's whole written content, so the same field escaping
@@ -1665,4 +1666,15 @@ mod tests {
         // must move: no entity option
         assert_eq!(deep_cover(&[cand(&[5], &[])], &[]), [Some(5)]);
     }
+}
+
+/// Same `@include`/`@skip` in directive texts `a` and `b`, in the same order
+fn same_conds(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    fn conds(t: &str) -> impl Iterator<Item = &str> {
+        cond_dir_ranges(t).into_iter().map(move |(i, j)| &t[i..j])
+    }
+    conds(a).eq(conds(b))
 }

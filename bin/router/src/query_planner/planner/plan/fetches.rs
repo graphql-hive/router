@@ -442,10 +442,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let key = (sg, path, parent | if req { 1 << 31 } else { 0 }, v);
         let narrow = self.plan.paths.plain[typed as usize] != typed;
         if let Some(&f) = self.fetch_memo.get(&key) {
-            // reached through another type condition too: the plain path takes both
-            if self.plan.fetches[f as usize].path != typed {
-                self.plan.fetches[f as usize].path = path;
-            }
+            self.widen(f, typed);
             if narrow {
                 self.replays.narrowed.push(f);
             }
@@ -459,6 +456,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.replays.narrowed.push(f);
         }
         f
+    }
+
+    /// Entity fetch `f` reached at `typed` too: when that's under another type condition
+    /// than its own path, the plain path takes both
+    pub(super) fn widen(&mut self, f: u32, typed: u32) {
+        if self.plan.fetches[f as usize].path != typed {
+            self.plan.fetches[f as usize].path = self.fetch_path(typed);
+        }
     }
 
     /// A root query to `sg` merged in at `path`, below `parent`.

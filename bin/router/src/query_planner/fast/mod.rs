@@ -3628,6 +3628,168 @@ type Review @join__type(graph: C, key: "id") { id: ID! body: String }
         assert_eq!(reads(&texts, "reviews"), 1, "{texts:#?}");
     }
 
+    // the root list's owner keys users by `handle`, which only another subgraph has: the
+    // deferred copy still reads the primary part's list
+    #[test]
+    fn deferred_root_list_behind_a_hop_key_reads_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "handle") {
+  id: ID! @join__field(graph: A) @join__field(graph: B)
+  handle: String @join__field(graph: B) @join__field(graph: C)
+  rating: Int @join__field(graph: C)
+}
+"#;
+        let q = "{ users { id } ... @defer { users { rating } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "users"), 1, "{texts:#?}");
+        assert!(texts.iter().any(|t| t.contains("rating")), "{texts:#?}");
+    }
+
+    // a directive only the router knows (`@audit`) doesn't make the deferred copy of a root
+    // list another field: it's read once
+    #[test]
+    fn deferred_root_list_with_a_router_directive_reads_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+directive @audit on FIELD
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { products: [Product] }
+type Product @join__type(graph: A, key: "id") { id: ID! name: String }
+"#;
+        let q = "{ products @audit { id } ... @defer { products { name } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "products"), 1, "{texts:#?}");
+        assert!(texts.iter().all(|t| !t.contains("audit")), "{texts:#?}");
+    }
+
+    // a `@requires` field the primary part fetches, written again in a deferred fragment next
+    // to other work: the deferred copy is the same value, no second call for it
+    #[test]
+    fn repeated_required_field_in_a_deferred_fragment_is_fetched_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  tier: String @join__field(graph: A) @join__field(graph: B, external: true)
+  credit: Int @join__field(graph: B, requires: "tier")
+  bio: String @join__field(graph: C)
+}
+"#;
+        let q = "{ me { credit ... @defer { credit bio } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "credit"), 1, "{texts:#?}");
+        assert!(texts.iter().any(|t| t.contains("bio")), "{texts:#?}");
+    }
+
+    // an interface object's `@requires` list deferred for Admins, read for Guests outside the
+    // `... @defer`: the Admins still go to the subgraph
+    #[test]
+    fn deferred_required_list_of_an_interface_object_keeps_each_type() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { accounts: [Account] @join__field(graph: A) }
+interface Account @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
+  id: ID!
+  tier: String @join__field(graph: A) @join__field(graph: B, external: true)
+  items: [Item] @join__field(graph: B, requires: "tier")
+}
+type Admin implements Account @join__implements(graph: A, interface: "Account") @join__type(graph: A, key: "id") {
+  id: ID!
+  tier: String
+  items: [Item] @join__field
+}
+type Guest implements Account @join__implements(graph: A, interface: "Account") @join__type(graph: A, key: "id") {
+  id: ID!
+  tier: String
+  items: [Item] @join__field
+}
+type Item @join__type(graph: B, key: "id") { id: ID! price: Int }
+"#;
+        let q = "{ accounts { id ... on Guest { items { id } } ... on Admin @defer { items { price } } } }";
+        let (all, sent) = run_deferred(SDL, q, b"{}", |body| {
+            if body.contains("accounts") {
+                return r#"{"data":{"accounts":[{"__typename":"Guest","id":"g1","tier":"t1"},{"__typename":"Admin","id":"a1","tier":"t2"}]}}"#;
+            }
+            match (body.find(r#""g1""#), body.find(r#""a1""#)) {
+                (Some(g), Some(a)) if g < a => {
+                    r#"{"data":{"_entities":[{"items":[{"__typename":"Item","id":"i1","price":1}]},{"items":[{"__typename":"Item","id":"i2","price":2}]}]}}"#
+                }
+                (Some(_), Some(_)) => {
+                    r#"{"data":{"_entities":[{"items":[{"__typename":"Item","id":"i2","price":2}]},{"items":[{"__typename":"Item","id":"i1","price":1}]}]}}"#
+                }
+                (Some(_), None) => {
+                    r#"{"data":{"_entities":[{"items":[{"__typename":"Item","id":"i1","price":1}]}]}}"#
+                }
+                _ => {
+                    r#"{"data":{"_entities":[{"items":[{"__typename":"Item","id":"i2","price":2}]}]}}"#
+                }
+            }
+        });
+        assert!(
+            sent.iter()
+                .any(|b| b.contains("_entities") && b.contains(r#""a1""#)),
+            "{sent:#?}"
+        );
+        assert!(all.contains(r#""items":[{"price":2}]"#), "{all}\n{sent:#?}");
+        assert!(all.contains(r#""items":[{"id":"i1"}]"#), "{all}\n{sent:#?}");
+    }
+
+    // a deferred entity field under one union member next to the same field under another
+    // member: the entity fetch they share takes items from both
+    #[test]
+    fn deferred_entity_field_shared_across_union_members_takes_both() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { results: [Result] @join__field(graph: A) }
+union Result @join__type(graph: A) @join__unionMember(graph: A, member: "Left") @join__unionMember(graph: A, member: "Right") = Left | Right
+type Left @join__type(graph: A) { item: Item }
+type Right @join__type(graph: A) { item: Item }
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: B)
+}
+"#;
+        let q = "{ results { ... on Left { item { id price } } ... on Right { item { id ... @defer { price } } } } }";
+        let (all, sent) = run_deferred(SDL, q, b"{}", |body| {
+            if body.contains("results") {
+                return r#"{"data":{"results":[{"__typename":"Left","item":{"__typename":"Item","id":"1"}},{"__typename":"Right","item":{"__typename":"Item","id":"2"}}]}}"#;
+            }
+            match (body.find(r#""1""#), body.find(r#""2""#)) {
+                (Some(a), Some(b)) if a < b => {
+                    r#"{"data":{"_entities":[{"price":10},{"price":20}]}}"#
+                }
+                (Some(_), Some(_)) => r#"{"data":{"_entities":[{"price":20},{"price":10}]}}"#,
+                (Some(_), None) => r#"{"data":{"_entities":[{"price":10}]}}"#,
+                _ => r#"{"data":{"_entities":[{"price":20}]}}"#,
+            }
+        });
+        // one call for both items, the deferred one goes in the primary's
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(all.contains(r#""price":10"#), "{all}\n{sent:#?}");
+        assert!(all.contains(r#""price":20"#), "{all}\n{sent:#?}");
+    }
+
     // sibling defers, the list waits on `region` from a third subgraph: the second one still
     // reads the first one's list
     #[test]

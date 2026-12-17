@@ -294,7 +294,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Can subgraph `sg` get every field of `set` at `t`: its own, or from an owner it can
-    /// jump to with a key it selects, all the way down? A fragment goes by its own type
+    /// jump to with a key it selects (or gets through another subgraph), all the way down? A fragment goes by its own type
     fn reach(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
         let (s, op) = (self.s, self.op);
         op.set(set).iter().all(|&sel| match sel {
@@ -311,9 +311,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if s.owns(fd, sg) {
                     return below(sg);
                 }
-                s.owners(fd)
-                    .iter()
-                    .any(|&o| self.key_for(t, o, sg).is_some() && below(o))
+                // a key it selects, or one whose fields other subgraphs give (a hop)
+                s.owners(fd).iter().any(|&o| {
+                    let keyed =
+                        self.key_for(t, o, sg).is_some() || self.hop_key(t, t, &[o], sg).is_some();
+                    keyed && below(o)
+                })
             }
             Sel::Inline(i) => {
                 let inl = &op.inlines[i as usize];
@@ -434,6 +437,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some((pf, node, field)) = self.list_owner(c, e, path, fid) else {
             return false;
         };
+        // a `@requires` or hop fetch there for other objects only: what they need isn't
+        // added here, the field is planned the usual way
+        if pf != c.fetch && (e.req || e.hop) && !self.has_objects(pf, e) {
+            return false;
+        }
         // the block sits where the `... @defer` is, not at the items
         let b = self.block(c, e);
         if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
@@ -442,6 +450,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // an entity fetch there for other objects only (`... on Guest` next to this
         // `... on Admin`, one entity type): these go in too, and the field runs for them
         if pf != c.fetch && !e.req && !e.hop {
+            self.widen(pf, e.rel);
             self.add_rep(pf, e.ty, e.key, NONE, e.at);
             let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
             if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
@@ -684,9 +693,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
         // the part has it unconditionally: a condition on the deferred copy changes nothing
-        // a `@requires` or hop fetch may be there for other objects only, and their
-        // representations aren't added here: the deferred copy gets its own fetch
-        if e.multi || e.req || e.hop {
+        // a hop fetch may be there for other objects only, and their keys aren't added
+        // here: the deferred copy gets its own fetch
+        if e.multi || e.hop {
             return false;
         }
         let path = self.fetch_path(e.rel);
@@ -708,13 +717,31 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some((f, n)) = found else {
             return false;
         };
+        // a `@requires` fetch: what the objects need isn't added here, so only one that has
+        // them already (the same field right next to the `... @defer`)
+        if e.req {
+            return self.has_objects(f, e);
+        }
         // it may be there for other objects only (`... on Guest` next to this `... on Admin`,
-        // one entity type): these go in too, and the field runs for them
+        // one entity type, or under another union member): these go in too, and the field
+        // runs for them
+        self.widen(f, e.rel);
         self.add_rep(f, e.ty, e.key, NONE, e.at);
         if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
             self.note_unit_objs(n, unit, e.at);
         }
         true
+    }
+
+    /// Does `@requires` or hop fetch `f` have `e`'s objects at `e`'s very place already (with
+    /// what they need)? Then `e`'s field can go in there as is
+    fn has_objects(&self, f: u32, e: &Escape) -> bool {
+        let fetch = &self.plan.fetches[f as usize];
+        let at = if e.at == e.ty { NONE } else { e.at };
+        fetch.path == e.rel
+            && fetch.reps.iter().any(|r| {
+                r.ty == e.ty && (r.objs.is_empty() || (at != NONE && r.objs.contains(&at)))
+            })
     }
 
     /// `entity_fetch_v` in the current deferred block, from a fetch outside it.
