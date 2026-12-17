@@ -135,6 +135,9 @@ struct PartWriter<'r, 'p, 's> {
     open: Vec<(u16, bool)>,
     /// The next null is one a plugin or authorization put there: not this writer's to explain
     forced: bool,
+    /// An earlier part wrote null above here (a non-null field of its came back null): this
+    /// part goes up to the nullable place that null stopped at and writes nothing there
+    gone: bool,
     /// The objects being written, from the root (where their cells start)
     objects: Vec<u32>,
 }

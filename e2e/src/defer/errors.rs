@@ -475,6 +475,46 @@ async fn null_above_the_pending_path_drops_the_patch() {
     "#);
 }
 
+#[ntex::test]
+/// `badge` is null, so `banner` goes out null in the primary part. The outer fragment walks
+/// `banner` again for the nested one, which must not be announced under that null.
+async fn nested_fragment_under_a_place_an_earlier_part_nulled() {
+    let setup = start(json!({
+        "products": {
+            "query": {
+                "category": {
+                    "__typename": "Category",
+                    "id": "1",
+                    "banner": { "__typename": "Banner", "title": "Summer", "badge": null }
+                }
+            }
+        }
+    }))
+    .await;
+    let parts = setup
+        .run(
+            r#"
+              {
+                category {
+                  id
+                  banner { badge { label } }
+                  ... @defer(label: "outer") {
+                    banner { ... @defer(label: "inner") { title } }
+                  }
+                }
+              }
+            "#,
+            None,
+            Plain::Skip,
+        )
+        .await;
+    assert_snapshot!(parts, @r#"
+    {"data":{"category":{"id":"1","banner":null}},"errors":[{"message":"Cannot return null for non-nullable field Banner.badge.","path":["category","banner","badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}],"pending":[{"id":"0","path":["category"],"label":"outer"}],"hasNext":true}
+    {"completed":[{"id":"0"}]}
+    products: {category{id banner{badge{label __typename} title}}}
+    "#);
+}
+
 // ---- authorization ----
 
 #[ntex::test]

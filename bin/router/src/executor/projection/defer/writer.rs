@@ -100,6 +100,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             nulls: Vec::new(),
             open: Vec::new(),
             forced: false,
+            gone: false,
             objects: Vec::new(),
         }
     }
@@ -325,11 +326,19 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
                 written.set(d);
             }
+            if status == FieldDelivery::Sent && self.sent_null(e, first) {
+                self.gone = true;
+                out.truncate(mark);
+                self.found.truncate(found_mark);
+                self.objects.pop();
+                return W::Null;
+            }
             if status == FieldDelivery::Sent && e.kind != EntryKind::Object {
                 continue;
             }
             let key_mark = out.len();
             let before = self.owned;
+            let marks = (self.found.len(), self.nulls.len(), self.open.len());
             match &e.long_key {
                 Some(k) => out.extend_from_slice(k),
                 None => out.extend_from_slice(&e.key[..e.key_len as usize]),
@@ -392,6 +401,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 out,
             );
             self.path.truncate(path_mark);
+            if result == W::Null && self.gone && e.non_null_mask & 1 == 0 {
+                // the earlier part's null stopped at this field: nothing of this part under it
+                self.gone = false;
+                out.truncate(key_mark);
+                self.found.truncate(marks.0);
+                self.nulls.truncate(marks.1);
+                self.open.truncate(marks.2);
+                self.owned = before;
+                continue;
+            }
             if result != W::Clean {
                 self.up(depth, ty, l.field_name(n, e), first);
                 if result == W::Null {
@@ -421,6 +440,20 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         } else {
             W::Clean
         }
+    }
+
+    /// Whether an earlier part's non-null field `e` of the object at `first` came back null:
+    /// that part wrote null above it, not the object
+    fn sent_null(&self, e: &FieldLayout, first: u32) -> bool {
+        if e.kind == EntryKind::Typename || e.non_null_mask & 1 == 0 {
+            return false;
+        }
+        // ponytail: only a missing or null value, not a bad enum or a field a plugin nulled
+        e.cell_index == NO_FIELD
+            || matches!(
+                self.run.arena.cells[(first + e.cell_index as u32) as usize],
+                Cell::Missing | Cell::Null
+            )
     }
 
     /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
@@ -487,12 +520,24 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     self.path.push(b',');
                     self.path
                         .extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
+                    let item_mark = (out.len(), self.found.len(), self.nulls.len());
+                    let (open_mark, owned) = (self.open.len(), self.owned);
                     let result =
                         self.value::<CHANGED>(e, item, level + 1, sent, at, changed, depth, out);
                     self.path.truncate(path_mark);
                     match result {
                         W::Clean => {}
                         W::Dirty => dirty = true,
+                        // the earlier part's null stopped at this item: it went out as null
+                        W::Null if self.gone && e.non_null_mask & (2 << level) == 0 => {
+                            self.gone = false;
+                            out.truncate(item_mark.0);
+                            out.extend_from_slice(b"null");
+                            self.found.truncate(item_mark.1);
+                            self.nulls.truncate(item_mark.2);
+                            self.open.truncate(open_mark);
+                            self.owned = owned;
+                        }
                         W::Null if sent => return W::Null,
                         W::Null => {
                             out.truncate(mark);
