@@ -1340,9 +1340,9 @@ impl BackgroundTask for CallbackHeartbeatEnforcerTask {
                 );
 
                 if let Some((_, sub)) = self.callback_subscriptions.remove(&id) {
-                    // we dont care about the result of this send, if it fails it means the client
-                    // is already gone or too slow, either way we just terminate the subscription
-                    let _ = sub.sender.try_send(CallbackMessage::Complete {
+                    // we don't wait for a slow client here, the other subscriptions
+                    // still need their heartbeats checked
+                    sub.sender.finish(CallbackMessage::Complete {
                         errors: Some(vec![GraphQLError::from_message_and_extensions(
                             "Subgraph gone due to heartbeat timeout".to_string(),
                             GraphQLErrorExtensions::new_from_code("SUBGRAPH_GONE"),

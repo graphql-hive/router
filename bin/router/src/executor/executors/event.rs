@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
+    config::subscriptions::SubgraphBufferConfig,
     executor::{
         executors::error::SubgraphExecutorError as Error, introspection::schema::SchemaMetadata,
         plugin_context::PluginRequestState, request_context::SharedRequestContext,
@@ -40,7 +41,7 @@ pub(super) struct EventGraph {
     pub schema: Arc<SchemaMetadata>,
     pub input_objects: Arc<InputObjects>,
     pub telemetry_context: Arc<TelemetryContext>,
-    pub buffer_capacity: usize,
+    pub buffer: SubgraphBufferConfig,
 }
 
 pub(super) struct EventExecutor {
@@ -167,7 +168,7 @@ impl SubgraphExecutor for EventExecutor {
                 tokio::task::consume_budget().await;
                 message
             }),
-            graph.buffer_capacity,
+            graph.buffer,
             graph.telemetry_context.clone(),
             subscription_buffer::EVENTS,
             graph.name.clone(),
@@ -240,6 +241,7 @@ mod tests {
         Offline,
         Disconnect,
         Flood(tokio::sync::watch::Sender<usize>),
+        Snapshots,
         InvalidThenValid,
     }
 
@@ -260,6 +262,12 @@ mod tests {
                     }))
                     .boxed())
                 }
+                Self::Snapshots => Ok(futures::stream::iter((1..=3).map(|id| {
+                    Ok(Bytes::from(format!(
+                        r#"{{"__typename":"Stock","id":{id}}}"#
+                    )))
+                }))
+                .boxed()),
                 Self::InvalidThenValid => {
                     Ok(futures::stream::iter([Ok(Bytes::new()), Ok(event)]).boxed())
                 }
@@ -298,7 +306,10 @@ mod tests {
                     &Default::default(),
                     &Default::default(),
                 )),
-                buffer_capacity: 1,
+                buffer: SubgraphBufferConfig {
+                    capacity: 1,
+                    overflow: Default::default(),
+                },
             }),
             context: Default::default(),
         };
@@ -338,6 +349,18 @@ mod tests {
         drop(stream);
         while progress.changed().await.is_ok() {}
         assert!(*progress.borrow() < 4096);
+    }
+
+    #[ntex::test]
+    async fn delivers_the_latest_snapshot_after_a_burst() {
+        let (mut executor, request) = subscription(TestProvider::Snapshots);
+        Arc::get_mut(&mut executor.graph).unwrap().buffer.overflow =
+            crate::config::subscriptions::SubgraphBufferOverflow::DropOldest;
+        let mut stream = executor.subscribe(request, None).await.unwrap();
+        let response = stream.next().await.unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["data"]["asset"]["id"], "3");
+        assert!(stream.next().await.is_none());
     }
 
     #[ntex::test]

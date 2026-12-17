@@ -205,13 +205,14 @@ fn handle_complete(
     callback_subscriptions: &CallbackSubscriptionsMap,
 ) {
     trace!(target: targets::SUBSCRIPTIONS, subscription_id = %subscription_id, "Received complete message");
-    // if the buffer is full or closed we ignore and remove the subscription, we dont send
-    // the final error message because the client is already unable to consume
-    let _ = subscription.sender.try_send(CallbackMessage::Complete {
-        errors: payload.errors.clone(),
-    });
+    // remove the subscription before sending the final error so a concurrent next
+    // can't evict it when the buffer is full
     drop(subscription);
-    callback_subscriptions.remove(subscription_id);
+    if let Some((_, subscription)) = callback_subscriptions.remove(subscription_id) {
+        subscription.sender.finish(CallbackMessage::Complete {
+            errors: payload.errors.clone(),
+        });
+    }
 }
 
 pub async fn handler(
