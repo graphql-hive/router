@@ -73,6 +73,7 @@ type Query @join__type(graph: A) @join__type(graph: B) {
   rows(n: Int!): [Row!]! @join__field(graph: A) @join__field(graph: B)
   nodes: [Node] @join__field(graph: A)
   things: [Thing] @join__field(graph: A)
+  crates: [Crate] @join__field(graph: B)
 }
 
 interface Account @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
@@ -145,4 +146,15 @@ interface Named @join__type(graph: A) @join__type(graph: B) {
 type User implements Node & Named @join__implements(graph: A, interface: "Node") @join__implements(graph: A, interface: "Named") @join__implements(graph: B, interface: "Named") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   id: ID!
   name: String @join__field(graph: B)
+}
+
+type Crate @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  part: Part @join__field(graph: B)
+  ok: Boolean @join__field(graph: B, requires: "part { weight }")
+}
+
+type Part @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  weight: Int @join__field(graph: A)
 }

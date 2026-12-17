@@ -398,8 +398,25 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Fields of `sel` the parent fetch has, whose own fields it doesn't
     /// all have: those come from hops below the parent's selection.
     fn below_parent(&mut self, c: SelectionContext, e: &Escape, sel: &KeySel, deps: &mut Vec<u32>) {
-        let target = (e.pend != NONE).then(|| {
-            let p = self.pends[e.pend as usize];
+        // planned right in a fetch (a deferred root field in the primary's fetch): the keys
+        // wait in `pending`, not `pends`
+        let p = if e.pend != NONE {
+            Some(self.pends[e.pend as usize])
+        } else if e.req {
+            let fd = self
+                .s
+                .field(e.ty, self.op.fields[e.field.field_id() as usize].name);
+            let fd = fd.unwrap_or(NONE);
+            let found = self
+                .pending
+                .iter()
+                .rev()
+                .find(|p| p.req == fd && p.target == e.sg);
+            found.copied()
+        } else {
+            None
+        };
+        let target = p.map(|p| {
             if p.node_ty == p.o {
                 p.node
             } else {

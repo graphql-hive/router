@@ -660,3 +660,43 @@ fn deferred_field_fetched_for_another_type_condition() -> Result<(), Box<dyn Err
     ");
     Ok(())
 }
+
+/// a root `... @defer` with a field the primary has: the deferred `ok` is planned right in the
+/// primary's fetch, and its @requires (`part` here, `weight` through `Part`'s key) had no
+/// place to go below `part`: planning failed
+#[test]
+fn deferred_root_field_in_the_primary_with_requires_through_a_hop() -> Result<(), Box<dyn Error>> {
+    let q = "{ crates { id } ... @defer { crates { ok } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [0], [1]
+
+    [0] b
+      out
+        { crates { id part { __typename id } __typename } }
+
+    [1] a   after [0]
+      defer
+        [0] at (root)
+      merge
+        crates.@.part
+      in
+        ... on Part { __typename id }
+      out
+        ... on Part { weight }
+
+    [2] b   after [0], [1]
+      defer
+        [0] at (root)
+      merge
+        crates.@
+      in
+        ... on Crate { __typename id part { weight } }
+      out
+        ... on Crate { ok }
+    ");
+    Ok(())
+}
