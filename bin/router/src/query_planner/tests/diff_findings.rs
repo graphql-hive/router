@@ -267,3 +267,28 @@ fn reentered_query_through_a_fragment_in_an_inline_fragment() -> Result<(), Box<
     ");
     Ok(())
 }
+
+/// `@defer(if: $c)` at the root: the deferred copy only when `$c`, and the fields in the primary
+/// fetch unless `$c`. Before, the deferred fetch ran either way, an extra request when `$c` is
+/// false
+#[test]
+fn root_defer_if_goes_in_the_primary_fetch_when_off() -> Result<(), Box<dyn Error>> {
+    let q = r#"query Op($c: Boolean!) { aField ... @defer(if: $c) { me { handle } } }"#;
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] a               -
+
+    [0] a
+      defer
+        [0] at (root)
+      out
+        { ... on Query @include(if: $__none_1) { me { handle } } }
+
+    [1] a
+      out
+        { aField ... on Query @include(if: $__none_0) { me { handle } } }
+    ");
+    Ok(())
+}

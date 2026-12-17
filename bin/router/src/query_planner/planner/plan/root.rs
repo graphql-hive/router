@@ -33,8 +33,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 parent,
             } = self.defer_walk.later[i].clone();
             self.defer_walk.cur = parent;
-            let b = self.root_block(id);
-            self.defer_walk.cur = b;
+            if id != NONE {
+                self.defer_walk.cur = self.root_block(id);
+            }
             self.root_set(set, root_ty, &mut wraps, conds, &mut last_root);
             if !self.held.is_empty() {
                 self.replay_held(0);
@@ -119,12 +120,35 @@ impl<'s, 'o> Planner<'s, 'o> {
                     Sel::Field(_) => unreachable!(),
                 };
                 let mut wraps = wraps.clone();
-                let conds = if self.bare_defer(dirs) {
+                let mut conds = if self.bare_defer(dirs) {
                     conds
                 } else {
                     wraps.push(dirs);
                     self.push_cond(dirs, conds)
                 };
+                // `@defer(if: $v)`: the deferred copy only when `$v`, and a copy in the part
+                // it's written in unless `$v`, walked after the deferred one (so that one
+                // doesn't take this copy's fetch for its own): the same requests either way
+                let mut off = None;
+                if let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(op.text(dirs)) {
+                    self.plan.defer_ifs = true;
+                    let atom = |want| cond::Atom { var: v, want };
+                    let (k_off, k_on) = (
+                        self.none_of(vec![atom(true)], true),
+                        self.none_of(vec![atom(false)], true),
+                    );
+                    let mut off_wraps = wraps.clone();
+                    off_wraps.push((NONE, k_off));
+                    off = Some(DeferredRoot {
+                        id: NONE,
+                        set: inner,
+                        wraps: off_wraps,
+                        conds: self.push_cond((NONE, k_off), conds),
+                        parent: self.defer_walk.cur,
+                    });
+                    conds = self.push_cond((NONE, k_on), conds);
+                    wraps.push((NONE, k_on));
+                }
                 self.defer_walk.later.push(DeferredRoot {
                     id,
                     set: inner,
@@ -132,6 +156,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     conds,
                     parent: self.defer_walk.cur,
                 });
+                self.defer_walk.later.extend(off);
                 continue;
             }
             let conds = self.push_cond(dirs, conds);
@@ -267,7 +292,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         let mut node = self.plan.fetches[fetch as usize].root;
         for &d in wraps {
-            node = self.get_or_append_child(node, SelectionKind::Cond(d));
+            let kind = match d {
+                (NONE, k) => SelectionKind::NoneOf(k),
+                d => SelectionKind::Cond(d),
+            };
+            node = self.get_or_append_child(node, kind);
         }
         if !op.mutation {
             return self.root_walk_in(fetch, node, root_ty, conds, fid, defer);
@@ -1030,3 +1059,4 @@ pub(super) struct DeferredRoot {
     /// the block it's written in
     parent: u32,
 }
+// `id` NONE: the not-deferred copy of a `@defer(if: $v)`, planned in `parent` itself
