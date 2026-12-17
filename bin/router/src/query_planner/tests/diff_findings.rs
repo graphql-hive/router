@@ -185,3 +185,39 @@ fn block_string_goes_out_plain() -> Result<(), Box<dyn Error>> {
     "#);
     Ok(())
 }
+
+// the last word of one argument (a variable, an enum value) and the next argument's
+// name are two tokens: `a:$x yz:$n` isn't `a:$xy z:$n`
+#[test]
+fn argument_entries_keep_apart() -> Result<(), Box<dyn Error>> {
+    let q = r#"query($x: Int, $xy: Int, $n: Int) {
+      left: me { count(filter: {a: $x, yz: $n}) }
+      right: me { count(filter: {a: $xy, z: $n}) }
+      e1: me { count(filter: {e: A, fz: 1}) }
+      e2: me { count(filter: {e: Af, z: 1}) }
+      t1: me { count(a: $x, yz: $n) }
+      t2: me { count(a: $xy, z: $n) }
+    }"#;
+    insta::assert_snapshot!(plan(q)?, @r"
+    variables
+      $x: Int, $xy: Int, $n: Int
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
+          left: me { count(filter: {a: $x, yz: $n}) }
+          right: me { count(filter: {a: $xy, z: $n}) }
+          e1: me { count(filter: {e: A, fz: 1}) }
+          e2: me { count(filter: {e: Af, z: 1}) }
+          t1: me { count(a: $x, yz: $n) }
+          t2: me { count(a: $xy, z: $n) }
+        }
+      vars
+        $x, $xy, $n
+    ");
+    Ok(())
+}

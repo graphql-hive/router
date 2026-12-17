@@ -447,6 +447,11 @@ fn push_entries(out: &mut String, inner: &str, entries: &mut Vec<(usize, usize)>
     // the nested calls push past `end` and truncate back, so indexing stays valid
     let end = entries.len();
     for i in base..end {
+        // each entry starts fresh, so the last word of one can't glue to the next's name
+        // (`a:$x yz:$n` isn't `a:$xy z:$n`)
+        if i > base {
+            out.push(' ');
+        }
         let (s, e) = entries[i];
         push_value(out, &inner[s..e], entries);
     }
