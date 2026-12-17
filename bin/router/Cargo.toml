@@ -156,7 +156,6 @@ arc-swap = { workspace = true }
 anyhow = { workspace = true }
 combine = { workspace = true }
 strum = { workspace = true }
-insta = { workspace = true }
 ipnet = { workspace = true }
 tonic = { workspace = true }
 humantime = { workspace = true }
