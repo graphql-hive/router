@@ -292,3 +292,31 @@ fn root_defer_if_goes_in_the_primary_fetch_when_off() -> Result<(), Box<dyn Erro
     ");
     Ok(())
 }
+
+/// A named fragment on `User` spread with `@defer` at a `Node` list is deferred like
+/// `... on User @defer { }` would be. Before, its fields went into the primary fetch
+#[test]
+fn deferred_spread_narrowing_an_interface() -> Result<(), Box<dyn Error>> {
+    let q = r#"query Op { a0: nodes { id ...FH @defer } } fragment FH on User { handle }"#;
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] a               [0]
+
+    [0] a
+      out
+        { a0: nodes { id ... on User { __typename id } __typename } }
+
+    [1] a   after [0]
+      defer
+        [0] at a0.@
+      merge
+        a0.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { handle }
+    ");
+    Ok(())
+}

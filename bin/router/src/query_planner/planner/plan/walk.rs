@@ -206,7 +206,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// The type condition paths below a written `... on t` carry: `t` when
     /// it picks a branch at an abstract position, else what's already there.
     /// Planner-made splits per object don't count: they share one content.
-    fn branch_on(&self, c: SelectionContext, t: TypeId) -> TypeId {
+    pub(super) fn branch_on(&self, c: SelectionContext, t: TypeId) -> TypeId {
         if t != c.ty && !self.s.is_object(c.ty) {
             t
         } else {
@@ -214,7 +214,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
     }
 
-    fn root_of(&self, c: SelectionContext, t: TypeId) -> TypeId {
+    pub(super) fn root_of(&self, c: SelectionContext, t: TypeId) -> TypeId {
         if c.path == 0 && self.s.is_object(t) {
             t
         } else {

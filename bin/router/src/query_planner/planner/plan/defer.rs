@@ -197,6 +197,24 @@ impl<'s, 'o> Planner<'s, 'o> {
         let set = self.op.frags[self.op.spreads[sid as usize].frag as usize].set;
         match self.applies(c, t) {
             Apply::Skip => {}
+            // a fragment on an object type narrowing an abstract place (`...F` on `User` at a
+            // `Node`): deferred under `... on User`, like the inline fragment would be
+            Apply::Plain(_) if t != c.ty && self.s.is_object(t) => {
+                let node = self.get_or_append_child(c.node, SelectionKind::On(t));
+                let (root_obj, on) = (self.root_of(c, t), self.branch_on(c, t));
+                self.walk_set(
+                    SelectionContext {
+                        node,
+                        ty: t,
+                        outer: t,
+                        root_obj,
+                        on,
+                        ..c
+                    },
+                    set,
+                );
+            }
+            // ponytail: one on an interface or union still goes out with the primary part
             Apply::Plain(_) if t != c.ty => return false,
             Apply::Plain(_) => self.walk_set(c, set),
             Apply::Direct(o) => {
