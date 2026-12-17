@@ -20,11 +20,21 @@ type SubscriptionItem = Result<SubgraphResponse<'static>, SubgraphExecutorError>
 
 pub(super) const EVENTS: &str = "events";
 
-#[derive(Clone)]
 pub struct Sender<T> {
     queue: Arc<Mutex<VecDeque<T>>>,
     pub(super) ready: mpsc::Sender<()>,
     buffer: SubgraphBufferConfig,
+}
+
+// derive would require T: Clone
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            ready: self.ready.clone(),
+            buffer: self.buffer,
+        }
+    }
 }
 
 pub(crate) struct Receiver<T> {

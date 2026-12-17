@@ -50,7 +50,7 @@ impl CallbackSubscription {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum CallbackMessage {
     Next { payload: Bytes },
     Complete(Option<CallbackFailure>),
