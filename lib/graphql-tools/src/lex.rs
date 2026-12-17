@@ -359,9 +359,33 @@ pub fn push_min(out: &mut String, text: &str) {
             out.push(' ');
         }
         space = false;
-        out.push_str(&text[i..end]);
+        let token = &text[i..end];
+        if token.len() >= 6 && token.starts_with("\"\"\"") && token.ends_with("\"\"\"") {
+            // a block string goes out plain: a subgraph comparing two copies of a field
+            // by their printed arguments sees `\"\"\"a\"\"\"` and `"a"` as different
+            push_quoted(out, &crate::unquote(token));
+        } else {
+            out.push_str(token);
+        }
         i = end;
     }
+}
+
+/// `value` as a plain string token
+fn push_quoted(out: &mut String, value: &str) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Just past the string starting at `i` (`"…"` or `"""…"""`)
@@ -423,6 +447,6 @@ mod tests {
             &mut out,
             "(# a comment, with \"quotes\"\n  a: \"x,  y # z\" ,  b: \"\"\"one,\n two\"\"\" c: [1, 2])",
         );
-        assert_eq!(out, "(a:\"x,  y # z\" b:\"\"\"one,\n two\"\"\" c:[1 2])");
+        assert_eq!(out, "(a:\"x,  y # z\" b:\"one,\\ntwo\" c:[1 2])");
     }
 }

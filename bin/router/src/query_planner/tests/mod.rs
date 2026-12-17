@@ -3,6 +3,7 @@ mod arguments;
 mod context;
 mod defer;
 mod defer_plans;
+mod diff_findings;
 mod fragments;
 mod include_skip;
 mod interface;

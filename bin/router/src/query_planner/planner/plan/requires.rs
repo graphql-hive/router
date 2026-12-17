@@ -790,6 +790,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.plan.paths.child(path, key, list, NONE)
         };
         self.req_sel(f, sg, c, cp, ret, sub, deps);
+        // all of it comes from other subgraphs (keyed from another copy of the field):
+        // `p {}` isn't valid
+        if self.plan.nodes[c as usize].first_child == NONE {
+            self.ensure(c, s.typename, &KeySel::default());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

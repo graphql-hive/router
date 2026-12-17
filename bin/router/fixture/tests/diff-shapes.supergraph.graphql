@@ -1,0 +1,149 @@
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION) @link(url: "https://specs.apollo.dev/context/v0.1", import: ["@context"], for: SECURITY) {
+  query: Query
+  mutation: Mutation
+}
+
+directive @context(name: String!) repeatable on INTERFACE | OBJECT | UNION
+directive @context__fromContext(field: context__ContextFieldValue) on ARGUMENT_DEFINITION
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar context__ContextFieldValue
+input join__ContextArgument { name: String! type: String! context: String! selection: join__FieldValue! }
+scalar join__DirectiveArguments
+scalar join__FieldSet
+scalar join__FieldValue
+scalar link__Import
+enum link__Purpose { SECURITY EXECUTION }
+
+enum join__Graph {
+  A @join__graph(name: "a", url: "http://a.invalid")
+  B @join__graph(name: "b", url: "http://b.invalid")
+  C @join__graph(name: "c", url: "http://c.invalid")
+}
+
+input Filter @join__type(graph: A) @join__type(graph: B) {
+  a: Int
+  b: Int
+  s: String
+  nested: Filter
+}
+
+enum Color @join__type(graph: A) @join__type(graph: B) { RED GREEN }
+
+type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) {
+  me: User @join__field(graph: A)
+  users: [User!] @join__field(graph: A)
+  strictUsers: [User!]! @join__field(graph: A)
+  nodes: [Node] @join__field(graph: A)
+  featuredNode: Node @join__field(graph: A, provides: "... on User { name }")
+  node: Query @join__field(graph: A)
+  aField: String @join__field(graph: A)
+  bField: String @join__field(graph: B)
+  cField(x: Int): String @join__field(graph: C)
+  find(filter: Filter, tags: [String!]): Item @join__field(graph: B)
+  search(term: String = "all", limit: Int, color: Color): [Item] @join__field(graph: B)
+  accounts: [Account] @join__field(graph: A)
+  posts: [Post] @join__field(graph: B)
+}
+
+type Mutation @join__type(graph: A) @join__type(graph: B) {
+  m(n: Int): User @join__field(graph: A)
+  setBio(bio: String!): User @join__field(graph: B)
+}
+
+interface Node @join__type(graph: A) {
+  id: ID!
+  name: String
+}
+
+type User implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A, external: true) @join__field(graph: B)
+  handle: String! @join__field(graph: A)
+  count(tags: [String!], filter: Filter): Int @join__field(graph: A)
+  profile: Profile @join__field(graph: A)
+  bio: String @join__field(graph: B) @join__field(graph: C, external: true)
+  posts: [Post] @join__field(graph: B)
+  score: Int @join__field(graph: C, requires: "bio")
+  rank: Int @join__field(graph: C, override: "a")
+  friends: [User] @join__field(graph: A)
+}
+
+type Profile @join__type(graph: A) {
+  a: String
+  b: String!
+  tags: [String]
+}
+
+type Post @join__type(graph: B, key: "id") @join__type(graph: A, key: "id") {
+  id: ID!
+  title: String @join__field(graph: B)
+  author: User @join__field(graph: B)
+  likes: Int @join__field(graph: A)
+  comments: [Comment!] @join__field(graph: A)
+}
+
+type Comment @join__type(graph: A) {
+  text: String!
+  by: User
+}
+
+type TypeA implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A) {
+  id: ID!
+  name: String
+  box: BoxA @join__field(graph: A)
+}
+
+type TypeB implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A) {
+  id: ID!
+  name: String
+  box: BoxB @join__field(graph: A)
+}
+
+type BoxA @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") @context(name: "a__ctx") {
+  id: ID!
+  cur: String @join__field(graph: C)
+  item: Item @join__field(graph: A)
+  items: [Item] @join__field(graph: A)
+}
+
+type BoxB @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") @context(name: "a__ctx") {
+  id: ID!
+  cur: String @join__field(graph: C)
+  item: Item @join__field(graph: A)
+  items: [Item] @join__field(graph: A)
+}
+
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  x: Int @join__field(graph: B)
+  y: Int @join__field(graph: B)
+  label: String @join__field(graph: A)
+  price: Int @join__field(graph: B, contextArguments: [{context: "a__ctx", name: "cur", type: "String", selection: "{ cur }"}])
+}
+
+interface Account @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
+  id: ID!
+  title: String @join__field(graph: A)
+  credit: Int @join__field(graph: B)
+}
+
+type Admin implements Account @join__implements(graph: A, interface: "Account") @join__type(graph: A, key: "id") {
+  id: ID!
+  title: String
+  credit: Int @join__field
+  level: Int @join__field(graph: A)
+}
+
+type Guest implements Account @join__implements(graph: A, interface: "Account") @join__type(graph: A, key: "id") {
+  id: ID!
+  title: String
+  credit: Int @join__field
+}

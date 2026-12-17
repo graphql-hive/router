@@ -458,6 +458,34 @@ impl ArgBytes<'_> {
     }
 }
 
+/// A string token (quotes included) written the one way: what it stands for, quoted, with
+/// only `"` and `\\` escaped. None when it's already that way (no escapes, not a block
+/// string) or doesn't decode.
+pub(crate) fn canonical_string(token: &str) -> Option<String> {
+    let block = token.starts_with("\"\"\"");
+    if !block && !token.contains('\\') {
+        return None;
+    }
+    let q = if block { 3 } else { 1 };
+    let len = string_len(&token.as_bytes()[q..], block)?;
+    let inner = &token[q..q + len];
+    let value = if block {
+        block_value(inner)
+    } else {
+        super::schema::unescape(inner)?
+    };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    Some(out)
+}
+
 /// Length of a string's inside, `b` starting right after the opening quote(s), `None` if
 /// it's never closed
 fn string_len(b: &[u8], block: bool) -> Option<usize> {
@@ -1257,6 +1285,9 @@ struct Planner<'s, 'o> {
     deep: DeepPass,
     piece_memo: FxMap<PieceKey, (u32, (u32, u32))>,
     same_spread: FxSet<(u32, u32, u32)>,
+    /// pieces whose only children are fragment spreads: if those fragments still print
+    /// nothing once planning is done, the piece gets a `__typename` (`node {}` isn't valid)
+    spread_only: Vec<u32>,
     variant_memo: FxMap<VariantKey, u32>,
     /// (other subgraphs that could fetch the object, members left at a union field), see
     /// `child_scope`
@@ -1437,6 +1468,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             deep: DeepPass::Greedy,
             piece_memo: FxMap::default(),
             same_spread: FxSet::default(),
+            spread_only: Vec::new(),
             fetch_memo: FxMap::default(),
             query_memo: FxMap::default(),
             root_memo: FxMap::default(),
@@ -1509,6 +1541,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.again();
             if self.late || deadline && self.past_deadline() {
                 return self.timed_out();
+            }
+        }
+        for root in std::mem::take(&mut self.spread_only) {
+            if self.prints_nothing(root) {
+                self.ensure(root, self.s.typename, &KeySel::default());
             }
         }
         self.split_branches();
@@ -1609,6 +1646,8 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
 }
 
 /// Per written field: the type of the selection set it's in (NONE when we can't tell).
+/// Right under a type condition it's NONE too: other types' fields sit next to it in the
+/// response (`...on A { id: name } ...on User { id }`), so the condition alone says too little.
 fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
     let mut out = vec![NONE; op.fields.len()];
     let root = if op.mutation {
@@ -1618,23 +1657,27 @@ fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
     } else {
         s.query
     };
-    let mut todo = vec![(op.root, root)];
+    let mut todo = vec![(op.root, root, false)];
     for fr in &op.frags {
-        todo.push((fr.set, s.type_by_name(op.text(fr.cond)).unwrap_or(NONE)));
+        todo.push((
+            fr.set,
+            s.type_by_name(op.text(fr.cond)).unwrap_or(NONE),
+            true,
+        ));
     }
-    while let Some((set, ty)) = todo.pop() {
+    while let Some((set, ty, cond)) = todo.pop() {
         let (a, b) = op.sets[set as usize];
         for item in &op.items[a as usize..b as usize] {
             match *item {
                 Sel::Field(f) => {
-                    out[f as usize] = ty;
+                    out[f as usize] = if cond { NONE } else { ty };
                     let fl = &op.fields[f as usize];
                     if fl.set != NONE {
                         let ret = s
                             .field(ty, fl.name)
                             .filter(|_| ty != NONE)
                             .map_or(NONE, |fd| s.fields[fd as usize].ret);
-                        todo.push((fl.set, ret));
+                        todo.push((fl.set, ret, false));
                     }
                 }
                 Sel::Inline(i) => {
@@ -1642,7 +1685,7 @@ fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
                     let t = inl
                         .cond
                         .map_or(ty, |c| s.type_by_name(op.text(c)).unwrap_or(NONE));
-                    todo.push((inl.set, t));
+                    todo.push((inl.set, t, cond || inl.cond.is_some_and(|_| t != ty)));
                 }
                 Sel::Spread(_) => {} // the fragment's own set, from its type condition
             }

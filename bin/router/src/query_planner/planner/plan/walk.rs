@@ -25,6 +25,23 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
     }
 
+    /// No children, or only spreads of fragments that came out empty (all
+    /// their fields went to other subgraphs), which print as nothing.
+    pub(super) fn prints_nothing(&self, node: u32) -> bool {
+        let mut c = self.plan.nodes[node as usize].first_child;
+        while c != NONE {
+            let n = &self.plan.nodes[c as usize];
+            let SelectionKind::Spread(v, _) = n.kind else {
+                return false;
+            };
+            if !self.prints_nothing(self.plan.variants[v as usize].root) {
+                return false;
+            }
+            c = n.next_sibling;
+        }
+        true
+    }
+
     /// Can object type `o` show up at a `cur` position in `sg`?
     fn can_be(&mut self, cur: TypeId, sg: SubgraphId, o: TypeId) -> bool {
         if self.s.is_object(cur) {
@@ -1227,8 +1244,12 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.ctx_select(root, ty, sg, ctx);
         }
         // whoever reads the response needs the object type at an abstract position
-        if self.plan.nodes[root as usize].first_child == NONE || !self.s.is_object(ty) {
+        let first = self.plan.nodes[root as usize].first_child;
+        if first == NONE || !self.s.is_object(ty) {
             self.ensure(root, self.s.typename, &KeySel::default());
+        } else if self.prints_nothing(root) {
+            // fragments whose fields all went elsewhere, so far: checked again at the end
+            self.spread_only.push(root);
         }
         let start = self.escapes.len() as u32;
         self.escapes.extend(self.rec.drain(mark..));

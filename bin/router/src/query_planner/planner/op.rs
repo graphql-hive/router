@@ -285,10 +285,12 @@ impl<'a> Build<'_, '_, 'a> {
     /// The signature of `raw`, the same for texts that only differ in whitespace, commas,
     /// comments or, with `args` (where its `(...)` sits in `raw`), argument order
     fn sig(&mut self, op: &mut Op<'a>, raw: &'a str, args: Option<(usize, usize)>) -> u32 {
+        // `\` or `"""`: a string can be written other ways too
         let plain = args.is_none()
             && !raw
                 .bytes()
-                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | 0xEF));
+                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | b'\\' | 0xEF))
+            && !raw.contains("\"\"\"");
         // a text with no separators is already written the one way (0xEF: a BOM maybe,
         // which the lexer skips like whitespace)
         if plain {
@@ -511,7 +513,14 @@ fn push_token(out: &mut String, token: &str, tk: Tk, last: &mut Gap) {
     if gap != Gap::Punct && gap == *last {
         out.push(' ');
     }
-    out.push_str(token);
+    // `"""a"""` and `"\u0061"` are `"a"`
+    match tk {
+        Tk::Str => match super::plan::canonical_string(token) {
+            Some(v) => out.push_str(&v),
+            None => out.push_str(token),
+        },
+        _ => out.push_str(token),
+    }
     *last = gap;
 }
 

@@ -1,0 +1,187 @@
+use crate::query_planner::{
+    tests::testkit::{build_query_plan_with_defaults, init_logger},
+    utils::parsing::parse_operation,
+};
+use std::error::Error;
+
+fn plan(query: &str) -> Result<String, Box<dyn Error>> {
+    init_logger();
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/diff-shapes.supergraph.graphql",
+        parse_operation(query),
+    )?;
+    Ok(format!("{}", plan))
+}
+
+#[test]
+fn reentered_query_with_only_other_subgraph_fields() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("{ node { cField } }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { node { __typename } }
+
+    [1] c   after [0]
+      merge
+        node
+      out
+        { cField }
+    ");
+    Ok(())
+}
+
+#[test]
+fn reentered_query_through_a_named_fragment() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("{ me { id } a0: node { ...X } } fragment X on Query { bField }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { me { id } a0: node { __typename } }
+
+    [1] b   after [0]
+      merge
+        a0
+      out
+        { bField }
+    ");
+    Ok(())
+}
+
+#[test]
+fn alias_named_like_a_key_field() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("query($c0: Boolean!) { representations: nodes { ...F0 } representations: nodes { ...F1 } } fragment F0 on TypeA { id: name } fragment F1 on User { a2: name @skip(if: $c0) }")?, @r"
+    variables
+      $c0: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          representations: nodes {
+            ... on TypeA { id: name }
+            __typename
+            ... on User { __typename id_811c9dc5: id }
+          }
+        }
+
+    [1] b   after [0]
+      merge
+        representations.@
+      in
+        ... on User { __typename id_811c9dc5: id }
+      out
+        ... on User { a2: name @skip(if: $c0) }
+      vars
+        $c0
+    ");
+    Ok(())
+}
+
+#[test]
+fn requires_input_through_an_entity_under_a_condition() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/requires-entity-input-under-condition.supergraph.graphql",
+        parse_operation("query($c0: Boolean!) { top { j @include(if: $c0) } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    variables
+      $c0: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        {
+          top {
+            __typename
+            ... on Item @include(if: $c0) { __typename id p { __typename } }
+            p { __typename id }
+          }
+        }
+      vars
+        $c0
+
+    [1] b   after [0]
+      merge
+        top.p
+      in
+        ... on P { __typename id }
+      out
+        ... on P { ... on P @include(if: $c0) { s } }
+      vars
+        $c0
+
+    [2] c   after [0], [1]
+      merge
+        top
+      in
+        ... on Item { __typename id p { s } }
+      out
+        ... on Item { j @include(if: $c0) }
+      vars
+        $c0
+    ");
+    Ok(())
+}
+
+#[test]
+fn block_string_and_plain_string_merge() -> Result<(), Box<dyn Error>> {
+    let q = r#"{ search(term: "x\"y") { id } search(term: """x"y""") { label } search(term: "\u0078\"y") { id } }"#;
+    insta::assert_snapshot!(plan(q)?, @r#"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { search(term: "x\"y") { id __typename } }
+
+    [1] a   after [0]
+      merge
+        search.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { label }
+    "#);
+    Ok(())
+}
+
+#[test]
+fn block_string_goes_out_plain() -> Result<(), Box<dyn Error>> {
+    let q = r#"query($c: Boolean!) { search(term: "x") { id } search(term: """x""") @include(if: $c) { id } }"#;
+    insta::assert_snapshot!(plan(q)?, @r#"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { search(term: "x") { ..._s2 } search(term: "x") @include(if: $c) { ..._s2 } }
+        fragment _s2 on Item { id }
+      vars
+        $c
+    "#);
+    Ok(())
+}
