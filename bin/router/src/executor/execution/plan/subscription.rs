@@ -134,7 +134,7 @@ where
             .metrics
             .graphql
             .error_recorder(Some(sub.supergraph.snapshot.name.clone()));
-        let mut recorded = 0;
+        let mut recorded = super::RecordedErrors::default();
         while let Some(event) = events.next().await {
             let event = match event.with_plan_context(LazyPlanContext {
                 subgraph_name: || Some(stream_sg.to_string()),

@@ -63,7 +63,7 @@ use crate::telemetry::traces::spans::graphql::{
 
 pub(crate) mod driver;
 mod incremental;
-pub(crate) use incremental::record_found_errors;
+pub(crate) use incremental::{record_found_errors, RecordedErrors};
 mod merge;
 mod parts;
 mod prepare;

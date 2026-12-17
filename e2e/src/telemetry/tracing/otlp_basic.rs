@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::testkit::{
     otel::{CollectedSpan, OtlpCollector},
-    ResponseLike, TestRouter, TestSubgraphs,
+    ClientResponseExt, ResponseLike, TestRouter, TestSubgraphs,
 };
 
 /// Verify OTLP exporter works with HTTP protocol
@@ -329,7 +329,84 @@ async fn test_otlp_marks_graphql_errors_as_errors_on_operation_and_root_spans() 
     assert_eq!(operation.status.as_ref().map(|status| status.code), Some(2));
 }
 
-/// Verify OTLP exporter works with gRPC protocol
+/// The operation span's error codes cover every error in the response: the subgraph's and the
+/// one writing the response finds (a null in a non-null field). They're recorded in two batches
+#[ntex::test]
+async fn test_otlp_operation_error_codes_cover_every_batch() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let supergraph_path = supergraph_path.to_str().unwrap();
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_traces_endpoint();
+
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|request| {
+            // accounts sends a null id (the writer's error), products an error of its own
+            let body = match request.path.as_str() {
+                "/accounts" => r#"{"data":{"users":[{"id":null}]}}"#,
+                "/products" => {
+                    r#"{"data":{"topProducts":null},"errors":[{"message":"products failed","extensions":{"code":"FROM_SUBGRAPH"}}]}"#
+                }
+                _ => return None,
+            };
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            Some(ResponseLike::new(
+                axum::http::StatusCode::OK,
+                Some(body.to_string()),
+                Some(headers),
+            ))
+        })
+        .build()
+        .start()
+        .await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {supergraph_path}
+
+          telemetry:
+            tracing:
+              exporters:
+                - kind: otlp
+                  endpoint: {otlp_endpoint}
+                  protocol: http
+                  batch_processor:
+                    scheduled_delay: 50ms
+                    max_export_timeout: 2s
+      "#,
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let response = router
+        .send_graphql_request("{ users { id } topProducts { upc } }", None, None)
+        .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = response.string_body().await;
+    assert!(body.contains("NON_NULL_VIOLATION"), "{body}");
+
+    let operation = otlp_collector
+        .wait_for_span_by_hive_kind_one("graphql.operation")
+        .await;
+    let codes = operation
+        .attributes
+        .get("hive.graphql.error.codes")
+        .expect("error codes on the operation span");
+    assert_eq!(codes, "FROM_SUBGRAPH,NON_NULL_VIOLATION");
+}
+
 #[ntex::test]
 async fn test_otlp_grpc_export_with_graphql_request() {
     let supergraph_path =

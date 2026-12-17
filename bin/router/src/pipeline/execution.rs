@@ -11,7 +11,9 @@ use crate::executor::execution::plan::{
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
     RunOptions, SubscriptionRun,
 };
-use crate::executor::execution::plan::{record_found_errors, with_query_plan, OperationRun};
+use crate::executor::execution::plan::{
+    record_found_errors, with_query_plan, OperationRun, RecordedErrors,
+};
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::headers::response::{ResponseHeaderAggregator, ResponseHeaderSink};
@@ -401,7 +403,7 @@ pub async fn execute_plan<'exec>(
             // filters' ones
             // called for the run's errors, then for the ones writing the response found: the
             // span's count is of both
-            let recorded = std::cell::Cell::new(0);
+            let recorded = std::cell::RefCell::new(RecordedErrors::default());
             let record = |errors: &[GraphQLError]| {
                 if errors.is_empty() {
                     return;
@@ -411,9 +413,7 @@ pub async fn execute_plan<'exec>(
                     .metrics
                     .graphql
                     .error_recorder(Some(supergraph.snapshot.name.clone()));
-                let mut total = recorded.get();
-                record_found_errors(&span, recorder.as_ref(), errors, &mut total);
-                recorded.set(total);
+                record_found_errors(&span, recorder.as_ref(), errors, &mut recorded.borrow_mut());
             };
             let output = match (plugins, &planned_request.plugin_req_state) {
                 (Some((start, callbacks)), Some(state)) => finish_with_plugins(

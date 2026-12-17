@@ -89,11 +89,10 @@ pub(crate) async fn defer_query_plan(
             .graphql
             .error_recorder(Some(d.supergraph.snapshot.name.clone()));
         // the errors recorded so far
-        let recorded = AtomicUsize::new(0);
+        let recorded = std::sync::Mutex::new(RecordedErrors::default());
         let record = |errors: &[GraphQLError]| {
-            let mut total = recorded.load(std::sync::atomic::Ordering::Relaxed);
-            record_found_errors(&d.operation_span, recorder.as_ref(), errors, &mut total);
-            recorded.store(total, std::sync::atomic::Ordering::Relaxed);
+            let mut recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+            record_found_errors(&d.operation_span, recorder.as_ref(), errors, &mut recorded);
         };
         let rejected = trie.as_ref();
         let errors_before = !errors.is_empty();
@@ -318,20 +317,32 @@ pub(crate) async fn defer_query_plan(
     })
 }
 
-/// `errors` on the operation's span (`total`, the count so far, goes up by them) and in the
-/// error metrics
+/// What the operation's span got so far: errors come in batches (the run's, then the ones
+/// writing the response finds), the span keeps the count and the codes of all of them
+#[derive(Default)]
+pub(crate) struct RecordedErrors {
+    pub(crate) count: usize,
+    codes: Vec<String>,
+}
+
+/// `errors` on the operation's span (count and codes go up by them) and in the error metrics
 pub(crate) fn record_found_errors(
     span: &GraphQLOperationSpan,
     recorder: Option<&crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder>,
     errors: &[GraphQLError],
-    total: &mut usize,
+    recorded: &mut RecordedErrors,
 ) {
     if errors.is_empty() {
         return;
     }
-    *total += errors.len();
-    span.record_error_count(*total);
-    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
+    recorded.count += errors.len();
+    span.record_error_count(recorded.count);
+    for code in errors.iter().filter_map(|e| e.extensions.code.as_deref()) {
+        if !recorded.codes.iter().any(|c| c == code) {
+            recorded.codes.push(code.to_owned());
+        }
+    }
+    span.record_error_batch(errors.iter().map(|e| e.into()).collect(), &recorded.codes);
     if let Some(recorder) = recorder {
         recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
     }
