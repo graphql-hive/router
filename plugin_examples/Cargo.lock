@@ -3371,6 +3371,7 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-retry",
  "retry-policies",
+ "rmp-serde",
  "rustc-hash",
  "rustls",
  "ryu",
