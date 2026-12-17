@@ -228,13 +228,33 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// The node for planner-added field `n(args)` under `node`.
-    pub(super) fn field_here(&mut self, node: u32, n: u32, args: &str) -> u32 {
+    pub(super) fn field_here(&mut self, node: u32, n: u32, args: &str, leaf: bool) -> u32 {
         self.typed_apart(n, node);
         if !args.is_empty() || self.plan.is_alias(n) {
             let id = self.req_id(n, args, 0);
             return self.get_or_append_child(node, SelectionKind::Req(id));
         }
+        if let Some(c) = (!leaf).then(|| self.written_plain(node, n)).flatten() {
+            return c;
+        }
         self.get_or_append_child(node, SelectionKind::Added(n))
+    }
+
+    /// A child of `node` written as plain `n` (no alias, arguments or @include / @skip): what
+    /// we need of `n` goes under it instead of a second copy
+    fn written_plain(&self, node: u32, n: u32) -> Option<u32> {
+        let mut c = self.plan.nodes[node as usize].first_child;
+        while c != NONE {
+            if let SelectionKind::Field(fid) = self.plan.nodes[c as usize].kind {
+                let f = &self.op.fields[fid as usize];
+                if f.name == n && f.alias.is_none() && f.args.0 == f.args.1 && f.dirs.0 == f.dirs.1
+                {
+                    return Some(c);
+                }
+            }
+            c = self.plan.nodes[c as usize].next_sibling;
+        }
+        None
     }
 
     /// Response key id for a planner-added field (in paths): the operation's
@@ -361,12 +381,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                 SelectionKind::Field(fid) => {
                     let f = &self.op.fields[fid as usize];
                     let same = f.name == name && f.alias.is_none() && f.args.0 == f.args.1;
-                    // one under @include / @skip may not be there
-                    if same && f.dirs.0 == f.dirs.1 && sub.is_empty() {
+                    // one under @include / @skip may not be there; a leaf is done, one with a
+                    // selection gets what's missing added under it
+                    if same && f.dirs.0 == f.dirs.1 {
+                        let c = if sub.is_empty() { WRITTEN } else { c };
                         if steps > LONG_WALK {
-                            self.ensured.insert(key, WRITTEN);
+                            self.ensured.insert(key, c);
                         }
-                        return WRITTEN;
+                        return c;
                     }
                     // a written field already uses the key's name as its response key
                     if !same && self.op.keys.name(f.key) == self.s.names.name(name) {

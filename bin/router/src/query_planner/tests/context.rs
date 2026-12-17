@@ -1433,7 +1433,7 @@ fn requires_selection_that_sets_its_own_context() -> Result<(), Box<dyn Error>> 
 
     [0] a
       out
-        { plan { offer { __typename id } __typename tier id offer { __typename id } } }
+        { plan { offer { __typename id } __typename tier id } }
 
     [1] a   after [0]
       alias _e0

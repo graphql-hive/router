@@ -1278,17 +1278,36 @@ impl<'s, 'o> Planner<'s, 'o> {
         let node = match self.same_field.get(&(c.node, f.field_signature)) {
             Some(&n) => n,
             None => {
-                let kind = if alias {
-                    self.renamed(fid, c.ty)
+                let n = if alias {
+                    let kind = self.renamed(fid, c.ty);
+                    self.append_node(c.node, kind)
                 } else {
-                    SelectionKind::Field(fid)
+                    self.take_added(c.node, fid)
+                        .unwrap_or_else(|| self.append_node(c.node, SelectionKind::Field(fid)))
                 };
-                let n = self.append_node(c.node, kind);
                 self.same_field.insert((c.node, f.field_signature), n);
                 n
             }
         };
         (f.set != NONE).then_some(node)
+    }
+
+    /// A copy of plain written `fid { }` we added already (a @requires selection planned
+    /// before it) becomes the written field: one field, the two selections merged under it
+    fn take_added(&mut self, node: u32, fid: u32) -> Option<u32> {
+        let f = &self.op.fields[fid as usize];
+        if f.set == NONE || f.alias.is_some() || f.args.0 != f.args.1 || f.dirs.0 != f.dirs.1 {
+            return None;
+        }
+        let mut c = self.plan.nodes[node as usize].first_child;
+        while c != NONE {
+            if self.plan.nodes[c as usize].kind == SelectionKind::Added(f.name) {
+                self.plan.nodes[c as usize].kind = SelectionKind::Field(fid);
+                return Some(c);
+            }
+            c = self.plan.nodes[c as usize].next_sibling;
+        }
+        None
     }
 
     fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {

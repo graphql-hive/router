@@ -772,7 +772,7 @@ fn requires_self_dependency_false_positive() -> Result<(), Box<dyn Error>> {
 
     [0] library
       out
-        { books { edition { book { catalogId } } __typename edition { isbn book { catalogId } } } }
+        { books { edition { book { catalogId } isbn book { catalogId } } __typename } }
 
     [1] recommender   after [0]
       merge

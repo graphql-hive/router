@@ -777,8 +777,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         deps: &mut Vec<u32>,
     ) {
         let s = self.s;
-        let c = self.field_here(node, n, args);
-        if sub.fields.is_empty() && sub.on.is_empty() {
+        let leaf = sub.fields.is_empty() && sub.on.is_empty();
+        let c = self.field_here(node, n, args, leaf);
+        if leaf {
             return;
         }
         let fdef = &s.fields[fd as usize];
