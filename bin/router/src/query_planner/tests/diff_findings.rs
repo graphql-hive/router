@@ -429,7 +429,6 @@ fn root_defer_if_with_a_nested_defer_keeps_its_root_fetch() -> Result<(), Box<dy
     Ok(())
 }
 
-
 fn plan_gaps(query: &str) -> Result<String, Box<dyn Error>> {
     init_logger();
     let plan = build_query_plan_with_defaults(
@@ -613,6 +612,51 @@ fn deferred_spread_on_an_interface_narrowing_an_interface() -> Result<(), Box<dy
         ... on User { __typename id }
       out
         ... on User { name }
+    ");
+    Ok(())
+}
+
+/// `box` is a `BoxA` under `ThingA` and a `BoxB` under `ThingB`: the primary's entity fetch
+/// for `ThingB`'s items took the deferred `ThingA` part's `stock` too, but its path kept
+/// `ThingB`'s type condition, so `ThingA`'s items weren't sent and `stock` came back null
+#[test]
+fn deferred_field_fetched_for_another_type_condition() -> Result<(), Box<dyn Error>> {
+    let q = "{ things { ... on ThingA @defer { box { item { stock rating } } } ... on ThingB { box { item { stock } } } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] b               [0]
+
+    [0] a
+      out
+        {
+          things {
+            ... on ThingA { box { item { ..._s7 } } }
+            ... on ThingB { box { item { ..._s7 } } }
+            __typename
+          }
+        }
+        fragment _s7 on Item { __typename id }
+
+    [1] b   after [0]
+      defer
+        [0] at things.@|[ThingA].box.item
+      merge
+        things.@.box.item
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { rating }
+
+    [2] b   after [0]
+      merge
+        things.@.box.item
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { stock }
     ");
     Ok(())
 }

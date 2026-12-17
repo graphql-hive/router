@@ -72,6 +72,7 @@ type Query @join__type(graph: A) @join__type(graph: B) {
   accounts: [Account] @join__field(graph: A)
   rows(n: Int!): [Row!]! @join__field(graph: A) @join__field(graph: B)
   nodes: [Node] @join__field(graph: A)
+  things: [Thing] @join__field(graph: A)
 }
 
 interface Account @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
@@ -101,6 +102,30 @@ type Guest implements Account @join__implements(graph: A, interface: "Account") 
 type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   id: ID!
   price: Int @join__field(graph: A)
+  stock: Int @join__field(graph: B)
+  rating: Int @join__field(graph: B)
+}
+
+interface Thing @join__type(graph: A) {
+  id: ID!
+}
+
+type ThingA implements Thing @join__implements(graph: A, interface: "Thing") @join__type(graph: A) {
+  id: ID!
+  box: BoxA
+}
+
+type ThingB implements Thing @join__implements(graph: A, interface: "Thing") @join__type(graph: A) {
+  id: ID!
+  box: BoxB
+}
+
+type BoxA @join__type(graph: A) {
+  item: Item
+}
+
+type BoxB @join__type(graph: A) {
+  item: Item
 }
 
 type Row @join__type(graph: A, key: "id") @join__type(graph: B) {
