@@ -140,6 +140,56 @@ mod error_handling_e2e_tests {
         "#);
     }
 
+    /// An entity error with a path, in an operation with `@include` and no `@defer`, is placed
+    /// where its entity is (this used to panic the worker)
+    #[ntex::test]
+    async fn entity_error_path_under_a_condition_is_placed() {
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/products" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[null]},"errors":[{"message":"boom","path":["_entities",0]}]}"#
+                            .to_string(),
+                    ),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                "query($on: Boolean!) { me { reviews { id product @include(if: $on) { upc name } } } }",
+                Some(sonic_rs::json!({ "on": true })),
+                None,
+            )
+            .await;
+
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body().await;
+        let errors = body["errors"].as_array().expect("errors");
+        assert!(
+            errors.iter().any(|e| e["path"][0].as_str() == Some("me")),
+            "expected the entity error placed under `me`: {errors:?}"
+        );
+    }
+
     #[ntex::test]
     async fn should_report_error_when_subgraph_responds_with_non_200_and_custom_error() {
         let subgraphs = TestSubgraphs::builder()

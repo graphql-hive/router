@@ -191,6 +191,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             return Some(NONE);
         }
         let s = &self.run.buffers;
+        // without `@defer` there's one part, and only `cond_ok` is filled in (error paths
+        // are cut to the selection through here on every response)
+        if self.run.program.blocks.is_empty() {
+            return s.cond_ok[cond as usize].then_some(NONE);
+        }
         if !s.cond_vars[cond as usize] {
             return None;
         }
