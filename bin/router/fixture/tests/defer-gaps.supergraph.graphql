@@ -74,6 +74,7 @@ type Query @join__type(graph: A) @join__type(graph: B) {
   nodes: [Node] @join__field(graph: A)
   things: [Thing] @join__field(graph: A)
   crates: [Crate] @join__field(graph: B)
+  stores: [Store] @join__field(graph: A)
 }
 
 interface Account @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
@@ -157,4 +158,14 @@ type Crate @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 type Part @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   id: ID!
   weight: Int @join__field(graph: A)
+}
+
+type Store @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  label: Label @join__field(graph: A) @join__field(graph: B)
+}
+
+type Label @join__type(graph: A) @join__type(graph: B) {
+  text: String @join__field(graph: A)
+  code: String @join__field(graph: B)
 }

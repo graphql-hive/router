@@ -700,3 +700,43 @@ fn deferred_root_field_in_the_primary_with_requires_through_a_hop() -> Result<()
     ");
     Ok(())
 }
+
+/// `Label` has no key: the deferred `label` was planned under the primary's `label` in `a`,
+/// which doesn't have `code`, and there was no key to get it with: planning failed
+#[test]
+fn deferred_copy_of_a_keyless_field_the_primary_has_needs_another_subgraph(
+) -> Result<(), Box<dyn Error>> {
+    let q = "{ stores { label { text } ... @defer { label { code ... @defer { text } } } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] a               [0]
+      [2] b               [0]
+
+    [0] a
+      out
+        { stores { label { text } __typename id } }
+
+    [1] a   after [0]
+      defer
+        [0] at stores.@
+      merge
+        stores.@
+      in
+        ... on Store { __typename id }
+      out
+        ... on Store { label { text } }
+
+    [2] b   after [0]
+      defer
+        [0] at stores.@
+      merge
+        stores.@
+      in
+        ... on Store { __typename id }
+      out
+        ... on Store { label { code } }
+    ");
+    Ok(())
+}

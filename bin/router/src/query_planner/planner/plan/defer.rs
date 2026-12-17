@@ -429,8 +429,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             return false;
         }
         // items with no key too, interfaces and unions too: what can't be keyed is selected
-        // right in the owner's field (still deferred, the response is split by the operation)
-        if s.field(e.ty, f.name).is_none() {
+        // right in the owner's field (still deferred, the response is split by the operation),
+        // as long as this subgraph gets all of it: else the usual deferred fetch, where what
+        // it lacks goes up to the parent's key
+        let Some(fd) = s.field(e.ty, f.name) else {
+            return false;
+        };
+        if !self.reach(e.sg, s.fields[fd as usize].ret, f.set) {
             return false;
         }
         let path = self.fetch_path(e.rel);
