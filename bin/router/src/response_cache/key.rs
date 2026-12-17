@@ -3,9 +3,6 @@ use std::sync::Arc;
 use http::{HeaderMap, HeaderName};
 use sonic_rs::JsonValueTrait;
 
-use super::tags::write_canonical;
-use crate::executor::executors::common::SubgraphRequestExtensions;
-
 /// Bumped when the key or entry format changes, so old entries are never read.
 pub const KEY_FORMAT_VERSION: u8 = 1;
 
@@ -81,8 +78,7 @@ impl KeyBuilder {
     /// the subgraph operation text. `variables` are every
     /// variable the fetch uses, sorted by name: `None` for one the
     /// request left out, so it never matches one set to `null`. `request_headers` are the
-    /// subgraph request's headers after propagation. `extensions` are the client's
-    /// `extensions` forwarded to the subgraph, since the subgraph may answer by them.
+    /// subgraph request's headers after propagation.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         subgraph_name: &str,
@@ -92,7 +88,6 @@ impl KeyBuilder {
         variables: &[(&str, Option<&[u8]>)],
         request_headers: &HeaderMap,
         key_headers: &[HeaderName],
-        extensions: Option<&SubgraphRequestExtensions>,
         scope: Option<ScopeId>,
     ) -> Self {
         let mut base = blake3::Hasher::new();
@@ -119,24 +114,6 @@ impl KeyBuilder {
             part(&mut base, &(values.iter().count() as u64).to_le_bytes());
             for value in values {
                 part(&mut base, value.as_bytes());
-            }
-        }
-        // fields sorted at every depth, so the map's order never splits entries. None and an
-        // empty map are the same request.
-        match extensions.filter(|extensions| !extensions.is_empty()) {
-            None => part(&mut base, &[0]),
-            Some(extensions) => {
-                part(&mut base, &[1]);
-                let mut fields: Vec<_> = extensions.iter().collect();
-                fields.sort_unstable_by_key(|(name, _)| name.as_str());
-                part(&mut base, &(fields.len() as u64).to_le_bytes());
-                let mut value = Vec::new();
-                for (name, field) in fields {
-                    part(&mut base, name.as_bytes());
-                    value.clear();
-                    write_canonical(field, &mut value);
-                    part(&mut base, &value);
-                }
             }
         }
         Self {
@@ -205,7 +182,6 @@ mod tests {
             variables,
             headers,
             &[HeaderName::from_static("accept-language")],
-            None,
             scope,
         )
     }
@@ -254,41 +230,8 @@ mod tests {
             &headers,
             &[HeaderName::from_static("accept-language")],
             None,
-            None,
         );
         assert_ne!(base.shared, other_endpoint.root("Query").shared);
-    }
-
-    #[test]
-    fn forwarded_extensions_change_the_key_whatever_their_order() {
-        let key = |extensions: Option<&SubgraphRequestExtensions>| {
-            KeyBuilder::new(
-                "products",
-                "http://products",
-                &[7; 32],
-                &[1; 32],
-                &[],
-                &HeaderMap::new(),
-                &[],
-                extensions,
-                None,
-            )
-            .root("Query")
-            .shared
-        };
-        let json = |text: &str| -> SubgraphRequestExtensions { sonic_rs::from_str(text).unwrap() };
-        let none = key(None);
-        assert_eq!(none, key(Some(&json("{}"))));
-        let a = key(Some(&json(r#"{"locale":"pl","flags":{"x":1,"y":2}}"#)));
-        assert_ne!(none, a);
-        assert_eq!(
-            a,
-            key(Some(&json(r#"{"flags":{"y":2,"x":1},"locale":"pl"}"#)))
-        );
-        assert_ne!(
-            a,
-            key(Some(&json(r#"{"locale":"en","flags":{"x":1,"y":2}}"#)))
-        );
     }
 
     #[test]

@@ -61,10 +61,7 @@ use crate::executor::{
         rewrites::FetchRewriteExt,
     },
     execution_context::ExecutionContext,
-    executors::{
-        common::{SubgraphExecutionRequest, SubgraphRequestExtensions},
-        map::SubgraphExecutorMap,
-    },
+    executors::{common::SubgraphExecutionRequest, map::SubgraphExecutorMap},
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
         plan::HeaderRulesPlan,
@@ -105,6 +102,7 @@ use crate::response_cache::{
     key::CacheKeyPair,
     key::FetchKind,
     key::KeyBuilder,
+    lifetimes::HintSummary,
     policy::{IndexSet, SubgraphPolicy},
     root_hit_response,
     tags::{representation_entity_tags, write_canonical, RootTagPlan, Tag, UnmatchedTags},
@@ -1577,12 +1575,14 @@ impl<'exec> ExecutionJob<'exec> {
 
     /// For a cache miss, whether its subgraph request identified a user, and the fetch's
     /// cache plans.
-    fn cache_miss(&self) -> Option<(bool, &Arc<FetchCachePlans>)> {
+    /// A miss's credentials flag, plans and, for an entity fetch, its keys.
+    #[allow(clippy::type_complexity)]
+    fn cache_miss(&self) -> Option<(bool, &Arc<FetchCachePlans>, Option<&[Option<CacheKeyPair>]>)> {
         match self {
             ExecutionJob::Fetch {
                 cache: Some(JobCache::Miss(miss)),
                 ..
-            } => Some((miss.had_credentials, &miss.plans)),
+            } => Some((miss.had_credentials, &miss.plans, None)),
             ExecutionJob::FlattenFetch {
                 cache: Some(JobCache::Miss(miss)),
                 ..
@@ -1590,7 +1590,7 @@ impl<'exec> ExecutionJob<'exec> {
             | ExecutionJob::BatchFetch {
                 cache: Some(JobCache::Miss(miss)),
                 ..
-            } => Some((miss.had_credentials, &miss.plans)),
+            } => Some((miss.had_credentials, &miss.plans, Some(&miss.keys))),
             _ => None,
         }
     }
@@ -2301,12 +2301,12 @@ impl<'exec> Executor<'exec> {
                 let affected_path = job.affected_path();
 
                 // decided before the response headers reach the client header merge
-                let miss = job
-                    .cache_miss()
-                    .map(|(had_credentials, plans)| (had_credentials, Arc::clone(plans)));
+                let miss = job.cache_miss().map(|(had_credentials, plans, keys)| {
+                    (had_credentials, Arc::clone(plans), keys)
+                });
                 let mut fetch_hints = None;
                 let decision = match (self.response_cache, &miss) {
-                    (Some(cache), Some((had_credentials, plans))) => {
+                    (Some(cache), Some((had_credentials, plans, keys))) => {
                         let had_credentials = *had_credentials;
                         fetch_hints = cache.fetch_hints(
                             plans,
@@ -2314,19 +2314,18 @@ impl<'exec> Executor<'exec> {
                             job.operation(),
                             self.schema_metadata,
                         );
-                        let (hints, entries) = match &job {
-                            ExecutionJob::FlattenFetch {
-                                cache: Some(JobCache::Miss(miss)),
-                                ..
-                            }
-                            | ExecutionJob::BatchFetch {
-                                cache: Some(JobCache::Miss(miss)),
-                                ..
-                            } => (
-                                RequestCache::entity_hints(fetch_hints, &miss.keys),
-                                miss.keys.iter().flatten().count(),
+                        let (hints, entries) = match keys {
+                            Some(keys) => (
+                                fetch_hints.map(|fetch| {
+                                    HintSummary::of(
+                                        keys.iter()
+                                            .flatten()
+                                            .map(|pair| fetch.entity(&pair.type_name)),
+                                    )
+                                }),
+                                keys.iter().flatten().count(),
                             ),
-                            _ => (RequestCache::root_hints(fetch_hints), 1),
+                            None => (fetch_hints.map(|fetch| HintSummary::of([fetch.root()])), 1),
                         };
                         Some(cache.decide(
                             subgraph_name,
@@ -2447,10 +2446,7 @@ impl<'exec> Executor<'exec> {
                                     ),
                                 );
                                 if let Some(labels) = ctx.cdn_labels.as_mut() {
-                                    match &tags {
-                                        Ok(tags) => labels.add_cache_tags(cache_tag_strings(tags)),
-                                        Err(_) => labels.mark_incomplete(),
-                                    }
+                                    add_entity_cache_tags(labels, std::slice::from_ref(&tags));
                                 }
                                 request_cache.store_root(
                                     subgraph_name,

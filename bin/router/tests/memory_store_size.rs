@@ -94,15 +94,12 @@ fn new_entry(i: usize, pad: usize, tagged: bool) -> NewEntry {
 }
 
 /// Fills a store with `n` entries, one write each, then sweeps it like the minute timer does,
-/// and returns (heap held, body bytes).
-fn fill(max_size: u64, n: usize, pad: usize, tagged: bool) -> (isize, usize) {
+/// and returns the heap it holds.
+fn fill(max_size: u64, n: usize, pad: usize, tagged: bool) -> isize {
     let before = live();
     let store = MemoryStore::new(max_size, Default::default());
-    let mut body_len = 0;
     for i in 0..n {
-        let entry = new_entry(i, pad, tagged);
-        body_len += entry.entry.body.len();
-        store.write(vec![entry], now_millis());
+        store.write(vec![new_entry(i, pad, tagged)], now_millis());
     }
     // moka applies evictions lazily; reads give it a chance to catch up
     for i in 0..n.min(10_000) {
@@ -117,14 +114,14 @@ fn fill(max_size: u64, n: usize, pad: usize, tagged: bool) -> (isize, usize) {
     store.sweep();
     let held = live() - before;
     drop(store);
-    (held, body_len)
+    held
 }
 
 #[test]
 fn memory_store_heap_stays_near_max_size() {
     const MAX: u64 = 4 * 1024 * 1024;
     for (pad, tagged) in [(0, false), (1000, false), (100, true), (1000, true)] {
-        let (held, _) = fill(MAX, 40_000, pad, tagged);
+        let held = fill(MAX, 40_000, pad, tagged);
         let ratio = held as f64 / MAX as f64;
         assert!(
             ratio < 1.15,

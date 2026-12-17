@@ -174,21 +174,6 @@ pub mod values {
         }
     }
 
-    /// How a store operation went.
-    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
-    #[strum(serialize_all = "snake_case")]
-    pub enum ResponseCacheStoreResult {
-        Ok,
-        /// Failed or timed out.
-        Error,
-    }
-
-    impl ResponseCacheStoreResult {
-        pub fn as_str(self) -> &'static str {
-            self.into()
-        }
-    }
-
     /// A store operation.
     #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
     #[strum(serialize_all = "snake_case")]

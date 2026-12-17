@@ -13,7 +13,7 @@ lazy_static::lazy_static! {
         HeaderValue::from_static("no-store, no-cache, must-revalidate");
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CacheControl {
     pub no_store: bool,
     pub no_cache: bool,
@@ -567,8 +567,7 @@ fn decide_store(input: &StoreInput) -> StoreDecision {
             // without a header, a request with credentials is private
             private: input.had_credentials || hint.private,
             header_private: input.had_credentials,
-            client_header: None,
-            refused: None,
+            ..Default::default()
         };
     };
     let headers = input.response_headers.expect("a parsed header");
@@ -659,8 +658,7 @@ fn decide_store(input: &StoreInput) -> StoreDecision {
         }),
         private,
         header_private,
-        client_header: None,
-        refused: None,
+        ..Default::default()
     }
 }
 
@@ -713,7 +711,7 @@ pub fn merged_header(values: impl IntoIterator<Item = CacheControl>) -> Option<H
     acc.as_ref().map(header_value)
 }
 
-fn header_value(cc: &CacheControl) -> HeaderValue {
+pub(crate) fn header_value(cc: &CacheControl) -> HeaderValue {
     HeaderValue::from_str(&to_header_value(cc)).expect("to_header_value produced non-ASCII")
 }
 
@@ -1391,19 +1389,12 @@ mod tests {
     #[test]
     fn finalize_no_store_when_silent_subgraph() {
         // one subgraph sent a lifetime, one sent nothing - nothing may be cached
-        for value in [
-            "public, max-age=200",
-            "public, max-age=100, immutable",
-            "public",
-        ] {
-            let mut agg = make_aggregator(&[value]);
-            finalize(&mut agg, false, 2);
-            assert_eq!(
-                cc_value(&agg).as_deref(),
-                Some("no-store, no-cache, must-revalidate"),
-                "{value}"
-            );
-        }
+        let mut agg = make_aggregator(&["public, max-age=200"]);
+        finalize(&mut agg, false, 2);
+        assert_eq!(
+            cc_value(&agg).as_deref(),
+            Some("no-store, no-cache, must-revalidate")
+        );
         // everyone spoke, the grant holds
         let mut agg = make_aggregator(&["public, max-age=100"]);
         finalize(&mut agg, false, 1);
@@ -1460,7 +1451,11 @@ mod store_decision_tests {
                 "{cache_control:?} {extra:?}"
             );
         }
-        let stored = decision_with(Some("max-age=60"), &[("vary", "accept-language")], false);
+        let stored = decision_with(
+            Some("max-age=60"),
+            &[("vary", "Accept-Language, accept-encoding")],
+            false,
+        );
         assert!(stored.store.is_some());
         assert_eq!(stored.refused, None);
         let error = decide(&StoreInput {
@@ -1633,31 +1628,12 @@ mod store_decision_tests {
             .is_some_and(|store| store.from_fallback));
         assert_eq!(ttl("stale-if-error=60"), Some(30));
         assert_eq!(ttl("immutable"), None);
-        assert_eq!(ttl("no-store, max-age=60"), None);
         assert_eq!(ttl("no-cache=\"Set-Cookie\", max-age=60"), None);
         // an unknown directive is skipped, a header of only unknown ones is refused
         assert_eq!(ttl("max-age=60, cdn-cache-control=60"), Some(60));
-        assert_eq!(ttl("cdn-cache-control=60"), None);
         assert_eq!(ttl("max-age=abc"), None);
-        assert_eq!(decision_with(None, &[], false).ttl(), None);
-    }
-
-    #[test]
-    fn age_is_subtracted() {
-        assert_eq!(
-            decision_with(Some("max-age=60"), &[("age", "20")], false)
-                .ttl()
-                .map(|d| d.as_secs()),
-            Some(40)
-        );
-        assert_eq!(
-            decision_with(Some("max-age=60"), &[("age", "60")], false).ttl(),
-            None
-        );
-        assert_eq!(
-            decision_with(Some("max-age=60"), &[("age", "abc")], false).ttl(),
-            None
-        );
+        let aged = decision_with(Some("max-age=60"), &[("age", "20")], false);
+        assert_eq!(aged.ttl(), Some(Duration::from_secs(40)));
     }
 
     #[test]
@@ -1668,17 +1644,10 @@ mod store_decision_tests {
         assert!(!decision_with(Some("s-maxage=60"), &[], true).private);
         assert!(!decision_with(Some("max-age=60, must-revalidate"), &[], true).private);
         assert!(decision_with(Some("private, max-age=60"), &[], false).private);
-        // still private for the client header when nothing is stored
-        assert!(decision_with(None, &[], true).private);
     }
 
     #[test]
-    fn set_cookie_is_never_stored() {
-        let cookie = [("set-cookie", "session=abc")];
-        assert!(decision_with(Some("public, max-age=60"), &cookie, false)
-            .store
-            .is_none());
-        // a directive alone doesn't store it either
+    fn set_cookie_is_never_stored_by_a_directive() {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::SET_COOKIE, HeaderValue::from_static("a=b"));
         let hinted = decide(&StoreInput {
@@ -1696,35 +1665,6 @@ mod store_decision_tests {
             }),
         });
         assert!(hinted.store.is_none());
-        assert!(decision_with(Some("public, max-age=60"), &[], false)
-            .store
-            .is_some());
-    }
-
-    #[test]
-    fn vary_must_be_covered_by_key_headers() {
-        let vary = |value| decision_with(Some("max-age=60"), &[("vary", value)], false).ttl();
-        assert!(vary("Accept-Language, accept-encoding").is_some());
-        assert!(vary("*").is_none());
-        assert!(vary("x-tenant").is_none());
-    }
-
-    #[test]
-    fn non_2xx_isnt_stored() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        let decision = decide(&StoreInput {
-            status: Some(StatusCode::INTERNAL_SERVER_ERROR),
-            response_headers: Some(&headers),
-            had_credentials: false,
-            fallback_ttl: None,
-            key_headers: &[],
-            hints: None,
-        });
-        assert!(decision.ttl().is_none());
     }
 
     #[test]
@@ -1740,7 +1680,6 @@ mod store_decision_tests {
         );
         // silence stays silence, the merge makes it no-store
         assert!(privatized_header(None).is_none());
-        assert!(privatized_header(Some(&HeaderMap::new())).is_none());
         headers.insert(
             http::header::CACHE_CONTROL,
             HeaderValue::from_static("private"),

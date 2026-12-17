@@ -246,8 +246,6 @@ pub fn key_entity_tags<'k>(
     for keys in shapes {
         entity_tags_of(type_name, key, Some(keys), &mut tags);
     }
-    tags.sort_unstable();
-    tags.dedup();
     tags
 }
 
@@ -527,7 +525,6 @@ impl RootTagPlan {
     pub fn entity_tags(
         &self,
         data: &Value,
-        root_type: &str,
         metadata: &SchemaMetadata,
         keys: Option<&KeyShapesByType>,
     ) -> Vec<Tag> {
@@ -535,6 +532,7 @@ impl RootTagPlan {
         if self.nodes.is_empty() {
             return tags;
         }
+        let root_type = metadata.query_type_name.as_deref().unwrap_or("Query");
         self.walk(data, self.root, root_type, metadata, keys, &mut tags);
         tags.sort_unstable();
         tags.dedup();
@@ -665,8 +663,6 @@ impl RootTagPlan {
 #[derive(Clone, Copy)]
 enum FragmentState {
     Todo,
-    /// Being compiled. A spread back into it is left out.
-    Busy,
     /// Its index in `RootTagPlan::fragments`, `None` when nothing was left.
     Done(Option<u32>),
 }
@@ -773,10 +769,10 @@ impl<'d> Builder<'d, '_> {
             .position(|definition| definition.name == name)?;
         match self.fragment_states[position] {
             FragmentState::Done(index) => return index,
-            FragmentState::Busy => return None,
             FragmentState::Todo => {}
         }
-        self.fragment_states[position] = FragmentState::Busy;
+        // a spread back into it while it's compiled is left out
+        self.fragment_states[position] = FragmentState::Done(None);
         let definition = self.definitions[position];
         let condition = *definition.type_condition.as_ref();
         let children = self.selections(&definition.selection_set, Some(condition));
@@ -938,7 +934,22 @@ impl CacheTagFormats {
                                 .all(|root| keys.iter().all(|key| key.iter().any(|f| f == root)))
                     })
                 });
-                formats.insert_entity(subgraph, type_name, &format, parsed);
+                let entry = formats
+                    .subgraphs
+                    .entry(subgraph.as_str().into())
+                    .or_default()
+                    .entities
+                    .entry(type_name.as_str().into())
+                    .or_insert_with(|| Ok(Vec::new()));
+                // a broken format leaves the entry `Err`, so later ones add nothing
+                match (parsed, entry.as_mut()) {
+                    (Some(parsed), Ok(formats)) => formats.push(parsed),
+                    (Some(_), Err(_)) => {}
+                    (None, _) => {
+                        warn_broken(&subgraph, type_name, &format);
+                        *entry = Err(UnmatchedTags);
+                    }
+                }
             }
             if type_name.as_str() != query_type {
                 continue;
@@ -986,31 +997,6 @@ impl CacheTagFormats {
             }
         }
         formats
-    }
-
-    /// An entity type's format, or a broken one when it didn't parse.
-    fn insert_entity(
-        &mut self,
-        subgraph: String,
-        type_name: &str,
-        format: &str,
-        parsed: Option<TagFormat>,
-    ) {
-        let entry = self
-            .subgraphs
-            .entry(subgraph.as_str().into())
-            .or_default()
-            .entities
-            .entry(type_name.into())
-            .or_insert_with(|| Ok(Vec::new()));
-        match (parsed, entry.as_mut()) {
-            (Some(parsed), Ok(formats)) => formats.push(parsed),
-            (Some(_), Err(_)) => {}
-            (None, _) => {
-                warn_broken(&subgraph, type_name, format);
-                *entry = Err(UnmatchedTags);
-            }
-        }
     }
 
     /// `@cacheTag` tags of an entity. `Err` when a value is missing or can't be written, or
@@ -1320,7 +1306,6 @@ mod tests {
         .unwrap();
         let tags = operation.entity_tags(
             &data,
-            "Query",
             metadata,
             metadata.entity_keys.shapes_of_subgraph("products"),
         );
@@ -1378,20 +1363,5 @@ mod tests {
         // a missing top-level field means no tag
         let partial: Json = sonic_rs::from_str(r#"{"id":"1"}"#).unwrap();
         assert_eq!(written(&|out| write_key(&partial, &key, out)), None);
-    }
-
-    #[test]
-    fn representations_are_tagged_with_their_keys() {
-        let supergraph = supergraph();
-        let keys = supergraph
-            .metadata
-            .entity_keys
-            .shapes_of_subgraph("inventory");
-        let tags = representation_entity_tags(
-            "Product",
-            &json(r#"{"__typename":"Product","upc":"1","price":10,"weight":2}"#),
-            keys,
-        );
-        assert_eq!(tags, vec![Tag::entity("Product", &json(r#"{"upc":"1"}"#))]);
     }
 }

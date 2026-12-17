@@ -135,7 +135,7 @@ fn resolve(
             names
                 .iter()
                 .map(|name| {
-                    HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+                    HeaderName::from_bytes(name.as_bytes())
                         .map_err(|_| ResponseCacheError::InvalidKeyHeader(name.clone()))
                 })
                 .collect::<Result<Vec<_>, _>>()

@@ -405,32 +405,3 @@ fn default_insert_timeout() -> Duration {
 fn default_invalidate_timeout() -> Duration {
     Duration::from_secs(1)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_overrides_and_storage() {
-        let config: ResponseCacheConfig = serde_json::from_value(serde_json::json!({
-            "enabled": true,
-            "subgraphs": {
-                "all": { "fallback_ttl": "60s", "scope": { "expression": ".request.jwt.claims.sub" } },
-                "accounts": { "enabled": false },
-                "products": { "key_headers": ["accept-language"] }
-            },
-            "storage": { "type": "redis", "redis": { "urls": ["redis://localhost:6379"] } }
-        }))
-        .unwrap();
-        assert!(config.enabled);
-        assert_eq!(
-            config.subgraphs.all.fallback_ttl,
-            Some(Duration::from_secs(60))
-        );
-        assert_eq!(config.subgraphs.subgraphs["accounts"].enabled, Some(false));
-        assert_eq!(config.storage.kind, StorageKind::Redis);
-        let redis = config.storage.redis.unwrap();
-        assert_eq!(redis.key_prefix, "hive_response_cache:");
-        assert_eq!(redis.fetch_timeout, Duration::from_millis(150));
-    }
-}

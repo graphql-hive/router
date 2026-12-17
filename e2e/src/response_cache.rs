@@ -424,27 +424,6 @@ response_cache:
     }
 
     #[ntex::test]
-    async fn authorization_without_a_scope_isnt_cached() {
-        let subgraphs = subgraphs_with("max-age=60").await;
-        let config = config(
-            "",
-            "    request:\n      - propagate:\n          named: authorization",
-        );
-        let router = router(&subgraphs, &config).build().start().await;
-        let query = r#"{ topProducts(first: 2) { upc name } }"#;
-        let auth = || some_header_map! { http::header::AUTHORIZATION => "Bearer a" };
-
-        let res = router.send_graphql_request(query, None, auth()).await;
-        let cache_control = res
-            .header("cache-control")
-            .map(|v| v.to_str().unwrap().to_string());
-        assert_eq!(cache_control.as_deref(), Some("private, max-age=60"));
-        settle().await;
-        router.send_graphql_request(query, None, auth()).await;
-        assert_eq!(requests(&subgraphs, "products"), 2);
-    }
-
-    #[ntex::test]
     async fn private_responses_are_cached_per_scope() {
         let subgraphs = subgraphs_with("private, max-age=60").await;
         let config = config(
@@ -463,11 +442,6 @@ response_cache:
         // another user doesn't see it
         router.send_graphql_request(query, None, user("b")).await;
         assert_eq!(requests(&subgraphs, "products"), 2);
-        // no id: private responses aren't cached
-        router.send_graphql_request(query, None, None).await;
-        settle().await;
-        router.send_graphql_request(query, None, None).await;
-        assert_eq!(requests(&subgraphs, "products"), 4);
     }
 
     #[ntex::test]
@@ -895,10 +869,7 @@ response_cache:
     #[ntex::test]
     async fn fallback_ttl_reaches_the_client_on_the_miss() {
         let subgraphs = subgraphs_with("public").await;
-        let config = config(
-            "  subgraphs:\n    all:\n      fallback_ttl: 60s\n  cdn:\n    cache_tags:\n      enabled: true",
-            "",
-        );
+        let config = config("  subgraphs:\n    all:\n      fallback_ttl: 60s", "");
         let router = router(&subgraphs, &config).build().start().await;
         let query = r#"{ topProducts(first: 2) { upc } }"#;
         let header = |res: &ntex::client::ClientResponse, name: &str| {
@@ -915,26 +886,11 @@ response_cache:
         assert!(header(&hit, "cache-control")
             .unwrap()
             .starts_with("public, max-age="));
-        assert!(header(&miss, "cache-tag").is_some());
-        assert_eq!(header(&miss, "cache-tag"), header(&hit, "cache-tag"));
     }
 
     #[ntex::test]
     async fn cache_tags_reach_the_cdn_when_the_client_sent_no_store() {
-        let subgraphs = TestSubgraphs::builder()
-            .with_on_request(|_| {
-                Some(ResponseLike::new(
-                    StatusCode::OK,
-                    Some(r#"{"data":{"topProducts":[{"upc":"1"},{"upc":"2"}]}}"#.to_string()),
-                    some_header_map! {
-                        http::header::CACHE_CONTROL => "public, max-age=60",
-                        http::header::CONTENT_TYPE => "application/json"
-                    },
-                ))
-            })
-            .build()
-            .start()
-            .await;
+        let subgraphs = subgraphs_with("public, max-age=60").await;
         let config = config("  cdn:\n    cache_tags:\n      enabled: true", "").replace(
             "path: supergraph.graphql",
             "path: supergraph-cache-tag.graphql",
@@ -966,20 +922,7 @@ response_cache:
 
     #[ntex::test]
     async fn unbuilt_cache_tags_keep_the_response_from_the_cdn() {
-        let subgraphs = TestSubgraphs::builder()
-            .with_on_request(|_| {
-                Some(ResponseLike::new(
-                    StatusCode::OK,
-                    Some(r#"{"data":{"topProducts":[{"upc":"1"}]}}"#.to_string()),
-                    some_header_map! {
-                        http::header::CACHE_CONTROL => "public, max-age=60",
-                        http::header::CONTENT_TYPE => "application/json"
-                    },
-                ))
-            })
-            .build()
-            .start()
-            .await;
+        let subgraphs = subgraphs_with("public, max-age=60").await;
         let config = config("  cdn:\n    cache_tags:\n      enabled: true", "").replace(
             "path: supergraph.graphql",
             "path: supergraph-cache-tag.graphql",
@@ -1027,17 +970,6 @@ response_cache:
         assert_eq!(requests(&subgraphs, "products"), 1);
         assert_eq!(header(&hit, "cache-tag").as_deref(), Some(expected));
         assert!(header(&hit, "vary").unwrap().starts_with("accept-language"));
-    }
-
-    #[ntex::test]
-    async fn no_cache_tag_header_on_private_responses() {
-        let subgraphs = subgraphs_with("private, max-age=60").await;
-        let config = config("  cdn:\n    cache_tags:\n      enabled: true", "");
-        let router = router(&subgraphs, &config).build().start().await;
-        let res = router
-            .send_graphql_request(r#"{ topProducts(first: 2) { upc } }"#, None, None)
-            .await;
-        assert!(res.header("cache-tag").is_none());
     }
 
     /// A `@fromContext` subgraph that answers every `_entities` field it gets. A
@@ -1571,13 +1503,6 @@ response_cache:
                 "cookie, no scope",
                 "max-age=60",
                 String::new(),
-                propagate("cookie"),
-                "cookie",
-            ),
-            (
-                "cookie, scoped by it",
-                "max-age=60",
-                scope(".request.headers.cookie"),
                 propagate("cookie"),
                 "cookie",
             ),

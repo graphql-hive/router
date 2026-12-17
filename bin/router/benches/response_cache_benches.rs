@@ -80,7 +80,6 @@ fn key_builder(
         &[("first", Some(b"5".as_slice())), ("locale", None)],
         headers,
         key_headers,
-        None,
         ScopeId::new("user-42"),
     )
 }

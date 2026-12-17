@@ -13,7 +13,7 @@ use http::HeaderValue;
 pub use memory::MemoryStore;
 pub use redis::RedisStore;
 
-use crate::executor::headers::cache_control::{aged, aged_header, CacheControl};
+use crate::executor::headers::cache_control::{aged, header_value, CacheControl};
 
 use super::{key::FetchKind, tags::Tag};
 
@@ -102,26 +102,21 @@ pub fn now_millis() -> u64 {
 }
 
 impl CachedEntry {
-    pub fn is_fresh(&self, now: u64) -> bool {
-        self.meta.expires_at > now
-    }
-
     /// The subgraph's header with `max-age` and `s-maxage` lowered by the time spent in the
     /// cache plus `Age`, so a CDN never keeps the response longer than the router does.
     pub fn client_cache_control(&self, now: u64) -> HeaderValue {
-        let (elapsed, remaining) = self.elapsed_and_remaining(now);
-        aged_header(
-            &self.meta.cache_control,
-            elapsed,
-            remaining,
-            self.meta.from_fallback,
-            self.meta.private,
-        )
+        header_value(&self.aged_cache_control(now))
     }
 
     /// [`Self::client_cache_control`] before it's written out, for merging several hits.
+    /// Elapsed is the time in the cache plus `Age`.
     pub fn aged_cache_control(&self, now: u64) -> CacheControl {
-        let (elapsed, remaining) = self.elapsed_and_remaining(now);
+        let in_cache = now.saturating_sub(self.meta.stored_at).div_ceil(1000);
+        let elapsed = u32::try_from(in_cache)
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.meta.age);
+        let remaining =
+            u32::try_from(self.meta.expires_at.saturating_sub(now) / 1000).unwrap_or(u32::MAX);
         aged(
             &self.meta.cache_control,
             elapsed,
@@ -129,18 +124,6 @@ impl CachedEntry {
             self.meta.from_fallback,
             self.meta.private,
         )
-    }
-
-    /// Seconds since the response was created (time in the cache plus `Age`), and seconds
-    /// left on the entry.
-    fn elapsed_and_remaining(&self, now: u64) -> (u32, u32) {
-        let in_cache = now.saturating_sub(self.meta.stored_at).div_ceil(1000);
-        let elapsed = u32::try_from(in_cache)
-            .unwrap_or(u32::MAX)
-            .saturating_add(self.meta.age);
-        let remaining =
-            u32::try_from(self.meta.expires_at.saturating_sub(now) / 1000).unwrap_or(u32::MAX);
-        (elapsed, remaining)
     }
 }
 
@@ -195,7 +178,7 @@ impl CacheStore {
         let now = now_millis();
         Ok(entries
             .into_iter()
-            .map(|entry| entry.filter(|entry| entry.is_fresh(now)))
+            .map(|entry| entry.filter(|entry| entry.meta.expires_at > now))
             .collect())
     }
 

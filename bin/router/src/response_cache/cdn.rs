@@ -24,7 +24,7 @@ use super::ResponseCacheError;
 
 /// Built once from config.
 pub struct CdnHeaders {
-    /// `cdn.vary`, lowercased and deduplicated.
+    /// `cdn.vary`, lowercased. `apply` drops repeats.
     vary: Vec<HeaderName>,
     cache_tags: Option<CacheTagFormat>,
 }
@@ -168,13 +168,10 @@ impl CdnHeaders {
                     "`*` in cdn.vary would stop every CDN from caching".into(),
                 ));
             }
-            let name = HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes())
-                .map_err(|_| {
-                    ResponseCacheError::Cdn(format!("invalid header '{name}' in cdn.vary"))
-                })?;
-            if !vary.contains(&name) {
-                vary.push(name);
-            }
+            let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                ResponseCacheError::Cdn(format!("invalid header '{name}' in cdn.vary"))
+            })?;
+            vary.push(name);
         }
         let cache_tags = config
             .cache_tags

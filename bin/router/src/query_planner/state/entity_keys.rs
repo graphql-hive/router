@@ -85,8 +85,15 @@ impl EntityKeys {
 
                 // a top-level fragment can't be a key field, so only the nested ones can be
                 // taken whole
-                let mut shape = key_fields(&selection.selection_set)
-                    .unwrap_or_else(|| fields_without_shape(&fields));
+                let mut shape = key_fields(&selection.selection_set).unwrap_or_else(|| {
+                    fields
+                        .iter()
+                        .map(|name| KeyField {
+                            name: name.clone(),
+                            fields: None,
+                        })
+                        .collect()
+                });
                 sort_shape(&mut shape);
 
                 subgraphs
@@ -132,17 +139,6 @@ fn sort_shape(fields: &mut Vec<KeyField>) {
     for nested in fields.iter_mut().filter_map(|field| field.fields.as_mut()) {
         sort_shape(nested);
     }
-}
-
-/// Top-level fields taken whole.
-fn fields_without_shape(fields: &[String]) -> Vec<KeyField> {
-    fields
-        .iter()
-        .map(|name| KeyField {
-            name: name.clone(),
-            fields: None,
-        })
-        .collect()
 }
 
 #[cfg(test)]

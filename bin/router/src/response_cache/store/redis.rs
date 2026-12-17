@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering},
-        Arc, LazyLock, Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -61,33 +61,22 @@ const HEADER_LEN: usize = META_LEN_AT + 4;
 /// Confirms a pending entry this write stored: checks the write token, flips the state byte
 /// and sets the real expiry. Another write's entry under the same key is left alone.
 /// `GETRANGE` reads just the token, not the body. Lua strings escape bytes in decimal.
-static CONFIRM_SCRIPT: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r"
-if redis.call('GETRANGE', KEYS[1], {TOKEN_AT}, {token_end}) == ARGV[1] then
-  redis.call('SETRANGE', KEYS[1], {STATE_AT}, '\{confirmed}')
+const CONFIRM_SCRIPT: &str = r"
+if redis.call('GETRANGE', KEYS[1], 2, 9) == ARGV[1] then
+  redis.call('SETRANGE', KEYS[1], 1, '\1')
   redis.call('PEXPIREAT', KEYS[1], ARGV[2])
   return 1
 end
 return 0
-",
-        token_end = META_LEN_AT - 1,
-        confirmed = EntryState::Confirmed as u8,
-    )
-});
+";
 
 /// Drops a pending entry this write stored, when one of its tags was invalidated.
-static DROP_SCRIPT: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r"
-if redis.call('GETRANGE', KEYS[1], {TOKEN_AT}, {token_end}) == ARGV[1] then
+const DROP_SCRIPT: &str = r"
+if redis.call('GETRANGE', KEYS[1], 2, 9) == ARGV[1] then
   return redis.call('UNLINK', KEYS[1])
 end
 return 0
-",
-        token_end = META_LEN_AT - 1,
-    )
-});
+";
 
 /// How long `required_to_start` waits for the first connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -253,9 +242,6 @@ impl RedisStore {
         subgraph_name: &str,
         keys: &[LookupKey<'_>],
     ) -> Result<Vec<Option<Arc<CachedEntry>>>, StoreError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
         let names: Vec<String> = keys.iter().map(|k| self.key(subgraph_name, k)).collect();
         let read = async {
             if self.cluster && !self.subgraph_hash_tag {
@@ -315,7 +301,7 @@ impl RedisStore {
             if !plain.is_empty() {
                 let pipeline = self.pool.next().pipeline();
                 for (key, new) in &plain {
-                    let ttl = new.entry.meta.expires_at.saturating_sub(now).max(1);
+                    let ttl = new.entry.meta.expires_at - now;
                     let value = encode(EntryState::Confirmed, rand::random(), &new.entry);
                     let _: () = pipeline
                         .set(
@@ -471,7 +457,7 @@ impl RedisStore {
                         if dropped {
                             self.pool
                                 .eval::<fred::types::Value, _, _, _>(
-                                    DROP_SCRIPT.as_str(),
+                                    DROP_SCRIPT,
                                     key.as_str(),
                                     vec![token],
                                 )
@@ -479,7 +465,7 @@ impl RedisStore {
                         } else {
                             self.pool
                                 .eval::<fred::types::Value, _, _, _>(
-                                    CONFIRM_SCRIPT.as_str(),
+                                    CONFIRM_SCRIPT,
                                     key.as_str(),
                                     vec![
                                         token,
@@ -820,9 +806,9 @@ mod tests {
 
     #[test]
     fn scripts_read_the_token_and_flip_the_state_where_encode_puts_them() {
-        assert!(CONFIRM_SCRIPT.contains("'GETRANGE', KEYS[1], 2, 9"));
-        assert!(CONFIRM_SCRIPT.contains(r"'SETRANGE', KEYS[1], 1, '\1'"));
-        assert!(DROP_SCRIPT.contains("'GETRANGE', KEYS[1], 2, 9"));
+        // the scripts hardcode these offsets
+        assert_eq!((STATE_AT, TOKEN_AT, META_LEN_AT - 1), (1, 2, 9));
+        assert_eq!(EntryState::Confirmed as u8, 1);
         // what the confirm script does, by hand
         let mut pending = encode(EntryState::Pending, 42, &entry()).to_vec();
         assert_eq!(pending[2..=9], 42u64.to_le_bytes());

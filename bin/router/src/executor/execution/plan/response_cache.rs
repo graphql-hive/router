@@ -428,20 +428,14 @@ impl<'exec> Executor<'exec> {
             .entity_keys
             .shapes_of_subgraph(subgraph_name);
         let root_operation = plans
-            .root_tag_plan(|| {
+            .tag_plan
+            .get_or_init(|| {
                 RootTagPlan::compile(&operation.document_str, self.schema_metadata, keys)
             })
+            .as_ref()
             .ok_or(UnmatchedTags)?;
         let mut tags = if indexes.entity {
-            root_operation.entity_tags(
-                &response.data,
-                self.schema_metadata
-                    .query_type_name
-                    .as_deref()
-                    .unwrap_or("Query"),
-                self.schema_metadata,
-                keys,
-            )
+            root_operation.entity_tags(&response.data, self.schema_metadata, keys)
         } else {
             Vec::new()
         };
@@ -477,13 +471,6 @@ impl<'exec> Executor<'exec> {
         self.executors
             .resolve_endpoint(subgraph_name, self.client_request)
             .ok()
-    }
-
-    /// The client's `extensions` sent to subgraphs. None are forwarded yet. Forwarding must
-    /// send exactly these, since they're part of the response cache key: a field a subgraph
-    /// gets but the key doesn't cover lets requests that differ in it share an entry.
-    fn forwarded_extensions(&self) -> Option<&'exec SubgraphRequestExtensions> {
-        None
     }
 
     /// Every variable the fetch uses, sorted by name, serialized for the cache key with object
@@ -536,7 +523,6 @@ impl<'exec> Executor<'exec> {
             &variables,
             &headers,
             &cache.policy.key_headers,
-            self.forwarded_extensions(),
             cache.request.scope_id(cache.policy),
         )
         .root(
@@ -624,13 +610,11 @@ impl<'exec> Executor<'exec> {
             .await;
 
         let (mut hit_positions, hit_lists) = hit_positions(&hits, &slots);
-        let hit_response = match hit_lists.first() {
-            Some(hits) if !hits.is_empty() => entity_hits_response(
-                &[("_entities", hits.as_slice())],
-                fetch_node.custom_scalar_paths.as_ref(),
-            ),
-            _ => None,
-        };
+        // a Flatten has one alias
+        let hit_response = entity_hits_response(
+            &[("_entities", hit_lists[0].as_slice())],
+            fetch_node.custom_scalar_paths.as_ref(),
+        );
         if hit_response.is_none() {
             hit_positions.fill(NOT_SENT);
         }
@@ -639,11 +623,7 @@ impl<'exec> Executor<'exec> {
             subgraph_name,
             FetchKind::Entity,
             keys.iter().flatten().count(),
-            if hit_response.is_some() {
-                hit_lists.iter().map(Vec::len).sum()
-            } else {
-                0
-            },
+            hit_positions.iter().filter(|p| **p != NOT_SENT).count(),
         );
         let hit_labels = cache
             .request
@@ -765,11 +745,8 @@ impl<'exec> Executor<'exec> {
             .filter(|(_, hits)| !hits.is_empty())
             .map(|(alias_spec, hits)| (alias_spec.alias.as_str(), hits.as_slice()))
             .collect();
-        let hit_response = if named_lists.is_empty() {
-            None
-        } else {
-            entity_hits_response(&named_lists, batch_fetch_node.custom_scalar_paths.as_ref())
-        };
+        let hit_response =
+            entity_hits_response(&named_lists, batch_fetch_node.custom_scalar_paths.as_ref());
         if hit_response.is_none() {
             hit_positions.fill(NOT_SENT);
         }
@@ -778,11 +755,7 @@ impl<'exec> Executor<'exec> {
             subgraph_name,
             FetchKind::Entity,
             keys.iter().flatten().count(),
-            if hit_response.is_some() {
-                hit_lists.iter().map(Vec::len).sum()
-            } else {
-                0
-            },
+            hit_positions.iter().filter(|p| **p != NOT_SENT).count(),
         );
         let hit_labels = cache
             .request
@@ -849,10 +822,7 @@ impl<'exec> Executor<'exec> {
                 // groups between the request's first and last wave that it skips have no
                 // misses, so each alias's misses are one run.
                 let (aliases, sent) = &request.merge;
-                let groups = match (wave_groups.get(sent.start), wave_groups.get(sent.end - 1)) {
-                    (Some(first), Some(last)) => *first..*last + 1,
-                    _ => 0..0,
-                };
+                let groups = wave_groups[sent.start]..wave_groups[sent.end - 1] + 1;
                 let mut miss = EntityMiss {
                     keys: Vec::new(),
                     plans: Arc::clone(plans),
@@ -910,7 +880,6 @@ impl<'exec> Executor<'exec> {
                     &variables,
                     headers,
                     &cache.policy.key_headers,
-                    self.forwarded_extensions(),
                     scope,
                 );
                 keys.extend(

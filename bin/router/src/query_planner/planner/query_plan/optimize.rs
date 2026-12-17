@@ -209,17 +209,23 @@ impl<'a> BatchFetchBuilder<'a> {
                 .unbatched
                 .as_ref()
                 .and_then(|unbatched| {
-                    unbatched
-                        .digest(supergraph, &representative.service_name)
-                        .inspect_err(|error| {
-                            tracing::warn!(
-                                target: crate::telemetry::logging::targets::CORE,
-                                subgraph = %representative.service_name,
-                                %error,
-                                "entity fetch can't be keyed for the response cache, it isn't cached"
-                            )
-                        })
-                        .ok()
+                    match unbatched {
+                        UnbatchedOperation::Written(digest) => Ok(*digest),
+                        UnbatchedOperation::Draft(operation) => draft_operation_digest(
+                            operation.clone(),
+                            supergraph,
+                            &representative.service_name,
+                        ),
+                    }
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            target: crate::telemetry::logging::targets::CORE,
+                            subgraph = %representative.service_name,
+                            %error,
+                            "entity fetch can't be keyed for the response cache, it isn't cached"
+                        )
+                    })
+                    .ok()
                 })
                 .map(|operation_digest| {
                     std::sync::Arc::new(UnbatchedFetch {
@@ -403,21 +409,6 @@ struct EntityFetch {
 enum UnbatchedOperation {
     Written(OperationDigest),
     Draft(OperationDefinition),
-}
-
-impl UnbatchedOperation {
-    fn digest(
-        &self,
-        supergraph: &SupergraphState,
-        subgraph: &str,
-    ) -> Result<OperationDigest, QueryPlanError> {
-        match self {
-            Self::Written(digest) => Ok(*digest),
-            Self::Draft(operation) => {
-                draft_operation_digest(operation.clone(), supergraph, subgraph)
-            }
-        }
-    }
 }
 
 impl EntityFetch {

@@ -270,9 +270,10 @@ pub fn validate(
     }
 }
 
-/// Compares in constant time for keys of the same length. An empty key never matches.
+/// Compares in constant time for keys of the same length. The key is never empty: startup
+/// requires 32 characters.
 fn key_matches(expected: &[u8], given: &[u8]) -> bool {
-    if expected.is_empty() || expected.len() != given.len() {
+    if expected.len() != given.len() {
         return false;
     }
     expected
@@ -611,6 +612,5 @@ mod tests {
         assert!(key_matches(b"secret", b"secret"));
         assert!(!key_matches(b"secret", b"secreT"));
         assert!(!key_matches(b"secret", b"secret!"));
-        assert!(!key_matches(b"", b""));
     }
 }

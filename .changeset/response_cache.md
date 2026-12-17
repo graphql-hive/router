@@ -19,7 +19,7 @@ response_cache:
 
 - Root query fetches are cached as a whole, entity fetches per entity. When some entities of a fetch are cached, only the missing ones go to the subgraph.
 - A response is stored only when its `Cache-Control` allows it, for its `s-maxage` or `max-age` minus its `Age`. `fallback_ttl` covers responses that opt in without a lifetime. Errors, non-2xx responses and `Vary` on headers outside `key_headers` aren't stored. Mutations and subscriptions don't use the cache.
-- Keys cover the subgraph's schema and URL (after `override_subgraph_urls`), the subgraph operation, its variables, the subgraph's `key_headers` and forwarded client `extensions`. A schema change only resets the keys of the subgraphs it touches.
+- Keys cover the subgraph's schema and URL (after `override_subgraph_urls`), the subgraph operation, its variables, and the subgraph's `key_headers`. A schema change only resets the keys of the subgraphs it touches.
 - `private` responses, and responses to requests with `Authorization`, `Proxy-Authorization`, `Cookie` or forwarded JWT claims, are stored per user under a `scope` expression, like `.request.jwt.claims.sub`, or not at all. Responses with `Set-Cookie` are never stored.
 - Clients can send `Cache-Control: no-cache`, `no-store` or `only-if-cached`. `client_cache_control: false` ignores them.
 

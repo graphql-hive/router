@@ -9,7 +9,7 @@ use crate::telemetry::metrics::catalog::{
     labels, names,
     values::{
         ResponseCacheCdnPrivate, ResponseCacheFetch, ResponseCacheInvalidation,
-        ResponseCacheLookup, ResponseCacheOperation, ResponseCacheStoreResult, ResponseCacheWrite,
+        ResponseCacheLookup, ResponseCacheOperation, ResponseCacheWrite,
     },
 };
 
@@ -240,18 +240,14 @@ impl ResponseCacheMetrics {
         );
     }
 
-    pub fn record_store_duration(
-        &self,
-        operation: ResponseCacheOperation,
-        result: ResponseCacheStoreResult,
-        seconds: f64,
-    ) {
+    /// `ok` is false when the operation failed or timed out.
+    pub fn record_store_duration(&self, operation: ResponseCacheOperation, ok: bool, seconds: f64) {
         let Some(histogram) = &self.store_duration else {
             return;
         };
         let attributes = [
             KeyValue::new(labels::RESPONSE_CACHE_OPERATION, operation.as_str()),
-            KeyValue::new(labels::RESULT, result.as_str()),
+            KeyValue::new(labels::RESULT, if ok { "ok" } else { "error" }),
         ];
         #[cfg(debug_assertions)]
         debug_assert_attrs(names::RESPONSE_CACHE_STORE_DURATION, &attributes);

@@ -51,8 +51,7 @@ use crate::{
         logging::targets,
         metrics::{
             catalog::values::{
-                ResponseCacheFetch, ResponseCacheLookup, ResponseCacheOperation,
-                ResponseCacheStoreResult, ResponseCacheWrite,
+                ResponseCacheFetch, ResponseCacheLookup, ResponseCacheOperation, ResponseCacheWrite,
             },
             response_cache_metrics::ResponseCacheMetrics,
         },
@@ -94,19 +93,10 @@ impl FetchCacheSlot {
 pub struct FetchCachePlans {
     /// blake3 of the operation text, part of every key.
     pub digest: OperationDigest,
-    tag_plan: OnceLock<Option<RootTagPlan>>,
+    /// The root tag plan, compiled the first time it's needed. `None` when the operation
+    /// doesn't parse.
+    pub tag_plan: OnceLock<Option<RootTagPlan>>,
     hints: OnceLock<Option<FetchHints>>,
-}
-
-impl FetchCachePlans {
-    /// The root tag plan, compiled with `compile` the first time it's asked for. `None` when
-    /// the operation doesn't parse.
-    pub fn root_tag_plan(
-        &self,
-        compile: impl FnOnce() -> Option<RootTagPlan>,
-    ) -> Option<&RootTagPlan> {
-        self.tag_plan.get_or_init(compile).as_ref()
-    }
 }
 
 /// Startup errors only. Failures at request time never fail a request.
@@ -552,11 +542,7 @@ impl<'r> RequestCache<'r> {
         let found = self.cache.store.get_many(subgraph_name, &lookup).await;
         self.cache.metrics.record_store_duration(
             ResponseCacheOperation::Read,
-            if found.is_ok() {
-                ResponseCacheStoreResult::Ok
-            } else {
-                ResponseCacheStoreResult::Error
-            },
+            found.is_ok(),
             started.elapsed().as_secs_f64(),
         );
         let found = match found {
@@ -666,24 +652,6 @@ impl<'r> RequestCache<'r> {
             .as_ref()
     }
 
-    /// A root fetch's hints, for [`Self::decide`].
-    pub fn root_hints(fetch: Option<&FetchHints>) -> Option<HintSummary> {
-        fetch.map(|fetch| HintSummary::of([fetch.root()]))
-    }
-
-    /// An entity fetch's hints together, one per entity of `keys`, for [`Self::decide`].
-    pub fn entity_hints(
-        fetch: Option<&FetchHints>,
-        keys: &[Option<CacheKeyPair>],
-    ) -> Option<HintSummary> {
-        let fetch = fetch?;
-        Some(HintSummary::of(
-            keys.iter()
-                .flatten()
-                .map(|pair| fetch.entity(&pair.type_name)),
-        ))
-    }
-
     /// Whether anything of this request is stored. False under the client's `no-store`.
     pub fn writes(&self) -> bool {
         !self.directives.skip_write
@@ -723,10 +691,7 @@ impl<'r> RequestCache<'r> {
         response: &SubgraphResponse,
         tags: Result<Vec<Tag>, UnmatchedTags>,
     ) {
-        if !self.writes() {
-            return;
-        }
-        let Some(store) = decision.store.as_ref() else {
+        let Some(store) = decision.store.as_ref().filter(|_| self.writes()) else {
             return;
         };
         let max_age = fetch.and_then(|fetch| fetch.root().max_age);
@@ -752,7 +717,8 @@ impl<'r> RequestCache<'r> {
             return;
         }
         body.put_u8(b'}');
-        let cache_tags = self.cdn_cache_tags(&tags);
+        // kept with the CDN header off too, so entries stored before it was on still list them
+        let cache_tags = cache_tag_strings(&tags);
         let Some(entry) = new_entry(
             &miss.key,
             lifetime,
@@ -765,12 +731,6 @@ impl<'r> RequestCache<'r> {
             return;
         };
         self.spawn_write(subgraph_name, vec![entry]);
-    }
-
-    /// The cache tags to keep on an entry, for its hits' CDN header. Kept with the header off
-    /// too, so entries stored before it was turned on still list them.
-    fn cdn_cache_tags(&self, tags: &[Tag]) -> Vec<String> {
-        cache_tag_strings(tags)
     }
 
     /// Stores the entities of an `_entities` response. Called right after the entities are
@@ -829,7 +789,7 @@ impl<'r> RequestCache<'r> {
             let Ok(body) = sonic_rs::to_vec(entity) else {
                 continue;
             };
-            let cache_tags = self.cdn_cache_tags(&tags);
+            let cache_tags = cache_tag_strings(&tags);
             match new_entry(
                 pair,
                 lifetime,
@@ -901,11 +861,7 @@ impl<'r> RequestCache<'r> {
             let written = store.write(&subgraph_name, entries, lookup_started).await;
             metrics.record_store_duration(
                 ResponseCacheOperation::Write,
-                if written.is_ok() {
-                    ResponseCacheStoreResult::Ok
-                } else {
-                    ResponseCacheStoreResult::Error
-                },
+                written.is_ok(),
                 started.elapsed().as_secs_f64(),
             );
             let result = match written {

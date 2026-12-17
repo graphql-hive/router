@@ -79,7 +79,7 @@ impl Annotation {
     /// What an abstract type gets from its members: the lowest `maxAge` when each has one or
     /// says `inheritMaxAge`, `inheritMaxAge` when all of them do, and private when any is.
     /// A member with neither would be `0`, so then there's no `maxAge` at all.
-    fn of_members(members: impl IntoIterator<Item = Annotation>) -> Option<Annotation> {
+    fn of_members(members: impl IntoIterator<Item = Annotation>) -> Annotation {
         let mut max_age: Option<u32> = None;
         let mut private = false;
         let mut covered = true;
@@ -92,15 +92,13 @@ impl Annotation {
                 None => covered &= member.inherit,
             }
         }
-        let annotation = Annotation {
+        Annotation {
             hint: Hint {
                 max_age: max_age.filter(|_| covered),
                 private,
             },
             inherit: covered && all_inherit,
-        };
-        let says_something = annotation.hint.max_age.is_some() || private || annotation.inherit;
-        says_something.then_some(annotation)
+        }
     }
 }
 
@@ -191,9 +189,8 @@ impl CacheControlHints {
                 continue;
             };
             let annotations = members.iter().map(|m| hints.type_annotation(m));
-            if let Some(annotation) = Annotation::of_members(annotations) {
-                hints.types.insert(union.name.as_str().into(), annotation);
-            }
+            let annotation = Annotation::of_members(annotations);
+            hints.types.insert(union.name.as_str().into(), annotation);
         }
     }
 
@@ -222,20 +219,6 @@ impl SubgraphHints {
             .and_then(|fields| fields.get(field))
             .copied()
             .unwrap_or_default()
-    }
-
-    /// An entity's own hint: its type's, uncacheable under `zero` when that has no `maxAge`.
-    /// Nothing above an entity in its fetch to inherit from, so `inheritMaxAge` doesn't help.
-    fn entity_type_hint(&self, type_name: &str, missing_max_age: MissingMaxAge) -> Hint {
-        let hint = self.type_hint(type_name);
-        match hint.max_age {
-            Some(_) => hint,
-            None if missing_max_age == MissingMaxAge::Unlimited => hint,
-            None => Hint {
-                private: hint.private,
-                ..Hint::UNCACHEABLE
-            },
-        }
     }
 }
 
@@ -373,7 +356,12 @@ impl FetchHints {
                 // itself, with its own hints, not the interface's. With `@interfaceObject`
                 // it's the interface, which possible types include too.
                 for type_name in metadata.possible_types.get_possible_types(condition) {
-                    let mut hint = hints.entity_type_hint(&type_name, missing_max_age);
+                    // its type's hint, uncacheable under `zero` without a `maxAge`. Nothing
+                    // above an entity to inherit from, so `inheritMaxAge` doesn't help
+                    let mut hint = hints.type_hint(&type_name);
+                    if hint.max_age.is_none() && missing_max_age == MissingMaxAge::Zero {
+                        hint.max_age = Some(0);
+                    }
                     walker.walk(
                         children,
                         &type_name,
