@@ -121,14 +121,16 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
         let b = self.defer_walk.cur;
-        let primary = self.primary_with(fid).filter(|&(f, _)| {
+        let primary = self.primary_with(fid).filter(|&(f, n)| {
             // only when that subgraph can get the deferred selection, by itself or through
-            // keys it can select
+            // keys it can select, or the primary has it whole already (hops and all)
             let g = self.plan.fetches[f as usize].sg;
             let set = self.op.fields[fid as usize].set;
             let t = self.s.fields[fd as usize].ret;
-            set == NONE || self.reach(g, t, set)
+            set == NONE || self.same_subtree(n, fid) || self.reach(g, t, set)
         });
+        // else an enclosing block's root fetch that has it whole: this block comes after that one
+        let primary = primary.or_else(|| self.enclosing_with(fid));
         if let Some((f, n)) = primary {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
@@ -165,6 +167,39 @@ impl<'s, 'o> Planner<'s, 'o> {
                 })
                 .map(|n| (f, n))
         })
+    }
+
+    /// An enclosing block's root fetch with root field `fid` and its whole selection, and that
+    /// field's node
+    fn enclosing_with(&self, fid: u32) -> Option<(u32, u32)> {
+        let mut b = self.plan.defers[self.defer_walk.cur as usize].parent;
+        while b != NONE {
+            let found = self.defer_walk.roots.iter().find_map(|(&(_, rb), &f)| {
+                if rb != b {
+                    return None;
+                }
+                self.plan
+                    .children(self.plan.fetches[f as usize].root)
+                    .find(|&n| {
+                        matches!(self.plan.nodes[n as usize].kind,
+                        SelectionKind::Field(x) if self.same_written(x, fid))
+                            && self.same_subtree(n, fid)
+                    })
+                    .map(|n| (f, n))
+            });
+            if found.is_some() {
+                return found;
+            }
+            b = self.plan.defers[b as usize].parent;
+        }
+        None
+    }
+
+    /// Field node `n` is written with `fid`'s whole selection
+    fn same_subtree(&self, n: u32, fid: u32) -> bool {
+        let full = self.op.fields[fid as usize].subtree_signature;
+        matches!(self.plan.nodes[n as usize].kind,
+            SelectionKind::Field(x) if self.op.fields[x as usize].subtree_signature == full)
     }
 
     /// Is a field of a `... @defer` fragment fetched again, apart: when

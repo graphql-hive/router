@@ -1592,6 +1592,79 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         assert_eq!(all.matches(r#""z":"z1""#).count(), 2, "{all}");
     }
 
+    // a nested `@defer` with the same root field as the one it's in: one set of requests,
+    // read by both parts, and neither goes out before the data
+    #[test]
+    fn nested_defer_with_the_same_root_field_reads_the_outer_parts_requests() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: C) {
+  node: Query @join__field(graph: A)
+  cField(x: Int): String @join__field(graph: C)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        // and the same with the field in the primary part too
+        for query in [
+            "{ ... @defer { a0: node { cField(x: 7) } ... @defer { a0: node { cField(x: 7) } } } }",
+            "{ a0: node { cField(x: 7) } ... @defer { a0: node { cField(x: 7) } ... @defer { a0: node { cField(x: 7) } } } }",
+        ] {
+        let parsed = parse(query);
+        let mut planning = input(&parsed, &[], true);
+        planning.reuse = true;
+        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
+        let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
+        let reply = |body: &str| -> &'static str {
+            if body.contains("cField") {
+                r#"{"data":{"cField":"v"}}"#
+            } else {
+                r#"{"data":{"a0":{"__typename":"Query"}}}"#
+            }
+        };
+        // `cField` answers last, after a part had its chance to go out
+        let (mut released, mut finished, mut sent) = (false, false, 0);
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                if held.is_empty() {
+                    break;
+                }
+                released = true;
+                out.append(&mut held);
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body.clone()).unwrap();
+                if body.contains("cField") && !released {
+                    held.push(prepared);
+                    continue;
+                }
+                sent += 1;
+                run.complete(prepared.ticket, bytes::Bytes::from(reply(&body)));
+                finished = parts.step(&mut run, None, &mut payloads);
+            }
+        }
+        while !finished {
+            finished = parts.step(&mut run, None, &mut payloads);
+        }
+        let all: String = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert_eq!(sent, 2, "{all}");
+        // the nested part has nothing new: the outer one sent `a0` already
+        assert_eq!(all.matches(r#""cField":"v""#).count(), 1, "{all}");
+        assert!(!all.contains("null"), "{all}");
+        }
+    }
+
     // a null item in `[User!]` nulls `users` in the primary part: a deferred part that
     // selects `users` again doesn't send the list with the null in it
     #[test]
