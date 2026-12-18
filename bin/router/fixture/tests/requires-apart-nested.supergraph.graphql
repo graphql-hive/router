@@ -1,0 +1,90 @@
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION) {
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+type T_481943c11c05ff78 @join__type(graph: E_cb83ce8e4a42b352) @join__type(graph: E_25d7c1af274c7f52) {
+  f_3406a93f0ac0ea27: Int! @join__field(graph: E_cb83ce8e4a42b352) @join__field(graph: E_25d7c1af274c7f52, external: true)
+}
+
+type T_394399691fe29a45 @join__type(graph: E_cb83ce8e4a42b352) @join__type(graph: E_25d7c1af274c7f52) {
+  f_3406a93f0ac0ea27: Int @join__field(graph: E_cb83ce8e4a42b352) @join__field(graph: E_25d7c1af274c7f52, external: true)
+}
+
+interface T_3051f225deeb8d26 @join__type(graph: E_cb83ce8e4a42b352) {
+  f_891e20d3d0e58e07: ID!
+  f_1ee88de8d576bf09: T_ffaca6b1957ac030
+  f_6ec51188c191d470: Int
+  f_ebacbb1a62684e4c: Int
+}
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  E_cb83ce8e4a42b352 @join__graph(name: "g_69bc0c519031e40d", url: "https://s-29fb821633bd845e.invalid/graphql")
+  E_25d7c1af274c7f52 @join__graph(name: "g_a179e18d9f333c83", url: "https://s-29fb821633bd845e.invalid/graphql")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  "`SECURITY` features provide metadata necessary to securely resolve fields." SECURITY
+  "`EXECUTION` features provide metadata necessary for operation execution." EXECUTION
+}
+
+type T_ffaca6b1957ac030 @join__type(graph: E_cb83ce8e4a42b352) @join__type(graph: E_25d7c1af274c7f52) {
+  f_e994408f0d34f0ef: [T_63bb95afae400971!]! @join__field(graph: E_cb83ce8e4a42b352) @join__field(graph: E_25d7c1af274c7f52, external: true)
+}
+
+type Query @join__type(graph: E_cb83ce8e4a42b352) @join__type(graph: E_25d7c1af274c7f52) {
+  f_fcd716f2471ed4c4: [T_3051f225deeb8d26!]! @join__field(graph: E_cb83ce8e4a42b352)
+}
+
+type T_31311287d0913c95 implements T_3051f225deeb8d26 @join__implements(graph: E_cb83ce8e4a42b352, interface: "T_3051f225deeb8d26") @join__type(graph: E_cb83ce8e4a42b352) {
+  f_891e20d3d0e58e07: ID!
+  f_1ee88de8d576bf09: T_ffaca6b1957ac030
+  f_6ec51188c191d470: Int
+  f_ebacbb1a62684e4c: Int
+}
+
+type T_a5453ec62ebd000b implements T_3051f225deeb8d26 @join__implements(graph: E_cb83ce8e4a42b352, interface: "T_3051f225deeb8d26") @join__type(graph: E_cb83ce8e4a42b352, key: "f_891e20d3d0e58e07") @join__type(graph: E_25d7c1af274c7f52, key: "f_891e20d3d0e58e07") {
+  f_891e20d3d0e58e07: ID!
+  f_1ee88de8d576bf09: T_ffaca6b1957ac030! @join__field(graph: E_cb83ce8e4a42b352) @join__field(graph: E_25d7c1af274c7f52, external: true)
+  f_6ec51188c191d470: Int @join__field(graph: E_cb83ce8e4a42b352, external: true) @join__field(graph: E_25d7c1af274c7f52, requires: "f_1ee88de8d576bf09 { f_e994408f0d34f0ef { ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27 } } }")
+  f_ebacbb1a62684e4c: Int @join__field(graph: E_cb83ce8e4a42b352, external: true) @join__field(graph: E_25d7c1af274c7f52, requires: "f_1ee88de8d576bf09 { f_e994408f0d34f0ef { ... on T_394399691fe29a45 { f_3406a93f0ac0ea27 } } }")
+}
+
+type T_570869da7aa9dac2 implements T_3051f225deeb8d26 @join__implements(graph: E_cb83ce8e4a42b352, interface: "T_3051f225deeb8d26") @join__type(graph: E_cb83ce8e4a42b352, key: "f_891e20d3d0e58e07") @join__type(graph: E_25d7c1af274c7f52, key: "f_891e20d3d0e58e07") {
+  f_891e20d3d0e58e07: ID!
+  f_1ee88de8d576bf09: T_ffaca6b1957ac030 @join__field(graph: E_cb83ce8e4a42b352) @join__field(graph: E_25d7c1af274c7f52, external: true)
+  f_6ec51188c191d470: Int @join__field(graph: E_cb83ce8e4a42b352, external: true) @join__field(graph: E_25d7c1af274c7f52, requires: "f_1ee88de8d576bf09 { f_e994408f0d34f0ef { ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27 } } }")
+  f_ebacbb1a62684e4c: Int @join__field(graph: E_cb83ce8e4a42b352, external: true) @join__field(graph: E_25d7c1af274c7f52, requires: "f_1ee88de8d576bf09 { f_e994408f0d34f0ef { ... on T_394399691fe29a45 { f_3406a93f0ac0ea27 } } }")
+}
+
+union T_63bb95afae400971 @join__type(graph: E_cb83ce8e4a42b352) @join__type(graph: E_25d7c1af274c7f52) @join__unionMember(graph: E_cb83ce8e4a42b352, member: "T_481943c11c05ff78") @join__unionMember(graph: E_25d7c1af274c7f52, member: "T_481943c11c05ff78") @join__unionMember(graph: E_cb83ce8e4a42b352, member: "T_394399691fe29a45") @join__unionMember(graph: E_25d7c1af274c7f52, member: "T_394399691fe29a45") = T_481943c11c05ff78 | T_394399691fe29a45

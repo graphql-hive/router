@@ -55,7 +55,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             } else {
                 self.plan.root_ty()
             };
-            self.find_levels(x.root, (x.root, ty, x.sg), ty, true, &mut w);
+            self.find_levels(x.root, (x.root, ty, x.sg), ty, true, false, &mut w);
         }
         let mut levels = w.levels;
         levels.sort_unstable();
@@ -94,18 +94,22 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// The level (`at`: what holds the selection set, its type, the subgraph) of each of
-    /// `w.owners` under `n`, which is in type `ty`. Walks down through `... on`, conditions
-    /// and pieces; a field starts a level of its own. A piece's fields are walked once (`deep`
-    /// off after that), only its top is walked again for each place it's used.
+    /// `w.owners` under `n`, which is in type `ty`, and every level below an owner: a
+    /// `@requires` selection adds fields deeper than its owner (`a { b { ... on X { n } } }`).
+    /// Walks down through `... on`, conditions and pieces; a field starts a level of its own.
+    /// A piece's fields are walked once (`deep` off after that), only its top is walked again
+    /// for each place it's used.
     fn find_levels(
         &self,
         n: u32,
         at: (u32, TypeId, SubgraphId),
         ty: TypeId,
         deep: bool,
+        owned: bool,
         w: &mut LevelWalk,
     ) {
-        if w.owners.binary_search(&n).is_ok() {
+        let owned = owned || w.owners.binary_search(&n).is_ok();
+        if owned {
             w.levels.push(at);
         }
         let (s, op) = (self.s, self.op);
@@ -117,7 +121,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 SelectionKind::Added(name) => name,
                 SelectionKind::Req(id) => self.plan.reqf[id as usize].0,
                 SelectionKind::On(t) => {
-                    self.find_levels(c, at, t, deep, w);
+                    self.find_levels(c, at, t, deep, owned, w);
                     continue;
                 }
                 SelectionKind::Inline(iid) => {
@@ -125,22 +129,22 @@ impl<'s, 'o> Planner<'s, 'o> {
                         .cond
                         .and_then(|cs| s.type_by_name(op.text(cs)))
                         .unwrap_or(ty);
-                    self.find_levels(c, at, t, deep, w);
+                    self.find_levels(c, at, t, deep, owned, w);
                     continue;
                 }
                 SelectionKind::Cond(_) | SelectionKind::Not(_) | SelectionKind::NoneOf(_) => {
-                    self.find_levels(c, at, ty, deep, w);
+                    self.find_levels(c, at, ty, deep, owned, w);
                     continue;
                 }
                 SelectionKind::Spread(v, _) => {
                     let x = &self.plan.variants[v as usize];
                     let deep = deep && !std::mem::replace(&mut w.walked[x.root as usize], true);
-                    self.find_levels(x.root, at, x.ty, deep, w);
+                    self.find_levels(x.root, at, x.ty, deep, owned, w);
                     continue;
                 }
                 SelectionKind::Shared(root, t) | SelectionKind::Unit(root, t) => {
                     let deep = deep && !std::mem::replace(&mut w.walked[root as usize], true);
-                    self.find_levels(root, at, t, deep, w);
+                    self.find_levels(root, at, t, deep, owned, w);
                     continue;
                 }
                 SelectionKind::Root => continue,
@@ -153,7 +157,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             } else {
                 s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
             };
-            self.find_levels(c, (c, t, at.2), t, true, w);
+            self.find_levels(c, (c, t, at.2), t, true, owned, w);
         }
     }
 

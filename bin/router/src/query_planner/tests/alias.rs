@@ -1012,3 +1012,83 @@ fn mismatch_aliases_unique_across_sibling_fragments() -> Result<(), Box<dyn Erro
 
     Ok(())
 }
+
+/// Two `@requires` reach `f_3406a93f0ac0ea27` under two union members, `Int!` on one and `Int`
+/// on the other, two fields below where the required fields start. Each gets an alias per
+/// type, like the aliased parent above them: unaliased, the subgraph rejects the request.
+#[test]
+fn requires_fields_typed_apart_below_an_aliased_parent() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document =
+        parse_operation("{ f_fcd716f2471ed4c4 { f_6ec51188c191d470 f_ebacbb1a62684e4c } }");
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/requires-apart-nested.supergraph.graphql",
+        document,
+    )?;
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    fetches
+      fetch                   after
+      [0] g_69bc0c519031e40d  -
+      [1] g_a179e18d9f333c83  [0]
+
+    [0] g_69bc0c519031e40d
+      out
+        {
+          f_fcd716f2471ed4c4 {
+            ... on T_31311287d0913c95 { f_6ec51188c191d470 f_ebacbb1a62684e4c }
+            __typename
+            ... on T_a5453ec62ebd000b {
+              __typename
+              f_891e20d3d0e58e07
+              f_1ee88de8d576bf09_811c9dc5_1: f_1ee88de8d576bf09 {
+                f_e994408f0d34f0ef {
+                  __typename
+                  ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27_811c9dc5_3: f_3406a93f0ac0ea27 }
+                  ... on T_394399691fe29a45 { f_3406a93f0ac0ea27_811c9dc5_4: f_3406a93f0ac0ea27 }
+                }
+              }
+            }
+            ... on T_570869da7aa9dac2 {
+              __typename
+              f_891e20d3d0e58e07
+              f_1ee88de8d576bf09_811c9dc5_2: f_1ee88de8d576bf09 {
+                f_e994408f0d34f0ef {
+                  __typename
+                  ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27_811c9dc5_3: f_3406a93f0ac0ea27 }
+                  ... on T_394399691fe29a45 { f_3406a93f0ac0ea27_811c9dc5_4: f_3406a93f0ac0ea27 }
+                }
+              }
+            }
+          }
+        }
+
+    [1] g_a179e18d9f333c83   after [0]
+      merge
+        f_fcd716f2471ed4c4.@
+      in
+        ... on T_a5453ec62ebd000b {
+          __typename
+          f_891e20d3d0e58e07
+          f_1ee88de8d576bf09 {
+            f_e994408f0d34f0ef { __typename ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27 } }
+          }
+          f_1ee88de8d576bf09 {
+            f_e994408f0d34f0ef { __typename ... on T_394399691fe29a45 { f_3406a93f0ac0ea27 } }
+          }
+        }
+        ... on T_570869da7aa9dac2 {
+          __typename
+          f_891e20d3d0e58e07
+          f_1ee88de8d576bf09 {
+            f_e994408f0d34f0ef { __typename ... on T_481943c11c05ff78 { f_3406a93f0ac0ea27 } }
+          }
+          f_1ee88de8d576bf09 {
+            f_e994408f0d34f0ef { __typename ... on T_394399691fe29a45 { f_3406a93f0ac0ea27 } }
+          }
+        }
+      out
+        ... on T_a5453ec62ebd000b { f_6ec51188c191d470 f_ebacbb1a62684e4c }
+        ... on T_570869da7aa9dac2 { f_6ec51188c191d470 f_ebacbb1a62684e4c }
+    ");
+    Ok(())
+}
