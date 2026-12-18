@@ -473,9 +473,15 @@ impl<'s, 'o> Planner<'s, 'o> {
             conds: e.conds,
             ..SelectionContext::new(e.sg, pf, node, e.ty, e.rel)
         };
+        // what goes below it into fetches of `pf`'s part is read by block `b` too
+        let reader = self.defer_walk.reader;
+        if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
+            self.defer_walk.reader = b;
+        }
         let mark = self.pending.len();
         self.defer_below(dc, fid);
         self.finish_pending(mark);
+        self.defer_walk.reader = reader;
         true
     }
 
@@ -724,8 +730,15 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // a `@requires` fetch: what the objects need isn't added here, so only one that has
         // them already (the same field right next to the `... @defer`)
+        if e.req && !self.has_objects(f, e) {
+            return false;
+        }
+        let reader = self.defer_walk.reader;
+        if reader != NONE && !self.plan.defer_reads.contains(&(reader, f)) {
+            self.plan.defer_reads.push((reader, f));
+        }
         if e.req {
-            return self.has_objects(f, e);
+            return true;
         }
         // it may be there for other objects only (`... on Guest` next to this `... on Admin`,
         // one entity type, or under another union member): these go in too, and the field
@@ -785,6 +798,8 @@ pub(super) struct DeferWalk {
     /// The first root fetch of a root-level `... @defer` block, per subgraph
     roots: FxMap<(SubgraphId, u32), u32>,
     pub(super) later: Vec<DeferredRoot>,
+    /// the block `defer_in_primary` is planning into another part's fetch, `NONE` else
+    reader: u32,
 }
 
 impl Default for DeferWalk {
@@ -796,6 +811,7 @@ impl Default for DeferWalk {
             cur: NONE,
             roots: FxMap::default(),
             later: Vec::new(),
+            reader: NONE,
         }
     }
 }

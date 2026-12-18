@@ -632,7 +632,8 @@ fn build_inner(
 fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[(u32, u32)]> {
     fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32) -> bool {
         let planned = &p.defers[d as usize];
-        if blocks[b as usize].frag != planned.inline {
+        let frag = blocks[b as usize].frag;
+        if frag != planned.inline && !same_inline(p, frag, planned.inline) {
             return false;
         }
         if planned.parent == NONE {
@@ -674,6 +675,20 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
         }
     }
     out.into()
+}
+
+/// An inline fragment no block was planned for that's written like `planned`'s: the planner
+/// planned the same selection once for both (one `... @defer` under two type conditions), so
+/// its block is that one's
+fn same_inline(p: &Plan, frag: u32, planned: u32) -> bool {
+    if frag & SPREAD != 0 || planned & SPREAD != 0 || p.defers.iter().any(|d| d.inline == frag) {
+        return false;
+    }
+    let op = &p.op;
+    let (a, b) = (&op.inlines[frag as usize], &op.inlines[planned as usize]);
+    op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
+        && op.text(a.dirs) == op.text(b.dirs)
+        && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
 }
 
 /// A leaf field of a selection, as matched for entity reuse: by key, name and arguments

@@ -1412,6 +1412,186 @@ type Review @join__type(graph: B, key: "id") {
         );
     }
 
+    // one `... @defer` written under two type conditions, next to a field the primary part
+    // selects under `@include`: each branch's deferred part has the field
+    #[test]
+    fn deferred_field_in_two_branches_next_to_a_conditional_copy() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { tops: [Top] @join__field(graph: A) }
+type Top @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  kids: [Kid] @join__field(graph: B)
+  val: Val @join__field(graph: C)
+}
+union Kid @join__type(graph: B) @join__unionMember(graph: B, member: "KA") @join__unionMember(graph: B, member: "KB") = KA | KB
+type KA @join__type(graph: B) { tops: [Top] }
+type KB @join__type(graph: B) { tops: [Top] }
+type Val @join__type(graph: C) { x: String y: String }
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let branch = "tops { val @include(if: $c) { x } ... @defer { val { y } } }";
+        let query = format!(
+            "query($c: Boolean!) {{ tops {{ kids {{ ... on KA {{ {branch} }} ... on KB {{ {branch} }} }} }} }}"
+        );
+        let parsed = parse(&query);
+        let mut planning = input(&parsed, &[], true);
+        planning.reuse = true;
+        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        // each written `... @defer` is a block, and each waits for the request: else it's
+        // sent before the data is in
+        assert_eq!(program.blocks.len(), 2);
+        for b in 0..2 {
+            assert!(
+                program.block_requests.iter().any(|&(_, x)| x == b),
+                "{:?}",
+                program.block_requests
+            );
+        }
+        let mut run =
+            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":false}"#);
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                break;
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                // every inner `Top` its own, the branches the other way around in the second
+                let reply: String = if body.contains("val") {
+                    let n = body.matches(r#""__typename":"Top""#).count();
+                    let one = r#"{"val":{"y":"y1"}}"#;
+                    format!(r#"{{"data":{{"_entities":[{}]}}}}"#, vec![one; n].join(","))
+                } else if body.contains("kids") {
+                    let kid = |t: &str, a: u32| {
+                        format!(
+                            r#"{{"__typename":"{t}","tops":[{{"__typename":"Top","id":"{a}"}},{{"__typename":"Top","id":"{}"}}]}}"#,
+                            a + 1
+                        )
+                    };
+                    format!(
+                        r#"{{"data":{{"_entities":[{{"kids":[{},{}]}},{{"kids":[{},{}]}}]}}}}"#,
+                        kid("KA", 10),
+                        kid("KB", 20),
+                        kid("KB", 30),
+                        kid("KA", 40)
+                    )
+                } else {
+                    r#"{"data":{"tops":[{"__typename":"Top","id":"1"},{"__typename":"Top","id":"2"}]}}"#.into()
+                };
+                run.complete(prepared.ticket, bytes::Bytes::from(reply));
+            }
+        }
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        let all: String = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert_eq!(all.matches(r#""val":{"y":"y1"}"#).count(), 8, "{all}");
+    }
+
+    // two `... @defer`s under two type conditions, one labelled: the second's selection goes
+    // into the first's fetch, and what the first fetches below it is waited for too, even
+    // when it comes last
+    #[test]
+    fn deferred_part_waits_for_what_a_sibling_fetches_below_the_shared_field() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+  D @join__graph(name: "d", url: "")
+}
+type Query @join__type(graph: A) { tops: [Top] @join__field(graph: A) }
+type Top @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  kids: [Kid] @join__field(graph: B)
+  val: Val @join__field(graph: C)
+}
+union Kid @join__type(graph: B) @join__unionMember(graph: B, member: "KA") @join__unionMember(graph: B, member: "KB") = KA | KB
+type KA @join__type(graph: B) { tops: [Top] }
+type KB @join__type(graph: B) { tops: [Top] }
+type Val @join__type(graph: C) { x: String w: W }
+type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
+  id: ID!
+  z: String @join__field(graph: D)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let branch = |label: &str| {
+            format!("tops {{ val @include(if: $c) {{ x }} ... @defer{label} {{ val {{ w {{ z }} }} }} }}")
+        };
+        let query = format!(
+            "query($c: Boolean!) {{ tops {{ kids {{ ... on KA {{ {} }} ... on KB {{ {} }} }} }} }}",
+            branch(r#"(label: "a")"#),
+            branch("")
+        );
+        let parsed = parse(&query);
+        let mut planning = input(&parsed, &[], true);
+        planning.reuse = true;
+        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let mut run =
+            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":false}"#);
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
+        let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
+        let reply = |body: &str| -> String {
+            let n = body.matches(r#""__typename":"#).count();
+            let list =
+                |one: &str| format!(r#"{{"data":{{"_entities":[{}]}}}}"#, vec![one; n].join(","));
+            if body.contains("...on W") {
+                list(r#"{"z":"z1"}"#)
+            } else if body.contains("val") {
+                list(r#"{"val":{"w":{"__typename":"W","id":"w1"}}}"#)
+            } else if body.contains("kids") {
+                r#"{"data":{"_entities":[{"kids":[{"__typename":"KA","tops":[{"__typename":"Top","id":"1"}]},{"__typename":"KB","tops":[{"__typename":"Top","id":"2"}]}]}]}}"#.into()
+            } else {
+                r#"{"data":{"tops":[{"__typename":"Top","id":"0"}]}}"#.into()
+            }
+        };
+        // `W`'s requests answer last, after a part had its chance to go out
+        let (mut released, mut finished) = (false, false);
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                if held.is_empty() {
+                    break;
+                }
+                released = true;
+                out.append(&mut held);
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body.clone()).unwrap();
+                if body.contains("...on W") && !released {
+                    held.push(prepared);
+                    continue;
+                }
+                run.complete(prepared.ticket, bytes::Bytes::from(reply(&body)));
+                finished = parts.step(&mut run, None, &mut payloads);
+            }
+        }
+        while !finished {
+            finished = parts.step(&mut run, None, &mut payloads);
+        }
+        let all: String = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert_eq!(all.matches(r#""z":"z1""#).count(), 2, "{all}");
+    }
+
     // two entities with the same key but different required lists are two representations:
     // a list's length never hashes like the cell after it
     #[test]
