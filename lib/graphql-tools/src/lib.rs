@@ -6,6 +6,9 @@ pub mod lex;
 pub mod sdl;
 pub mod validation;
 
+#[cfg(test)]
+mod parser_whitespace_tests;
+
 use std::borrow::Cow;
 
 /// The string a string token stands for.
