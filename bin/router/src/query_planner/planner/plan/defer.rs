@@ -1079,6 +1079,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 match self.defer_walk.apart.get(&apart) {
                     Some(&f) => {
                         self.widen(f, typed);
+                        self.wait_for_parent(f, parent);
                         f
                     }
                     None => {
@@ -1091,6 +1092,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             Some(&f) => {
                 self.widen(f, typed);
+                self.wait_for_parent(f, parent);
                 f
             }
             None => {
@@ -1104,6 +1106,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.replays.narrowed.push(f);
         }
         f
+    }
+
+    /// A deferred fetch reached again from another parent (objects of another type that came
+    /// from a fetch of their own): it waits for that one too, or it goes without its objects
+    fn wait_for_parent(&mut self, f: u32, parent: u32) {
+        if parent != NONE && parent != self.plan.fetches[f as usize].parent {
+            self.add_deps(f, vec![parent]);
+        }
     }
 }
 

@@ -1324,3 +1324,64 @@ fn field_plain_under_one_union_member_and_deferred_under_another() -> Result<(),
     ");
     Ok(())
 }
+
+/// `x` on `Q` needs `w` from another subgraph first, so `Q`'s `x` can come from a fetch of its
+/// own. The deferred fetch below `x` then has two fetches its objects come from, and waits for
+/// both: before, it waited for `P`'s only and went without `Q`'s objects.
+#[test]
+fn deferred_fetch_below_a_field_two_fetches_bring() -> Result<(), Box<dyn Error>> {
+    let q = "{ items { id ... @defer { x { id ... @defer { y } } } } }";
+    insta::assert_snapshot!(plan_in("defer-below-field-of-two-fetches", q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+      [2] b               [0], [1]
+      [3] d               [2]
+
+    [0] a
+      out
+        { items { id __typename ... on P { __typename id } ... on Q { __typename id } } }
+
+    [1] c   after [0]
+      defer
+        [0] at items.@
+      merge
+        items.@
+      in
+        ... on Q { __typename id }
+      out
+        ... on Q { w }
+
+    [2] b   after [0], [1]
+      defer
+        [0] at items.@
+      alias _e0
+        merge
+          items.@
+        in
+          ... on P { __typename id }
+        out
+          ... on P { x { ..._s13 } }
+      alias _e1
+        merge
+          items.@
+        in
+          ... on Q { __typename id w }
+        out
+          ... on Q { x { ..._s13 } }
+      fragments
+        fragment _s13 on X { id __typename }
+
+    [3] d   after [2]
+      defer
+        [1] at items.@.x
+      merge
+        items.@.x
+      in
+        ... on X { __typename id }
+      out
+        ... on X { y }
+    ");
+    Ok(())
+}
