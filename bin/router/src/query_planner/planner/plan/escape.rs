@@ -1707,5 +1707,12 @@ fn same_conds(a: &str, b: &str) -> bool {
             // `@include(if: true)` and `@skip(if: false)` always pass, same as no guard
             .filter(|d| !matches!(parse_dir(d), Some((inc, Value::Lit(v))) if v == inc))
     }
-    conds(a).eq(conds(b))
+    let (mut x, mut y) = (conds(a), conds(b));
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(p), Some(q)) if super::super::cond::same_dir(p, q) => {}
+            _ => return false,
+        }
+    }
 }

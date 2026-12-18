@@ -1115,3 +1115,13 @@ fn deferred_copy_of_a_root_field_below_the_same_include() -> Result<(), Box<dyn 
     ");
     Ok(())
 }
+
+/// A condition spelled with comments and spacing is the same condition: the deferred copy
+/// reads what the primary part fetches under it, same as when they're written alike
+#[test]
+fn deferred_copy_below_a_condition_spelled_another_way() -> Result<(), Box<dyn Error>> {
+    let alike = "query($c0: Boolean!) { me { ... on User @include(if: $c0) { rank } } ... @defer { me { ... on User @include(if: $c0) { rank } } } }";
+    let spelled = "query($c0: Boolean!) { me { ... on User @include(if: $c0) { rank } } ... @defer { me { ... on User @include( if: # c\n $c0) { rank } } } }";
+    assert_eq!(plan(spelled)?, plan(alike)?);
+    Ok(())
+}

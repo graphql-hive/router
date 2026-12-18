@@ -303,7 +303,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let want = |kind| match (kind, span) {
             (SelectionKind::NoneOf(k), (NONE, j)) => k == j,
             (SelectionKind::Cond(sp), (s0, _)) if s0 != NONE => {
-                self.op.text(sp) == self.op.text(span)
+                super::super::cond::same_dir(self.op.text(sp), self.op.text(span))
             }
             _ => false,
         };

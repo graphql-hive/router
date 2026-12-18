@@ -221,9 +221,15 @@ pub(crate) fn push_dirs<'o>(op: &Op<'o>, d: Span, not: bool, chain: &mut Chain<'
     true
 }
 
+#[derive(PartialEq)]
 pub(crate) enum Value<'o> {
     Var(&'o str),
     Lit(bool),
+}
+
+/// Two `@include` / `@skip` the same however they're spelled (`@skip( if: # c\n $x)`)
+pub(crate) fn same_dir(a: &str, b: &str) -> bool {
+    a == b || parse_dir(a).is_some_and(|d| Some(d) == parse_dir(b))
 }
 
 /// `@include(if: $x)` -> (true, $x), `@skip(if: false)` -> (false, false). Read token by token,
