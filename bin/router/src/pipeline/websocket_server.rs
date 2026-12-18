@@ -391,10 +391,8 @@ async fn handle_text_frame(
                 Some(init_hooks) => init_hooks.run(req, &sink, request_context, payload).await,
                 None => Some(AcceptedConnectionInit::without_hooks(payload)),
             };
-            // a plugin closed the connection, the hooks timed out or the client is gone
-            let Some(accepted) = accepted else {
-                return None;
-            };
+            // `None`: a plugin closed the connection, the hooks timed out or the client is gone
+            let accepted = accepted?;
 
             state.borrow_mut().init_payload = accepted.init_payload;
             state.borrow_mut().complete_handshake();
