@@ -292,17 +292,24 @@ impl<'s, 'o> Planner<'s, 'o> {
         if span.0 == NONE {
             return self.get_or_append_child(parent, SelectionKind::NoneOf(span.1));
         }
-        let text = self.op.text(span);
-        let mut c = self.plan.nodes[parent as usize].first_child;
-        while c != NONE {
-            if let SelectionKind::Cond(sp) = self.plan.nodes[c as usize].kind {
-                if self.op.text(sp) == text {
-                    return c;
-                }
-            }
-            c = self.plan.nodes[c as usize].next_sibling;
+        if let Some(c) = self.cond_child(parent, span) {
+            return c;
         }
         self.append_node(parent, SelectionKind::Cond(span))
+    }
+
+    /// The child of `parent` for condition `span` (written the same), if there is one
+    pub(super) fn cond_child(&self, parent: u32, span: Span) -> Option<u32> {
+        let want = |kind| match (kind, span) {
+            (SelectionKind::NoneOf(k), (NONE, j)) => k == j,
+            (SelectionKind::Cond(sp), (s0, _)) if s0 != NONE => {
+                self.op.text(sp) == self.op.text(span)
+            }
+            _ => false,
+        };
+        self.plan
+            .children(parent)
+            .find(|&c| want(self.plan.nodes[c as usize].kind))
     }
 
     /// `node`, under the conditions of the field required fields are fetched for

@@ -1013,3 +1013,105 @@ fn conditionally_deferred_copy_of_part_of_a_root_field_the_primary_has(
     ");
     Ok(())
 }
+
+/// A deferred copy of a root field whose fragment is on a union member only another subgraph
+/// has: `a` never sends a `Movie` there, so the copy has nothing to fetch and reads the
+/// primary's `items`. It went out again, and the two `items` were laid over each other by
+/// position
+#[test]
+fn deferred_copy_with_a_fragment_on_a_member_the_subgraph_lacks() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let q =
+        "{ items { ... on Book { title } } ... @defer { items { ... on Movie @defer { name } } } }";
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/defer-foreign-union-member.supergraph.graphql",
+        parse_operation(q),
+    )?;
+    insta::assert_snapshot!(format!("{plan}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { items { ... on Book { title } __typename } }
+    ");
+    Ok(())
+}
+
+/// `... on Guest @defer { credit }` in a deferred copy of `accounts`: `credit` comes from the
+/// `Account` interface object, through the interface's key. The copy reads the primary's
+/// `accounts` instead of fetching it again (two reads of one list, laid over each other by
+/// position)
+#[test]
+fn deferred_copy_with_an_interface_object_field_under_a_type_condition(
+) -> Result<(), Box<dyn Error>> {
+    let q = "{ accounts { credit ... on Guest { credit } } bField ... @defer { accounts { credit ... on Guest @defer { credit } } } }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
+
+    [0] a
+      out
+        { accounts { ... on Guest { __typename id } __typename id ... on Guest { __typename id } } }
+
+    [1] b
+      out
+        { bField }
+
+    [2] b   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { credit }
+    ");
+    Ok(())
+}
+
+/// A deferred copy of `a0: me` below the `@include` the primary's `a0: me` is under too: it
+/// reads that one instead of fetching `me` again
+#[test]
+fn deferred_copy_of_a_root_field_below_the_same_include() -> Result<(), Box<dyn Error>> {
+    let q = "query($c0: Boolean!) { me { rank } ... F0 @include(if: $c0) } fragment F0 on Query { a0: me { a1: handle rank } ... @defer { a0: me { a1: handle rank } } }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    variables
+      $c0: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { me { __typename id } ... @include(if: $c0) { a0: me { a1: handle __typename id } } }
+      vars
+        $c0
+
+    [1] c   after [0]
+      alias _e0
+        merge
+          me
+        in
+          ... on User { __typename id }
+        out
+          ... on User { ..._u8 }
+      alias _e1
+        merge
+          a0
+        in
+          ... on User { __typename id }
+        out
+          ... on User { ... on User @include(if: $c0) { ..._u8 } }
+      fragments
+        fragment _u8 on User { rank }
+      vars
+        $c0
+    ");
+    Ok(())
+}

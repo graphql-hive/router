@@ -135,38 +135,69 @@ impl<'s, 'o> Planner<'s, 'o> {
         b
     }
 
-    /// The root fetch for root field `fid` in the current root-level block, and whether it's
-    /// the primary part's: that one only when it has this very field already (anything new in
-    /// it would hold the first part back), else one per subgraph and block
+    /// The root fetch for root field `fid` in the current root-level block, and, when it's
+    /// another part's (that one only when it has this very field already: anything new in it
+    /// would hold the first part back), that field's node and how many of `wraps` lead to it
     #[cold]
     #[inline(never)]
-    pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
+    pub(super) fn defer_root(
+        &mut self,
+        fid: u32,
+        fd: u32,
+        wraps: &[Span],
+    ) -> (u32, Option<(u32, usize)>) {
         let b = self.defer_walk.cur;
-        let primary = self.primary_with(fid).filter(|&(f, n)| {
-            // only when that subgraph can get the deferred selection, by itself or through
-            // keys it can select, or the primary has it whole already (hops and all)
-            let g = self.plan.fetches[f as usize].sg;
-            let set = self.op.fields[fid as usize].set;
-            let t = self.s.fields[fd as usize].ret;
-            set == NONE || self.same_subtree(n, fid) || self.reach(g, t, set)
-        });
+        let set = self.op.fields[fid as usize].set;
+        let t = self.s.fields[fd as usize].ret;
+        // only when that subgraph can get the deferred selection, by itself or through keys it
+        // can select, or the fetch has it whole already (hops and all)
+        let can = |me: &Self, f: u32, n: u32| {
+            let g = me.plan.fetches[f as usize].sg;
+            set == NONE || me.same_subtree(n, fid) || me.reach(g, t, set)
+        };
+        let primary = self
+            .root_memo
+            .values()
+            .find_map(|&f| self.field_under(f, wraps, fid, |n| can(self, f, n)));
         // else an enclosing block's root fetch that has it or can get it: this block comes after
         // that one
-        let primary = primary.or_else(|| self.enclosing_with(fid, self.s.fields[fd as usize].ret));
-        // else a sibling block's that has it whole: this block waits for that fetch
         let primary = primary.or_else(|| {
-            let (f, n) = self.sibling_with(fid)?;
-            if !self.plan.defer_reads.contains(&(b, f)) {
-                self.plan.defer_reads.push((b, f));
+            let mut e = self.plan.defers[b as usize].parent;
+            while e != NONE {
+                let found = self.defer_walk.roots.iter().find_map(|(&(_, rb), &f)| {
+                    (rb == e).then_some(())?;
+                    self.field_under(f, wraps, fid, |n| can(self, f, n))
+                });
+                if found.is_some() {
+                    return found;
+                }
+                e = self.plan.defers[e as usize].parent;
             }
-            Some((f, n))
+            None
         });
-        if let Some((f, n)) = primary {
+        // else a sibling block's that has it whole (the first one): this block waits for that
+        // fetch
+        let primary = primary.or_else(|| {
+            let found = self
+                .defer_walk
+                .roots
+                .iter()
+                .filter(|&(&(_, rb), _)| rb != b)
+                .filter_map(|(_, &f)| {
+                    self.field_under(f, wraps, fid, |n| self.same_subtree(n, fid))
+                })
+                .min()?;
+            if !self.plan.defer_reads.contains(&(b, found.0)) {
+                self.plan.defer_reads.push((b, found.0));
+            }
+            Some(found)
+        });
+        if let Some((f, n, depth)) = primary {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
             let sig = self.op.fields[fid as usize].field_signature;
             self.same_field.entry((root, sig)).or_insert(n);
-            return (f, true);
+            return (f, Some((n, depth)));
         }
         let owners = self.s.owners(fd);
         let pref = owners
@@ -176,69 +207,49 @@ impl<'s, 'o> Planner<'s, 'o> {
             .unwrap_or(owners[0]);
         let g = self.root_owner(fid, fd, pref);
         if let Some(&f) = self.defer_walk.roots.get(&(g, b)) {
-            return (f, false);
+            return (f, None);
         }
         let f = self.new_fetch(g, NONE, 0, false);
         self.plan.fetches[f as usize].defer = b;
         self.defer_walk.roots.insert((g, b), f);
-        (f, false)
+        (f, None)
     }
 
-    /// The primary part's root fetch with root field `fid` (same alias, name, arguments and
-    /// directives) right at its root, and that field's node. Compared as written, not by
-    /// source text: a space in the arguments is still the same field
-    fn primary_with(&self, fid: u32) -> Option<(u32, u32)> {
-        self.root_memo.values().find_map(|&f| {
+    /// Root field `fid` (same alias, name, arguments and directives) in fetch `f`, right at its
+    /// root or below the conditions of `wraps` it has already (outermost first, the deepest
+    /// one wins), passing `ok`: the fetch, that field's node and how many of `wraps` lead to
+    /// it. Compared as written, not by source text: a space in the arguments is still the same
+    /// field. Below the conditions this field is under anyway, so it's on whenever this one is
+    fn field_under(
+        &self,
+        f: u32,
+        wraps: &[Span],
+        fid: u32,
+        ok: impl Fn(u32) -> bool,
+    ) -> Option<(u32, u32, usize)> {
+        let mut path = vec![self.plan.fetches[f as usize].root];
+        for &d in wraps {
+            let Some(m) = self.cond_child(path[path.len() - 1], d) else {
+                break;
+            };
+            path.push(m);
+        }
+        path.iter().enumerate().rev().find_map(|(depth, &at)| {
             self.plan
-                .children(self.plan.fetches[f as usize].root)
+                .children(at)
                 .find(|&n| {
                     matches!(self.plan.nodes[n as usize].kind,
                     SelectionKind::Field(x) if self.same_written(x, fid))
+                        && ok(n)
                 })
-                .map(|n| (f, n))
+                .map(|n| (f, n, depth))
         })
     }
 
-    /// An enclosing block's root fetch with root field `fid` (of type `t`) that has its whole
-    /// selection or can get it, and that field's node
-    fn enclosing_with(&self, fid: u32, t: TypeId) -> Option<(u32, u32)> {
+    /// Field node `n` has all of `fid`'s selection, written the same (maybe more)
+    pub(super) fn field_covers(&self, n: u32, fid: u32) -> bool {
         let set = self.op.fields[fid as usize].set;
-        let mut b = self.plan.defers[self.defer_walk.cur as usize].parent;
-        while b != NONE {
-            let found = self.defer_walk.roots.iter().find_map(|(&(_, rb), &f)| {
-                if rb != b {
-                    return None;
-                }
-                // same test as the primary's: it has it whole, or that subgraph can get the rest
-                let g = self.plan.fetches[f as usize].sg;
-                self.plan
-                    .children(self.plan.fetches[f as usize].root)
-                    .find(|&n| {
-                        matches!(self.plan.nodes[n as usize].kind,
-                        SelectionKind::Field(x) if self.same_written(x, fid))
-                            && (set == NONE || self.same_subtree(n, fid) || self.reach(g, t, set))
-                    })
-                    .map(|n| (f, n))
-            });
-            if found.is_some() {
-                return found;
-            }
-            b = self.plan.defers[b as usize].parent;
-        }
-        None
-    }
-
-    /// Root fetch `f` has root field `fid` right at its root, written the same, with all of
-    /// `fid`'s selection in it unconditionally (maybe more)
-    pub(super) fn root_covers(&self, f: u32, fid: u32) -> bool {
-        let set = self.op.fields[fid as usize].set;
-        self.plan
-            .children(self.plan.fetches[f as usize].root)
-            .any(|n| {
-                matches!(self.plan.nodes[n as usize].kind,
-                SelectionKind::Field(x) if self.same_written(x, fid))
-                    && (set == NONE || self.node_covers(n, set))
-            })
+        set == NONE || self.node_covers(n, set)
     }
 
     /// Every field of `set` is right below node `n`, written the same, all the way down. A
@@ -266,29 +277,6 @@ impl<'s, 'o> Planner<'s, 'o> {
                     _ => found(m),
                 })
         })
-    }
-
-    /// Another block's root fetch (the first one) with root field `fid` written the same and its
-    /// whole selection, and that field's node
-    fn sibling_with(&self, fid: u32) -> Option<(u32, u32)> {
-        let b = self.defer_walk.cur;
-        self.defer_walk
-            .roots
-            .iter()
-            .filter(|&(&(_, rb), _)| rb != b)
-            .map(|(_, &f)| f)
-            .filter_map(|f| {
-                let n = self
-                    .plan
-                    .children(self.plan.fetches[f as usize].root)
-                    .find(|&n| {
-                        matches!(self.plan.nodes[n as usize].kind,
-                    SelectionKind::Field(x) if self.same_written(x, fid))
-                            && self.same_subtree(n, fid)
-                    })?;
-                Some((f, n))
-            })
-            .min()
     }
 
     /// Field node `n` is written with `fid`'s whole selection
@@ -473,14 +461,25 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
                 // else another owner, through a key it selects, or one whose fields other
                 // subgraphs give (a hop). Even when `sg` has the field: the rest may be elsewhere
-                s.owners(fd).iter().any(|&o| {
+                let keyed = s.owners(fd).iter().any(|&o| {
                     if o == sg {
                         return false;
                     }
                     let keyed =
                         self.key_for(t, o, sg).is_some() || self.hop_key(t, t, &[o], sg).is_some();
                     keyed && below(o)
-                })
+                });
+                // or an interface object's field (`credit` of `Account` for a `Guest`), through
+                // the interface's key
+                keyed
+                    || self.via_iobj(t, f.name).is_some_and(|(i, fi)| {
+                        let r = s.fields[fi as usize].ret;
+                        s.owners(fi).iter().any(|&o| {
+                            o != sg
+                                && self.key_for(i, o, sg).is_some()
+                                && (f.set == NONE || self.reach(o, r, f.set))
+                        })
+                    })
             }
             Sel::Inline(i) => {
                 let inl = &op.inlines[i as usize];
@@ -501,6 +500,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             },
             None => t,
         };
+        // an object type `sg` doesn't have: it never sends one here, nothing to get
+        if self.s.is_object(t) && !self.s.in_sg(t, sg) {
+            return true;
+        }
         self.reach(sg, t, set)
     }
 
@@ -884,13 +887,21 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
         let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
+        // right in `... on T`, or below conditions the deferred copy is under too
+        let conds = self.cond_list(e.conds);
         let found = self.part_fetches(e.sg, path, c.fetch).filter(in_part).find_map(|f| {
             let root = self.plan.fetches[f as usize].root;
-            self.plan
+            let mut n = self
+                .plan
                 .children(root)
-                .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))
-                .filter(|&n| self.same_field.contains_key(&(n, unit | 1 << 30)))
-                .map(|n| (f, n))
+                .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))?;
+            let mut conds = conds.iter();
+            loop {
+                if self.same_field.contains_key(&(n, unit | 1 << 30)) {
+                    return Some((f, n));
+                }
+                n = self.cond_child(n, *conds.next()?)?;
+            }
         });
         let Some((f, n)) = found else {
             return false;
