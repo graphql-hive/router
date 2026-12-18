@@ -6,8 +6,8 @@
 //!   subscription gets the same events, `{"reviewAdded":{"id":"1"}}`, `{"reviewAdded":{"id":"2"}}`
 //!   and so on, whatever its query. Point the router's subgraphs at [`MockWebSocketSubgraph::url`]
 //!   and subscribe to `reviewAdded { id }`.
-//! - [`RawWebSocketClient`] connects to the router over plain TCP and never answers a ping, so
-//!   it can stay silent and see exactly how the router closes the connection.
+//! - [`RawWebSocketClient`] never answers a ping, so it can stay silent and see exactly how the
+//!   router closes the connection.
 
 use std::{
     net::SocketAddr,
@@ -26,11 +26,12 @@ use axum::{
     response::Response,
     Router,
 };
-use sonic_rs::{JsonValueTrait, Value};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
+use hive_router::executor::executors::websocket_client;
+use ntex::{
+    io::{Io, Sealed},
+    ws,
 };
+use sonic_rs::{JsonValueTrait, Value};
 
 /// What a subscription does after it sent its events.
 #[derive(Clone, Copy, Debug)]
@@ -220,58 +221,44 @@ pub enum RawFrame {
     Close(Option<u16>),
 }
 
-/// A WebSocket client on a plain TCP connection. It never answers pings or close frames, the
-/// test sends and reads every frame itself.
+impl From<ws::Frame> for RawFrame {
+    fn from(frame: ws::Frame) -> Self {
+        match frame {
+            ws::Frame::Text(text) => {
+                Self::Text(String::from_utf8(text.to_vec()).expect("text frames are utf-8"))
+            }
+            ws::Frame::Ping(_) => Self::Ping,
+            ws::Frame::Pong(_) => Self::Pong,
+            ws::Frame::Close(reason) => Self::Close(reason.map(|reason| reason.code.into())),
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+/// A `graphql-transport-ws` client that never answers pings or close frames, unlike
+/// [`TestRouter::ws`](super::TestRouter::ws). The test sends and reads every frame itself.
 pub struct RawWebSocketClient {
-    stream: BufReader<TcpStream>,
+    io: Io<Sealed>,
+    codec: ws::Codec,
 }
 
 impl RawWebSocketClient {
-    /// Opens a `graphql-transport-ws` connection to the router at `addr` on `path`.
+    /// Opens a connection to the router at `addr` on `path`.
     pub async fn connect(addr: SocketAddr, path: &str) -> Self {
-        let mut stream = TcpStream::connect(addr)
+        let uri = format!("ws://{addr}{path}")
+            .parse()
+            .expect("a valid websocket url");
+        let (io, codec, _) = websocket_client::connect(&uri, None)
             .await
-            .expect("failed to connect to the router");
-        let upgrade = format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n"
-        );
-        stream
-            .write_all(upgrade.as_bytes())
-            .await
-            .expect("failed to send the upgrade request");
-        let mut stream = BufReader::new(stream);
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(
-                stream
-                    .read_u8()
-                    .await
-                    .expect("failed to read the upgrade response"),
-            );
-        }
-        let head = String::from_utf8(head).expect("the upgrade response is utf-8");
-        assert!(head.starts_with("HTTP/1.1 101"), "upgrade failed: {head}");
-        Self { stream }
+            .expect("failed to connect to the router")
+            .into_inner();
+        Self { io, codec }
     }
 
-    /// Sends a text frame. Frames from a client are masked, with an all-zero mask here.
+    /// Sends a text frame.
     pub async fn send_text(&mut self, text: &str) {
-        let payload = text.as_bytes();
-        let mut frame = vec![0x81];
-        match payload.len() {
-            len @ 0..=125 => frame.push(0x80 | len as u8),
-            len => {
-                frame.push(0x80 | 126);
-                frame.extend_from_slice(&(len as u16).to_be_bytes());
-            }
-        }
-        frame.extend_from_slice(&[0, 0, 0, 0]);
-        frame.extend_from_slice(payload);
-        self.stream
-            .get_mut()
-            .write_all(&frame)
+        self.io
+            .send(ws::Message::Text(text.to_string().into()), &self.codec)
             .await
             .expect("failed to send a frame");
     }
@@ -290,32 +277,16 @@ impl RawWebSocketClient {
 
     /// The next frame, or `None` once the connection is gone.
     pub async fn next_frame(&mut self) -> Option<RawFrame> {
-        let opcode = self.stream.read_u8().await.ok()? & 0x0f;
-        let len = match self.stream.read_u8().await.ok()? & 0x7f {
-            126 => self.stream.read_u16().await.ok()? as usize,
-            127 => self.stream.read_u64().await.ok()? as usize,
-            len => len as usize,
-        };
-        let mut payload = vec![0; len];
-        self.stream.read_exact(&mut payload).await.ok()?;
-        Some(match opcode {
-            0x1 => RawFrame::Text(String::from_utf8(payload).expect("text frames are utf-8")),
-            0x8 => RawFrame::Close(
-                (payload.len() >= 2).then(|| u16::from_be_bytes([payload[0], payload[1]])),
-            ),
-            0x9 => RawFrame::Ping,
-            0xa => RawFrame::Pong,
-            other => panic!("unexpected frame opcode {other}"),
-        })
+        let frame = self.io.recv(&self.codec).await.ok()??;
+        Some(frame.into())
     }
 
     /// Reads frames, text ones included, until the router closes the connection. Returns the close
     /// code, or `None` when the connection ended without a close frame.
     pub async fn close_code(&mut self) -> Option<u16> {
         loop {
-            match self.next_frame().await? {
-                RawFrame::Close(code) => return code,
-                _ => continue,
+            if let RawFrame::Close(code) = self.next_frame().await? {
+                return code;
             }
         }
     }
