@@ -141,30 +141,64 @@ impl SubgraphExecutorError {
         self.into()
     }
 
-    /// How to close a client WebSocket whose operation failed with this error, when reconnecting
-    /// can fix it: the subgraph's connection was refused, lost or timed out, or the subgraph
-    /// answered with an authentication or availability status. `None` for every other error.
+    /// How to close a client WebSocket instead of sending this error as its operation's result,
+    /// when a new connection can fix it: the subgraph's connection was refused, lost or timed
+    /// out, or the subgraph answered with an authentication or availability status. `None` for
+    /// an error a new connection runs into again, like a misconfigured endpoint or a malformed
+    /// response.
     pub fn retryable_close(&self) -> Option<RetryableClose> {
         match self {
             Self::WebSocketHandshakeFailure(_, _, code)
             | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
-                Some(RetryableClose::from_subgraph_close(*code))
+                RetryableClose::from_subgraph_close(*code)
             }
             Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
                 RetryableClose::from_status(*status)
             }
-            Self::WebSocketConnectFailure(..)
-            | Self::WebSocketClientFailure(
-                WsClientError::MessageDispatcherClosed | WsClientError::SendFailed(_),
-            )
-            | Self::CircuitBreakerRejected
-            | Self::RequestFailure(_)
+            Self::InternalServerError(response) => {
+                response.status.and_then(RetryableClose::from_status)
+            }
+            // the subgraph, or the connection to it, failed or went away
+            Self::RequestFailure(_)
             | Self::ResponseFailure(_)
             | Self::RequestTimeout(_)
             | Self::RequestSlotTimeout
-            | Self::SseStreamError(_)
-            | Self::MultipartStreamError(_) => Some(RetryableClose::ServiceUnavailable),
-            _ => None,
+            | Self::ResponseBodyReadFailure(..)
+            | Self::CircuitBreakerRejected
+            | Self::WebSocketConnectFailure(..)
+            | Self::WebSocketStreamClosedEmpty(_)
+            | Self::WebSocketArbiterChannelClosed
+            | Self::WebSocketClientFailure(
+                WsClientError::MessageDispatcherClosed | WsClientError::SendFailed(_),
+            )
+            | Self::MultipartStreamError(_)
+            | Self::SseStreamError(_) => Some(RetryableClose::ServiceUnavailable),
+            // configuration, or what the subgraph sent: the same on a new connection
+            Self::EndpointParseFailure(..)
+            | Self::WebSocketEndpointBuildFailure(..)
+            | Self::EndpointExpressionBuild(..)
+            | Self::EndpointExpressionResolutionFailure(_)
+            | Self::EndpointExpressionWrongType
+            | Self::StaticEndpointNotFound
+            | Self::RequestBuildFailure(_)
+            | Self::VariablesSerializationFailure(..)
+            | Self::RequestTimeoutExpressionBuild(..)
+            | Self::TimeoutExpressionResolution(_)
+            | Self::EmptyResponseBody(..)
+            | Self::ResponseDeserializationFailure(..)
+            | Self::MalformedResponse(_)
+            | Self::InvalidContentType(..)
+            | Self::ResponseDecompressionFailure(..)
+            | Self::TlsCertificatesError(_)
+            | Self::CircuitBreakerCreationError(..)
+            | Self::UnsupportedContentTypeError(_)
+            | Self::WebSocketClientFailure(
+                WsClientError::FailedToDeserializePayload | WsClientError::SubscriptionIdExhausted,
+            )
+            | Self::MultipartBoundaryParseFailure(_)
+            | Self::HttpCallbackNoSingle
+            | Self::HttpCallbackNotConfigured
+            | Self::CostEstimatedTooExpensive => None,
         }
     }
 
@@ -278,8 +312,37 @@ mod tests {
                 1001
             )))
             .retryable_close(),
-            Some(RetryableClose::GoingAway)
+            Some(RetryableClose::ServiceUnavailable),
+            "a subgraph going away closes the client with 4503, 1001 is the router's own"
         );
+        assert_eq!(handshake_failure(Some(4400)).retryable_close(), None);
+    }
+
+    #[test]
+    fn ack_timeout_is_service_unavailable() {
+        // the router gave up waiting for connection_ack: the connection closed without a code,
+        // or with the 4504 the router closed it with, echoed back
+        for code in [None, Some(4504)] {
+            let error = handshake_failure(code);
+            assert_eq!(
+                error.retryable_close(),
+                Some(RetryableClose::ServiceUnavailable),
+                "{code:?}"
+            );
+        }
+        assert_eq!(handshake_failure(None).subgraph_status(), None);
+        assert_eq!(
+            handshake_failure(Some(4504)).subgraph_status(),
+            Some(StatusCode::GATEWAY_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn mid_stream_refusal_is_forbidden() {
+        let error = SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(
+            Some(4403),
+        ));
+        assert_eq!(error.retryable_close(), Some(RetryableClose::Forbidden));
     }
 
     #[test]
@@ -311,6 +374,14 @@ mod tests {
             SubgraphExecutorError::CircuitBreakerRejected,
             SubgraphExecutorError::RequestSlotTimeout,
             SubgraphExecutorError::SseStreamError("reset".into()),
+            SubgraphExecutorError::MultipartStreamError("reset".into()),
+            SubgraphExecutorError::WebSocketStreamClosedEmpty("ws://subgraph".into()),
+            SubgraphExecutorError::WebSocketArbiterChannelClosed,
+            SubgraphExecutorError::ResponseBodyReadFailure(
+                "reviews".into(),
+                "reset".into(),
+                Arc::default(),
+            ),
         ] {
             assert_eq!(
                 error.retryable_close(),
@@ -377,6 +448,8 @@ mod tests {
             SubgraphExecutorError::MalformedResponse(None),
             SubgraphExecutorError::UnsupportedContentTypeError("text/html".into()),
             SubgraphExecutorError::HttpCallbackNoSingle,
+            SubgraphExecutorError::EmptyResponseBody("reviews".into(), Arc::default()),
+            SubgraphExecutorError::WebSocketClientFailure(WsClientError::SubscriptionIdExhausted),
         ] {
             assert_eq!(error.retryable_close(), None, "{error}");
         }

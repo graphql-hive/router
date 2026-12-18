@@ -434,14 +434,14 @@ async fn handle_text_frame(
                       // supergraph as we speak, so we simply reject the operation request instead
                       error!(target: targets::WEBSOCKET_SERVER, "No supergraph available yet, unable to process client subscribe message");
 
-                      if close_on_retryable_error {
-                          return Some(RetryableClose::ServiceUnavailable.into());
+                      if let Some(close) = retryable_close_frame(close_on_retryable_error, Some(RetryableClose::ServiceUnavailable), &id, Some(SERVICE_UNAVAILABLE)) {
+                          return Some(close);
                       }
                       return Some(ServerMessage::error(
                           &id,
                           &[GraphQLError::from_message_and_extensions(
                               "No supergraph available yet".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
+                              GraphQLErrorExtensions::new_from_code(SERVICE_UNAVAILABLE),
                           )],
                       ));
                   };
@@ -451,14 +451,14 @@ async fn handle_text_frame(
                       // reload, or the owning plugin dropped/replaced its variant) - reject new
                       // operations on this connection rather than create work from a stale schema.
                       // a new connection selects the current supergraph.
-                      if close_on_retryable_error {
-                          return Some(RetryableClose::ServiceUnavailable.into());
+                      if let Some(close) = retryable_close_frame(close_on_retryable_error, Some(RetryableClose::ServiceUnavailable), &id, Some(SERVICE_UNAVAILABLE)) {
+                          return Some(close);
                       }
                       return Some(ServerMessage::error(
                           &id,
                           &[GraphQLError::from_message_and_extensions(
                               "Supergraph used by this connection has been retired".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
+                              GraphQLErrorExtensions::new_from_code(SERVICE_UNAVAILABLE),
                           )],
                       ));
                   }
@@ -711,25 +711,23 @@ async fn handle_text_frame(
                                               let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
                                               metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
                                           }
-                                          Ok(SubscriptionEvent::Failed { payload, retryable_close }) => {
-                                              let Some(close) = retryable_close.filter(|_| close_on_retryable_error) else {
-                                                  // the stream ends after the failure, completing the operation
-                                                  let _ = sink.send(ServerMessage::next(&id_for_loop, &payload)).await;
-                                                  metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
-                                                  continue;
-                                              };
-                                              client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let _ = sink.send(close.into()).await;
-                                              return;
+                                          Ok(SubscriptionEvent::Failed(failure)) => {
+                                              if let Some(close) = retryable_close_frame(close_on_retryable_error, failure.retryable_close, &id_for_loop, failure.error_code.as_deref()) {
+                                                  client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                                                  let _ = sink.send(close).await;
+                                                  return;
+                                              }
+                                              // the stream ends after the failure, completing the operation
+                                              let _ = sink.send(ServerMessage::next(&id_for_loop, &failure.payload)).await;
+                                              metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
                                           }
-                                          Ok(SubscriptionEvent::Error(_)) if close_on_retryable_error => {
-                                              // a supergraph reload, the new connection gets the new supergraph
+                                          Ok(SubscriptionEvent::Error { errors, retryable_close }) => {
                                               client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let _ = sink.send(RetryableClose::ServiceUnavailable.into()).await;
-                                              return;
-                                          }
-                                          Ok(SubscriptionEvent::Error(errors)) => {
-                                              client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                                              let cause = errors.first().and_then(|error| error.extensions.code.as_deref());
+                                              if let Some(close) = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause) {
+                                                  let _ = sink.send(close).await;
+                                                  return;
+                                              }
                                               let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
                                               break;
                                           }
@@ -791,6 +789,33 @@ async fn handle_text_frame(
     }
 }
 
+/// The code of the error a WebSocket operation gets when no usable supergraph is there for it.
+const SERVICE_UNAVAILABLE: &str = "SERVICE_UNAVAILABLE";
+
+/// With `close_on_retryable_error` on, the close frame that ends the connection instead of an
+/// operation's failure, when a new connection can fix the failure. The client sees nothing else
+/// of the failure, so `cause`, its error code or the status a plugin or coprocessor ended the
+/// operation with, goes into the close reason and a debug log.
+fn retryable_close_frame(
+    close_on_retryable_error: bool,
+    retryable_close: Option<RetryableClose>,
+    id: &str,
+    cause: Option<&str>,
+) -> Option<ws::Message> {
+    if !close_on_retryable_error {
+        return None;
+    }
+    let close = retryable_close?.close_code(cause);
+    debug!(
+        target: targets::WEBSOCKET_SERVER,
+        id,
+        close_code = close.code(),
+        cause,
+        "Closing the connection for the client to reconnect, instead of sending the operation's failure"
+    );
+    Some(close.into())
+}
+
 /// Sends a response that a plugin or coprocessor ended the operation with as the
 /// operation's only result.
 ///
@@ -802,10 +827,14 @@ async fn forward_early_response(
     mut response: HttpResponse,
     close_on_retryable_error: bool,
 ) -> Option<ws::Message> {
-    let retryable_close =
-        RetryableClose::from_status(response.status()).filter(|_| close_on_retryable_error);
-    if let Some(close) = retryable_close {
-        return Some(close.into());
+    let status = response.status();
+    if let Some(close) = retryable_close_frame(
+        close_on_retryable_error,
+        RetryableClose::from_status(status),
+        id,
+        Some(status.as_str()),
+    ) {
+        return Some(close);
     }
 
     let mut response_body = response.take_body();
@@ -938,8 +967,13 @@ impl PipelineError {
             .graphql
             .record_error(code, Some(supergraph_name.clone()));
 
-        if let Some(close) = self.retryable_close().filter(|_| close_on_retryable_error) {
-            return close.into();
+        if let Some(close) = retryable_close_frame(
+            close_on_retryable_error,
+            self.retryable_close(),
+            id,
+            Some(code),
+        ) {
+            return close;
         }
 
         let message = self.graphql_error_message();

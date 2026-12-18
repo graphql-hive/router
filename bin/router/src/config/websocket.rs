@@ -40,21 +40,28 @@ pub struct WebSocketConfig {
     #[serde(default)]
     pub permessage_deflate: bool,
 
-    /// Closes the connection with a code clients reconnect after when an operation fails in a
-    /// way that reconnecting can fix, instead of sending the failure as the operation's result.
+    /// Closes the connection with a code clients reconnect after, instead of sending an
+    /// operation's failure as its result, when a new connection can fix the failure.
     ///
-    /// `graphql-ws` and most other clients resubscribe their operations once they reconnect, but
-    /// treat an `error` message, or a `next` message carrying the failure, as final. Enabling
-    /// this makes such failures recoverable without client code:
+    /// `graphql-ws` and most other clients reconnect and resubscribe their operations after
+    /// these codes, but take an `error` message, or a `next` message carrying the failure, as
+    /// final. Enabling this makes such failures recoverable without client code:
     ///
-    /// - `4503` when the subgraph WebSocket connection drops or can't be established, the
-    ///   subgraph can't be reached, or the subscription is ended by a supergraph reload.
-    /// - `4403` when the subgraph refuses the connection with `4401` or `4403`, or a subgraph,
-    ///   plugin or coprocessor answers `401` or `403`.
-    /// - `1001` when the subgraph closes its connection with `1001`.
-    /// - `4503` when a subgraph, plugin or coprocessor answers `429` or a `5xx` status.
+    /// - `4503` when a subgraph connection drops, can't be established or the subgraph can't be
+    ///   reached, when a supergraph reload ends a subscription or no usable supergraph is loaded,
+    ///   or when a subgraph, plugin or coprocessor answers `408`, `429` or a `5xx` status.
+    /// - `4403` when a subgraph answers `401` or `403`, or a plugin or coprocessor ends the
+    ///   operation with one, so the client can reconnect with new credentials. `graphql-ws`
+    ///   gives up after `4401`, but retries `4403`.
     ///
-    /// Closing ends every operation on the connection, and clients resubscribe all of them.
+    /// A subgraph's own close code is read as the status it stands for (`4403` is `403`), except
+    /// `4401`, which means the router broke the protocol and gives `4503`. Failures a new
+    /// connection runs into again, like a `400`, are still sent as the result. The close reason
+    /// names the failure's error code.
+    ///
+    /// Closing ends every operation on the connection, queries and mutations included, and
+    /// clients resubscribe all of them. A `429` closes too: clients then reconnect into the rate
+    /// limit, though `graphql-ws` waits longer before every retry.
     ///
     /// By default, failures are sent as the operation's result and the connection stays open.
     #[serde(default)]

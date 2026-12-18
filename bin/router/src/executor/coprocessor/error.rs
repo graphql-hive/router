@@ -1,5 +1,6 @@
 use crate::config::coprocessor::CoprocessorProtocol;
 use crate::executor::executors::error::TlsCertificatesError;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::vrl::expressions::ExpressionCompileError;
 use http::header::ToStrError;
 use http::uri::InvalidUri;
@@ -150,5 +151,43 @@ impl CoprocessorError {
 
     pub fn error_code(&self) -> &'static str {
         self.into()
+    }
+
+    /// How to close a client WebSocket instead of sending this error as its operation's result,
+    /// when a new connection can fix it: the coprocessor can't be reached, timed out or answered
+    /// with an availability status. A `401` or `403` from the coprocessor refuses the router, not
+    /// the client's credentials, so it is not a `4403`.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        match self {
+            Self::RequestExecutionFailure(_)
+            | Self::RequestTimeout { .. }
+            | Self::ResponseBodyReadFailure(_) => Some(RetryableClose::ServiceUnavailable),
+            Self::UnexpectedStatus(status) => RetryableClose::from_status(*status)
+                .filter(|close| *close == RetryableClose::ServiceUnavailable),
+            Self::UnsupportedProtocol { .. }
+            | Self::TlsRequiresHttps(_)
+            | Self::TlsConfig(_)
+            | Self::InvalidUnixRequestPath(_)
+            | Self::EndpointParseFailure(..)
+            | Self::RequestBuildFailure(_)
+            | Self::InvalidContentEncodingHeader(_)
+            | Self::UnsupportedStackedContentEncoding(_)
+            | Self::UnsupportedContentEncoding(_)
+            | Self::ResponseDecompressionFailure { .. }
+            | Self::ConditionCompile(_)
+            | Self::ConditionEvaluation(_)
+            | Self::RequestBodyRead(_)
+            | Self::InvalidUtf8Body { .. }
+            | Self::ResponseDeserialize(_)
+            | Self::UnsupportedVersion(_)
+            | Self::InvalidHeaderName(_)
+            | Self::InvalidHeaderValue(_)
+            | Self::InvalidMethod(_)
+            | Self::InvalidPath(_)
+            | Self::ForbiddenStageMutation { .. }
+            | Self::ForbiddenContextMutation { .. }
+            | Self::RequestContextError(_)
+            | Self::InvalidStageBody { .. } => None,
+        }
     }
 }
