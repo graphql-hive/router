@@ -648,6 +648,8 @@ mod websocket {
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
 
+    use crate::testkit::{get_available_port, websocket::RawWebSocketClient};
+
     use super::*;
 
     #[ntex::test]
@@ -888,5 +890,88 @@ mod websocket {
         }
 
         request_stage_mock.assert_async().await;
+    }
+
+    /// A router whose coprocessor at `coprocessor_url` runs the `graphql.request` stage, with
+    /// `websocket.close_on_retryable_error` on.
+    async fn router_closing_on_retryable_errors(
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        coprocessor_url: &str,
+    ) -> TestRouter<crate::testkit::Started> {
+        TestRouter::builder()
+            .with_subgraphs(subgraphs)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                websocket:
+                  enabled: true
+                  close_on_retryable_error: true
+                coprocessor:
+                  url: {coprocessor_url}
+                  protocol: http1
+                  stages:
+                    graphql:
+                      request: {{}}
+                "#
+            ))
+            .build()
+            .start()
+            .await
+    }
+
+    /// The close code the router ends the connection with after a coprocessor `graphql.request`
+    /// break with `status`.
+    async fn close_code_after_break(status: u16) -> Option<u16> {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut coprocessor = TestCoprocessor::new().await;
+        let host = coprocessor.host_with_port();
+        let request_stage_mock = coprocessor
+            .mock_stage("graphql.request")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json!({"version": 1, "control": { "break": status }}).to_string())
+            .expect(1)
+            .create();
+        let router =
+            router_closing_on_retryable_errors(&subgraphs, &format!("http://{host}/coprocessor"))
+                .await;
+
+        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
+        client.init().await;
+        client.subscribe("1", "{ topProducts { name } }").await;
+        let code = client.close_code().await;
+
+        request_stage_mock.assert_async().await;
+        code
+    }
+
+    #[ntex::test]
+    async fn websocket_operation_closes_on_coprocessor_break_with_503() {
+        assert_eq!(close_code_after_break(503).await, Some(4503));
+    }
+
+    #[ntex::test]
+    async fn websocket_operation_closes_on_coprocessor_break_with_401() {
+        assert_eq!(close_code_after_break(401).await, Some(4403));
+    }
+
+    #[ntex::test]
+    async fn websocket_operation_closes_when_the_coprocessor_is_unreachable() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let unreachable = format!("http://127.0.0.1:{}/coprocessor", get_available_port());
+        let router = router_closing_on_retryable_errors(&subgraphs, &unreachable).await;
+
+        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
+        client.init().await;
+        client.subscribe("1", "{ topProducts { name } }").await;
+        let closed = client.until_close().await;
+
+        assert_eq!(closed.code, Some(4503));
+        assert_eq!(
+            closed.reason.as_deref(),
+            Some("Service unavailable: COPROCESSOR_REQUEST_EXECUTION_FAILURE")
+        );
     }
 }
