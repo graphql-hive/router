@@ -653,6 +653,30 @@ async fn sibling_defers_share_a_list_below_the_root() {
 }
 
 #[ntex::test]
+/// Two deferred copies of one list, each with a deferred fragment written the same way: each
+/// copy's fragment gets its own block, so the second copy's `reviews` come too.
+async fn same_nested_defer_under_two_deferred_copies() {
+    let parts = demo()
+        .await
+        .run(
+            "{ ... @defer { a: topProducts(first: 1) { ... @defer { reviews { id } } } } ... @defer { b: topProducts(first: 1) { ... @defer { reviews { id } } } } }",
+            None,
+            Plain::Stripped,
+        )
+        .await;
+    assert_snapshot!(parts, @r#"
+    {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
+    {"pending":[{"id":"2","path":["a",0]}],"incremental":[{"id":"0","data":{"a":[{}]}}],"completed":[{"id":"0"}]}
+    {"pending":[{"id":"3","path":["b",0]}],"incremental":[{"id":"1","data":{"b":[{}]}}],"completed":[{"id":"1"}]}
+    {"incremental":[{"id":"2","data":{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}}],"completed":[{"id":"2"}]}
+    {"incremental":[{"id":"3","data":{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}}],"completed":[{"id":"3"}]}
+    products: query($_v0:Int){a:topProducts(first:$_v0){__typename upc}} {"_v0":1}
+    products: query($_v0:Int){b:topProducts(first:$_v0){__typename upc}} {"_v0":1}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    "#);
+}
+
+#[ntex::test]
 /// Bundle items have no key: the deferred `quantity` comes with the primary part's `bundle`
 /// (one call), but still in the deferred part.
 async fn deferred_fields_of_an_unkeyed_list_come_with_it() {

@@ -103,7 +103,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn root_block(&mut self, id: u32) -> u32 {
         let next = self.plan.defers.len() as u32;
-        let b = *self.defer_walk.ids.entry((id, 0)).or_insert(next);
+        let key = self.defer_walk.key(id, self.defer_walk.cur);
+        let b = *self.defer_walk.ids.entry(key).or_insert(next);
         if b == next {
             self.plan.defers.push(Defer {
                 inline: id,
@@ -470,12 +471,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// The block of the `... @defer` `e` comes from, made at `e`'s place when it's the first
     fn block(&mut self, c: SelectionContext, e: &Escape) -> u32 {
         let parent = self.plan.fetches[c.fetch as usize].defer;
-        // ponytail: one block per fragment, the same fragment at two paths
-        // shares it; key by (fragment, path of the `... @defer`) if that matters
+        let key = self.defer_walk.key(e.defer, parent);
         let b = *self
             .defer_walk
             .ids
-            .entry((e.defer, 0))
+            .entry(key)
             .or_insert(self.plan.defers.len() as u32);
         if b as usize == self.plan.defers.len() {
             self.plan.defers.push(Defer {
@@ -592,7 +592,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         {
             return Some(found);
         }
-        let own = self.defer_walk.ids.get(&(e.defer, 0)).copied();
+        let own = self
+            .defer_walk
+            .ids
+            .get(&self.defer_walk.key(e.defer, part))
+            .copied();
         (0..self.plan.defers.len() as u32)
             .filter(|&b| Some(b) != own && self.plan.defers[b as usize].parent == part)
             .flat_map(|b| self.block_fetches(b, e.sg, path))
@@ -894,7 +898,7 @@ type MemoKey = (u32, SubgraphId, u32, u32);
 pub(super) struct DeferWalk {
     /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
     pub(super) off: u32,
-    /// (inline fragment, plain path) -> block
+    /// (inline fragment, enclosing block) -> block
     ids: FxMap<(u32, u32), u32>,
     /// (block, subgraph, path) -> fetch
     pub(super) memo: FxMap<MemoKey, u32>,
@@ -907,6 +911,21 @@ pub(super) struct DeferWalk {
     pub(super) later: Vec<DeferredRoot>,
     /// the block `defer_in_primary` is planning into another part's fetch, `NONE` else
     reader: u32,
+}
+
+impl DeferWalk {
+    /// `ids`' key for fragment `frag` in block `parent`. Identical selections are one set, so
+    /// `a { ... @defer { x } }` and `b { ... @defer { x } }` share the fragment: in two deferred
+    /// parts each gets a block of its own, as a block has one parent and the executor sends a
+    /// block's data only below it. A block under the primary part serves every copy (anything
+    /// is below the primary), so the fragment keeps that one
+    fn key(&self, frag: u32, parent: u32) -> (u32, u32) {
+        if self.ids.contains_key(&(frag, NONE)) {
+            (frag, NONE)
+        } else {
+            (frag, parent)
+        }
+    }
 }
 
 impl Default for DeferWalk {
