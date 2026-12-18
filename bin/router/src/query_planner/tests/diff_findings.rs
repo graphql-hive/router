@@ -1243,3 +1243,56 @@ fn deferred_copy_split_between_subgraphs_shares_their_requests() -> Result<(), B
     ");
     Ok(())
 }
+
+/// A `@defer` in a `@defer`, both with `posts`, the outer one's under `@skip`: the inner copy
+/// read `posts` in a request of its own, laid over the outer one's by position. It goes in the
+/// outer block's request now, under its own condition: the inner block comes after it anyway
+#[test]
+fn nested_deferred_copy_of_a_root_field_shares_the_enclosing_request() -> Result<(), Box<dyn Error>>
+{
+    let q = "query($c1: Boolean!, $c2: Boolean!) { ... @defer { posts @skip(if: $c1) { id likes } ... @skip(if: $c2) @defer { posts { id likes } } } }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    variables
+      $c1: Boolean!, $c2: Boolean!
+
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] a               [0]
+
+    [0] b
+      defer
+        [0] at (root)
+      out
+        { posts @skip(if: $c1) { ..._s2 } ... @skip(if: $c2) { posts { ..._s2 } } }
+        fragment _s2 on Post { id __typename }
+      vars
+        $c1, $c2
+
+    [1] a   after [0]
+      defer
+        [0] at (root)
+      merge
+        posts.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { ... on Post @skip(if: $c1) { likes } }
+      vars
+        $c1
+
+    [2] a   after [0]
+      defer
+        [1] at (root)
+      merge
+        posts.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { ... on Post @skip(if: $c2) { likes } }
+      vars
+        $c2
+    ");
+    Ok(())
+}

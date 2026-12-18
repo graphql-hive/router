@@ -200,19 +200,30 @@ impl<'s, 'o> Planner<'s, 'o> {
             return (f, Some((n, depth)));
         }
         let owners = self.s.owners(fd);
-        // the primary has this response key from an owner that can get the whole copy, under
-        // other conditions: the copy goes in that request too, so the subgraph reads the field
+        // the primary (or a block this one is in) has this response key from an owner that can
+        // get the copy or part of it, under other conditions: the copy goes in that request too, so the subgraph reads the field
         // once. Two requests would be two reads, put together by position
         let key = self.op.fields[fid as usize].key;
-        if let Some(&f) = owners
+        // the primary's requests, then those of the blocks this one is in: it comes after them
+        let mut mine: Vec<u32> = owners
             .iter()
             .filter_map(|g| self.root_memo.get(g))
-            .find(|&&f| {
-                let g = self.plan.fetches[f as usize].sg;
-                self.reads_key(self.plan.fetches[f as usize].root, key)
-                    && (set == NONE || self.reach(g, t, set) || self.owns_some(g, t, set))
-            })
-        {
+            .copied()
+            .collect();
+        let mut e = self.plan.defers[b as usize].parent;
+        while e != NONE {
+            mine.extend(
+                owners
+                    .iter()
+                    .filter_map(|&g| self.defer_walk.roots.get(&(g, e))),
+            );
+            e = self.plan.defers[e as usize].parent;
+        }
+        if let Some(&f) = mine.iter().find(|&&f| {
+            let g = self.plan.fetches[f as usize].sg;
+            self.reads_key(self.plan.fetches[f as usize].root, key)
+                && (set == NONE || self.reach(g, t, set) || self.owns_some(g, t, set))
+        }) {
             return (f, None);
         }
         let pref = owners
