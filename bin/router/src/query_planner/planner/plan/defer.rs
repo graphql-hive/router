@@ -1034,6 +1034,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
             self.note_unit_objs(n, unit, e.at);
         }
+        // a split per branch would keep the field for the branch written outside the
+        // `... @defer` only, and these objects would never get it
+        self.unsplit.insert(f);
         true
     }
 

@@ -1296,3 +1296,31 @@ fn nested_deferred_copy_of_a_root_field_shares_the_enclosing_request() -> Result
     ");
     Ok(())
 }
+
+/// A field written under one union member and deferred under the other, with both members
+/// returning one entity type: the fetch the first part has for it takes the other member's
+/// objects too, and stays one fetch so they all get the field.
+#[test]
+fn field_plain_under_one_union_member_and_deferred_under_another() -> Result<(), Box<dyn Error>> {
+    let q = "{ owner { ... on Shop { account { id tags email } } ... on Person { account { id tags ... @defer { email } } } } }";
+    insta::assert_snapshot!(plan_in("defer-union-plain-and-deferred-field", q)?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { owner { ... on Shop { account { ..._s5 } } ... on Person { account { ..._s5 } } __typename } }
+        fragment _s5 on Account { id __typename }
+
+    [1] b   after [0]
+      merge
+        owner.account
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { tags email }
+    ");
+    Ok(())
+}

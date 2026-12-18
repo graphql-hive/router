@@ -1038,3 +1038,27 @@ async fn same_key_other_arguments_in_another_deferred_fetch() {
     g_b1002edc1deac73b: {f_922b319783fe44b3{...on T_8811f18bde9cd8cb{f_661b4ebfe1fd4f84{..._s5}} ...on T_46d0195c96bf5f96{f_661b4ebfe1fd4f84{..._s5}} __typename}} fragment _s5 on T_500814ecdfc937d2{__typename f_891e20d3d0e58e07}
     "#);
 }
+
+// a field written under one union member and deferred under the other
+
+#[ntex::test]
+/// The deferred copy's objects get the field from the first part's fetch.
+async fn field_plain_under_one_union_member_and_deferred_under_another() {
+    let data = json!({
+        "a": { "query": { "owner": { "__typename": "Person", "account": { "__typename": "Account", "id": "1" } } } },
+        "b": { "entities": [{ "__typename": "Account", "id": "1", "tags": ["x"], "email": "e@x" }] }
+    });
+    let setup = start_full(&path("union-plain-deferred"), mocks(data), "").await;
+    let run = setup
+        .check(
+            "{ owner { ... on Shop { account { id tags email } } ... on Person { account { id tags ... @defer { email } } } } }",
+            None,
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{"owner":{"account":{"id":"1","tags":["x"]}}},"pending":[{"id":"0","path":["owner","account"]}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"email":"e@x"}}],"completed":[{"id":"0"}]}
+    a: {owner{...on Shop{account{..._s5}} ...on Person{account{..._s5}} __typename}} fragment _s5 on Account{id __typename}
+    b: query($representations:[_Any!]!){_entities(representations:$representations){...on Account{tags email}}} {"representations":[{"__typename":"Account","id":"1"}]}
+    "#);
+}
