@@ -274,9 +274,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             let (f, reused) = self.defer_root(fid, fd);
             if reused {
                 defer = self.plan.defers[self.defer_walk.cur as usize].inline;
-                // that fetch has it whole, unconditionally: no conditions (a `@defer(if:)`'s
+                // that fetch has all of it, unconditionally: no conditions (a `@defer(if:)`'s
                 // too), it reads that very field
-                if self.root_has_whole(f, fid) {
+                if self.root_covers(f, fid) {
                     (wraps, conds) = (&[], NONE);
                 }
             }

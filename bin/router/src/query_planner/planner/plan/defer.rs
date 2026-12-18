@@ -228,16 +228,44 @@ impl<'s, 'o> Planner<'s, 'o> {
         None
     }
 
-    /// Root fetch `f` has root field `fid` right at its root, written the same, with its whole
-    /// selection
-    pub(super) fn root_has_whole(&self, f: u32, fid: u32) -> bool {
+    /// Root fetch `f` has root field `fid` right at its root, written the same, with all of
+    /// `fid`'s selection in it unconditionally (maybe more)
+    pub(super) fn root_covers(&self, f: u32, fid: u32) -> bool {
+        let set = self.op.fields[fid as usize].set;
         self.plan
             .children(self.plan.fetches[f as usize].root)
             .any(|n| {
                 matches!(self.plan.nodes[n as usize].kind,
                 SelectionKind::Field(x) if self.same_written(x, fid))
-                    && self.same_subtree(n, fid)
+                    && (set == NONE || self.node_covers(n, set))
             })
+    }
+
+    /// Every field of `set` is right below node `n`, written the same, all the way down. A
+    /// fragment in `set` says no
+    fn node_covers(&self, n: u32, set: u32) -> bool {
+        let op = self.op;
+        op.set(set).iter().all(|&sel| {
+            let Sel::Field(x) = sel else {
+                return false;
+            };
+            let fx = &op.fields[x as usize];
+            if fx.name == self.s.typename {
+                return true;
+            }
+            let found = |m: u32| match self.plan.nodes[m as usize].kind {
+                SelectionKind::Field(y) if self.same_written(x, y) => {
+                    fx.set == NONE || self.node_covers(m, fx.set)
+                }
+                _ => false,
+            };
+            self.plan
+                .children(n)
+                .any(|m| match self.plan.nodes[m as usize].kind {
+                    SelectionKind::Shared(r, _) => self.plan.children(r).any(found),
+                    _ => found(m),
+                })
+        })
     }
 
     /// Another block's root fetch (the first one) with root field `fid` written the same and its

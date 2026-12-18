@@ -991,6 +991,25 @@ fn same_key_other_arguments_in_another_deferred_fetch() -> Result<(), Box<dyn Er
         ... on T_500814ecdfc937d2 {
           f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { f_36b13dfbb5214d6e }
         }
+
+    ");
+    Ok(())
+}
+
+/// The primary's `crates` selects more than the `... @defer(if: $c)` copy, but all the copy
+/// has: the copy reads the primary's `code` instead of fetching it again through the key
+#[test]
+fn conditionally_deferred_copy_of_part_of_a_root_field_the_primary_has(
+) -> Result<(), Box<dyn Error>> {
+    let q = "query($c: Boolean!) { crates { code part { id } } ... @defer(if: $c) { crates { code } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { crates { code part { id } } ... @include(if: $__none_0) { crates { code } } }
     ");
     Ok(())
 }
