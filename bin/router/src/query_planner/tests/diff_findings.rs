@@ -1454,3 +1454,54 @@ fn deferred_root_field_with_a_spread_reads_the_primary() -> Result<(), Box<dyn E
     ");
     Ok(())
 }
+
+/// In a mutation with more than one field, `rank` (no requirements) and `score` (needs `bio`
+/// from `b` first) of the second field went to `c` in two requests: fetches never moved to a
+/// later wave in such a mutation. They do now, within their own field: one request to `c`
+#[test]
+fn mutation_field_fetches_to_one_subgraph_wait_to_go_together() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("mutation { x: m { bio } a5: m { a6: rank id: score } }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               -
+      [3] b               [2]
+      [4] c               [2], [3]
+
+    [0] a
+      out
+        { x: m { __typename id_811c9dc5: id } }
+      mutation
+
+    [1] b   after [0]
+      merge
+        x
+      in
+        ... on User { __typename id_811c9dc5: id }
+      out
+        ... on User { bio }
+
+    [2] a
+      out
+        { a5: m { __typename id_811c9dc5: id } }
+      mutation
+
+    [3] b   after [2]
+      merge
+        a5
+      in
+        ... on User { __typename id_811c9dc5: id }
+      out
+        ... on User { bio }
+
+    [4] c   after [2], [3]
+      merge
+        a5
+      in
+        ... on User { __typename id_811c9dc5: id bio }
+      out
+        ... on User { a6: rank id: score }
+    ");
+    Ok(())
+}

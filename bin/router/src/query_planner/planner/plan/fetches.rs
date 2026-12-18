@@ -558,10 +558,6 @@ impl<'s, 'o> Planner<'s, 'o> {
         d
     }
 
-    /// Moves an entity fetch to a later wave when another request to the same
-    /// subgraph runs there, so the two merge. Never past the last wave, never
-    /// past anything waiting on it.
-    // ponytail: skipped for mutations (keeping root order is simpler that way)
     /// Entity fetches to one subgraph at the same place, in the same wave: one
     /// `_entities` call, not two (mostly a field kept apart for its @requires
     /// and the plain fetch next to it).
@@ -750,11 +746,20 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
     }
 
+    /// Moves an entity fetch to a later wave when another request to the same
+    /// subgraph runs there, so the two merge. Never past the last wave, never
+    /// past anything waiting on it, never to the next mutation field.
     pub(super) fn delay_to_batch(&mut self, entity_reuse: bool) {
-        // mutation fields run one after another: nothing moves past the next one
-        if self.op.mutation && self.plan.fetches.iter().filter(|x| !x.is_entity()).count() > 1 {
-            return;
-        }
+        // mutation fields run one after another: nothing moves to the next one's root fetch
+        let mut roots: Vec<u32> = if self.op.mutation {
+            (self.plan.fetches.iter())
+                .filter(|x| x.parent == NONE)
+                .map(|x| x.wave)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        roots.sort_unstable();
         let n = self.plan.fetches.len();
         // what waits on each fetch: `waiting[start[f]..start[f + 1]]`
         let mut start = vec![0u32; n + 1];
@@ -811,6 +816,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .min()
                 .unwrap_or(self.plan.max_wave + 1);
             let x = &self.plan.fetches[f as usize];
+            // the root fetch of `f`'s own mutation field, then the next field's
+            let mut r = f;
+            while self.plan.fetches[r as usize].parent != NONE {
+                r = self.plan.fetches[r as usize].parent;
+            }
+            let own = self.plan.fetches[r as usize].wave;
+            let next_root = roots[roots.partition_point(|&w| w <= own)..].first();
+            let limit = next_root.map_or(limit, |&w| limit.min(w));
             // the last wave after this one, before anything waits on it, with
             // a request to the same subgraph (they all end up in that one)
             let i = waves.partition_point(|&(g, d, w)| (g, d, w) <= (x.sg, x.defer, x.wave));
@@ -824,6 +837,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             let Some(w) = to else { continue };
             self.plan.fetches[f as usize].wave = w;
+        }
+        // ponytail: group moves don't know mutation order, so they stay off with more than one
+        // mutation field; pass the next field's wave to `push_to` if it matters
+        if roots.len() > 1 {
+            return;
         }
         self.merge_groups(&waiting, copies.as_ref());
     }
