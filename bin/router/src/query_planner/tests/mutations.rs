@@ -1855,10 +1855,7 @@ fn copy_in_a_fragment_with_other_directives_runs_with_the_first() -> Result<(), 
 
     [0] a
       out
-        {
-          create: addProduct(input: {name: "new", price: 1}) { id }
-          create: addProduct(input: {name: "new", price: 1}) { __typename id }
-        }
+        { create: addProduct(input: {name: "new", price: 1}) { id __typename } }
       mutation
 
     [1] b   after [0]

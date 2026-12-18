@@ -1385,3 +1385,17 @@ fn deferred_fetch_below_a_field_two_fetches_bring() -> Result<(), Box<dyn Error>
     ");
     Ok(())
 }
+
+/// A router-only directive on a field, fragment or spread doesn't make it another selection: the
+/// copies merge just like without it, `@defer` copies included
+#[test]
+fn router_only_directives_dont_split_selections() -> Result<(), Box<dyn Error>> {
+    let bare = plan(
+        "query($c: Boolean!) { strictUsers { friends { profile { a @include(if: $c) } ... @defer { profile { a } } } } }",
+    )?;
+    let tagged = plan(
+        "query($c: Boolean!) { strictUsers @audit { friends @audit(x: 1) { profile { a @audit(x: 2) @include(if: $c) } ... @defer @audit { profile @audit { a @audit(x: 1) } } } } }",
+    )?;
+    assert_eq!(bare, tagged);
+    Ok(())
+}

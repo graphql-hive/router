@@ -284,9 +284,17 @@ impl<'a> Build<'_, '_, 'a> {
 
     /// The signature of `raw`, the same for texts that only differ in whitespace, commas,
     /// comments or, with `args` (where its `(...)` sits in `raw`), argument order
-    fn sig(&mut self, op: &mut Op<'a>, raw: &'a str, args: Option<(usize, usize)>) -> u32 {
+    /// `like`: what `raw` is compared as, when a router-only directive in it is left out
+    fn sig(
+        &mut self,
+        op: &mut Op<'a>,
+        raw: &'a str,
+        args: Option<(usize, usize)>,
+        like: Option<&str>,
+    ) -> u32 {
         // `\` or `"""`: a string can be written other ways too
-        let plain = args.is_none()
+        let plain = like.is_none()
+            && args.is_none()
             && !raw
                 .bytes()
                 .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | b'\\' | 0xEF))
@@ -302,7 +310,7 @@ impl<'a> Build<'_, '_, 'a> {
         }
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
-        canonical(&mut out, raw, args, &mut self.arg_starts);
+        canonical(&mut out, like.unwrap_or(raw), args, &mut self.arg_starts);
         let id = if let Some(&first) = self.written.get(out.as_str()) {
             op.sigs.intern(first)
         } else if let Some(id) = op.sigs.get(&out) {
@@ -323,7 +331,9 @@ impl<'a> Build<'_, '_, 'a> {
                 let name = span_of(src, s.name);
                 let dirs = drop_always(src, s.dirs_span);
                 let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
-                let code = 3 << 60 | self.sig(op, &src[name.0 as usize..end as usize], None) as u64;
+                let like = cut_gap(src, name.1, dirs);
+                let raw = &src[name.0 as usize..end as usize];
+                let code = 3 << 60 | self.sig(op, raw, None, like.as_deref()) as u64;
                 self.spread_names.push(s.name);
                 op.spreads.push(Spread { frag: NONE, dirs });
                 (Sel::Spread(op.spreads.len() as u32 - 1), code)
@@ -334,7 +344,7 @@ impl<'a> Build<'_, '_, 'a> {
                 let dirs = drop_always(src, inl.dirs_span);
                 let set = self.set(inl.set, op);
                 let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
-                let d = self.sig(op, op.text(dirs), None) as u64;
+                let d = self.sig(op, op.text(dirs), None, None) as u64;
                 let code = 2 << 60 | self.cons3([c, d, op.set_sig[set as usize] as u64]) as u64;
                 op.inlines.push(Inline { cond, dirs, set });
                 (Sel::Inline(op.inlines.len() as u32 - 1), code)
@@ -372,16 +382,18 @@ impl<'a> Build<'_, '_, 'a> {
             let at = first.0 as usize;
             (args.0 as usize - at, args.1 as usize - at)
         });
-        // directives the subgraphs never see (only `@include` / `@skip` go out) don't make it
-        // another field: with no live condition among them, the signature ends before them.
-        // ponytail: a live condition next to a router-only directive still signs the whole
-        // text, rebuild the text without the others if that shows up
-        let end = if dirs.0 != dirs.1 && !live_cond(&src[dirs.0 as usize..dirs.1 as usize]) {
-            name_span.1.max(args.1)
-        } else {
-            end
-        };
-        let sig = self.sig(op, &src[first.0 as usize..end as usize], sorted);
+        let like = cut_gap(src, name_span.1.max(args.1), dirs).map(|d| {
+            format!(
+                "{}{d}",
+                &src[first.0 as usize..name_span.1.max(args.1) as usize]
+            )
+        });
+        let sig = self.sig(
+            op,
+            &src[first.0 as usize..end as usize],
+            sorted,
+            like.as_deref(),
+        );
         let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
             u64::MAX
@@ -570,21 +582,59 @@ fn never(dirs: &str) -> bool {
     false
 }
 
-/// Only `@include(if: true)` / `@skip(if: false)`: always there, just like without. Done before
-/// the selection's signature is taken, so it matches the same selection written bare.
+/// Only `@include(if: true)` / `@skip(if: false)`: always there, just like without. Directives
+/// only the router knows (all but `@include`, `@skip`, `@defer`) never reach a subgraph, so the
+/// span is cut down to the others. Done before the selection's signature is taken, so it matches
+/// the same selection written bare.
 fn drop_always(src: &str, dirs: Span) -> Span {
+    let dirs = plan_dirs(src, dirs);
     if dirs.0 == dirs.1 || !always(&src[dirs.0 as usize..dirs.1 as usize]) {
         return dirs;
     }
     (dirs.0, dirs.0)
 }
 
-/// An `@include` / `@skip` in `dirs` that isn't always on
-fn live_cond(dirs: &str) -> bool {
-    use super::cond::{parse_dir, Value};
-    super::plan::cond_dir_ranges(dirs).into_iter().any(
-        |(a, b)| !matches!(parse_dir(&dirs[a..b]), Some((include, Value::Lit(v))) if v == include),
-    )
+/// ` <dirs>`, when something other than blanks sits between `from` (where the selection's name
+/// or arguments end) and `dirs`: directives `plan_dirs` cut off, left out of the signature
+fn cut_gap(src: &str, from: u32, dirs: Span) -> Option<String> {
+    if dirs.0 == dirs.1 {
+        return None;
+    }
+    let gap = &src[from as usize..dirs.0 as usize];
+    gap.bytes()
+        .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
+        .then(|| format!(" {}", &src[dirs.0 as usize..dirs.1 as usize]))
+}
+
+/// `dirs` from its first `@include` / `@skip` / `@defer` to its last one.
+/// ponytail: a router-only directive between two of them stays in the span (and the signature),
+/// cut it out of the text if that shows up
+fn plan_dirs(src: &str, dirs: Span) -> Span {
+    if dirs.0 == dirs.1 {
+        return dirs;
+    }
+    let text = &src[dirs.0 as usize..dirs.1 as usize];
+    let mut lx = Lex::new(text);
+    let mut kept: Option<(usize, usize)> = None;
+    while lx.tk != Tk::Eof {
+        if lx.tk != Tk::P(b'@') {
+            lx.bump();
+            continue;
+        }
+        let start = lx.start;
+        lx.bump();
+        let plan = lx.is("include") || lx.is("skip") || lx.is("defer");
+        lx.bump();
+        if lx.tk == Tk::P(b'(') {
+            lx.skip_group();
+        }
+        if plan {
+            kept = Some((kept.map_or(start, |k| k.0), lx.prev_end()));
+        }
+    }
+    kept.map_or((dirs.0, dirs.0), |(a, b)| {
+        (dirs.0 + a as u32, dirs.0 + b as u32)
+    })
 }
 
 /// Nothing but `@include(if: true)` / `@skip(if: false)` in `dirs`
