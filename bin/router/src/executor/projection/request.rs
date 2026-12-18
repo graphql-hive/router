@@ -105,21 +105,26 @@ impl OperationRun<'_, '_> {
     }
 
     /// The value of rep field `f` in the object at `first`: its own cell, else the first of
-    /// its aliased ones that's there (`RepresentationField::fallback_cells`).
+    /// its aliased ones that's there (`RepresentationField::fallbacks`), with the field it was
+    /// read as: what's below it is laid out as that one's
     #[inline]
-    pub(crate) fn rep_cell(&self, f: &RepresentationField, first: u32) -> Cell {
+    pub(crate) fn rep_cell<'f>(
+        &self,
+        f: &'f RepresentationField,
+        first: u32,
+    ) -> (Cell, &'f RepresentationField) {
         if f.field == NO_FIELD {
-            return Cell::Missing;
+            return (Cell::Missing, f);
         }
         let cell = self.arena.cells[(first + f.field as u32) as usize];
-        if cell != Cell::Missing || f.fallback_cells.is_empty() {
-            return cell;
+        if cell != Cell::Missing || f.fallbacks.is_empty() {
+            return (cell, f);
         }
-        f.fallback_cells
+        f.fallbacks
             .iter()
-            .map(|&a| self.arena.cells[(first + a as u32) as usize])
-            .find(|c| *c != Cell::Missing)
-            .unwrap_or(Cell::Missing)
+            .map(|a| (self.arena.cells[(first + a.field as u32) as usize], a))
+            .find(|c| c.0 != Cell::Missing)
+            .unwrap_or((Cell::Missing, f))
     }
 
     /// Writes `,"name":value` for each field; `false` when a key field is missing. A null one
@@ -133,7 +138,7 @@ impl OperationRun<'_, '_> {
     ) -> bool {
         let mut comma = comma;
         for f in fields {
-            let cell = self.rep_cell(f, first);
+            let (cell, f) = self.rep_cell(f, first);
             if cell == Cell::Missing && !f.nullable {
                 return false;
             }
@@ -218,7 +223,7 @@ impl OperationRun<'_, '_> {
         mut h: u64,
     ) -> Option<u64> {
         for f in fields {
-            let cell = self.rep_cell(f, first);
+            let (cell, f) = self.rep_cell(f, first);
             if cell == Cell::Missing && !f.nullable {
                 return None;
             }

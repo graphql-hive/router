@@ -817,3 +817,37 @@ type Item @join__type(graph: A, key: "sku") @join__type(graph: B, key: "sku") {
     );
     assert_eq!(out, r#"{"data":{"items":[{"name":"none"}]}}"#);
 }
+
+#[test]
+fn a_requires_input_under_a_per_type_alias_is_read_as_laid_out_there() {
+    // `f` is `X` on `P` and `Y` on `Q`: the `f { k }` `P.n` requires goes under an alias for
+    // `P`'s type, beside `Q`'s plain `f { z }`. `k` is read below the alias, not as `Q`'s `f`
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { items: [Item!]! @join__field(graph: A) }
+union Item @join__type(graph: A) @join__unionMember(graph: A, member: "P") @join__unionMember(graph: A, member: "Q") = P | Q
+type P @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  f: X @join__field(graph: A) @join__field(graph: B, external: true)
+  n: String @join__field(graph: B, requires: "f { k }")
+}
+type Q @join__type(graph: A) { f: Y }
+type X @join__type(graph: A) @join__type(graph: B) { k: String }
+type Y @join__type(graph: A) { z: String }
+"#;
+    let (sent, out) = run_sent(
+        SDL,
+        "{ items { ... on P { n } ... on Q { f { z } } } }",
+        r#"{"data":{"items":[{"__typename":"P","id":"1","f_811c9dc5_1":{"k":"k1"}},{"__typename":"Q","f":{"z":"z1"}}]}}"#,
+        r#"{"data":{"_entities":[{"n":"n1"}]}}"#,
+    );
+    let root = sent.iter().find(|b| !b.contains("_entities")).unwrap();
+    assert!(root.contains("f_811c9dc5_1:f{k}"), "{root}");
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(entities.contains(r#""f":{"k":"k1"}"#), "{entities}");
+    assert_eq!(out, r#"{"data":{"items":[{"n":"n1"},{"f":{"z":"z1"}}]}}"#);
+}

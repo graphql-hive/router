@@ -604,46 +604,53 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let mut out_key = Vec::new();
             json_string(&mut out_key, name);
             out_key.push(b':');
-            let child = if field == NO_FIELD {
-                NO_CLASS
-            } else {
-                self.classes_out[fc as usize].keys[field as usize].child
-            };
             // written already (a key and a @requires under the same field): add what's new
             // below it, `f { a }` + `f { b }` sends `f { a b }`
             if let Some(i) = out
                 .iter()
                 .position(|f| f.json_key.as_ref() == out_key.as_slice())
             {
-                if child != NO_CLASS {
-                    let mut fields = std::mem::take(&mut out[i].fields).into_vec();
-                    self.rep_fields(sub, child, nullable, &mut fields);
-                    out[i].fields = fields.into();
-                    if !sub.on.is_empty() {
-                        let mut on = std::mem::take(&mut out[i].on).into_vec();
-                        self.rep_on(sub, None, child, nullable, &mut on);
-                        out[i].on = on.into();
-                        out[i].typename = true;
-                    }
-                }
+                let mut f =
+                    std::mem::replace(&mut out[i], rep_field(Box::new([]), NO_FIELD, false, false));
+                self.rep_below(&mut f, sub, fc, nullable);
+                out[i] = f;
                 continue;
             }
-            let mut fields = Vec::new();
-            let mut on = Vec::new();
-            if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
-                self.rep_fields(sub, child, nullable, &mut fields);
-                self.rep_on(sub, None, child, nullable, &mut on);
-            }
-            out.push(RepresentationField {
-                json_key: out_key.into(),
-                field,
-                fallback_cells: alts.into(),
-                fields: fields.into(),
-                on: on.into(),
-                typename: !sub.on.is_empty(),
-                nullable,
-            });
+            let typename = !sub.on.is_empty();
+            let mut f = rep_field(out_key.clone().into(), field, typename, nullable);
+            f.fallbacks = alts
+                .iter()
+                .map(|&a| rep_field(out_key.clone().into(), a, typename, nullable))
+                .collect();
+            self.rep_below(&mut f, sub, fc, nullable);
+            out.push(f);
         }
+    }
+
+    /// What `sub` asks below rep field `f` read from class `fc`: in `f`, and in each of its
+    /// fallbacks as laid out under that one's key
+    fn rep_below(&mut self, f: &mut RepresentationField, sub: &KeySel, fc: u32, nullable: bool) {
+        let child = if f.field == NO_FIELD {
+            NO_CLASS
+        } else {
+            self.classes_out[fc as usize].keys[f.field as usize].child
+        };
+        if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
+            let mut fields = std::mem::take(&mut f.fields).into_vec();
+            self.rep_fields(sub, child, nullable, &mut fields);
+            f.fields = fields.into();
+            if !sub.on.is_empty() {
+                let mut on = std::mem::take(&mut f.on).into_vec();
+                self.rep_on(sub, None, child, nullable, &mut on);
+                f.on = on.into();
+                f.typename = true;
+            }
+        }
+        let mut fallbacks = std::mem::take(&mut f.fallbacks).into_vec();
+        for a in &mut fallbacks {
+            self.rep_below(a, sub, fc, nullable);
+        }
+        f.fallbacks = fallbacks.into();
     }
 
     /// The top-level `... on T` parts of a @requires `sel`, for a representation of `types`:
@@ -776,4 +783,22 @@ fn shared_spot(writers: &[(u32, u32, &Path)], me: (u32, u32), paths: &[Path]) ->
 /// The same cells step by step, type filters aside
 fn same_fields(a: &[Step], b: &[Step]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.field == y.field)
+}
+
+/// A rep field read from cell `field`, nothing below it yet
+fn rep_field(
+    json_key: Box<[u8]>,
+    field: u16,
+    typename: bool,
+    nullable: bool,
+) -> RepresentationField {
+    RepresentationField {
+        json_key,
+        field,
+        fallbacks: Box::new([]),
+        fields: Box::new([]),
+        on: Box::new([]),
+        typename,
+        nullable,
+    }
 }

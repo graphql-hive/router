@@ -168,7 +168,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             if src_fields
                 .iter()
-                .any(|f| f.field == NO_FIELD || !f.fallback_cells.is_empty())
+                .any(|f| f.field == NO_FIELD || !f.fallbacks.is_empty())
             {
                 continue;
             }

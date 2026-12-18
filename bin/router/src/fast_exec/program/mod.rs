@@ -460,9 +460,9 @@ pub struct RepresentationField {
     pub json_key: Box<[u8]>,
     /// Its cell in the object read
     pub field: u16,
-    /// More cells it may be in, read when `field` is missing: where the planner aliased it
-    /// per type (`Plan::apart_tags`)
-    pub fallback_cells: Box<[u16]>,
+    /// Where else it may be, read when `field` is missing: where the planner aliased it per
+    /// type (`Plan::apart_tags`). Each has its own `fields` below, laid out as that key's
+    pub fallbacks: Box<[RepresentationField]>,
     /// Fields of an object value, empty for a leaf
     pub fields: Box<[RepresentationField]>,
     /// Per type of an object value: more fields (`... on T` in a key)
