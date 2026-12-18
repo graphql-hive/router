@@ -88,6 +88,26 @@ impl<'s, 'o> Planner<'s, 'o> {
         SelectionContext { conds, ..c }
     }
 
+    /// The first `... @defer` written like `d` (labels aside): one list replayed
+    /// in fragments written alike shares its fetches, as the executor gives one planned block's
+    /// request to each of them. In a plain copy, or in a fragment written otherwise, it doesn't
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_class(&mut self, d: u32) -> u32 {
+        if let Some(&k) = self.defer_walk.classes.get(&d) {
+            return k;
+        }
+        let op = self.op;
+        let alike = |i: u32| crate::fast_exec::program::written_alike(op, i, d);
+        let k = match d & SPREAD {
+            0 => (0..d).find(|&i| alike(i)),
+            _ => (0..d & !SPREAD).map(|i| i | SPREAD).find(|&i| alike(i)),
+        }
+        .unwrap_or(d);
+        self.defer_walk.classes.insert(d, k);
+        k
+    }
+
     /// `@defer` on it, without `if: false`
     pub(super) fn is_defer(&self, dirs: Span) -> bool {
         self.defer && crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
@@ -911,6 +931,8 @@ pub(super) struct DeferWalk {
     pub(super) later: Vec<DeferredRoot>,
     /// the block `defer_in_primary` is planning into another part's fetch, `NONE` else
     reader: u32,
+    /// fragment -> the first fragment written like it (`Planner::defer_class`)
+    classes: FxMap<u32, u32>,
 }
 
 impl DeferWalk {
@@ -939,6 +961,7 @@ impl Default for DeferWalk {
             roots: FxMap::default(),
             later: Vec::new(),
             reader: NONE,
+            classes: FxMap::default(),
         }
     }
 }

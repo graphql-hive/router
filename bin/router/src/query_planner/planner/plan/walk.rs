@@ -524,20 +524,31 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.finish_pending(pending);
     }
 
-    fn replay_key(e: &Escape, path: u32, fetch: u32, conds: u32) -> ReplayKey {
+    fn replay_key(&mut self, e: &Escape, path: u32, c: &SelectionContext, conds: u32) -> ReplayKey {
         ReplayKey {
             list: e.range.0,
             path,
-            fetch,
+            fetch: c.fetch,
             conds,
             ty: e.ty,
             outer: e.outer,
+            defer: if c.defer == NONE {
+                NONE
+            } else {
+                self.defer_class(c.defer)
+            },
         }
     }
 
     /// Notes `e`'s list replayed here: false when it was already.
-    pub(super) fn first_replay(&mut self, e: &Escape, path: u32, fetch: u32, conds: u32) -> bool {
-        let key = Self::replay_key(e, path, fetch, conds);
+    pub(super) fn first_replay(
+        &mut self,
+        e: &Escape,
+        path: u32,
+        c: &SelectionContext,
+        conds: u32,
+    ) -> bool {
+        let key = self.replay_key(e, path, c, conds);
         let done = ReplayDone {
             typed: NONE,
             start: NONE,
@@ -554,8 +565,15 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// take the first branch's entities. They switch to their plain paths so this branch's go
     /// in too, instead of planning the whole list again for it. A fetch keyed by its typed
     /// path can't take them, so then the list is planned again after all.
-    fn replayed(&mut self, e: &Escape, fp: u32, typed: u32, fetch: u32, conds: u32) -> bool {
-        let key = Self::replay_key(e, fp, fetch, conds);
+    fn replayed(
+        &mut self,
+        e: &Escape,
+        fp: u32,
+        typed: u32,
+        c: &SelectionContext,
+        conds: u32,
+    ) -> bool {
+        let key = self.replay_key(e, fp, c, conds);
         let Some(d) = self.replays.done.get(&key).copied() else {
             let start = self.replays.narrowed.len() as u32;
             let done = ReplayDone {
@@ -631,8 +649,16 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Closes the range of fetches `replayed` noted for this list, when it opened it.
     /// `ctx`: it linked @fromContext values, which hang off this branch's own path, so
     /// another branch has to plan it again to link its own.
-    fn replayed_end(&mut self, e: &Escape, fp: u32, fetch: u32, conds: u32, start: u32, ctx: bool) {
-        let key = Self::replay_key(e, fp, fetch, conds);
+    fn replayed_end(
+        &mut self,
+        e: &Escape,
+        fp: u32,
+        c: &SelectionContext,
+        conds: u32,
+        start: u32,
+        ctx: bool,
+    ) {
+        let key = self.replay_key(e, fp, c, conds);
         let end = self.replays.narrowed.len() as u32;
         let multi = self.multi_at();
         let Some(d) = self.replays.done.get_mut(&key).filter(|d| d.start == start) else {
@@ -703,7 +729,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // The same nested list at the same place was planned already. Only
             // for lists below the root, where the filter is fully in the key.
             let fp = if at_root { NONE } else { self.fpath(path) };
-            if !at_root && self.replayed(&e, fp, path, c.fetch, econds) {
+            if !at_root && self.replayed(&e, fp, path, &c, econds) {
                 if !self.plan.stats.second_pass {
                     self.replays.skipped.push((c, e, path, econds));
                 }
@@ -726,7 +752,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let links = self.replays.ctx_links;
                 self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
                 let ctx = self.replays.ctx_links != links;
-                self.replayed_end(&e, fp, c.fetch, econds, start, ctx);
+                self.replayed_end(&e, fp, &c, econds, start, ctx);
             }
         }
     }
@@ -1355,7 +1381,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 }
 
-/// A nested escape list replayed into a fetch, at a path, under conditions
+/// A nested escape list replayed into a fetch, at a path, under conditions, deferred or not
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ReplayKey {
     list: u32,
@@ -1364,6 +1390,9 @@ pub(super) struct ReplayKey {
     conds: u32,
     ty: TypeId,
     outer: TypeId,
+    /// the `... @defer` it's replayed in, as `Planner::defer_class` (NONE: none): the same
+    /// list in a deferred copy and in a plain one goes to different fetches
+    defer: u32,
 }
 
 /// A nested list's first replay: the branch (typed path) it was planned for, and the range

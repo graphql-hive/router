@@ -273,7 +273,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     .contains(&self.plan.paths.plain[path as usize])
             {
                 let fp = self.fpath(path);
-                if self.first_replay(&e, fp, c.fetch, econds) {
+                if self.first_replay(&e, fp, &c, econds) {
                     self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
                 }
             }

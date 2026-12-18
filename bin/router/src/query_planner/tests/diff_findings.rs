@@ -811,3 +811,68 @@ fn conditionally_deferred_copy_of_a_root_field_the_primary_has() -> Result<(), B
     ");
     Ok(())
 }
+
+fn plan_in(fixture: &str, query: &str) -> Result<String, Box<dyn Error>> {
+    init_logger();
+    let plan = build_query_plan_with_defaults(
+        &format!("fixture/tests/{fixture}.supergraph.graphql"),
+        parse_operation(query),
+    )?;
+    Ok(format!("{}", plan))
+}
+
+/// The same list under two union members, deferred under one and plain under the other: the
+/// plain copy gets a fetch of its own in the first part, not the deferred copy's
+#[test]
+fn list_deferred_under_one_union_member_and_plain_under_another() -> Result<(), Box<dyn Error>> {
+    let q = "{ f_c93a83b5787a31ec { f_14c6fabbcbdbcbfe { ... on T_fbb829b3e30cef64 { f_7a0d06a5adfdabfe { ... on T_9916b49e31e27598 { ... @defer { f_661b4ebfe1fd4f84 { f_c6ae0608542b5f7c } } } } } ... on T_571d75d50e96de9c { f_7a0d06a5adfdabfe { ... on T_1f0128663d339ea7 { f_661b4ebfe1fd4f84 { f_c6ae0608542b5f7c } } } } } } }";
+    insta::assert_snapshot!(plan_in("defer-union-lists", q)?, @r"
+    fetches
+      fetch                   after
+      [0] g_b1002edc1deac73b  -
+      [1] g_fb8c7d612a446970  [0]
+      [2] g_fb8c7d612a446970  [0]
+
+    [0] g_b1002edc1deac73b
+      out
+        {
+          f_c93a83b5787a31ec {
+            f_14c6fabbcbdbcbfe {
+              ... on T_fbb829b3e30cef64 {
+                f_7a0d06a5adfdabfe {
+                  ... on T_9916b49e31e27598 { f_661b4ebfe1fd4f84 { ..._s10 } }
+                  __typename
+                }
+              }
+              ... on T_571d75d50e96de9c {
+                f_7a0d06a5adfdabfe {
+                  ... on T_1f0128663d339ea7 { f_661b4ebfe1fd4f84 { ..._s10 } }
+                  __typename
+                }
+              }
+              __typename
+            }
+          }
+        }
+        fragment _s10 on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+
+    [1] g_fb8c7d612a446970   after [0]
+      defer
+        [0] at f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@|[T_fbb829b3e30cef64].f_7a0d06a5adfdabfe.@|[T_9916b49e31e27598].f_661b4ebfe1fd4f84
+      merge
+        f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@.f_7a0d06a5adfdabfe.@.f_661b4ebfe1fd4f84
+      in
+        ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+      out
+        ... on T_500814ecdfc937d2 { f_c6ae0608542b5f7c }
+
+    [2] g_fb8c7d612a446970   after [0]
+      merge
+        f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@|[T_571d75d50e96de9c].f_7a0d06a5adfdabfe.@|[T_1f0128663d339ea7].f_661b4ebfe1fd4f84
+      in
+        ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+      out
+        ... on T_500814ecdfc937d2 { f_c6ae0608542b5f7c }
+    ");
+    Ok(())
+}

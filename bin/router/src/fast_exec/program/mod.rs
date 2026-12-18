@@ -686,20 +686,24 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
     out.into()
 }
 
-/// A written fragment with no block of its own that's written like `planned`'s, compared as
+/// A written fragment with no block of its own that's written like `planned`'s
+fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
+    !p.defers.iter().any(|d| d.inline == frag) && written_alike(p.op, frag, planned)
+}
+
+/// Two fragments (inline, or a spread with `SPREAD` set) written the same way, compared as
 /// the planner compares selections: same tokens (labels aside, see `same_dirs`), same fragment
 /// for a spread
-fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
-    if (frag ^ planned) & SPREAD != 0 || p.defers.iter().any(|d| d.inline == frag) {
+pub(crate) fn written_alike(op: &Op, x: u32, y: u32) -> bool {
+    if (x ^ y) & SPREAD != 0 {
         return false;
     }
-    let op = &p.op;
-    if frag & SPREAD != 0 {
-        let a = &op.spreads[(frag & !SPREAD) as usize];
-        let b = &op.spreads[(planned & !SPREAD) as usize];
+    if x & SPREAD != 0 {
+        let a = &op.spreads[(x & !SPREAD) as usize];
+        let b = &op.spreads[(y & !SPREAD) as usize];
         return a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs));
     }
-    let (a, b) = (&op.inlines[frag as usize], &op.inlines[planned as usize]);
+    let (a, b) = (&op.inlines[x as usize], &op.inlines[y as usize]);
     op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
         && same_dirs(op.text(a.dirs), op.text(b.dirs))
         && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
