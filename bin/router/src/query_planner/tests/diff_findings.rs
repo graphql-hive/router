@@ -1423,3 +1423,34 @@ fn deferred_root_field_reads_what_a_fetch_merged_at_it_brings() -> Result<(), Bo
     ");
     Ok(())
 }
+
+/// A deferred copy of a root field with an inline fragment the primary has too, written the
+/// same: it reads the primary's data, no entity fetch for `level` again
+#[test]
+fn deferred_root_field_with_an_inline_fragment_reads_the_primary() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("{ accounts { title ... on Admin { level } } ... @defer { accounts { title ... on Admin { level } } } }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { accounts { title ... on Admin { level } __typename } }
+    ");
+    Ok(())
+}
+
+/// Same with a fragment spread the primary has too
+#[test]
+fn deferred_root_field_with_a_spread_reads_the_primary() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("{ accounts { title ...F } ... @defer { accounts { title ...F } } } fragment F on Admin { level }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { accounts { title ... on Admin { level } __typename } }
+    ");
+    Ok(())
+}

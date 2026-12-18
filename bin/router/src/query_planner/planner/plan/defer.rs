@@ -385,6 +385,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Selection `sel` on type `ty` is right below node `n`, written the same, all the way down.
     /// `sg` is the subgraph `n` is read from, `None` when not known
     fn sel_covered(&self, n: u32, ty: TypeId, sg: Option<SubgraphId>, sel: Sel) -> bool {
+        match sel {
+            Sel::Inline(i) => return self.inline_covered(n, ty, sg, i),
+            Sel::Spread(sp) => return self.spread_covered(n, sg, sp),
+            Sel::Field(_) => {}
+        }
         let Sel::Field(x) = sel else {
             return false;
         };
@@ -404,6 +409,50 @@ impl<'s, 'o> Planner<'s, 'o> {
         let found = |m: u32, sg| match self.plan.nodes[m as usize].kind {
             SelectionKind::Field(y) if self.same_written(x, y) => {
                 fx.set == NONE || self.node_covers(m, ret, sg, fx.set)
+            }
+            _ => false,
+        };
+        self.plan.children(n).any(|m| self.in_piece(m, sg, &found))
+    }
+
+    /// Inline fragment `i` (no directives) on type `ty` is right below node `n`: one with the
+    /// same type condition, no directives either, has all of its selection
+    fn inline_covered(&self, n: u32, ty: TypeId, sg: Option<SubgraphId>, i: u32) -> bool {
+        let op = self.op;
+        let inl = &op.inlines[i as usize];
+        if inl.dirs.0 != inl.dirs.1 {
+            return false;
+        }
+        let cond = inl.cond.map(|c| op.text(c));
+        let Some(on) = cond.map_or(Some(ty), |c| self.s.type_by_name(c)) else {
+            return false;
+        };
+        let found = |m: u32, sg| match self.plan.nodes[m as usize].kind {
+            SelectionKind::Inline(j) => {
+                let other = &op.inlines[j as usize];
+                other.dirs.0 == other.dirs.1
+                    && other.cond.map(|c| op.text(c)) == cond
+                    && self.node_covers(m, on, sg, inl.set)
+            }
+            _ => false,
+        };
+        self.plan.children(n).any(|m| self.in_piece(m, sg, &found))
+    }
+
+    /// Spread `sp` (no directives) is right below node `n`: one of the same fragment, no
+    /// directives either, has all of its selection
+    fn spread_covered(&self, n: u32, sg: Option<SubgraphId>, sp: u32) -> bool {
+        let op = self.op;
+        let s = &op.spreads[sp as usize];
+        if s.dirs.0 != s.dirs.1 {
+            return false;
+        }
+        let set = op.frags[s.frag as usize].set;
+        let found = |m: u32, sg| match self.plan.nodes[m as usize].kind {
+            SelectionKind::Spread(v, other) => {
+                let o = &op.spreads[other as usize];
+                let x = &self.plan.variants[v as usize];
+                o.frag == s.frag && o.dirs.0 == o.dirs.1 && self.node_covers(x.root, x.ty, sg, set)
             }
             _ => false,
         };
