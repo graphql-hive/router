@@ -24,7 +24,7 @@ fn overlapping_requires_chains_survive_fetch_step_merges() -> Result<(), Box<dyn
 
     [0] b
       out
-        { product { ..._s2 ..._s2 __typename id hasDiscount } }
+        { product { ..._s2 __typename id hasDiscount } }
         fragment _s2 on Product { __typename id hasDiscount }
 
     [1] a   after [0]

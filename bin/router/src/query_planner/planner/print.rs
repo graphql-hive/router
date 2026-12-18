@@ -981,9 +981,16 @@ impl<'a, 'p> Printer<'a, 'p> {
                 if named {
                     let at = self.define(root, fty, name);
                     self.sep(first);
+                    let start = self.out.len();
                     self.out.push_str("...");
                     self.out.push_str(&self.defs[at].2);
                     self.conds(dirs);
+                    // the same spread twice in one selection: once is enough
+                    if seen.repeated(&self.out, start) {
+                        self.out.truncate(undo.0);
+                        *first = undo.1;
+                        continue;
+                    }
                     self.keys.push(KeyStep::Piece(root));
                 } else if dirs.0 == dirs.1 && fty == ty {
                     self.items(root, ty, seen, first);
@@ -1096,6 +1103,12 @@ impl<'a, 'p> Printer<'a, 'p> {
                         self.keys.pop();
                     } else {
                         self.keys.push(KeyStep::Exit);
+                    }
+                    // the same field with the same selection twice: once is enough
+                    if seen.repeated(&self.out, start) {
+                        self.out.truncate(mark);
+                        *first = was_first;
+                        self.keys.truncate(undo.2);
                     }
                 }
                 SelectionKind::Inline(iid) => {

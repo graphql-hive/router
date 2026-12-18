@@ -1093,7 +1093,7 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
       in
         ... on Book { __typename id title }
       out
-        ... on Book { reviews { by { ..._s16 } by { ..._s16 } } summary }
+        ... on Book { reviews { by { ..._s16 } } summary }
         fragment _s16 on Person { __typename id }
 
     [2] reviews   after [0]

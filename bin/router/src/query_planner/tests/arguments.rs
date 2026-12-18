@@ -256,7 +256,7 @@ fn requires_arguments_deeply_nested_requires_with_variables_and_fragments(
 
     [0] c
       out
-        { feed { ...Foo ...Foo __typename id } }
+        { feed { ...Foo __typename id } }
         fragment Foo on Post { __typename id }
 
     [1] d   after [0]
