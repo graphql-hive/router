@@ -84,6 +84,16 @@ impl From<CloseCode> for ws::Message {
     }
 }
 
+/// The HTTP status a `graphql-transport-ws` close code from `4400` to `4599` stands for: the
+/// protocol's close codes are `4000` plus an HTTP status, so `4403` is `403`. `None` for any
+/// other code.
+pub fn status_from_close_code(code: u16) -> Option<http::StatusCode> {
+    if !(4400..=4599).contains(&code) {
+        return None;
+    }
+    http::StatusCode::from_u16(code - 4000).ok()
+}
+
 /// A close that tells the client to reconnect, for failures a new connection can fix.
 ///
 /// `graphql-ws` and most other GraphQL over WebSocket clients reconnect after these codes, and

@@ -6,7 +6,10 @@ use rustls::server::VerifierBuilderError;
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::{graphql_transport_ws::RetryableClose, websocket_client::WsClientError},
+    executors::{
+        graphql_transport_ws::{status_from_close_code, RetryableClose},
+        websocket_client::WsClientError,
+    },
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -165,19 +168,58 @@ impl SubgraphExecutorError {
         }
     }
 
-    /// The HTTP status the subgraph refused or failed the operation with, when it gave one. A
+    /// The HTTP status the subgraph refused or failed the request with, when it gave one. A
     /// `graphql-transport-ws` close code from `4400` to `4599` stands for the HTTP status it
-    /// encodes (`4403` is `403`), the convention that protocol's close codes follow.
+    /// encodes (`4403` is `403`).
     pub fn subgraph_status(&self) -> Option<StatusCode> {
         match self {
             Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
                 Some(*status)
             }
-            Self::WebSocketHandshakeFailure(_, _, Some(code))
-            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(code))) => {
-                status_from_close_code(*code)
+            Self::WebSocketHandshakeFailure(_, _, code)
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
+                code.and_then(status_from_close_code)
             }
-            _ => None,
+            Self::InternalServerError(response) => response.status,
+            Self::EndpointParseFailure(..)
+            | Self::WebSocketEndpointBuildFailure(..)
+            | Self::EndpointExpressionBuild(..)
+            | Self::EndpointExpressionResolutionFailure(_)
+            | Self::EndpointExpressionWrongType
+            | Self::StaticEndpointNotFound
+            | Self::RequestBuildFailure(_)
+            | Self::RequestFailure(_)
+            | Self::ResponseFailure(_)
+            | Self::VariablesSerializationFailure(..)
+            | Self::RequestTimeoutExpressionBuild(..)
+            | Self::TimeoutExpressionResolution(_)
+            | Self::RequestTimeout(_)
+            | Self::RequestSlotTimeout
+            | Self::ResponseBodyReadFailure(..)
+            | Self::EmptyResponseBody(..)
+            | Self::ResponseDeserializationFailure(..)
+            | Self::MalformedResponse(_)
+            | Self::InvalidContentType(..)
+            | Self::ResponseDecompressionFailure(..)
+            | Self::TlsCertificatesError(_)
+            | Self::CircuitBreakerCreationError(..)
+            | Self::CircuitBreakerRejected
+            | Self::UnsupportedContentTypeError(_)
+            | Self::WebSocketConnectFailure(..)
+            | Self::WebSocketStreamClosedEmpty(_)
+            | Self::WebSocketArbiterChannelClosed
+            | Self::WebSocketClientFailure(
+                WsClientError::MessageDispatcherClosed
+                | WsClientError::FailedToDeserializePayload
+                | WsClientError::SendFailed(_)
+                | WsClientError::SubscriptionIdExhausted,
+            )
+            | Self::MultipartBoundaryParseFailure(_)
+            | Self::MultipartStreamError(_)
+            | Self::SseStreamError(_)
+            | Self::HttpCallbackNoSingle
+            | Self::HttpCallbackNotConfigured
+            | Self::CostEstimatedTooExpensive => None,
         }
     }
 
@@ -193,13 +235,6 @@ impl SubgraphExecutorError {
             _ => None,
         }
     }
-}
-
-fn status_from_close_code(code: u16) -> Option<StatusCode> {
-    if !(4400..=4599).contains(&code) {
-        return None;
-    }
-    StatusCode::from_u16(code - 4000).ok()
 }
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
