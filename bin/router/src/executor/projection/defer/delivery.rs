@@ -67,6 +67,33 @@ impl<'a> Incremental<'a> {
             .any(|p| p.0 == r && run.buffers.effective_blocks[p.1 as usize] == b)
     }
 
+    /// Errors of a request several parts wait for that came in before those parts were known
+    /// all went to the request's first part: each now goes to the pending part with most of
+    /// its path among the parts that share a request with the one it's in
+    fn regroup(&mut self, run: &OperationRun) {
+        for b in 0..run.program.blocks.len() as u32 {
+            if self.errors[slot(b)].is_empty() {
+                continue;
+            }
+            for error in std::mem::take(&mut self.errors[slot(b)]) {
+                let best = (self.pending.iter())
+                    .filter(|p| p.at.block == b || Self::share_request(run, b, p.at.block))
+                    .filter_map(|p| Some((Self::matched(run, &p.at, &error)?, p.at.block)))
+                    .max_by_key(|&(matched, o)| (matched, o == b));
+                let to = best.map_or(b, |(_, o)| o);
+                self.errors[slot(to)].push(error);
+            }
+        }
+    }
+
+    /// Parts `a` and `b` wait for a request the same
+    fn share_request(run: &OperationRun, a: u32, b: u32) -> bool {
+        let program = run.program;
+        (program.block_requests.iter())
+            .filter(|p| run.buffers.effective_blocks[p.1 as usize] == a)
+            .any(|p| Self::waits_for(run, b, p.0))
+    }
+
     /// Cuts part `part`'s errors to what its fragment selects, by the pending part with most
     /// of the path. Errors no pending part has stay as they are
     fn cut_to_fragment(&self, run: &OperationRun, part: u32, errors: &mut [GraphQLError]) {
@@ -188,6 +215,9 @@ impl<'a> Incremental<'a> {
                 errors: Vec::new(),
             });
             self.next_id += 1;
+        }
+        if from < self.pending.len() {
+            self.regroup(run);
         }
         // errors that came in before these parts were known didn't get cut in `take_errors`
         for n in from..self.pending.len() {

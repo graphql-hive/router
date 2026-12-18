@@ -1594,9 +1594,9 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
 
     /// `query` run with multipart parts. `reply` answers each request; the ones `hold` picks
     /// only once nothing else is left, after the parts had their chance to go out (their
-    /// payloads start with `BEFORE:`, the rest with `AFTER:`). An `_entities` error in a held
-    /// reply goes to each place that entity went, as `subgraph_errors` does. Also gives the
-    /// request texts
+    /// payloads start with `BEFORE:`, the rest with `AFTER:`). An `_entities` error in a reply
+    /// goes to each place that entity went, as `subgraph_errors` does. Also gives the request
+    /// texts
     fn held_run(
         sdl: &str,
         query: &str,
@@ -1641,8 +1641,7 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
                 sent.push(body);
                 let (ticket, request) = (prepared.ticket, run.request_of(prepared.ticket));
                 run.complete(ticket, bytes::Bytes::from(text.clone()));
-                let at = text.find(r#""_entities","#).filter(|_| held_one);
-                if let Some(at) = at {
+                if let Some(at) = text.find(r#""_entities","#) {
                     let i = text[at + 12..].split(',').next().unwrap().parse().unwrap();
                     for path in run
                         .entity_target_paths(ticket, "_entities", i)
@@ -1758,6 +1757,35 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         });
         let all = log.join("\n");
         assert!(all.contains(r#""path":["b","name"]"#), "{all}");
+    }
+
+    // the same, with B answering before C's `slow` does: the parts aren't announced yet when
+    // B's error comes in
+    #[test]
+    fn error_of_a_shared_deferred_request_goes_to_its_own_part_before_the_parts_are_out() {
+        let sdl = USER_NAMES
+            .replace(
+                r#"B @join__graph(name: "b", url: "")"#,
+                r#"B @join__graph(name: "b", url: "") C @join__graph(name: "c", url: "")"#,
+            )
+            .replace(
+                "type Query @join__type(graph: A) {",
+                "type Query @join__type(graph: A) @join__type(graph: C) {\n  slow: String @join__field(graph: C)",
+            );
+        let q = r#"{ slow a: user(id:"1") { id ... @defer { name } } b: user(id:"2") { id ... @defer { name } } }"#;
+        let is_slow = |body: &str| body.contains("slow");
+        let (log, _) = held_run(&sdl, q, is_slow, |body| {
+            if is_slow(body) {
+                return r#"{"data":{"slow":"s"}}"#.into();
+            }
+            if !is_entities(body) {
+                return two_users(body);
+            }
+            r#"{"data":{"_entities":[{"name":"n0"},{"name":null}]},"errors":[{"message":"boom","path":["_entities",1,"name"]}]}"#.into()
+        });
+        let all = log.join("\n");
+        assert!(all.contains(r#""path":["b","name"]"#), "{all}");
+        assert_eq!(all.matches("boom").count(), 1, "{all}");
     }
 
     // a nested `@defer` with the same root list as the one it's in but other fields: one read
