@@ -331,6 +331,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         self.fetch_memo.clear();
         self.defer_walk.memo.clear();
+        self.defer_walk.apart.clear();
     }
 
     pub(super) fn new_fetch(&mut self, sg: SubgraphId, parent: u32, path: u32, req: bool) -> u32 {

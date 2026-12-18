@@ -153,6 +153,7 @@ type Crate @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   id: ID!
   part: Part @join__field(graph: B)
   ok: Boolean @join__field(graph: B, requires: "part { weight }")
+  label: String @join__field(graph: A)
 }
 
 type Part @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {

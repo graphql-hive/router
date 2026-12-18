@@ -740,3 +740,56 @@ fn deferred_copy_of_a_keyless_field_the_primary_has_needs_another_subgraph(
     ");
     Ok(())
 }
+
+/// `crates` under `@skip` and again in a root `... @defer`, both with `... @defer { label }`:
+/// the deferred copy's `label` went into the fetch below the skipped `crates`, so with the
+/// condition true nothing fetched it. Now it waits for the deferred `crates` too
+#[test]
+fn nested_defer_under_a_skipped_list_and_its_deferred_copy() -> Result<(), Box<dyn Error>> {
+    let q = "query($c: Boolean!) { crates @skip(if: $c) { id ... @defer { label } } ... @defer { crates { id ... @defer { label } } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] b               -
+      [1] b               -
+      [2] a               [0], [1]
+
+    [0] b
+      defer
+        [1] at (root)
+      out
+        { crates { id __typename } }
+
+    [1] b
+      out
+        { crates @skip(if: $c) { id __typename } }
+      vars
+        $c
+
+    [2] a   after [0], [1]
+      defer
+        [0] at crates.@
+      alias _e0
+        merge
+          crates.@
+        in
+          ... on Crate { __typename id }
+        out
+          ... on Crate { ... on Crate @skip(if: $c) { ..._u9 } }
+      alias _e1
+        merge
+          crates.@
+        in
+          ... on Crate { __typename id }
+        out
+          ... on Crate { ..._u9 }
+      fragments
+        fragment _u9 on Crate { label }
+      vars
+        $c
+    ");
+    Ok(())
+}
