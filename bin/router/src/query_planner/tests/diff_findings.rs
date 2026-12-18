@@ -1399,3 +1399,27 @@ fn router_only_directives_dont_split_selections() -> Result<(), Box<dyn Error>> 
     assert_eq!(bare, tagged);
     Ok(())
 }
+
+/// A deferred copy of a root field whose rest the primary gets from a fetch merged right at it
+/// (`cField` comes from `c`'s root query under `node`): the copy reads the primary's data, no
+/// fetches of its own
+#[test]
+fn deferred_root_field_reads_what_a_fetch_merged_at_it_brings() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("{ node { cField aField } ... @defer { node { cField } } }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { node { aField } }
+
+    [1] c   after [0]
+      merge
+        node
+      out
+        { cField }
+    ");
+    Ok(())
+}

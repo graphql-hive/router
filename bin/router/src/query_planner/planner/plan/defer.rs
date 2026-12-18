@@ -305,12 +305,28 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let copies = copies.into_inner();
         let set = self.op.fields[fid as usize].set;
-        if set == NONE {
+        if set == NONE || copies.is_empty() {
             return !copies.is_empty();
         }
+        // primary fetches merged right at this response key bring the rest (a root query of
+        // another subgraph under a field returning the query type, say)
+        let key = self.op.fields[fid as usize].key;
+        let paths = &self.plan.paths;
+        let below: Vec<(u32, Option<SubgraphId>)> = (self.plan.fetches.iter())
+            .filter(|c| {
+                let p = paths.plain[c.path as usize];
+                c.defer == NONE
+                    && c.parent != NONE
+                    && self.root_memo.values().any(|&f| f == c.parent)
+                    && paths.nodes[p as usize].0 == 0
+                    && paths.nodes[p as usize].1 == key
+            })
+            .map(|c| (c.root, Some(c.sg)))
+            .collect();
         self.op.set(set).iter().all(|&sel| {
             copies
                 .iter()
+                .chain(&below)
                 .any(|&(n, sg)| self.sel_covered(n, ty, sg, sel))
         })
     }
