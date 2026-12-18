@@ -1204,3 +1204,53 @@ fn requires_field_in_a_subgraph_without_a_resolvable_key() -> Result<(), Box<dyn
     ");
     Ok(())
 }
+
+// `n` requires `m { id }`, and `m` requires `r { c { id } }`: `r` comes with the parent,
+// but `c` only from another subgraph, which has to answer before `m` is asked for
+#[test]
+fn required_field_whose_own_requires_hop_below_the_parent() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ t { n { x } } }");
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/requires-input-from-requires.supergraph.graphql",
+        document,
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] a
+      out
+        { t { __typename id r { __typename id } } }
+
+    [1] b   after [0]
+      merge
+        t.r
+      in
+        ... on R { __typename id }
+      out
+        ... on R { c { id } }
+
+    [2] c   after [0], [1]
+      merge
+        t
+      in
+        ... on T { __typename id r { c { id } } }
+      out
+        ... on T { m { id } }
+
+    [3] d   after [0], [2]
+      merge
+        t
+      in
+        ... on T { __typename id m { id } }
+      out
+        ... on T { n { x } }
+    ");
+    Ok(())
+}

@@ -535,6 +535,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 seen.push((nfd, h));
                 more = self.providers(c, ty, rel, nfd, h, seen);
                 seen.pop();
+                // and what the parent has of them, with the rest below hopped from there
+                if self.req.at != NONE {
+                    let at = self.req.at;
+                    let rsel = &s.requires[&(nfd, h)];
+                    self.below_parent_at(c, ty, NONE, rel, Some(at), rsel, &mut more);
+                }
             }
             let hf = if chained && !hop {
                 let plain = more.iter().all(|&d| d == c.fetch);
