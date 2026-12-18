@@ -1505,3 +1505,39 @@ fn mutation_field_fetches_to_one_subgraph_wait_to_go_together() -> Result<(), Bo
     ");
     Ok(())
 }
+
+/// `... @include(if: $c) @defer` at a position no subgraph can key (`Profile`): the deferred
+/// fields stay in the parent's request, and lost the `@include` there, so they were fetched with
+/// `$c` false too
+#[test]
+fn deferred_fields_kept_in_place_keep_their_condition() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("query($c: Boolean!) { me { profile { b ... @include(if: $c) @defer { a } } } }")?, @r"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { me { profile { b ... on Profile @include(if: $c) { a } } } }
+      vars
+        $c
+    ");
+    insta::assert_snapshot!(plan("query($c: Boolean!) { me { profile { b ...F @include(if: $c) @defer } } } fragment F on Profile { a }")?, @r"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { me { profile { b ... on Profile @include(if: $c) { a } } } }
+      vars
+        $c
+    ");
+    Ok(())
+}

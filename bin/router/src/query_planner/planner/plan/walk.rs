@@ -135,7 +135,14 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         let Some(cs) = inl.cond else {
             if deferred {
-                return self.walk_set(SelectionContext { conds, ..c }, inl.set);
+                // where this subgraph can't key the position the fields stay here: they keep
+                // its `@skip` / `@include` (`conds` only goes along into other fetches)
+                let node = if self.bare_defer(inl.dirs) || self.key_here(c, c.ty, c.sg).is_some() {
+                    c.node
+                } else {
+                    self.wrap(c.node, inl.dirs)
+                };
+                return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
             }
             let node = self.inline_node(c.node, iid);
             return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
@@ -296,11 +303,15 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.push_cond(sp.dirs, c.conds)
         };
         if c.defer != NONE {
-            // its @skip / @include go along into the block
-            let dc = if deferred && self.bare_defer(sp.dirs) {
+            // its @skip / @include go along into the block, and stay on the fields that stay
+            // here (a position this subgraph can't key)
+            let dc = if sp.dirs.0 == sp.dirs.1 || deferred && self.bare_defer(sp.dirs) {
                 c
-            } else {
+            } else if self.key_here(c, c.ty, c.sg).is_some() {
                 SelectionContext { conds, ..c }
+            } else {
+                let node = self.wrap(c.node, sp.dirs);
+                SelectionContext { node, conds, ..c }
             };
             if self.defer_spread(dc, sid, t) {
                 return;
