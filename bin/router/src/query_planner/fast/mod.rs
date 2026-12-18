@@ -1913,6 +1913,76 @@ type Query @join__type(graph: A) @join__type(graph: C) {
         }
     }
 
+    // two sibling `... @defer`s with the same root field: the second reads the first one's
+    // requests, and neither goes out before them
+    #[test]
+    fn sibling_defers_with_the_same_root_field_share_requests() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let parsed = parse(
+            "query($c: Boolean!) { users @skip(if: $c) { name } ... @defer { users { name } } ... @defer { users { name } } }",
+        );
+        let mut planning = input(&parsed, &[], true);
+        planning.reuse = true;
+        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let mut run =
+            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":true}"#);
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
+        let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
+        let reply = |body: &str| -> &'static str {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"name":"n0"},{"name":"n1"}]}}"#
+            } else {
+                r#"{"data":{"users":[{"__typename":"User","id":"0"},{"__typename":"User","id":"1"}]}}"#
+            }
+        };
+        // `name` answers last, after a part had its chance to go out
+        let (mut released, mut finished, mut sent) = (false, false, 0);
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                if held.is_empty() {
+                    break;
+                }
+                released = true;
+                out.append(&mut held);
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body.clone()).unwrap();
+                if body.contains("_entities") && !released {
+                    held.push(prepared);
+                    continue;
+                }
+                sent += 1;
+                run.complete(prepared.ticket, bytes::Bytes::from(reply(&body)));
+                finished = parts.step(&mut run, None, &mut payloads);
+            }
+        }
+        while !finished {
+            finished = parts.step(&mut run, None, &mut payloads);
+        }
+        let all: String = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert!(sent <= 3, "{sent} requests: {all}");
+        assert_eq!(all.matches(r#""name":"n0""#).count(), 1, "{all}");
+        assert!(!all.contains("null"), "{all}");
+    }
+
     // a null item in `[User!]` nulls `users` in the primary part: a deferred part that
     // selects `users` again doesn't send the list with the null in it
     #[test]

@@ -838,17 +838,24 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         };
         if s.is_object(c.ty) {
-            // a deferred copy of a leaf this part or one it's in has, planned once with a
-            // sibling's: it's there before this part goes out, nothing to wait for
+            // a deferred copy of a leaf that's there already, planned once with a sibling's:
+            // this block waits for that fetch (nothing to wait for in its own part or one
+            // it's in)
             if c.defer != NONE
                 && self.op.fields[fid as usize].set == NONE
-                && self
-                    .plan
-                    .fetches
-                    .get(c.fetch as usize)
-                    .is_some_and(|f| self.part_or_enclosing(f.defer))
+                && (c.fetch as usize) < self.plan.fetches.len()
                 && self.in_shared(c.node, c.ty, fid)
             {
+                let (cur, part) = (
+                    self.defer_walk.cur,
+                    self.plan.fetches[c.fetch as usize].defer,
+                );
+                if cur != NONE
+                    && !self.part_or_enclosing(part)
+                    && !self.plan.defer_reads.contains(&(cur, c.fetch))
+                {
+                    self.plan.defer_reads.push((cur, c.fetch));
+                }
                 return;
             }
             // @requires needs an entity fetch (even back into this subgraph)

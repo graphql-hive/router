@@ -153,6 +153,14 @@ impl<'s, 'o> Planner<'s, 'o> {
         // else an enclosing block's root fetch that has it or can get it: this block comes after
         // that one
         let primary = primary.or_else(|| self.enclosing_with(fid, self.s.fields[fd as usize].ret));
+        // else a sibling block's that has it whole: this block waits for that fetch
+        let primary = primary.or_else(|| {
+            let (f, n) = self.sibling_with(fid)?;
+            if !self.plan.defer_reads.contains(&(b, f)) {
+                self.plan.defer_reads.push((b, f));
+            }
+            Some((f, n))
+        });
         if let Some((f, n)) = primary {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
@@ -230,6 +238,29 @@ impl<'s, 'o> Planner<'s, 'o> {
                 SelectionKind::Field(x) if self.same_written(x, fid))
                     && self.same_subtree(n, fid)
             })
+    }
+
+    /// Another block's root fetch (the first one) with root field `fid` written the same and its
+    /// whole selection, and that field's node
+    fn sibling_with(&self, fid: u32) -> Option<(u32, u32)> {
+        let b = self.defer_walk.cur;
+        self.defer_walk
+            .roots
+            .iter()
+            .filter(|&(&(_, rb), _)| rb != b)
+            .map(|(_, &f)| f)
+            .filter_map(|f| {
+                let n = self
+                    .plan
+                    .children(self.plan.fetches[f as usize].root)
+                    .find(|&n| {
+                        matches!(self.plan.nodes[n as usize].kind,
+                    SelectionKind::Field(x) if self.same_written(x, fid))
+                            && self.same_subtree(n, fid)
+                    })?;
+                Some((f, n))
+            })
+            .min()
     }
 
     /// Field node `n` is written with `fid`'s whole selection
@@ -930,7 +961,7 @@ pub(super) struct DeferWalk {
     roots: FxMap<(SubgraphId, u32), u32>,
     pub(super) later: Vec<DeferredRoot>,
     /// the block `defer_in_primary` is planning into another part's fetch, `NONE` else
-    reader: u32,
+    pub(super) reader: u32,
     /// fragment -> the first fragment written like it (`Planner::defer_class`)
     classes: FxMap<u32, u32>,
 }

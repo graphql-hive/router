@@ -308,7 +308,16 @@ impl<'s, 'o> Planner<'s, 'o> {
             node = self.get_or_append_child(node, kind);
         }
         if !op.mutation {
-            return self.root_walk_in(fetch, node, root_ty, conds, fid, defer);
+            // another block's root fetch: what's below it in that block's fetches is read by
+            // this block too, it waits for those
+            let (cur, reader) = (self.defer_walk.cur, self.defer_walk.reader);
+            let part = self.plan.fetches[fetch as usize].defer;
+            if cur != NONE && part != NONE && part != cur {
+                self.defer_walk.reader = cur;
+            }
+            self.root_walk_in(fetch, node, root_ty, conds, fid, defer);
+            self.defer_walk.reader = reader;
+            return;
         }
         let dirs = op.fields[fid as usize].dirs;
         let mine: Vec<Span> = wraps
