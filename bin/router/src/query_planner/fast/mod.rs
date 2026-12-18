@@ -1592,6 +1592,57 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         assert_eq!(all.matches(r#""z":"z1""#).count(), 2, "{all}");
     }
 
+    // a null item in `[User!]` nulls `users` in the primary part: a deferred part that
+    // selects `users` again doesn't send the list with the null in it
+    #[test]
+    fn deferred_part_keeps_a_list_an_earlier_part_nulled() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { users: [User!] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  score: Int @join__field(graph: B)
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let query = "{ users { score } ... @defer { users { id } } }";
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                break;
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let reply = if body.contains("score") {
+                    r#"{"data":{"_entities":[{"score":1},{"score":2}]}}"#
+                } else {
+                    r#"{"data":{"users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"},null]}}"#
+                };
+                run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            }
+        }
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        let parts: Vec<String> = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        assert!(parts[0].contains(r#""users":null"#), "{parts:#?}");
+        assert!(!parts.concat().contains(r#""users":["#), "{parts:#?}");
+    }
+
     // two entities with the same key but different required lists are two representations:
     // a list's length never hashes like the cell after it
     #[test]

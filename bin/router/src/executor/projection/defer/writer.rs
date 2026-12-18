@@ -501,6 +501,12 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             null(out, false)
         };
         match cell {
+            // an earlier part's null at a non-null item: it went up from there, to where that
+            // part wrote null
+            Cell::Missing | Cell::Null if sent && e.non_null_mask & (1 << level) != 0 => {
+                self.gone = true;
+                W::Null
+            }
             Cell::Missing | Cell::Null => start(self, out),
             Cell::List { start: first, len } if level < e.list_depth => {
                 let mark = out.len();
