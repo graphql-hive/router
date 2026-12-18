@@ -372,6 +372,15 @@ impl<'a> Build<'_, '_, 'a> {
             let at = first.0 as usize;
             (args.0 as usize - at, args.1 as usize - at)
         });
+        // directives the subgraphs never see (only `@include` / `@skip` go out) don't make it
+        // another field: with no live condition among them, the signature ends before them.
+        // ponytail: a live condition next to a router-only directive still signs the whole
+        // text, rebuild the text without the others if that shows up
+        let end = if dirs.0 != dirs.1 && !live_cond(&src[dirs.0 as usize..dirs.1 as usize]) {
+            name_span.1.max(args.1)
+        } else {
+            end
+        };
         let sig = self.sig(op, &src[first.0 as usize..end as usize], sorted);
         let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
@@ -568,6 +577,14 @@ fn drop_always(src: &str, dirs: Span) -> Span {
         return dirs;
     }
     (dirs.0, dirs.0)
+}
+
+/// An `@include` / `@skip` in `dirs` that isn't always on
+fn live_cond(dirs: &str) -> bool {
+    use super::cond::{parse_dir, Value};
+    super::plan::cond_dir_ranges(dirs).into_iter().any(
+        |(a, b)| !matches!(parse_dir(&dirs[a..b]), Some((include, Value::Lit(v))) if v == include),
+    )
 }
 
 /// Nothing but `@include(if: true)` / `@skip(if: false)` in `dirs`

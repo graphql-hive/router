@@ -4311,6 +4311,45 @@ type Product @join__type(graph: A, key: "id") { id: ID! name: String }
         }
     }
 
+    // a router-only directive on an entity field: the deferred copy of `name` is still the
+    // field the primary fetches, no second entity request
+    #[test]
+    fn deferred_entity_field_with_a_router_directive_is_fetched_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+directive @audit(tag: String) on FIELD | INLINE_FRAGMENT
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        let q = r#"{ me { name @audit(tag: "x") } ... @defer { me { name } } }"#;
+        let texts = request_texts(SDL, q);
+        assert_eq!(texts.len(), 2, "{texts:#?}");
+    }
+
+    // `... @defer @audit` is a plain `@defer`: no condition to plan around, `users` is read
+    // once
+    #[test]
+    fn defer_with_a_router_directive_next_to_it_is_a_plain_defer() {
+        const SDL: &str = r#"
+schema { query: Query }
+directive @audit on FIELD | INLINE_FRAGMENT
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        let q = "{ users { name } ... @defer @audit { users { name } } ... @defer { users { name @audit } } }";
+        let texts = request_texts(SDL, q);
+        assert_eq!(reads(&texts, "users"), 1, "{texts:#?}");
+        assert_eq!(texts.len(), 2, "{texts:#?}");
+    }
+
     // `Label` has no key, but B gets `Store.label` by the store's `id`: the deferred
     // `label { code }` goes there from the primary part's list, no second `stores`
     #[test]

@@ -366,7 +366,7 @@ pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> 
     defer_args(text).map(|(label, var, ..)| (label, var))
 }
 
-/// Only `@defer` on it, without `if: false`
+/// Only `@defer` on it (and directives only the router knows), without `if: false`
 pub(crate) fn bare_defer(text: &str) -> bool {
     defer_args(text).is_some_and(|(_, _, alone)| alone)
 }
@@ -384,8 +384,11 @@ pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
             continue;
         }
         lx.bump();
-        dirs += 1;
         let defer = lx.is("defer");
+        // a directive only the router knows doesn't count: it's never sent
+        if defer || lx.is("include") || lx.is("skip") {
+            dirs += 1;
+        }
         lx.bump();
         if !defer || found.is_some() || lx.tk != Tk::P(b'(') {
             if defer && found.is_none() {
