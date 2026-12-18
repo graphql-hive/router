@@ -7,7 +7,8 @@ mod websocket_retryable_close_e2e_tests {
 
     use crate::testkit::{
         supergraph_with_subgraphs,
-        websocket::{MockWebSocketSubgraph, RawFrame, RawWebSocketClient, StreamEnd},
+        websocket::{RawFrame, RawWebSocketClient},
+        websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         Started, TestRouter, TestSubgraphs,
     };
     use hive_router::{
@@ -71,10 +72,15 @@ mod websocket_retryable_close_e2e_tests {
         while let Some(frame) = client.next_frame().await {
             let ends = match &frame {
                 RawFrame::Ping | RawFrame::Pong => continue,
-                RawFrame::Close(_) => true,
+                RawFrame::Close { .. } => true,
                 RawFrame::Text(text) => {
                     text.contains(r#""type":"complete""#) || text.contains(r#""type":"error""#)
                 }
+            };
+            // the reasons are not part of what these tests compare
+            let frame = match frame {
+                RawFrame::Close { code, .. } => RawFrame::Close { code, reason: None },
+                frame => frame,
             };
             frames.push(frame);
             if ends {
@@ -82,6 +88,14 @@ mod websocket_retryable_close_e2e_tests {
             }
         }
         frames
+    }
+
+    /// A close frame with this code, whatever its reason.
+    fn close(code: u16) -> RawFrame {
+        RawFrame::Close {
+            code: Some(code),
+            reason: None,
+        }
     }
 
     fn next_with_id(id: u32) -> RawFrame {
@@ -100,34 +114,34 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn closes_with_4403_when_the_subgraph_refuses_the_credentials() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4403)
+            .init_reply(InitReply::Close(4403))
             .start()
             .await;
         let router = router_for(subgraph.url(), true).await;
 
-        assert_eq!(subscribe(&router).await, [RawFrame::Close(Some(4403))]);
+        assert_eq!(subscribe(&router).await, [close(4403)]);
     }
 
     #[ntex::test]
     async fn closes_with_4403_when_the_subgraph_refuses_with_unauthorized() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4401)
+            .init_reply(InitReply::Close(4401))
             .start()
             .await;
         let router = router_for(subgraph.url(), true).await;
 
-        assert_eq!(subscribe(&router).await, [RawFrame::Close(Some(4403))]);
+        assert_eq!(subscribe(&router).await, [close(4403)]);
     }
 
     #[ntex::test]
     async fn closes_with_4503_when_the_subgraph_refuses_for_another_reason() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4400)
+            .init_reply(InitReply::Close(4400))
             .start()
             .await;
         let router = router_for(subgraph.url(), true).await;
 
-        assert_eq!(subscribe(&router).await, [RawFrame::Close(Some(4503))]);
+        assert_eq!(subscribe(&router).await, [close(4503)]);
     }
 
     #[ntex::test]
@@ -140,11 +154,7 @@ mod websocket_retryable_close_e2e_tests {
 
         assert_eq!(
             subscribe(&router).await,
-            [
-                next_with_id(1),
-                next_with_id(2),
-                RawFrame::Close(Some(4503))
-            ]
+            [next_with_id(1), next_with_id(2), close(4503)]
         );
     }
 
@@ -156,10 +166,7 @@ mod websocket_retryable_close_e2e_tests {
             .await;
         let router = router_for(subgraph.url(), true).await;
 
-        assert_eq!(
-            subscribe(&router).await,
-            [next_with_id(1), RawFrame::Close(Some(1001))]
-        );
+        assert_eq!(subscribe(&router).await, [next_with_id(1), close(1001)]);
     }
 
     #[ntex::test]
@@ -170,7 +177,7 @@ mod websocket_retryable_close_e2e_tests {
         drop(listener);
         let router = router_for(url, true).await;
 
-        assert_eq!(subscribe(&router).await, [RawFrame::Close(Some(4503))]);
+        assert_eq!(subscribe(&router).await, [close(4503)]);
     }
 
     /// A router with the subgraph circuit breaker on, opening after three failed setups.
@@ -212,13 +219,13 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn refused_credentials_do_not_open_the_circuit_breaker() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4403)
+            .init_reply(InitReply::Close(4403))
             .start()
             .await;
         let router = router_with_circuit_breaker(subgraph.url(), None).await;
 
         for frames in close_codes(&router, 6).await {
-            assert_eq!(frames, [RawFrame::Close(Some(4403))]);
+            assert_eq!(frames, [close(4403)]);
         }
         assert_eq!(
             subgraph.inits(),
@@ -230,13 +237,13 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn an_unavailable_subgraph_opens_the_circuit_breaker() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4503)
+            .init_reply(InitReply::Close(4503))
             .start()
             .await;
         let router = router_with_circuit_breaker(subgraph.url(), None).await;
 
         for frames in close_codes(&router, 6).await {
-            assert_eq!(frames, [RawFrame::Close(Some(4503))]);
+            assert_eq!(frames, [close(4503)]);
         }
         assert!(
             subgraph.inits() < 6,
@@ -248,15 +255,15 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn refused_credentials_open_the_circuit_breaker_when_listed() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4403)
+            .init_reply(InitReply::Close(4403))
             .start()
             .await;
         let router = router_with_circuit_breaker(subgraph.url(), Some("[403]")).await;
 
         let closes = close_codes(&router, 6).await;
 
-        assert_eq!(closes[0], [RawFrame::Close(Some(4403))]);
-        assert_eq!(closes[5], [RawFrame::Close(Some(4503))], "{closes:?}");
+        assert_eq!(closes[0], [close(4403)]);
+        assert_eq!(closes[5], [close(4503)], "{closes:?}");
         assert!(
             subgraph.inits() < 6,
             "the subgraph got {}",
@@ -282,7 +289,7 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn sends_the_failure_as_the_result_by_default() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .refuse_init_with(4403)
+            .init_reply(InitReply::Close(4403))
             .start()
             .await;
         let router = router_for(subgraph.url(), false).await;
@@ -347,10 +354,7 @@ mod websocket_retryable_close_e2e_tests {
 
     #[ntex::test]
     async fn closes_with_4503_when_a_reload_ends_the_subscription() {
-        assert_eq!(
-            subscribe_through_a_reload(true).await,
-            [RawFrame::Close(Some(4503))]
-        );
+        assert_eq!(subscribe_through_a_reload(true).await, [close(4503)]);
     }
 
     #[ntex::test]
@@ -431,7 +435,7 @@ mod websocket_retryable_close_e2e_tests {
         for status in [401, 403] {
             assert_eq!(
                 subscribe_with_plugin_status(status, true).await,
-                [RawFrame::Close(Some(4403))],
+                [close(4403)],
                 "status {status}"
             );
         }
@@ -442,7 +446,7 @@ mod websocket_retryable_close_e2e_tests {
         for status in [429, 500, 503] {
             assert_eq!(
                 subscribe_with_plugin_status(status, true).await,
-                [RawFrame::Close(Some(4503))],
+                [close(4503)],
                 "status {status}"
             );
         }
