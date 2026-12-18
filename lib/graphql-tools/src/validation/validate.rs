@@ -13,6 +13,7 @@ use super::overlap::Overlap;
 use super::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef, NONE};
 use crate::lex::FxMap;
 use std::collections::HashSet;
+use std::hash::Hash;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -198,96 +199,96 @@ enum Scope<'d> {
     Frag(&'d str),
 }
 
-/// Scopes in the order first seen, so leave-document reports come out in document order.
-struct Scopes<'d, T> {
-    keys: Vec<Scope<'d>>,
-    vals: Vec<T>,
+/// Up to this many keys a table is scanned, past it a hash map takes over
+const SCAN: usize = 16;
+
+/// Keys to values in the order first seen, so leave-document reports come out in document
+/// order. A scan while there are few, a hash map once there are many (a client can send
+/// thousands of operations, fragments or variables).
+struct Table<K, V> {
+    keys: Vec<K>,
+    vals: Vec<V>,
+    map: FxMap<K, usize>,
 }
 
-impl<'d, T: Default> Scopes<'d, T> {
-    fn new() -> Self {
-        Scopes {
+/// Names to values
+type Names<'a, V> = Table<&'a str, V>;
+/// Operations and fragments to values
+type Scopes<'d, V> = Table<Scope<'d>, V>;
+
+impl<K, V> Default for Table<K, V> {
+    fn default() -> Self {
+        Table {
             keys: Vec::new(),
             vals: Vec::new(),
-        }
-    }
-    fn idx(&self, k: Scope<'d>) -> Option<usize> {
-        self.keys.iter().position(|x| *x == k)
-    }
-    fn get(&self, k: Scope<'d>) -> Option<&T> {
-        self.idx(k).map(|i| &self.vals[i])
-    }
-    fn entry(&mut self, k: Scope<'d>) -> &mut T {
-        let i = match self.idx(k) {
-            Some(i) => i,
-            None => {
-                self.keys.push(k);
-                self.vals.push(T::default());
-                self.keys.len() - 1
-            }
-        };
-        &mut self.vals[i]
-    }
-}
-
-/// Names to values: a scan while there are few, a hash map once there are many (a client
-/// can send thousands of variables)
-struct Names<'a, V> {
-    list: Vec<(&'a str, V)>,
-    map: FxMap<&'a str, usize>,
-}
-
-impl<'a, V> Default for Names<'a, V> {
-    fn default() -> Self {
-        Names {
-            list: Vec::new(),
             map: FxMap::default(),
         }
     }
 }
 
-impl<'a, V> Names<'a, V> {
-    const SCAN: usize = 16;
-
-    fn get(&self, name: &str) -> Option<&V> {
-        let i = if self.list.len() <= Self::SCAN {
-            self.list.iter().position(|(n, _)| *n == name)?
-        } else {
-            *self.map.get(name)?
-        };
-        Some(&self.list[i].1)
+impl<K: Copy + Eq + Hash, V> Table<K, V> {
+    fn idx(&self, k: K) -> Option<usize> {
+        if self.keys.len() <= SCAN {
+            return self.keys.iter().position(|x| *x == k);
+        }
+        self.map.get(&k).copied()
     }
 
-    /// Adds it unless the name is there already: whether it was added
-    fn insert(&mut self, name: &'a str, value: V) -> bool {
-        if self.get(name).is_some() {
+    fn get(&self, k: K) -> Option<&V> {
+        self.idx(k).map(|i| &self.vals[i])
+    }
+
+    fn get_mut(&mut self, k: K) -> Option<&mut V> {
+        self.idx(k).map(|i| &mut self.vals[i])
+    }
+
+    /// Adds a key that isn't there yet, gives back its spot
+    fn push(&mut self, k: K, v: V) -> usize {
+        let i = self.keys.len();
+        self.keys.push(k);
+        self.vals.push(v);
+        if self.keys.len() <= SCAN {
+            return i;
+        }
+        if self.map.is_empty() {
+            self.map = self.keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        } else {
+            self.map.insert(k, i);
+        }
+        i
+    }
+
+    /// Adds it unless the key is there already: whether it was added
+    fn insert(&mut self, k: K, v: V) -> bool {
+        if self.idx(k).is_some() {
             return false;
         }
-        self.list.push((name, value));
-        if self.list.len() > Self::SCAN {
-            if self.map.is_empty() {
-                self.map = self
-                    .list
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (n, _))| (*n, i))
-                    .collect();
-            } else {
-                self.map.insert(name, self.list.len() - 1);
-            }
-        }
+        self.push(k, v);
         true
     }
 
+    fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.keys.iter().copied().zip(&self.vals)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     fn clear(&mut self) {
-        self.list.clear();
+        self.keys.clear();
+        self.vals.clear();
         self.map.clear();
     }
 }
 
-fn push_unique<'d>(list: &mut Vec<&'d str>, s: &'d str) {
-    if !list.contains(&s) {
-        list.push(s);
+impl<K: Copy + Eq + Hash, V: Default> Table<K, V> {
+    fn entry(&mut self, k: K) -> &mut V {
+        let i = match self.idx(k) {
+            Some(i) => i,
+            None => self.push(k, V::default()),
+        };
+        &mut self.vals[i]
     }
 }
 
@@ -327,8 +328,8 @@ pub(crate) struct V<'x, 'a> {
     in_default: Vec<bool>,
 
     // UniqueOperationNames, UniqueFragmentNames
-    op_names: Vec<(&'a str, u32)>,
-    frag_names: Vec<(&'a str, u32)>,
+    op_names: Names<'a, u32>,
+    frag_names: Names<'a, u32>,
     // NoUnusedFragments
     frags_in_use: Vec<&'a str>,
     cur_frag: Option<&'a str>,
@@ -339,7 +340,7 @@ pub(crate) struct V<'x, 'a> {
     cycle_visited: HashSet<&'a str>,
     // NoUnusedVariables and NoUndefinedVariables gather the same things
     var_scope: Option<Scope<'a>>,
-    defined: Vec<(Option<&'a str>, Vec<&'a str>)>,
+    defined: Table<Option<&'a str>, Vec<&'a str>>,
     used: Scopes<'a, Vec<&'a str>>,
     var_spreads: Scopes<'a, Vec<&'a str>>,
     // UniqueVariableNames
@@ -377,8 +378,8 @@ impl<'x, 'a> V<'x, 'a> {
             in_type: Vec::new(),
             in_lit: Vec::new(),
             in_default: Vec::new(),
-            op_names: Vec::new(),
-            frag_names: Vec::new(),
+            op_names: Names::default(),
+            frag_names: Names::default(),
             frags_in_use: Vec::new(),
             cur_frag: None,
             cur_frag_spreads: Vec::new(),
@@ -386,16 +387,16 @@ impl<'x, 'a> V<'x, 'a> {
             overlap: Overlap::default(),
             cycle_visited: HashSet::new(),
             var_scope: None,
-            defined: Vec::new(),
-            used: Scopes::new(),
-            var_spreads: Scopes::new(),
+            defined: Table::default(),
+            used: Scopes::default(),
+            var_spreads: Scopes::default(),
             var_names: Names::default(),
             location: None,
             known_args: None,
             viap_scope: None,
-            viap_spreads: Scopes::new(),
-            viap_usages: Scopes::new(),
-            viap_defs: Scopes::new(),
+            viap_spreads: Scopes::default(),
+            viap_usages: Scopes::default(),
+            viap_defs: Scopes::default(),
             defer_checked: HashSet::new(),
             defer_walked: HashSet::new(),
             defer_labels: FxMap::default(),
@@ -633,13 +634,15 @@ impl<'x, 'a> V<'x, 'a> {
 
     fn leave_document(&mut self) {
         // UniqueOperationNames, UniqueFragmentNames
-        for (name, n) in std::mem::take(&mut self.op_names) {
+        let op_names = std::mem::take(&mut self.op_names);
+        for (name, &n) in op_names.iter() {
             if n > 1 {
                 let msg = format!("There can be only one operation named \"{name}\".");
                 self.err("UniqueOperationNames", msg, vec![]);
             }
         }
-        for (name, n) in std::mem::take(&mut self.frag_names) {
+        let frag_names = std::mem::take(&mut self.frag_names);
+        for (name, &n) in frag_names.iter() {
             if n > 1 {
                 let msg = format!("There can be only one fragment named \"{name}\".");
                 self.err("UniqueFragmentNames", msg, vec![]);
@@ -655,10 +658,7 @@ impl<'x, 'a> V<'x, 'a> {
         let d = self.d;
         let op = &d.ops[i as usize];
         if let Some(name) = op.name {
-            match self.op_names.iter_mut().find(|(n, _)| *n == name) {
-                Some(e) => e.1 += 1,
-                None => self.op_names.push((name, 1)),
-            }
+            *self.op_names.entry(name) += 1;
         }
         if op.kind == OpKind::Subscription {
             self.single_field_subscription(i);
@@ -675,10 +675,7 @@ impl<'x, 'a> V<'x, 'a> {
             }
         }
         self.var_scope = Some(Scope::Op(op.name));
-        match self.defined.iter_mut().find(|(n, _)| *n == op.name) {
-            Some(e) => e.1.clear(),
-            None => self.defined.push((op.name, Vec::new())),
-        }
+        self.defined.entry(op.name).clear();
         self.var_names.clear();
         self.location = Some(match op.kind {
             OpKind::Mutation => Loc::Mutation,
@@ -715,10 +712,7 @@ impl<'x, 'a> V<'x, 'a> {
             }
             _ => {}
         }
-        match self.frag_names.iter_mut().find(|(n, _)| *n == f.name) {
-            Some(e) => e.1 += 1,
-            None => self.frag_names.push((f.name, 1)),
-        }
+        *self.frag_names.entry(f.name) += 1;
         self.cur_frag = Some(f.name);
         self.cur_frag_spreads.clear();
         self.no_fragments_cycle(i);
@@ -765,7 +759,7 @@ impl<'x, 'a> V<'x, 'a> {
                 self.var_names.insert(var.name, var.pos);
                 // the operation's own, once each (a second one is the error above)
                 if let Some(Scope::Op(name)) = self.var_scope {
-                    if let Some((_, vars)) = self.defined.iter_mut().find(|(n, _)| *n == name) {
+                    if let Some(vars) = self.defined.get_mut(name) {
                         vars.push(var.name);
                     }
                 }
@@ -939,7 +933,8 @@ impl<'x, 'a> V<'x, 'a> {
         }
         self.location = Some(Loc::FragmentSpread);
         if let Some(scope) = self.viap_scope {
-            push_unique(self.viap_spreads.entry(scope), sp.name);
+            // repeats are fine, the walk skips a fragment it has seen
+            self.viap_spreads.entry(scope).push(sp.name);
         }
         self.unique_directives(sp.dirs);
     }
@@ -1035,9 +1030,14 @@ impl<'x, 'a> V<'x, 'a> {
             None if self.cur_in_lit().is_some() => self.check_value(v),
             None => {}
         }
-        // UniqueInputFieldNames
+        // UniqueInputFieldNames, a table once there are lots of fields
+        let mut seen = Names::default();
         for (i, (k, _)) in fields.iter().enumerate() {
-            if fields[..i].iter().any(|(x, _)| x == k) {
+            let repeat = match fields.len() > SCAN {
+                true => !seen.insert(*k, ()),
+                false => fields[..i].iter().any(|(x, _)| x == k),
+            };
+            if repeat {
                 let msg = format!("There can be only one input field named \"{k}\".");
                 self.err("UniqueInputFieldNames", msg, vec![]);
             }
@@ -1128,6 +1128,18 @@ impl<'x, 'a> V<'x, 'a> {
 
     fn unique_arguments(&mut self, r: Range, pos: u32) {
         let args = self.d.args(r);
+        if args.len() > SCAN {
+            // lots of them: count by name, report in the order first seen
+            let mut counts: Names<usize> = Names::default();
+            for a in args {
+                *counts.entry(a.name) += 1;
+            }
+            for (name, &n) in counts.iter().filter(|(_, &n)| n > 1) {
+                let msg = format!("There can be only one argument named \"{name}\".");
+                self.err("UniqueArgumentNames", msg, vec![pos; n]);
+            }
+            return;
+        }
         for (i, a) in args.iter().enumerate() {
             if args[..i].iter().any(|x| x.name == a.name) {
                 continue;
@@ -1164,8 +1176,8 @@ impl<'x, 'a> V<'x, 'a> {
             return;
         };
         let op = &self.d.ops[i as usize];
-        let mut names = Vec::new();
-        let mut visited = Vec::new();
+        let mut names = Names::default();
+        let mut visited = Names::default();
         self.collect_fields(op.set, sub, &mut names, &mut visited);
         // the spec's "Single root field": no @skip / @include at the top level, there has to be
         // a field to subscribe to
@@ -1180,14 +1192,14 @@ impl<'x, 'a> V<'x, 'a> {
             };
             self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
         }
-        if names.len() > 1 {
+        if names.keys.len() > 1 {
             let msg = match op.name {
                 Some(n) => format!("Subscription \"{n}\" must select only one top level field."),
                 None => "Anonymous Subscription must select only one top level field.".into(),
             };
             self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
         }
-        for name in names {
+        for &name in &names.keys {
             if !name.starts_with("__") {
                 continue;
             }
@@ -1203,7 +1215,7 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     /// Does a selection in `r` (through fragments, not into fields) carry @skip or @include?
-    fn conditional_root(&self, r: Range, visited: &mut Vec<&'a str>) -> bool {
+    fn conditional_root(&self, r: Range, visited: &mut Names<'a, ()>) -> bool {
         let d = self.d;
         d.set(r).iter().any(|&sel| {
             if d.sel_dirs(sel)
@@ -1217,10 +1229,9 @@ impl<'x, 'a> V<'x, 'a> {
                 Sel::Inline(i) => self.conditional_root(d.inlines[i as usize].set, visited),
                 Sel::Spread(i) => {
                     let name = d.spreads[i as usize].name;
-                    if visited.contains(&name) {
+                    if !visited.insert(name, ()) {
                         return false;
                     }
-                    visited.push(name);
                     self.frags
                         .get(name)
                         .is_some_and(|&fi| self.conditional_root(d.frags[fi as usize].set, visited))
@@ -1234,13 +1245,15 @@ impl<'x, 'a> V<'x, 'a> {
         &self,
         r: Range,
         parent: &TypeDef,
-        names: &mut Vec<&'a str>,
-        visited: &mut Vec<&'a str>,
+        names: &mut Names<'a, ()>,
+        visited: &mut Names<'a, ()>,
     ) {
         let d = self.d;
         for &sel in d.set(r) {
             match sel {
-                Sel::Field(f) => push_unique(names, d.fields[f as usize].name),
+                Sel::Field(f) => {
+                    names.insert(d.fields[f as usize].name, ());
+                }
                 Sel::Inline(fi) => {
                     let fr = &d.inlines[fi as usize];
                     if self.condition_matches(fr.cond, parent) {
@@ -1249,10 +1262,9 @@ impl<'x, 'a> V<'x, 'a> {
                 }
                 Sel::Spread(si) => {
                     let name = d.spreads[si as usize].name;
-                    if visited.contains(&name) {
+                    if !visited.insert(name, ()) {
                         continue;
                     }
-                    visited.push(name);
                     let Some(&fi) = self.frags.get(name) else {
                         continue;
                     };
@@ -1380,11 +1392,10 @@ impl<'x, 'a> V<'x, 'a> {
         }
     }
 
-    fn reach_vars(&self, from: Scope<'a>, visited: &mut Vec<Scope<'a>>, seen: &mut Names<'a, ()>) {
-        if visited.contains(&from) {
+    fn reach_vars(&self, from: Scope<'a>, visited: &mut Scopes<'a, ()>, seen: &mut Names<'a, ()>) {
+        if !visited.insert(from, ()) {
             return;
         }
-        visited.push(from);
         if let Some(used) = self.used.get(from) {
             for &v in used {
                 seen.insert(v, ());
@@ -1399,10 +1410,10 @@ impl<'x, 'a> V<'x, 'a> {
 
     fn no_unused_variables(&mut self) {
         let mut errs = Vec::new();
-        for (op, defined) in &self.defined {
+        for (op, defined) in self.defined.iter() {
             let mut used = Names::default();
-            self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
-            for v in defined.iter().filter(|v| used.get(v).is_none()) {
+            self.reach_vars(Scope::Op(op), &mut Scopes::default(), &mut used);
+            for v in defined.iter().filter(|v| used.get(*v).is_none()) {
                 errs.push(match op {
                     Some(op) => format!("Variable \"${v}\" is never used in operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is never used."),
@@ -1416,20 +1427,20 @@ impl<'x, 'a> V<'x, 'a> {
 
     fn no_undefined_variables(&mut self) {
         let mut errs = Vec::new();
-        for (op, defined) in &self.defined {
+        for (op, defined) in self.defined.iter() {
             let mut used = Names::default();
-            self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
+            self.reach_vars(Scope::Op(op), &mut Scopes::default(), &mut used);
             let mut names = Names::default();
-            if defined.len() > Names::<()>::SCAN {
+            if defined.len() > SCAN {
                 for &v in defined {
                     names.insert(v, ());
                 }
             }
-            let undefined = |v: &&str| match names.list.is_empty() {
+            let undefined = |v: &&str| match names.is_empty() {
                 true => !defined.contains(v),
-                false => names.get(v).is_none(),
+                false => names.get(*v).is_none(),
             };
-            for (v, _) in used.list.iter().filter(|(v, _)| undefined(v)) {
+            for v in used.keys.iter().filter(|v| undefined(v)) {
                 errs.push(match op {
                     Some(op) => format!("Variable \"${v}\" is not defined by operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is not defined."),
@@ -1444,16 +1455,16 @@ impl<'x, 'a> V<'x, 'a> {
     fn variables_in_allowed_position(&mut self) {
         let mut errs = Vec::new();
         let d = self.d;
-        for (k, defs) in self.viap_defs.keys.iter().zip(&self.viap_defs.vals) {
+        for (k, defs) in self.viap_defs.iter() {
             // by name, the first of a name
             // by name when there are many, the first of a name
             let mut by_name = Names::default();
-            if defs.len() > Names::<u32>::SCAN {
+            if defs.len() > SCAN {
                 for &i in defs {
                     by_name.insert(d.vars[i as usize].name, i);
                 }
             }
-            self.incorrect_usages(*k, defs, &by_name, &mut Vec::new(), &mut errs);
+            self.incorrect_usages(k, defs, &by_name, &mut Scopes::default(), &mut errs);
         }
         for (msg, pos) in errs {
             self.err("VariablesInAllowedPosition", msg, vec![pos]);
@@ -1465,16 +1476,15 @@ impl<'x, 'a> V<'x, 'a> {
         from: Scope<'a>,
         defs: &[u32],
         by_name: &Names<'_, u32>,
-        visited: &mut Vec<Scope<'a>>,
+        visited: &mut Scopes<'a, ()>,
         errs: &mut Vec<(String, u32)>,
     ) {
-        if visited.contains(&from) {
+        if !visited.insert(from, ()) {
             return;
         }
-        visited.push(from);
         let d = self.d;
         for &(name, loc, has_default, one_of) in self.viap_usages.get(from).into_iter().flatten() {
-            let var = match by_name.list.is_empty() {
+            let var = match by_name.is_empty() {
                 true => defs
                     .iter()
                     .map(|&i| &d.vars[i as usize])

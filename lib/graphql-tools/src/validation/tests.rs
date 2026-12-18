@@ -656,3 +656,34 @@ fn repeated_directive_location_still_allows_it() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+// thousands of operations, fragments and variables: every lookup by name stays cheap, so 8x
+// the document takes nowhere near 64x the time (it did when each lookup scanned a list)
+#[test]
+fn many_operations_and_fragments_take_linear_time() {
+    let ast = sdl::parse("scalar Int type Query { a(x: Int): Int }").unwrap();
+    let schema = super::Schema::new(&ast);
+    let time = |n: usize| {
+        let text: String = (0..n)
+            .map(|i| {
+                format!("query q{i}($x: Int) {{ ...f{i} }} fragment f{i} on Query {{ a(x: $x) }}\n")
+            })
+            .collect();
+        let doc = super::parse(&text).unwrap();
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let errors = super::validate(&schema, &doc, &Options::default());
+                assert!(errors.is_empty(), "{:?}", &errors[..1]);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let small = time(1_000);
+    let large = time(8_000);
+    assert!(
+        large < small * 32,
+        "8x the operations took {large:?} vs {small:?}"
+    );
+}
