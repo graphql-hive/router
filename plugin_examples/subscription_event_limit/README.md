@@ -24,7 +24,7 @@ plugins:
 
 `on_subgraph_execute` runs once for a subscription, before the router subscribes to the subgraph. The executor in the payload is the one the subscription's events come from, so a plugin can wrap it, or swap it for its own `SubgraphExecutor`.
 
-The plugin checks that the operation is a subscription, and wraps the router's executor:
+The plugin checks `payload.is_subscription`, which is `true` only when the router is about to call the executor's `subscribe`, and wraps the router's executor:
 
 ```rust
 payload.executor = Arc::new(Box::new(EventLimitExecutor {
@@ -40,4 +40,4 @@ let events = self.inner.subscribe(execution_request, timeout).await?;
 Ok(events.take(self.max_events).boxed())
 ```
 
-Queries and mutations keep the router's executor.
+Queries, mutations and the entity fetches that resolve each event keep the router's executor. The hook doesn't run for those per-event fetches at all.

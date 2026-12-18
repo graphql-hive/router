@@ -21,7 +21,6 @@ use hive_router::{
         },
         plugin_trait::{RouterPlugin, StartHookPayload},
     },
-    query_planner::state::supergraph_state::OperationKind,
 };
 use serde::Deserialize;
 
@@ -53,8 +52,8 @@ impl RouterPlugin for SubscriptionEventLimitPlugin {
         &'exec self,
         mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
     ) -> OnSubgraphExecuteStartHookResult<'exec> {
-        // queries and mutations keep the router's executor
-        if !is_subscription(&payload) {
+        // queries, mutations and entity fetches keep the router's executor
+        if !payload.is_subscription {
             return payload.proceed();
         }
 
@@ -66,13 +65,6 @@ impl RouterPlugin for SubscriptionEventLimitPlugin {
         }));
         payload.proceed()
     }
-}
-
-fn is_subscription(payload: &OnSubgraphExecuteStartHookPayload<'_>) -> bool {
-    let Ok(context) = payload.request_context.read() else {
-        return false;
-    };
-    context.operation().kind() == Some(&OperationKind::Subscription)
 }
 
 /// Subscribes with the router's executor, and completes the subscription after `max_events`

@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    future::ready,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,10 +21,7 @@ use crate::vrl::expressions::{
     ValueOrProgram, VrlFunction, VrlProgram, VrlValue,
 };
 use dashmap::DashMap;
-use futures::{
-    stream::{self, BoxStream},
-    FutureExt, StreamExt,
-};
+use futures::{stream::BoxStream, FutureExt};
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{StatusCode, Uri};
 use recloser::AsyncRecloser;
@@ -183,6 +179,97 @@ struct SubgraphExecutorConfig {
     callback: Option<HttpCallbackRuntimeConfig>,
 }
 
+/// What [`SubgraphExecutorMap::subscribe`] sets up.
+pub enum SubgraphSubscription<'exec> {
+    /// The events of the subscription.
+    Stream(BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>),
+    /// A plugin's `on_subgraph_execute` answered instead of the subgraph. It's the
+    /// subscription's only event, and nothing subscribed.
+    Response(SubgraphResponse<'exec>),
+}
+
+type OnSubgraphExecuteEndCallback<'exec> = Box<
+    dyn FnOnce(OnSubgraphExecuteEndHookPayload<'exec>) -> OnSubgraphExecuteEndHookResult<'exec>
+        + Send
+        + 'exec,
+>;
+
+async fn run_start_hooks<'exec>(
+    plugin_req_state: &'exec PluginRequestState<'exec>,
+    subgraph_name: &'exec str,
+    executor: SubgraphExecutorBoxedArc,
+    execution_request: SubgraphExecutionRequest<'exec>,
+    is_subscription: bool,
+) -> (
+    OnSubgraphExecuteStartHookPayload<'exec>,
+    Vec<OnSubgraphExecuteEndCallback<'exec>>,
+    Option<SubgraphResponse<'exec>>,
+) {
+    let mut on_end_callbacks = vec![];
+    let mut execution_result = None;
+    let mut start_payload = OnSubgraphExecuteStartHookPayload {
+        router_http_request: &plugin_req_state.router_http_request,
+        context: &plugin_req_state.context,
+        request_context: plugin_req_state
+            .request_context
+            .for_plugin::<hooks::OnSubgraphExecute>(),
+        subgraph_name,
+        executor,
+        execution_request,
+        is_subscription,
+    };
+    for plugin in plugin_req_state.plugins.as_ref() {
+        let result = plugin.on_subgraph_execute(start_payload).await;
+        start_payload = result.payload;
+        match result.control_flow {
+            StartControlFlow::Proceed => {
+                // continue to next plugin
+            }
+            StartControlFlow::EndWithResponse(response) => {
+                debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
+                execution_result = Some(response);
+                break;
+            }
+            StartControlFlow::OnEnd(callback) => {
+                on_end_callbacks.push(callback);
+            }
+        }
+    }
+    (start_payload, on_end_callbacks, execution_result)
+}
+
+fn run_end_hooks<'exec>(
+    plugin_req_state: &'exec PluginRequestState<'exec>,
+    on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,
+    execution_result: SubgraphResponse<'exec>,
+) -> SubgraphResponse<'exec> {
+    if on_end_callbacks.is_empty() {
+        return execution_result;
+    }
+    let mut end_payload = OnSubgraphExecuteEndHookPayload {
+        context: &plugin_req_state.context,
+        request_context: plugin_req_state
+            .request_context
+            .for_plugin::<hooks::OnSubgraphExecute>(),
+        execution_result,
+    };
+
+    for callback in on_end_callbacks {
+        let result = callback(end_payload);
+        end_payload = result.payload;
+        match result.control_flow {
+            EndControlFlow::Proceed => {
+                // continue to next callback
+            }
+            EndControlFlow::EndWithResponse(response) => {
+                end_payload.execution_result = response;
+            }
+        }
+    }
+
+    end_payload.execution_result
+}
+
 pub struct SubgraphExecutorMap {
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
@@ -328,7 +415,7 @@ impl SubgraphExecutorMap {
     pub async fn execute<'exec>(
         &self,
         subgraph_name: &'exec str,
-        execution_request: SubgraphExecutionRequest<'exec>,
+        mut execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
@@ -371,29 +458,23 @@ impl SubgraphExecutorMap {
         // resolve once because both the normal http executor and any websocket pool lookup must
         // use the same destination, including request-dependent endpoint overrides
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
-        let executor = self.get_or_create_http_executor(subgraph_name, &endpoint_str)?;
+        let mut executor = self.get_or_create_http_executor(subgraph_name, &endpoint_str)?;
         // keep the exact original executor so plugin replacement can be detected after hooks run
         let http_executor = executor.clone();
 
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
 
-        let SubgraphExecuteStart {
-            mut executor,
-            execution_request,
-            response: execution_result,
-            on_end_callbacks,
-        } = match plugin_req_state {
-            Some(plugin_req_state) => {
-                run_subgraph_execute_start_hooks(
-                    plugin_req_state,
-                    subgraph_name,
-                    executor,
-                    execution_request,
-                )
-                .await
-            }
-            None => SubgraphExecuteStart::unchanged(executor, execution_request),
-        };
+        let mut on_end_callbacks = vec![];
+        let mut execution_result = None;
+        if let Some(state) = plugin_req_state {
+            let (start_payload, callbacks, response) =
+                run_start_hooks(state, subgraph_name, executor, execution_request, false).await;
+            // Give the ownership back to variables
+            execution_request = start_payload.execution_request;
+            executor = start_payload.executor;
+            on_end_callbacks = callbacks;
+            execution_result = response;
+        }
 
         // plugins run before opportunistic websocket routing so their decisions always win
         // over the router's transport preference
@@ -470,7 +551,7 @@ impl SubgraphExecutorMap {
             }
         }
 
-        let execution_result = match execution_result {
+        let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
                 debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
@@ -546,8 +627,10 @@ impl SubgraphExecutorMap {
             }
         };
 
-        let execution_result =
-            run_subgraph_execute_end_hooks(plugin_req_state, on_end_callbacks, execution_result);
+        if let Some(state) = plugin_req_state {
+            // Give the ownership back to variables
+            execution_result = run_end_hooks(state, on_end_callbacks, execution_result);
+        }
 
         let error_count = execution_result
             .errors
@@ -567,46 +650,36 @@ impl SubgraphExecutorMap {
         Ok(execution_result)
     }
 
+    /// Subscribes to a subgraph. `on_subgraph_execute` runs first, once for the subscription: a
+    /// plugin can change the request, replace the executor whose `subscribe` is called, or answer
+    /// itself, which [`SubgraphSubscription::Response`] carries.
     pub async fn subscribe<'exec>(
         &self,
         subgraph_name: &'exec str,
-        execution_request: SubgraphExecutionRequest<'exec>,
+        mut execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
-    ) -> Result<
-        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
-        SubgraphExecutorError,
-    > {
+    ) -> Result<SubgraphSubscription<'exec>, SubgraphExecutorError> {
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
-        let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
-        let SubgraphExecuteStart {
-            executor,
-            execution_request,
-            response,
-            on_end_callbacks,
-        } = match plugin_req_state {
-            Some(plugin_req_state) => {
-                run_subgraph_execute_start_hooks(
-                    plugin_req_state,
-                    subgraph_name,
-                    executor,
-                    execution_request,
-                )
-                .await
-            }
-            None => SubgraphExecuteStart::unchanged(executor, execution_request),
-        };
-        if let Some(response) = response {
-            let response =
-                run_subgraph_execute_end_hooks(plugin_req_state, on_end_callbacks, response)
-                    .into_owned(execution_request.custom_scalar_paths)?;
-            return Ok(stream::once(ready(Ok(response))).boxed());
-        }
-        if !on_end_callbacks.is_empty() {
-            // an end callback takes one response, a subscription has many
-            debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "on_subgraph_execute end callbacks don't run for subscriptions");
-        }
+        let mut executor =
+            self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
+        if let Some(state) = plugin_req_state {
+            let (start_payload, callbacks, response) =
+                run_start_hooks(state, subgraph_name, executor, execution_request, true).await;
+            if let Some(response) = response {
+                return Ok(SubgraphSubscription::Response(run_end_hooks(
+                    state, callbacks, response,
+                )));
+            }
+            if !callbacks.is_empty() {
+                // an end callback takes one response, a subscription has many
+                debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "on_subgraph_execute end callbacks don't run for subscriptions");
+            }
+            execution_request = start_payload.execution_request;
+            executor = start_payload.executor;
+        }
+
         debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
         summary::record(|s| s.record_subgraph(subgraph_name));
         let call_started_at = Instant::now();
@@ -650,7 +723,7 @@ impl SubgraphExecutorMap {
         summary::record(|s| {
             s.record_subgraph_call_duration(subgraph_name, call_started_at.elapsed())
         });
-        result
+        result.map(SubgraphSubscription::Stream)
     }
 
     fn resolve_subgraph_timeout(
@@ -1160,105 +1233,6 @@ impl SubgraphExecutorMap {
     }
 }
 
-/// An end callback a plugin's `on_subgraph_execute` left.
-type OnSubgraphExecuteEndCallback<'exec> = Box<
-    dyn FnOnce(OnSubgraphExecuteEndHookPayload<'exec>) -> OnSubgraphExecuteEndHookResult<'exec>
-        + Send
-        + 'exec,
->;
-
-/// What the plugins' `on_subgraph_execute` left: the executor and request to go on with, the
-/// response a plugin answered with, and the end callbacks they registered.
-struct SubgraphExecuteStart<'exec> {
-    executor: SubgraphExecutorBoxedArc,
-    execution_request: SubgraphExecutionRequest<'exec>,
-    response: Option<SubgraphResponse<'exec>>,
-    on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,
-}
-
-impl<'exec> SubgraphExecuteStart<'exec> {
-    /// The executor and request as they are, for a request without plugins.
-    fn unchanged(
-        executor: SubgraphExecutorBoxedArc,
-        execution_request: SubgraphExecutionRequest<'exec>,
-    ) -> Self {
-        Self {
-            executor,
-            execution_request,
-            response: None,
-            on_end_callbacks: Vec::new(),
-        }
-    }
-}
-
-/// Runs every plugin's `on_subgraph_execute`, in order, until one answers with a response.
-async fn run_subgraph_execute_start_hooks<'exec>(
-    plugin_req_state: &'exec PluginRequestState<'exec>,
-    subgraph_name: &'exec str,
-    executor: SubgraphExecutorBoxedArc,
-    execution_request: SubgraphExecutionRequest<'exec>,
-) -> SubgraphExecuteStart<'exec> {
-    let mut on_end_callbacks = Vec::new();
-    let mut payload = OnSubgraphExecuteStartHookPayload {
-        router_http_request: &plugin_req_state.router_http_request,
-        context: &plugin_req_state.context,
-        request_context: plugin_req_state
-            .request_context
-            .for_plugin::<hooks::OnSubgraphExecute>(),
-        subgraph_name,
-        executor,
-        execution_request,
-    };
-    let mut response = None;
-    for plugin in plugin_req_state.plugins.as_ref() {
-        let result = plugin.on_subgraph_execute(payload).await;
-        payload = result.payload;
-        match result.control_flow {
-            StartControlFlow::Proceed => {}
-            StartControlFlow::EndWithResponse(plugin_response) => {
-                debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
-                response = Some(plugin_response);
-                break;
-            }
-            StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
-        }
-    }
-    SubgraphExecuteStart {
-        executor: payload.executor,
-        execution_request: payload.execution_request,
-        response,
-        on_end_callbacks,
-    }
-}
-
-/// Runs the end callbacks the plugins' `on_subgraph_execute` left, in order, over the response.
-#[inline]
-fn run_subgraph_execute_end_hooks<'exec>(
-    plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
-    on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,
-    execution_result: SubgraphResponse<'exec>,
-) -> SubgraphResponse<'exec> {
-    let Some(plugin_req_state) = plugin_req_state.filter(|_| !on_end_callbacks.is_empty()) else {
-        return execution_result;
-    };
-
-    let mut payload = OnSubgraphExecuteEndHookPayload {
-        context: &plugin_req_state.context,
-        request_context: plugin_req_state
-            .request_context
-            .for_plugin::<hooks::OnSubgraphExecute>(),
-        execution_result,
-    };
-    for callback in on_end_callbacks {
-        let result = callback(payload);
-        payload = result.payload;
-        if let EndControlFlow::EndWithResponse(response) = result.control_flow {
-            payload.execution_result = response;
-        }
-    }
-    payload.execution_result
-}
-
 /// Resolves a timeout DurationOrProgram to a concrete Duration.
 /// Optionally includes a default timeout value in the VRL context.
 fn resolve_timeout(
@@ -1315,7 +1289,8 @@ mod subscribe_hook_tests {
     use http::{HeaderMap, HeaderValue, Uri};
     use ntex::web::test::TestRequest;
 
-    use super::SubgraphExecutorMap;
+    use super::{SubgraphExecutorMap, SubgraphSubscription};
+    use crate::config::traffic_shaping::{SupergraphTrafficShapingConfig, TrafficShapingConfig};
     use crate::executor::{
         execution::client_request_details::{
             ClientRequestDetails, JwtRequestDetails, OperationDetails,
@@ -1341,24 +1316,51 @@ mod subscribe_hook_tests {
         'static,
         Result<SubgraphResponse<'static>, SubgraphExecutorError>,
     >;
+    type Events = Vec<Result<SubgraphResponse<'static>, SubgraphExecutorError>>;
 
     const SUBGRAPH: &str = "reviews";
     const SUBGRAPH_URL: &str = "http://reviews.test/graphql";
     const QUERY: &str = "subscription { reviewAdded { id } }";
+    const EVENTS: [&str; 2] = [
+        r#"{"data":{"reviewAdded":{"id":"1"}}}"#,
+        r#"{"data":{"reviewAdded":{"id":"2"}}}"#,
+    ];
+
+    /// What [`EventsExecutor::subscribe`] does.
+    enum Subscribe {
+        /// Streams [`EVENTS`].
+        Events,
+        /// Streams the first of [`EVENTS`], then an error.
+        EventThenError,
+        /// Fails to subscribe.
+        Fails,
+    }
 
     /// Serves a subscription's events from memory, and keeps the headers it was asked with.
     struct EventsExecutor {
         endpoint: Uri,
+        subscribe: Subscribe,
+        calls: AtomicUsize,
         headers: Mutex<Option<HeaderMap>>,
     }
 
     impl EventsExecutor {
         fn new() -> Arc<Self> {
+            Self::that(Subscribe::Events)
+        }
+
+        fn that(subscribe: Subscribe) -> Arc<Self> {
             Arc::new(Self {
                 endpoint: Uri::from_static("http://events.test"),
+                subscribe,
+                calls: AtomicUsize::new(0),
                 headers: Mutex::new(None),
             })
         }
+    }
+
+    fn event(body: &'static str) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        SubgraphResponse::deserialize_from_bytes(Bytes::from_static(body.as_bytes()), None)
     }
 
     #[async_trait]
@@ -1385,15 +1387,19 @@ mod subscribe_hook_tests {
             execution_request: SubgraphExecutionRequest<'a>,
             _timeout: Option<Duration>,
         ) -> Result<SubgraphResponseStream, SubgraphExecutorError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             *self.headers.lock().expect("not poisoned") = Some(execution_request.headers);
-            let events = [
-                r#"{"data":{"reviewAdded":{"id":"1"}}}"#,
-                r#"{"data":{"reviewAdded":{"id":"2"}}}"#,
-            ]
-            .map(|event| {
-                SubgraphResponse::deserialize_from_bytes(Bytes::from_static(event.as_bytes()), None)
-            });
-            Ok(stream::iter(events).boxed())
+            match self.subscribe {
+                Subscribe::Events => Ok(stream::iter(EVENTS.map(event)).boxed()),
+                Subscribe::EventThenError => {
+                    let events = [
+                        event(EVENTS[0]),
+                        Err(SubgraphExecutorError::MalformedResponse(None)),
+                    ];
+                    Ok(stream::iter(events).boxed())
+                }
+                Subscribe::Fails => Err(SubgraphExecutorError::MalformedResponse(None)),
+            }
         }
     }
 
@@ -1410,6 +1416,8 @@ mod subscribe_hook_tests {
         CountEnd(Arc<AtomicUsize>),
         /// Copies what it reads from the request's state into the subgraph request's headers.
         ReadRequestState,
+        /// Keeps `is_subscription`.
+        RecordIsSubscription(Arc<Mutex<Vec<bool>>>),
     }
 
     struct TestPlugin(Hook);
@@ -1422,8 +1430,8 @@ mod subscribe_hook_tests {
             "test_subscribe_hook"
         }
 
-        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
-            payload.initialize_plugin(Self(Hook::Respond))
+        fn on_plugin_init(_payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            unreachable!("the tests build the plugins directly")
         }
 
         async fn on_subgraph_execute<'exec>(
@@ -1470,6 +1478,10 @@ mod subscribe_hook_tests {
                     }
                     payload.proceed()
                 }
+                Hook::RecordIsSubscription(seen) => {
+                    seen.lock().unwrap().push(payload.is_subscription);
+                    payload.proceed()
+                }
             }
         }
     }
@@ -1482,10 +1494,14 @@ mod subscribe_hook_tests {
     }
 
     fn executor_map() -> SubgraphExecutorMap {
+        executor_map_with(Default::default())
+    }
+
+    fn executor_map_with(traffic_shaping: SupergraphTrafficShapingConfig) -> SubgraphExecutorMap {
         crate::init_rustls_crypto_provider();
         SubgraphExecutorMap::from_http_endpoint_map(
             &HashMap::from([(SUBGRAPH.to_string(), SUBGRAPH_URL.parse().unwrap())]),
-            Default::default(),
+            traffic_shaping,
             Default::default(),
             Default::default(),
             None,
@@ -1498,11 +1514,60 @@ mod subscribe_hook_tests {
         .unwrap()
     }
 
-    /// Subscribes with the plugins, and collects the events.
-    async fn subscribe(
+    /// Which method of the map the test calls.
+    enum Call {
+        Subscribe,
+        Execute,
+    }
+
+    /// What the map gave back, with a response copied out of the request it borrows.
+    enum Outcome {
+        Events(Events),
+        Response {
+            data: String,
+            codes: Vec<Option<String>>,
+        },
+        Failed(SubgraphExecutorError),
+    }
+
+    impl Outcome {
+        fn events(self) -> Events {
+            match self {
+                Outcome::Events(events) => events,
+                Outcome::Response { .. } => panic!("expected events, got a response"),
+                Outcome::Failed(error) => panic!("expected events, got {error:?}"),
+            }
+        }
+
+        fn response(self) -> (String, Vec<Option<String>>) {
+            match self {
+                Outcome::Response { data, codes } => (data, codes),
+                Outcome::Events(_) => panic!("expected a response, got events"),
+                Outcome::Failed(error) => panic!("expected a response, got {error:?}"),
+            }
+        }
+    }
+
+    fn response_outcome(response: SubgraphResponse<'_>) -> Outcome {
+        let codes = response
+            .errors
+            .iter()
+            .flatten()
+            .map(|error| error.extensions.code.clone())
+            .collect();
+        Outcome::Response {
+            data: sonic_rs::to_string(&response.data).unwrap(),
+            codes,
+        }
+    }
+
+    /// Calls the map with the plugins, and collects what it gives back.
+    async fn run(
+        map: &SubgraphExecutorMap,
+        call: Call,
         plugins: Vec<RouterPluginBoxed>,
         context: PluginContext,
-    ) -> Vec<Result<SubgraphResponse<'static>, SubgraphExecutorError>> {
+    ) -> Outcome {
         let http_request = TestRequest::with_uri("/graphql")
             .header("x-client", "web")
             .to_http_request();
@@ -1540,22 +1605,42 @@ mod subscribe_hook_tests {
             is_query: false,
         };
 
-        executor_map()
-            .subscribe(
-                SUBGRAPH,
-                execution_request,
-                &client_request,
-                Some(&plugin_req_state),
-            )
-            .await
-            .expect("subscription should start")
-            .collect()
-            .await
+        let result = match call {
+            Call::Subscribe => map
+                .subscribe(
+                    SUBGRAPH,
+                    execution_request,
+                    &client_request,
+                    Some(&plugin_req_state),
+                )
+                .await
+                .map(|subscription| match subscription {
+                    SubgraphSubscription::Stream(stream) => Err(stream),
+                    SubgraphSubscription::Response(response) => Ok(response_outcome(response)),
+                }),
+            Call::Execute => map
+                .execute(
+                    SUBGRAPH,
+                    execution_request,
+                    &client_request,
+                    Some(&plugin_req_state),
+                    None,
+                )
+                .await
+                .map(|response| Ok(response_outcome(response))),
+        };
+        match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(stream)) => Outcome::Events(stream.collect().await),
+            Err(error) => Outcome::Failed(error),
+        }
     }
 
-    fn event_ids(
-        events: &[Result<SubgraphResponse<'static>, SubgraphExecutorError>],
-    ) -> Vec<String> {
+    async fn subscribe(plugins: Vec<RouterPluginBoxed>, context: PluginContext) -> Outcome {
+        run(&executor_map(), Call::Subscribe, plugins, context).await
+    }
+
+    fn event_data(events: &Events) -> Vec<String> {
         events
             .iter()
             .map(|event| sonic_rs::to_string(&event.as_ref().unwrap().data).unwrap())
@@ -1570,10 +1655,11 @@ mod subscribe_hook_tests {
             plugins([Hook::ReplaceExecutor(executor)]),
             PluginContext::default(),
         )
-        .await;
+        .await
+        .events();
 
         assert_eq!(
-            event_ids(&events),
+            event_data(&events),
             [
                 r#"{"reviewAdded":{"id":"1"}}"#,
                 r#"{"reviewAdded":{"id":"2"}}"#
@@ -1582,44 +1668,41 @@ mod subscribe_hook_tests {
     }
 
     #[tokio::test]
-    async fn a_plugin_response_is_the_only_event() {
+    async fn a_plugin_response_is_returned_instead_of_a_stream() {
         let executor = EventsExecutor::new();
 
-        let events = subscribe(
+        let (data, codes) = subscribe(
             plugins([Hook::Respond, Hook::ReplaceExecutor(executor.clone())]),
             PluginContext::default(),
         )
-        .await;
+        .await
+        .response();
 
-        assert_eq!(events.len(), 1);
-        let response = events[0].as_ref().unwrap();
-        assert!(response.data.is_null());
-        let errors = response.errors.as_ref().unwrap();
-        assert_eq!(
-            errors[0].extensions.code.as_deref(),
-            Some("SUBSCRIBE_REJECTED")
-        );
+        assert_eq!(data, "null");
+        assert_eq!(codes, [Some("SUBSCRIBE_REJECTED".to_string())]);
         // the plugins after the one that answered don't run, and nothing subscribed
-        assert!(executor.headers.lock().unwrap().is_none());
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn end_callbacks_run_over_a_plugin_response() {
         let calls = Arc::new(AtomicUsize::new(0));
 
-        let events = subscribe(
+        let (_, codes) = subscribe(
             plugins([Hook::CountEnd(calls.clone()), Hook::Respond]),
             PluginContext::default(),
         )
-        .await;
+        .await
+        .response();
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let errors = events[0].as_ref().unwrap().errors.as_ref().unwrap();
-        let codes: Vec<_> = errors
-            .iter()
-            .map(|error| error.extensions.code.as_deref())
-            .collect();
-        assert_eq!(codes, [Some("SUBSCRIBE_REJECTED"), Some("SEEN")]);
+        assert_eq!(
+            codes,
+            [
+                Some("SUBSCRIBE_REJECTED".to_string()),
+                Some("SEEN".to_string())
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1633,7 +1716,8 @@ mod subscribe_hook_tests {
             ]),
             PluginContext::default(),
         )
-        .await;
+        .await
+        .events();
 
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(events.len(), 2);
@@ -1655,11 +1739,91 @@ mod subscribe_hook_tests {
             ]),
             context,
         )
-        .await;
+        .await
+        .events();
 
         let headers = executor.headers.lock().unwrap().take().unwrap();
         assert_eq!(headers.get("x-earlier-hook").unwrap(), "stored");
         assert_eq!(headers.get("x-client").unwrap(), "web");
+    }
+
+    #[tokio::test]
+    async fn the_payload_tells_a_subscription_from_a_fetch() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let map = executor_map();
+        let hooks = || {
+            plugins([
+                Hook::RecordIsSubscription(seen.clone()),
+                // answers, so neither call reaches the network
+                Hook::Respond,
+            ])
+        };
+
+        run(&map, Call::Subscribe, hooks(), PluginContext::default())
+            .await
+            .response();
+        run(&map, Call::Execute, hooks(), PluginContext::default())
+            .await
+            .response();
+
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_executors_error_event_reaches_the_plan() {
+        let executor = EventsExecutor::that(Subscribe::EventThenError);
+
+        let events = subscribe(
+            plugins([Hook::ReplaceExecutor(executor)]),
+            PluginContext::default(),
+        )
+        .await
+        .events();
+
+        assert_eq!(events.len(), 2);
+        assert!(events[0].is_ok());
+        // the plan masks it for the client and stops the subscription
+        assert!(matches!(
+            events[1],
+            Err(SubgraphExecutorError::MalformedResponse(None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_circuit_breaker_counts_a_replaced_executor_that_fails_to_subscribe() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{"all":{"circuit_breaker":{"enabled":true,"error_threshold":"50%","volume_threshold":3,"reset_timeout":"30s"}}}"#,
+        )
+        .expect("the circuit breaker configuration should deserialize");
+        let map = executor_map_with(SupergraphTrafficShapingConfig::from(&config));
+        let executor = EventsExecutor::that(Subscribe::Fails);
+
+        let mut failures = 0;
+        let rejected = loop {
+            let outcome = run(
+                &map,
+                Call::Subscribe,
+                plugins([Hook::ReplaceExecutor(executor.clone())]),
+                PluginContext::default(),
+            )
+            .await;
+            match outcome {
+                Outcome::Failed(SubgraphExecutorError::MalformedResponse(None))
+                    if failures < 10 =>
+                {
+                    failures += 1
+                }
+                Outcome::Failed(error) => break error,
+                _ => panic!("expected the subscription to fail"),
+            }
+        };
+
+        assert!(
+            matches!(rejected, SubgraphExecutorError::CircuitBreakerRejected),
+            "expected the breaker to open, got {rejected:?}"
+        );
+        // the hook ran for the rejected subscription too, but the breaker didn't let it subscribe
+        assert_eq!(executor.calls.load(Ordering::SeqCst), failures);
     }
 }
 

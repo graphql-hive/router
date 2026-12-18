@@ -61,7 +61,10 @@ use crate::executor::{
         rewrites::FetchRewriteExt,
     },
     execution_context::ExecutionContext,
-    executors::{common::SubgraphExecutionRequest, map::SubgraphExecutorMap},
+    executors::{
+        common::SubgraphExecutionRequest,
+        map::{SubgraphExecutorMap, SubgraphSubscription},
+    },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
         plan::HeaderRulesPlan,
@@ -376,7 +379,7 @@ pub async fn execute_query_plan<'exec>(
             );
         }
 
-        let mut response_stream = opts
+        let subscription = opts
             .executors
             .subscribe(
                 &fetch_node.service_name,
@@ -389,6 +392,28 @@ pub async fn execute_query_plan<'exec>(
                 subgraph_name: || Some(fetch_node.service_name.to_string()),
                 affected_path: || None,
             })?;
+        let mut response_stream = match subscription {
+            SubgraphSubscription::Stream(stream) => stream,
+            SubgraphSubscription::Response(response) => {
+                // a plugin response can borrow the request, so finish this event before returning the stream
+                if let Some(errors) = response.errors {
+                    opts.initial_errors.extend(errors);
+                }
+                let opts = QueryPlanExecutionOpts {
+                    query_plan: &query_plan,
+                    variable_values: opts.variable_values.clone(),
+                    plugin_req_state: None,
+                    graphql_error_recorder: None,
+                    extensions: ExecutionResultExtensions::default(),
+                    ..opts
+                };
+                let result = execute_query_plan_with_data(response.data, opts).await?;
+                return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
+                    body: futures::stream::once(ready(result.body)).boxed(),
+                    error_count: result.error_count,
+                }));
+            }
+        };
         // clone all necessary data from the context for usage in the stream.
         // the stream will move all of these values inside its closure
         let subgraph_name: String = fetch_node.service_name.clone();
@@ -461,7 +486,7 @@ pub async fn execute_query_plan<'exec>(
                     jwt_auth_forwarding: opts.jwt_auth_forwarding.clone(),
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
-                    // TODO: plugins don't run for the fetches of a subscription's events yet
+                    // TODO: plugins for subscriptions are not yet supported
                     plugin_req_state: None,
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),
