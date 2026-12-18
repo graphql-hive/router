@@ -948,7 +948,7 @@ fn the_path_in_defer_includes_traversed_fragments() -> Result<(), Box<dyn Error>
       defer
         [0] at i|[A].t
       merge
-        i.t
+        i|[A].t
       in
         ... on T { __typename id }
       out

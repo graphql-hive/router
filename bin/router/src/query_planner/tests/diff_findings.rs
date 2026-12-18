@@ -644,7 +644,7 @@ fn deferred_field_fetched_for_another_type_condition() -> Result<(), Box<dyn Err
       defer
         [0] at things.@|[ThingA].box.item
       merge
-        things.@.box.item
+        things.@|[ThingA].box.item
       in
         ... on Item { __typename id }
       out
@@ -860,7 +860,7 @@ fn list_deferred_under_one_union_member_and_plain_under_another() -> Result<(), 
       defer
         [0] at f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@|[T_fbb829b3e30cef64].f_7a0d06a5adfdabfe.@|[T_9916b49e31e27598].f_661b4ebfe1fd4f84
       merge
-        f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@.f_7a0d06a5adfdabfe.@.f_661b4ebfe1fd4f84
+        f_c93a83b5787a31ec.f_14c6fabbcbdbcbfe.@|[T_fbb829b3e30cef64].f_7a0d06a5adfdabfe.@|[T_9916b49e31e27598].f_661b4ebfe1fd4f84
       in
         ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
       out

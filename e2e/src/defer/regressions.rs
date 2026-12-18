@@ -989,7 +989,7 @@ async fn list_deferred_under_one_union_member_and_plain_under_another() {
     {"data":{"f_c93a83b5787a31ec":{"f_14c6fabbcbdbcbfe":[{"f_7a0d06a5adfdabfe":[{}]},{"f_7a0d06a5adfdabfe":[{"f_661b4ebfe1fd4f84":{"f_c6ae0608542b5f7c":20}}]}]}},"pending":[{"id":"0","path":["f_c93a83b5787a31ec","f_14c6fabbcbdbcbfe",0,"f_7a0d06a5adfdabfe",0]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"f_661b4ebfe1fd4f84":{"f_c6ae0608542b5f7c":10}}}],"completed":[{"id":"0"}]}
     g_b1002edc1deac73b: {f_c93a83b5787a31ec{f_14c6fabbcbdbcbfe{...on T_fbb829b3e30cef64{f_7a0d06a5adfdabfe{...on T_9916b49e31e27598{f_661b4ebfe1fd4f84{..._s10}} __typename}} ...on T_571d75d50e96de9c{f_7a0d06a5adfdabfe{...on T_1f0128663d339ea7{f_661b4ebfe1fd4f84{..._s10}} __typename}} __typename}}} fragment _s10 on T_500814ecdfc937d2{__typename f_891e20d3d0e58e07}
-    g_fb8c7d612a446970: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_c6ae0608542b5f7c}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"1"},{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"2"}]}
+    g_fb8c7d612a446970: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_c6ae0608542b5f7c}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"1"}]}
     g_fb8c7d612a446970: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_c6ae0608542b5f7c}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"2"}]}
     "#);
 }

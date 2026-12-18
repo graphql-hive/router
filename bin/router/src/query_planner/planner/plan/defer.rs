@@ -985,33 +985,48 @@ impl<'s, 'o> Planner<'s, 'o> {
         req: bool,
         v: u32,
     ) -> u32 {
+        // keyed by the plain path, but placed at the typed one while only one branch is
+        // in it, as `entity_fetch_v` does: entities under another branch aren't sent for
+        let typed = path;
         let path = self.fetch_path(path);
         let key = (self.defer_walk.cur, sg, path, v << 1 | req as u32);
         let part = |p: u32| match p {
             NONE => NONE,
             p => self.plan.fetches[p as usize].defer,
         };
-        match self.defer_walk.memo.get(&key) {
+        let f = match self.defer_walk.memo.get(&key) {
             // reached from another part's fetch: that one's objects may never come (skipped,
             // or not there yet), so these get a fetch of their own
             Some(&f) if part(self.plan.fetches[f as usize].parent) != part(parent) => {
                 let apart = (key, part(parent));
-                if let Some(&f) = self.defer_walk.apart.get(&apart) {
-                    return f;
+                match self.defer_walk.apart.get(&apart) {
+                    Some(&f) => {
+                        self.widen(f, typed);
+                        f
+                    }
+                    None => {
+                        let f = self.new_fetch(sg, parent, typed, req);
+                        self.plan.fetches[f as usize].defer = self.defer_walk.cur;
+                        self.defer_walk.apart.insert(apart, f);
+                        f
+                    }
                 }
-                let f = self.new_fetch(sg, parent, path, req);
-                self.plan.fetches[f as usize].defer = self.defer_walk.cur;
-                self.defer_walk.apart.insert(apart, f);
+            }
+            Some(&f) => {
+                self.widen(f, typed);
                 f
             }
-            Some(&f) => f,
             None => {
-                let f = self.new_fetch(sg, parent, path, req);
+                let f = self.new_fetch(sg, parent, typed, req);
                 self.plan.fetches[f as usize].defer = self.defer_walk.cur;
                 self.defer_walk.memo.insert(key, f);
                 f
             }
+        };
+        if self.plan.paths.plain[typed as usize] != typed {
+            self.replays.narrowed.push(f);
         }
+        f
     }
 }
 
