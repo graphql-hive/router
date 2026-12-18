@@ -793,3 +793,21 @@ fn nested_defer_under_a_skipped_list_and_its_deferred_copy() -> Result<(), Box<d
     ");
     Ok(())
 }
+
+/// `crates { code }` and again in `... @defer(if: $c)`, and in a `... @defer` in that one:
+/// the primary's `crates` has it all, so the deferred copies read it instead of fetching
+/// `code` again through the key
+#[test]
+fn conditionally_deferred_copy_of_a_root_field_the_primary_has() -> Result<(), Box<dyn Error>> {
+    let q = "query($c: Boolean!) { crates { code } ... @defer(if: $c) { crates { code } ... @defer { crates { code } } } }";
+    insta::assert_snapshot!(plan_gaps(q)?, @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { crates { code } }
+    ");
+    Ok(())
+}

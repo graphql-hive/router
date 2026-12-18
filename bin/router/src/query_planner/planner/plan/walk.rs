@@ -812,6 +812,19 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         };
         if s.is_object(c.ty) {
+            // a deferred copy of a leaf this part or one it's in has, planned once with a
+            // sibling's: it's there before this part goes out, nothing to wait for
+            if c.defer != NONE
+                && self.op.fields[fid as usize].set == NONE
+                && self
+                    .plan
+                    .fetches
+                    .get(c.fetch as usize)
+                    .is_some_and(|f| self.part_or_enclosing(f.defer))
+                && self.in_shared(c.node, c.ty, fid)
+            {
+                return;
+            }
             // @requires needs an entity fetch (even back into this subgraph)
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
                 let alias = self.needs_alias(c, fid, fd);

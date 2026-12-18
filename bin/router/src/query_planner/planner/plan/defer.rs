@@ -199,6 +199,18 @@ impl<'s, 'o> Planner<'s, 'o> {
         None
     }
 
+    /// Root fetch `f` has root field `fid` right at its root, written the same, with its whole
+    /// selection
+    pub(super) fn root_has_whole(&self, f: u32, fid: u32) -> bool {
+        self.plan
+            .children(self.plan.fetches[f as usize].root)
+            .any(|n| {
+                matches!(self.plan.nodes[n as usize].kind,
+                SelectionKind::Field(x) if self.same_written(x, fid))
+                    && self.same_subtree(n, fid)
+            })
+    }
+
     /// Field node `n` is written with `fid`'s whole selection
     fn same_subtree(&self, n: u32, fid: u32) -> bool {
         let full = self.op.fields[fid as usize].subtree_signature;
@@ -214,21 +226,50 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn forced(&mut self, c: SelectionContext, fid: u32, fd: u32) -> bool {
         c.defer != NONE
             && !self.stays(c, fid, fd)
-            && !self.has_here(c.node, fid)
+            && !self.has_here(c.node, c.ty, fid)
             && self.key_here(c, c.ty, c.sg).is_some()
+    }
+
+    /// Part `b` is the primary, the current block or a block it's in
+    pub(super) fn part_or_enclosing(&self, b: u32) -> bool {
+        let mut cur = self.defer_walk.cur;
+        loop {
+            if cur == b {
+                return true;
+            }
+            if cur == NONE {
+                return false;
+            }
+            cur = self.plan.defers[cur as usize].parent;
+        }
+    }
+
+    /// Does `node` hold field `fid` in a selection planned once for type `ty`, its whole
+    /// selection the same? Then a deferred copy reads that one
+    pub(super) fn in_shared(&self, node: u32, ty: TypeId, fid: u32) -> bool {
+        let full = self.op.fields[fid as usize].subtree_signature;
+        self.plan
+            .children(node)
+            .any(|n| match self.plan.nodes[n as usize].kind {
+                SelectionKind::Shared(r, t) if t == ty => self.plan.children(r).any(|x| {
+                    matches!(self.plan.nodes[x as usize].kind,
+                    SelectionKind::Field(f) if self.op.fields[f as usize].subtree_signature == full)
+                }),
+                _ => false,
+            })
     }
 
     /// Does `node` hold field `fid` already, its whole selection the same (written outside a
     /// `... @defer`)? Then the deferred copy is in the first part anyway. One written after
     /// the fragment isn't in `node` yet: then it's looked up in the written selection
-    fn has_here(&mut self, node: u32, fid: u32) -> bool {
+    fn has_here(&mut self, node: u32, ty: TypeId, fid: u32) -> bool {
         let op = self.op;
         let full = op.fields[fid as usize].subtree_signature;
         let same = |x: u32| op.fields[x as usize].subtree_signature == full;
-        if self
-            .plan
-            .children(node)
-            .any(|n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::Field(x) if same(x)))
+        if self.in_shared(node, ty, fid)
+            || self.plan.children(node).any(
+                |n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::Field(x) if same(x)),
+            )
         {
             return true;
         }

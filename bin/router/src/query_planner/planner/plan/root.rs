@@ -249,6 +249,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         // a root fetch of another part: what can be fetched apart from here is deferred
         let mut defer = NONE;
+        let (mut wraps, mut conds) = (wraps, conds);
         let fetch = if op.mutation {
             // a field joins the request before it only when nothing was planned
             // after that request: a field's whole value is done before the next
@@ -273,6 +274,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             let (f, reused) = self.defer_root(fid, fd);
             if reused {
                 defer = self.plan.defers[self.defer_walk.cur as usize].inline;
+                // that fetch has it whole, unconditionally: no conditions (a `@defer(if:)`'s
+                // too), it reads that very field
+                if self.root_has_whole(f, fid) {
+                    (wraps, conds) = (&[], NONE);
+                }
             }
             f
         } else {
