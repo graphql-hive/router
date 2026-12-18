@@ -906,3 +906,45 @@ async fn independent_lookups_on_list_items() {
     g_feb4472ead8c3f34: query($representations:[_Any!]!){_entities(representations:$representations){...on T_07b5db33be4709b5{f_1ae6fcde18c8b91f:f_3dbd387aebd8c971}}} {"representations":[{"__typename":"T_07b5db33be4709b5","f_676679b945d26250":"17","f_63c51fe916df9eb0":"90210"},{"__typename":"T_07b5db33be4709b5","f_676679b945d26250":"17","f_63c51fe916df9eb0":null}]}
     "#);
 }
+
+// labelled deferred fragments under two union members, written alike otherwise
+
+fn union_labels_mocks() -> Value {
+    let member = |ty: &str, id: &str| json!({ "__typename": ty, "f_661b4ebfe1fd4f84": { "__typename": "T_500814ecdfc937d2", "f_891e20d3d0e58e07": id } });
+    json!({
+        "g_b1002edc1deac73b": {
+            "query": {
+                "f_c93a83b5787a31ec": {
+                    "__typename": "T_5652bbb53ec1b1a2",
+                    "f_891e20d3d0e58e07": "0",
+                    "f_14c6fabbcbdbcbfe": [member("T_fbb829b3e30cef64", "1"), member("T_571d75d50e96de9c", "2")]
+                }
+            }
+        },
+        "g_fb8c7d612a446970": {
+            "entities": [
+                { "__typename": "T_500814ecdfc937d2", "f_891e20d3d0e58e07": "1", "f_c6ae0608542b5f7c": 10 },
+                { "__typename": "T_500814ecdfc937d2", "f_891e20d3d0e58e07": "2", "f_c6ae0608542b5f7c": 20 }
+            ]
+        }
+    })
+}
+
+#[ntex::test]
+/// The two fragments differ only by label, so one fetch serves both: the label names the
+/// fragment in the response, it doesn't change what's fetched.
+async fn labelled_defers_under_two_union_members() {
+    let setup = start_full(&path("union-labels"), mocks(union_labels_mocks()), "").await;
+    let run = setup
+        .check(
+            r#"{ f_c93a83b5787a31ec { f_14c6fabbcbdbcbfe { ... on T_fbb829b3e30cef64 { ... @defer(label: "x") { f_661b4ebfe1fd4f84 { f_c6ae0608542b5f7c } } } ... on T_571d75d50e96de9c { ... @defer(label: "y") { f_661b4ebfe1fd4f84 { f_c6ae0608542b5f7c } } } } } }"#,
+            None,
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{"f_c93a83b5787a31ec":{"f_14c6fabbcbdbcbfe":[{},{}]}},"pending":[{"id":"0","path":["f_c93a83b5787a31ec","f_14c6fabbcbdbcbfe",0],"label":"x"},{"id":"1","path":["f_c93a83b5787a31ec","f_14c6fabbcbdbcbfe",1],"label":"y"}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"f_661b4ebfe1fd4f84":{"f_c6ae0608542b5f7c":10}}},{"id":"1","data":{"f_661b4ebfe1fd4f84":{"f_c6ae0608542b5f7c":20}}}],"completed":[{"id":"0"},{"id":"1"}]}
+    g_b1002edc1deac73b: {f_c93a83b5787a31ec{f_14c6fabbcbdbcbfe{...on T_fbb829b3e30cef64{f_661b4ebfe1fd4f84{..._s7}} ...on T_571d75d50e96de9c{f_661b4ebfe1fd4f84{..._s7}} __typename}}} fragment _s7 on T_500814ecdfc937d2{__typename f_891e20d3d0e58e07}
+    g_fb8c7d612a446970: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_c6ae0608542b5f7c}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"1"},{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"2"}]}
+    "#);
+}

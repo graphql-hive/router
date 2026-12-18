@@ -687,9 +687,9 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
 }
 
 /// A written fragment with no block of its own that's written like `planned`'s, compared as
-/// the planner compares selections: same tokens, same fragment for a spread
+/// the planner compares selections: same tokens (labels aside, see `same_dirs`), same fragment
+/// for a spread
 fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
-    use crate::query_planner::planner::op::same_tokens;
     if (frag ^ planned) & SPREAD != 0 || p.defers.iter().any(|d| d.inline == frag) {
         return false;
     }
@@ -697,12 +697,22 @@ fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
     if frag & SPREAD != 0 {
         let a = &op.spreads[(frag & !SPREAD) as usize];
         let b = &op.spreads[(planned & !SPREAD) as usize];
-        return a.frag == b.frag && same_tokens(op.text(a.dirs), op.text(b.dirs));
+        return a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs));
     }
     let (a, b) = (&op.inlines[frag as usize], &op.inlines[planned as usize]);
     op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
-        && same_tokens(op.text(a.dirs), op.text(b.dirs))
+        && same_dirs(op.text(a.dirs), op.text(b.dirs))
         && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
+}
+
+/// Same directives on two fragments, as far as fetching goes: a label only names the
+/// fragment in the response, so `@defer(label: "x")` and `@defer(label: "y")` fetch the same
+fn same_dirs(a: &str, b: &str) -> bool {
+    use crate::query_planner::planner::op::same_tokens;
+    if same_tokens(a, b) {
+        return true;
+    }
+    bare_defer(a) && bare_defer(b) && defer_dir(a).map(|d| d.1) == defer_dir(b).map(|d| d.1)
 }
 
 /// Is written fragment `frag` on the way to where one of `fetches` puts its data: in a
