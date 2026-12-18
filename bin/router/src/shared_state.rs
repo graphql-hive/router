@@ -486,8 +486,8 @@ pub struct RouterSharedState {
     pub storage_manager: Arc<StorageManager>,
     /// Caps how many operations execute at once, see `pipeline::limiter`
     pub execution_limiter: Option<crate::pipeline::limiter::Limiter>,
-    /// Cancelled once the HTTP server starts to stop. Open WebSocket connections close with
-    /// `1001` (going away) when it is, see `cancel_on_server_stop`.
+    /// Cancelled once the HTTP server starts to stop, see `cancel_on_server_stop`. Open WebSocket
+    /// connections then close with `1001` (going away).
     pub server_shutdown: CancellationToken,
     laboratory_html: OnceLock<Bytes>,
 }

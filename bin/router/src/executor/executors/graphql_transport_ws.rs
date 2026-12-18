@@ -23,6 +23,8 @@ pub const MAX_CLOSE_REASON_BYTES: usize = 123;
 /// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
+    /// The router is shutting down (`1001`). Clients reconnect after it, to another instance.
+    GoingAway,
     SubprotocolNotAcceptable,
     ConnectionInitTimeout,
     ConnectionAcknowledgementTimeout,
@@ -39,6 +41,7 @@ impl CloseCode {
     /// The close code sent on the wire.
     pub fn code(&self) -> u16 {
         match self {
+            Self::GoingAway => 1001,
             Self::SubprotocolNotAcceptable => 4406,
             Self::ConnectionInitTimeout => 4408,
             Self::ConnectionAcknowledgementTimeout => 4504,
@@ -55,6 +58,7 @@ impl CloseCode {
     /// The close reason sent on the wire, before it is cut to [`MAX_CLOSE_REASON_BYTES`].
     fn into_reason(self) -> String {
         match self {
+            Self::GoingAway => "Going away".into(),
             Self::SubprotocolNotAcceptable => "Subprotocol not acceptable".into(),
             Self::ConnectionInitTimeout => "Connection initialisation timeout".into(),
             Self::ConnectionAcknowledgementTimeout => "Connection acknowledgement timeout".into(),
@@ -541,6 +545,14 @@ mod tests {
             reason.code.into(),
             reason.description.expect("every close has a reason"),
         )
+    }
+
+    #[test]
+    fn going_away_is_the_standard_1001_close() {
+        assert_eq!(
+            close_frame(CloseCode::GoingAway),
+            (1001, "Going away".to_string())
+        );
     }
 
     #[test]

@@ -9,7 +9,6 @@ use crate::config::primitives::{
     file_path::FilePath, http_header::HttpHeaderName, percentage::Percentage,
     single_or_multiple::SingleOrMultiple, toggle::ToggleWith,
 };
-use crate::executor::executors::websocket_common::HANDSHAKE_TIMEOUT;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +109,7 @@ impl SupergraphTrafficShapingConfig {
             .and_then(|config| config.websocket.as_ref())
             .and_then(|config| config.connection_ack_timeout)
             .or(self.all.websocket.connection_ack_timeout)
-            .unwrap_or(HANDSHAKE_TIMEOUT)
+            .unwrap_or(DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
     }
 
     /// Returns the idle timeout used by HTTP and pooled WebSocket connections for a subgraph.
@@ -201,6 +200,10 @@ pub enum HttpClientMode {
 fn default_pool_idle_timeout() -> Duration {
     Duration::from_secs(50)
 }
+
+/// How long the router waits for a subgraph's `connection_ack`, unless
+/// `traffic_shaping.*.websocket.connection_ack_timeout` sets another.
+pub const DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `humantime_serde` that refuses `0s`, which would stop connection reuse or ping nonstop.
 pub(super) fn deserialize_nonzero_duration<'de, D>(
@@ -472,9 +475,7 @@ pub struct TrafficShapingWebSocketConfig {
     /// `connection_init` with `connection_ack`.
     ///
     /// A subgraph that doesn't answer in time is disconnected with the `4504` close code, and the
-    /// operations waiting for the connection fail. Subgraphs that authenticate the connection in
-    /// `connection_init` can take a while to answer when many connections open at once, like
-    /// after a deployment.
+    /// operations waiting for the connection fail.
     ///
     /// This is separate from `websocket.connection_init_timeout`, which limits how long clients
     /// of the router have to send their own `connection_init`.
@@ -2103,6 +2104,43 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("must be more than 0s"), "{err}");
+    }
+
+    #[test]
+    fn websocket_connection_ack_timeout_per_subgraph_without_all() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{ "subgraphs": { "reviews": { "websocket": { "connection_ack_timeout": "2m" } } } }"#,
+        )
+        .unwrap();
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("reviews"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("accounts"),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn connection_ack_timeout_serializes_as_duration_string() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{ "all": { "websocket": { "connection_ack_timeout": "30s" } } }"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["all"]["websocket"]["connection_ack_timeout"], "30s");
+
+        let config: TrafficShapingConfig = serde_json::from_str("{}").unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(
+            json["all"]["websocket"]
+                .get("connection_ack_timeout")
+                .is_none(),
+            "an unset timeout is left out: {json}"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::config::websocket::WebSocketHeartbeatConfig;
+use crate::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::logging::targets;
 use bytes::Bytes;
@@ -21,9 +21,7 @@ use crate::executor::{
 use crate::executor::{
     executors::{
         graphql_transport_ws::{ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage},
-        websocket_common::{
-            heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState, HANDSHAKE_TIMEOUT,
-        },
+        websocket_common::{heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState},
     },
     response::graphql_error::GraphQLError,
 };
@@ -51,7 +49,7 @@ pub enum WsInitError {
     #[error("Connection closed before acknowledgement")]
     ConnectionClosedBeforeAck,
     #[error("Connection acknowledgement timeout")]
-    AcknowledgementTimeout,
+    ConnectionAckTimeout,
     #[error("Invalid message received during acknowledgement")]
     InvalidMessage,
     #[error("Wrong message received before connection acknowledgement")]
@@ -197,13 +195,13 @@ impl WsClient<Connected> {
         Self {
             state: Connected {
                 connection,
-                ack_timeout: HANDSHAKE_TIMEOUT,
+                ack_timeout: DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
             },
         }
     }
 
     /// Sets how long [`init`](Self::init) waits for the server's `connection_ack` before closing
-    /// the connection with `4504`. Defaults to [`HANDSHAKE_TIMEOUT`].
+    /// the connection with `4504`. Defaults to [`DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT`].
     pub fn with_ack_timeout(mut self, ack_timeout: Duration) -> Self {
         self.state.ack_timeout = ack_timeout;
         self
@@ -226,20 +224,11 @@ impl WsClient<Connected> {
         let sink = self.state.connection.sink();
         let mut receiver = self.state.connection.receiver();
 
-        // the ack is awaited right here, nothing waits on the handshake completion
-        let (acknowledged_tx, _) = oneshot::channel();
-
-        let state: WsStateRef = Rc::new(RefCell::new(WsState::new(acknowledged_tx)));
+        let state: WsStateRef = Rc::new(RefCell::new(WsState::new_client()));
 
         // heartbeats
         let (heartbeat_stop_tx, heartbeat_stop_rx) = oneshot::channel();
-        rt::spawn(heartbeat(
-            state.clone(),
-            sink.clone(),
-            heartbeat_stop_rx,
-            WebSocketHeartbeatConfig::default(),
-            None,
-        ));
+        rt::spawn(heartbeat(state.clone(), sink.clone(), heartbeat_stop_rx));
 
         // send init and wait for ack or connection close
         sink.send(ClientMessage::init(payload)).await?;
@@ -249,7 +238,7 @@ impl WsClient<Connected> {
             let _ = sink
                 .send(CloseCode::ConnectionAcknowledgementTimeout.into())
                 .await;
-            return Err(WsInitError::AcknowledgementTimeout);
+            return Err(WsInitError::ConnectionAckTimeout);
         };
         acknowledged?;
 
