@@ -382,13 +382,18 @@ impl SubgraphExecutorMap {
             execution_request,
             response: execution_result,
             on_end_callbacks,
-        } = run_subgraph_execute_start_hooks(
-            plugin_req_state,
-            subgraph_name,
-            executor,
-            execution_request,
-        )
-        .await;
+        } = match plugin_req_state {
+            Some(plugin_req_state) => {
+                run_subgraph_execute_start_hooks(
+                    plugin_req_state,
+                    subgraph_name,
+                    executor,
+                    execution_request,
+                )
+                .await
+            }
+            None => SubgraphExecuteStart::unchanged(executor, execution_request),
+        };
 
         // plugins run before opportunistic websocket routing so their decisions always win
         // over the router's transport preference
@@ -579,13 +584,18 @@ impl SubgraphExecutorMap {
             execution_request,
             response,
             on_end_callbacks,
-        } = run_subgraph_execute_start_hooks(
-            plugin_req_state,
-            subgraph_name,
-            executor,
-            execution_request,
-        )
-        .await;
+        } = match plugin_req_state {
+            Some(plugin_req_state) => {
+                run_subgraph_execute_start_hooks(
+                    plugin_req_state,
+                    subgraph_name,
+                    executor,
+                    execution_request,
+                )
+                .await
+            }
+            None => SubgraphExecuteStart::unchanged(executor, execution_request),
+        };
         if let Some(response) = response {
             let response =
                 run_subgraph_execute_end_hooks(plugin_req_state, on_end_callbacks, response)
@@ -1166,24 +1176,29 @@ struct SubgraphExecuteStart<'exec> {
     on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,
 }
 
+impl<'exec> SubgraphExecuteStart<'exec> {
+    /// The executor and request as they are, for a request without plugins.
+    fn unchanged(
+        executor: SubgraphExecutorBoxedArc,
+        execution_request: SubgraphExecutionRequest<'exec>,
+    ) -> Self {
+        Self {
+            executor,
+            execution_request,
+            response: None,
+            on_end_callbacks: Vec::new(),
+        }
+    }
+}
+
 /// Runs every plugin's `on_subgraph_execute`, in order, until one answers with a response.
-/// Without plugins, gives back the executor and request as they are.
 async fn run_subgraph_execute_start_hooks<'exec>(
-    plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
+    plugin_req_state: &'exec PluginRequestState<'exec>,
     subgraph_name: &'exec str,
     executor: SubgraphExecutorBoxedArc,
     execution_request: SubgraphExecutionRequest<'exec>,
 ) -> SubgraphExecuteStart<'exec> {
     let mut on_end_callbacks = Vec::new();
-    let Some(plugin_req_state) = plugin_req_state else {
-        return SubgraphExecuteStart {
-            executor,
-            execution_request,
-            response: None,
-            on_end_callbacks,
-        };
-    };
-
     let mut payload = OnSubgraphExecuteStartHookPayload {
         router_http_request: &plugin_req_state.router_http_request,
         context: &plugin_req_state.context,
@@ -1217,6 +1232,7 @@ async fn run_subgraph_execute_start_hooks<'exec>(
 }
 
 /// Runs the end callbacks the plugins' `on_subgraph_execute` left, in order, over the response.
+#[inline]
 fn run_subgraph_execute_end_hooks<'exec>(
     plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
     on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,

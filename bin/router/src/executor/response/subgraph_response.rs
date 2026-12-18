@@ -307,6 +307,7 @@ impl<'a> SubgraphResponse<'a> {
         Ok(owned)
     }
 
+    #[inline]
     fn deserialize_owning_bytes(
         bytes: Bytes,
         custom_scalar_paths: Option<&CustomScalarPaths>,
