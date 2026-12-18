@@ -754,39 +754,24 @@ fn nested_defer_under_a_skipped_list_and_its_deferred_copy() -> Result<(), Box<d
     fetches
       fetch               after
       [0] b               -
-      [1] b               -
-      [2] a               [0], [1]
+      [1] a               [0]
 
     [0] b
-      defer
-        [1] at (root)
       out
-        { crates { id __typename } }
-
-    [1] b
-      out
-        { crates @skip(if: $c) { id __typename } }
+        { crates @skip(if: $c) { ..._s2 } crates { ..._s2 } }
+        fragment _s2 on Crate { id __typename }
       vars
         $c
 
-    [2] a   after [0], [1]
+    [1] a   after [0]
       defer
         [0] at crates.@
-      alias _e0
-        merge
-          crates.@
-        in
-          ... on Crate { __typename id }
-        out
-          ... on Crate { ... on Crate @skip(if: $c) { ..._u9 } }
-      alias _e1
-        merge
-          crates.@
-        in
-          ... on Crate { __typename id }
-        out
-          ... on Crate { ..._u9 }
-      fragments
+      merge
+        crates.@
+      in
+        ... on Crate { __typename id }
+      out
+        ... on Crate { ... on Crate @skip(if: $c) { ..._u9 } ..._u9 }
         fragment _u9 on Crate { label }
       vars
         $c
@@ -1150,6 +1135,111 @@ fn deferred_root_field_a_split_off_piece_has_reads_it() -> Result<(), Box<dyn Er
     [1] b
       out
         { rows(n: 1) { y } }
+    ");
+    Ok(())
+}
+
+/// `find: strictUsers` under `@skip(if: $c0)`, and again in `... @skip(if: $c1) @defer(if: $c2)`.
+/// With `$c2` false the copy's data goes out with the primary's, and the copy had a request of
+/// its own: two reads of the list, laid over each other by position. It goes in the primary's
+/// request now, under its own condition, so the subgraph reads `strictUsers` once
+#[test]
+fn deferred_copy_of_a_root_field_under_other_conditions_shares_the_request(
+) -> Result<(), Box<dyn Error>> {
+    let q = "query($c0: Boolean!, $c1: Boolean!, $c2: Boolean!) { find: strictUsers @skip(if: $c0) { id handle } ... @skip(if: $c1) @defer(if: $c2) { find: strictUsers { score ... on User @defer { bio } } } }";
+    insta::assert_snapshot!(plan(q)?, @r"
+    variables
+      $c0: Boolean!, $c1: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] b               [0]
+      [3] c               [0], [1]
+
+    [0] a
+      out
+        {
+          find: strictUsers @skip(if: $c0) { id handle }
+          ... @skip(if: $c1) { find: strictUsers { __typename id } }
+        }
+      vars
+        $c0, $c1
+
+    [1] b   after [0]
+      defer
+        [0] at (root)
+      merge
+        find.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @skip(if: $c1) { bio } }
+      vars
+        $c1
+
+    [2] b   after [0]
+      defer
+        [1] at find.@
+      merge
+        find.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @skip(if: $c1) { bio } }
+      vars
+        $c1
+
+    [3] c   after [0], [1]
+      defer
+        [0] at (root)
+      merge
+        find.@
+      in
+        ... on User { __typename id bio }
+      out
+        ... on User { ... on User @skip(if: $c1) { score } }
+      vars
+        $c1
+    ");
+    Ok(())
+}
+
+/// `rows` is split between A (`x`) and B (`y`), `Row` has no key, and the primary's copy is
+/// under `@include`. The deferred copy needs both: neither subgraph can get it whole, but each
+/// has part of it and reads `rows` for the primary anyway, so each part goes in that request.
+/// A request of its own would read `rows` again, laid over the primary's by position
+#[test]
+fn deferred_copy_split_between_subgraphs_shares_their_requests() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let q = r#"query($c: Boolean!) { rows(n: 1) @include(if: $c) { x y } ... @defer { rows(n: 1) { x y } } }"#;
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/defer-keyless-root-field.supergraph.graphql",
+        parse_operation(q),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    variables
+      $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+
+    [0] a
+      out
+        { rows(n: 1) @include(if: $c) { ..._s0 } rows(n: 1) { ..._s0 } }
+        fragment _s0 on Row { x }
+      vars
+        $c
+
+    [1] b
+      out
+        { ... @include(if: $c) { rows(n: 1) @include(if: $c) { ..._u10 } } rows(n: 1) { ..._u10 } }
+        fragment _u10 on Row { y }
+      vars
+        $c
     ");
     Ok(())
 }
