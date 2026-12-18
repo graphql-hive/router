@@ -3285,6 +3285,100 @@ type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(texts[0].contains("public"), "{texts:?}");
     }
 
+    #[test]
+    fn spread_identity_keeps_the_name_across_trivia() {
+        for gap in ["# note\n", "\u{feff}", "@audit(x:1)"] {
+            let query = format!("query($c:Boolean!) {{ left:me {{ ...A {gap} @include(if:$c) }} right:me {{ ...B {gap} @include(if:$c) }} }} fragment A on User {{ value:name }} fragment B on User {{ value:bio }}");
+            let text = request_texts(ME_AND_BIO, &query).join(" ");
+            assert!(
+                text.contains("value:name") && text.contains("value:bio"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_identity_keeps_arguments_and_guards_around_router_directives() {
+        let sdl = ME_AND_NAME.replace(
+            "id: ID!",
+            "id: ID! label(n:Int): String @join__field(graph: A)",
+        );
+        let q = "query($a:Boolean!,$b:Boolean!) { me {
+            x:label(n:1) @include(if:$a) @audit @skip(if:$b)
+            x:label(n:1) @include(if:$a) @skip(if:$b)
+            y:label(n:2) @audit @include(if:$b)
+            z:label(n:1) # keep
+            @include(if:$a)
+            label(n:1) @include(if:true) @audit @skip(if:false)
+            label(n:1)
+        } }";
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let op = super::op::parse(q, fast.schema()).unwrap();
+        let ids: Vec<_> = op.fields.iter().map(|f| f.field_signature).collect();
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[2], ids[3]);
+        assert_eq!(ids[4], ids[5]);
+    }
+
+    #[test]
+    fn provided_fields_keep_the_deferred_spread_guard() {
+        let sdl = ME_AND_NAME
+            .replace(
+                "me: User @join__field(graph: A)",
+                "me: User @join__field(graph: A, provides: \"name\")",
+            )
+            .replace(
+                "name: String @join__field(graph: B)",
+                "name: String @join__field(graph: B) @join__field(graph: A, external: true)",
+            );
+        let text = request_texts(&sdl, "query($c:Boolean!){ me { id ... @defer { ...F @skip(if:$c) } } } fragment F on User { name }");
+        assert_eq!(text.len(), 1);
+        assert!(
+            text[0].contains("@skip(if:$c)") && text[0].contains("name"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_local_keys_keep_fragment_guards() {
+        for fragment in [
+            "... @include(if:$c) @defer { late:id }",
+            "...F @include(if:$c) @defer",
+        ] {
+            let query = format!(
+                "query($c:Boolean!) {{ me {{ id {fragment} }} }} fragment F on User {{ late:id }}"
+            );
+            let text = request_texts(ME_AND_NAME, &query);
+            assert_eq!(text.len(), 1);
+            assert!(
+                text[0].contains("@include(if:$c)") && text[0].contains("late:id"),
+                "{text:?}"
+            );
+            let (body, sent) = run_deferred(
+                ME_AND_NAME,
+                &query,
+                br#"{"c":false}"#,
+                |_| r#"{"data":{"me":{"id":"1"}}}"#,
+            );
+            assert_eq!(sent.len(), 1);
+            assert!(!body.contains("late"), "{body}");
+            assert!(
+                sent[0].contains("@include") && sent[0].contains("\"c\":false"),
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_guard_reuses_an_unconditional_key() {
+        let query =
+            "query($c:Boolean!){ me { id ... @include(if:$c) @defer { id late:id name } } }";
+        let texts = request_texts(ME_AND_NAME, query);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(texts[0].matches("id").count(), 2, "{texts:?}");
+    }
+
     /// The request texts the planner prints for `query`, deferred blocks too
     fn request_texts(sdl: &str, query: &str) -> Vec<String> {
         let fast = PlannerSchemas::new(sdl).unwrap();
@@ -3943,7 +4037,32 @@ type Query @join__type(graph: A) { marker: String price: Int }
         query: &str,
         answer: impl Fn(&str) -> &'static str,
         entity_errors: &[&str],
-        mut end: impl FnMut(&mut Vec<crate::executor::response::graphql_error::GraphQLError>) + Send,
+        end: impl FnMut(&mut Vec<crate::executor::response::graphql_error::GraphQLError>) + Send,
+    ) -> (String, Vec<(bool, Vec<String>)>) {
+        hooked_run_with(
+            sdl,
+            query,
+            answer,
+            entity_errors,
+            vec![],
+            end,
+            |_| {},
+            |_| {},
+        )
+    }
+
+    use crate::executor::response::graphql_error::GraphQLError as HookError;
+
+    #[allow(clippy::too_many_arguments)]
+    fn hooked_run_with(
+        sdl: &str,
+        query: &str,
+        answer: impl Fn(&str) -> &'static str,
+        entity_errors: &[&str],
+        initial: Vec<HookError>,
+        mut end: impl FnMut(&mut Vec<HookError>) + Send,
+        edit: impl Fn(&mut HookError) + Sync,
+        record: impl Fn(&[HookError]) + Send + Sync,
     ) -> (String, Vec<(bool, Vec<String>)>) {
         use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
         use crate::executor::response::graphql_error::GraphQLError;
@@ -3952,11 +4071,13 @@ type Query @join__type(graph: A) { marker: String price: Int }
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
-        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), initial);
+        parts.record = Some(&record);
         let passes = std::sync::Mutex::new(Vec::new());
-        let pass = |own: bool, errors: &[GraphQLError]| {
+        let pass = |own: bool, errors: &mut [GraphQLError]| {
             let messages = errors.iter().map(|e| e.message.clone()).collect();
             passes.lock().unwrap().push((own, messages));
+            errors.iter_mut().for_each(&edit);
         };
         let (mut out, mut payloads) = (Vec::new(), Vec::new());
         for _ in 0..100 {
@@ -3970,8 +4091,8 @@ type Query @join__type(graph: A) { marker: String price: Int }
                     bytes::Bytes::from_static(answer(&body).as_bytes()),
                 );
                 if body.contains("_entities") {
-                    for path in entity_errors {
-                        run.error(format!(r#"{{"message":"boom","path":{path}}}"#).as_bytes());
+                    for (n, path) in entity_errors.iter().enumerate() {
+                        run.error(format!(r#"{{"message":"boom{n}","path":{path}}}"#).as_bytes());
                     }
                 }
                 parts.take_errors(&mut run, Some(request));
@@ -3983,12 +4104,12 @@ type Query @join__type(graph: A) { marker: String price: Int }
                 end(&mut errors);
                 Some((errors, members, None))
             };
-            let mut own = |errors: Vec<GraphQLError>| {
-                pass(true, &errors);
+            let mut own = |mut errors: Vec<GraphQLError>| {
+                pass(true, &mut errors);
                 errors
             };
-            let mut later = |errors: Vec<GraphQLError>| {
-                pass(false, &errors);
+            let mut later = |mut errors: Vec<GraphQLError>| {
+                pass(false, &mut errors);
                 errors
             };
             let hooks = Hooks {
@@ -4005,6 +4126,118 @@ type Query @join__type(graph: A) { marker: String price: Int }
             .map(|p| String::from_utf8(p).unwrap())
             .collect();
         (all, passes.into_inner().unwrap())
+    }
+
+    const USERS_DEFER: &str = "{ users { id ... @defer { name } } }";
+
+    fn users_reply(body: &str) -> &'static str {
+        if body.contains("_entities") {
+            r#"{"data":{"_entities":[{"name":"a"},{"name":"b"}]}}"#
+        } else {
+            r#"{"data":{"users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"}]}}"#
+        }
+    }
+
+    fn user_error(i: usize, field: &str) -> HookError {
+        sonic_rs::from_str(&format!(
+            r#"{{"message":"error{i}","path":["users",{i},"{field}"]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn deferred_error_without_a_live_parent_sets_the_primary_status() {
+        let (body, passes) = hooked_run(
+            ME_AND_NAME,
+            USERS_DEFER,
+            |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"name":"b"}]}}"#
+                } else {
+                    r#"{"data":{"users":[null,{"__typename":"User","id":"2"}]}}"#
+                }
+            },
+            &[],
+            |errors| errors.push(user_error(0, "name")),
+        );
+        assert!(
+            passes.contains(&(true, vec!["error0".into()])),
+            "{passes:?} {body}"
+        );
+    }
+
+    #[test]
+    fn deferred_error_moved_by_end_hook_is_recorded_once() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let (body, _) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[],
+            vec![user_error(0, "id")],
+            |errors| errors[0].path = user_error(0, "name").path,
+            |_| {},
+            |errors| {
+                count.fetch_add(errors.len(), std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert_eq!(count.into_inner(), 1, "{body}");
+    }
+
+    #[test]
+    fn multipart_paths_are_trimmed_after_error_hooks() {
+        let (body, _) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[],
+            vec![user_error(0, "id")],
+            |_| {},
+            |error| error.path = user_error(0, "internalName").path,
+            |_| {},
+        );
+        assert!(
+            body.contains(r#""path":["users",0]"#) && !body.contains("internalName"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn deferred_error_hooks_keep_arrival_order() {
+        let (_, passes) = hooked_run(ME_AND_NAME, USERS_DEFER, users_reply, &[], |errors| {
+            errors.extend([user_error(1, "name"), user_error(0, "name")]);
+        });
+        assert!(
+            passes.contains(&(false, vec!["error1".into(), "error0".into()])),
+            "{passes:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_fetch_errors_are_hooked_in_order_and_trimmed_once() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let (body, passes) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[r#"["users",1,"name"]"#, r#"["users",0,"name"]"#],
+            vec![],
+            |_| {},
+            |error| error.path = user_error(usize::from(error.message == "boom0"), "internal").path,
+            |errors| {
+                count.fetch_add(errors.len(), std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert_eq!(passes, [(false, vec!["boom0".into(), "boom1".into()])]);
+        assert_eq!(count.into_inner(), 2);
+        assert!(
+            body.contains(r#""message":"boom0","path":["users",1]"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#""message":"boom1","path":["users",0]"#),
+            "{body}"
+        );
     }
 
     const ME_AND_NAME: &str = r#"

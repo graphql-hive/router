@@ -529,7 +529,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Does `node` hold field `fid` already, its whole selection the same (written outside a
     /// `... @defer`)? Then the deferred copy is in the first part anyway. One written after
     /// the fragment isn't in `node` yet: then it's looked up in the written selection
-    fn has_here(&mut self, node: u32, ty: TypeId, fid: u32) -> bool {
+    pub(super) fn has_here(&mut self, node: u32, ty: TypeId, fid: u32) -> bool {
         let op = self.op;
         let full = op.fields[fid as usize].subtree_signature;
         let same = |x: u32| op.fields[x as usize].subtree_signature == full;

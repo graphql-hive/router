@@ -45,6 +45,10 @@ impl RouterPlugin for DeferHooksPlugin {
             if let Some(cost) = &end_payload.demand_control_cost {
                 let estimated = cost.estimated;
                 end_payload.add_extension("estimated", estimated);
+                let removed = end_payload
+                    .remove_response_header(&http::HeaderName::from_static("x-cost-actual"))
+                    .is_some();
+                end_payload.add_extension("removed", removed);
             }
             end_payload.proceed()
         })
@@ -112,6 +116,8 @@ async fn end_hook_gets_the_cost_with_defer() {
                 operation_cost:
                   max: 1000
                   mode: measure
+                  expose_headers:
+                    actual: true
                 subgraphs_budget:
                   mode: measure
             plugins:
@@ -124,14 +130,22 @@ async fn end_hook_gets_the_cost_with_defer() {
         .start()
         .await;
     let setup = Setup { subgraphs, router };
-    let (_, body) = setup
-        .send_raw(
-            "{ topProducts(first: 1) { upc ... @defer { reviews { body } } } }",
-            None,
-            "multipart/mixed",
-        )
-        .await;
+    let response = setup
+        .router
+        .serv()
+        .post(setup.router.graphql_path())
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "multipart/mixed")
+        .send_json(&serde_json::json!({
+            "query": "{ topProducts(first: 1) { upc ... @defer { reviews { body } } } }"
+        }))
+        .await
+        .unwrap();
+    let exposed = response.headers().contains_key("x-cost-actual");
+    let body = response.string_body().await;
     assert!(body.contains(r#""estimated":"#), "{body}");
+    assert!(body.contains(r#""removed":true"#), "{body}");
+    assert!(!exposed);
 }
 
 /// Answers any GraphQL error with a 500

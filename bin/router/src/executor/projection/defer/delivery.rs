@@ -17,6 +17,13 @@ impl<'a> Incremental<'a> {
         }
     }
 
+    fn trim_errors(run: &OperationRun, p: &mut Pending) {
+        for error in &mut p.errors {
+            let matched = Self::matched(run, &p.at, error).unwrap_or(0);
+            truncate_path(error, matched);
+        }
+    }
+
     /// The part request `r`'s data goes out in
     pub(super) fn part_of_request(run: &OperationRun, r: u32) -> u32 {
         let program = run.program;
@@ -40,23 +47,16 @@ impl<'a> Incremental<'a> {
         let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
         let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
         let Some(r) = last.filter(|_| part != NONE) else {
-            self.errors[slot(part)].extend(list);
+            self.primary_errors.extend(list);
             return;
         };
-        // a deferred part's errors cut to what its fragment selects now, while the run is here:
-        // `later` does the same, and a timeout (`fail_pending`) has no run to do it with. A
-        // request several parts wait for: each error to the one with most of its path
-        for mut error in list {
+        self.record_found(&list);
+        for error in list {
             let best = (self.pending.iter())
                 .filter(|p| Self::waits_for(run, p.at.block, r))
                 .filter_map(|p| Some((Self::matched(run, &p.at, &error)?, p.at.block)))
                 .max_by_key(|&(matched, b)| (matched, b == part));
-            let Some((matched, block)) = best else {
-                self.errors[slot(part)].push(error);
-                continue;
-            };
-            truncate_path(&mut error, matched);
-            self.errors[slot(block)].push(error);
+            self.waiting.push((best.map_or(part, |(_, b)| b), error));
         }
     }
 
@@ -71,18 +71,13 @@ impl<'a> Incremental<'a> {
     /// all went to the request's first part: each now goes to the pending part with most of
     /// its path among the parts that share a request with the one it's in
     fn regroup(&mut self, run: &OperationRun) {
-        for b in 0..run.program.blocks.len() as u32 {
-            if self.errors[slot(b)].is_empty() {
-                continue;
-            }
-            for error in std::mem::take(&mut self.errors[slot(b)]) {
-                let best = (self.pending.iter())
-                    .filter(|p| p.at.block == b || Self::share_request(run, b, p.at.block))
-                    .filter_map(|p| Some((Self::matched(run, &p.at, &error)?, p.at.block)))
-                    .max_by_key(|&(matched, o)| (matched, o == b));
-                let to = best.map_or(b, |(_, o)| o);
-                self.errors[slot(to)].push(error);
-            }
+        for (block, error) in self.waiting.iter_mut().chain(&mut self.unplaced) {
+            let b = *block;
+            let best = (self.pending.iter())
+                .filter(|p| p.at.block == b || Self::share_request(run, b, p.at.block))
+                .filter_map(|p| Some((Self::matched(run, &p.at, error)?, p.at.block)))
+                .max_by_key(|&(matched, o)| (matched, o == b));
+            *block = best.map_or(b, |(_, o)| o);
         }
     }
 
@@ -92,20 +87,6 @@ impl<'a> Incremental<'a> {
         (program.block_requests.iter())
             .filter(|p| run.buffers.effective_blocks[p.1 as usize] == a)
             .any(|p| Self::waits_for(run, b, p.0))
-    }
-
-    /// Cuts part `part`'s errors to what its fragment selects, by the pending part with most
-    /// of the path. Errors no pending part has stay as they are
-    fn cut_to_fragment(&self, run: &OperationRun, part: u32, errors: &mut [GraphQLError]) {
-        for error in errors {
-            let best = (self.pending.iter())
-                .filter(|p| p.at.block == part)
-                .filter_map(|p| Self::matched(run, &p.at, error))
-                .max();
-            if let Some(matched) = best {
-                truncate_path(error, matched);
-            }
-        }
     }
 
     /// Takes the bodies with `extensions` the run has since the last call, they came with
@@ -190,6 +171,18 @@ impl<'a> Incremental<'a> {
             let Some(first) = first.filter(|&at| at != u64::MAX) else {
                 return false;
             };
+            // All answers since the previous payload share one hook pass. If the
+            // deadline wins first they share that pass with the timeout instead.
+            if !self.waiting.is_empty() {
+                let leftovers = self.route(run, Vec::new(), hooks.as_mut());
+                if let Some(p) = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| self.ready_at[slot(p.at.block)] == first)
+                {
+                    p.errors.extend(leftovers);
+                }
+            }
             let ready: Vec<Pending> = {
                 let (ready, waiting) = std::mem::take(&mut self.pending)
                     .into_iter()
@@ -219,101 +212,46 @@ impl<'a> Incremental<'a> {
         if from < self.pending.len() {
             self.regroup(run);
         }
-        // errors that came in before these parts were known didn't get cut in `take_errors`
-        for n in from..self.pending.len() {
-            let b = self.pending[n].at.block;
-            let seen = n > from && self.pending[n - 1].at.block == b;
-            if seen || self.errors[slot(b)].is_empty() {
-                continue;
-            }
-            let mut errors = std::mem::take(&mut self.errors[slot(b)]);
-            self.cut_to_fragment(run, b, &mut errors);
-            self.errors[slot(b)] = errors;
-        }
     }
 
     pub(super) fn primary<'p>(
         &mut self,
         run: &mut OperationRun<'p, 'p>,
-        hooks: Option<&mut Hooks<'_, 'p>>,
+        mut hooks: Option<&mut Hooks<'_, 'p>>,
     ) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
         let mut extensions = Vec::new();
         self.write_extensions(NONE, &mut extensions);
-        let errors = std::mem::take(&mut self.errors[0]);
-        let Some(hooks) = hooks else {
-            let written = primary(run, self.rejected, None, &mut body);
-            let nulls = self.null_errors(run, written.nulls, &[&errors], &[]);
-            self.announce(run, written.announced_parts);
-            let mut errors = errors;
-            errors.append(&mut self.orphans(run));
-            let mut errors = self.route(run, errors);
-            errors.extend(nulls);
-            self.record_found(&errors);
-            return Some(self.finish_primary(run, body, errors, &extensions));
-        };
-        // the hooks run before the part is written, so what they change in the data is
-        // written once. They get all of the primary fetches' errors, those a later part's fields
-        // cover more of too
-        let (later, own) = Self::split_own(run, errors);
-        let members = extensions
-            .strip_prefix(b",\"extensions\":")
-            .unwrap_or_default()
-            .to_vec();
-        // more parts come when a fragment is deferred, like the run plans it
-        let has_next = run
-            .buffers
-            .effective_blocks
-            .iter()
-            .enumerate()
-            .any(|(b, &e)| e == b as u32);
-        // recorded as found, before the hooks change them
-        self.record_found(&own);
-        let mut errors = own;
-        errors.extend(later);
-        let (errors, members, patches) = (hooks.primary)(run, errors, members, has_next)?;
-        // what they left: the ones a later part covers more of (one they added too) go with
-        // that part, only the rest count for this part's status
-        let (later, own) = Self::split_own(run, errors);
-        let mut errors = (hooks.own)(own);
-        self.patches = patches;
+        let mut errors = std::mem::take(&mut self.primary_errors);
+        self.record_found(&errors);
+        if let Some(hooks) = hooks.as_mut() {
+            let members = extensions
+                .strip_prefix(b",\"extensions\":")
+                .unwrap_or_default()
+                .to_vec();
+            // more parts come when a fragment is deferred, like the run plans it
+            let has_next = run
+                .buffers
+                .effective_blocks
+                .iter()
+                .enumerate()
+                .any(|(b, &e)| e == b as u32);
+            let (edited, members, patches) = (hooks.primary)(run, errors, members, has_next)?;
+            errors = edited;
+            self.patches = patches;
+            extensions.clear();
+            if !members.is_empty() {
+                extensions.extend_from_slice(b",\"extensions\":");
+                extensions.extend_from_slice(&members);
+            }
+        }
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
-        let nulls = self.null_errors(run, written.nulls, &[&errors, &later], &[]);
+        let nulls = self.null_errors(run, written.nulls, &[&errors], &[]);
+        self.record_found(&nulls);
+        errors.extend(nulls);
         self.announce(run, written.announced_parts);
-        // a later part's error whose object a plugin nulled stays here, like errors under a
-        // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
-        let mut later = later;
-        later.append(&mut self.orphans(run));
-        let mut left = self.route(run, later);
-        left.extend(nulls);
-        if !left.is_empty() {
-            self.record_found(&left);
-            errors.extend((hooks.errors)(left));
-        }
-        extensions.clear();
-        if !members.is_empty() {
-            extensions.extend_from_slice(b",\"extensions\":");
-            extensions.extend_from_slice(&members);
-        }
+        let errors = self.route(run, errors, hooks);
         Some(self.finish_primary(run, body, errors, &extensions))
-    }
-
-    /// `errors` as (a later part's, the primary part's own): the ones a later part's fields cover
-    /// more of go with that part, the rest cut to the primary part's selection
-    fn split_own(
-        run: &OperationRun,
-        errors: Vec<GraphQLError>,
-    ) -> (Vec<GraphQLError>, Vec<GraphQLError>) {
-        let (later, mut own): (Vec<_>, Vec<_>) = errors
-            .into_iter()
-            .partition(|error| Self::later_part_has(run, error));
-        for error in &mut own {
-            let floor = error_path(error).map_or(0, |path| {
-                Self::matched_len(run, run.program.root_layout, NONE, path)
-            });
-            truncate_path(error, floor);
-        }
-        (later, own)
     }
 
     /// The primary part's payload after its `data`, its `errors` recorded already
@@ -324,6 +262,9 @@ impl<'a> Incremental<'a> {
         mut errors: Vec<GraphQLError>,
         extensions: &[u8],
     ) -> Vec<u8> {
+        for error in &mut errors {
+            cut_to_selection(run, error);
+        }
         self.mask(&mut errors);
         write_errors(&mut body, &errors);
         self.error_count += errors.len();
@@ -347,32 +288,16 @@ impl<'a> Incremental<'a> {
         ready: Vec<Pending>,
         hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<u8> {
-        // errors from the fetches of these parts: to the one with most of the path, else the
-        // first of its fragment
-        let mut ready = ready;
-        for n in 0..ready.len() {
-            let b = ready[n].at.block;
-            for mut error in std::mem::take(&mut self.errors[slot(b)]) {
-                let mut best = (n, 0usize);
-                for (m, p) in ready.iter().enumerate().skip(n) {
-                    if p.at.block != b {
-                        continue;
-                    }
-                    if let Some(matched) = Self::matched(run, &p.at, &error) {
-                        if matched > best.1 {
-                            best = (m, matched);
-                        }
-                    }
-                }
-                truncate_path(&mut error, best.1);
-                ready[best.0].errors.push(error);
-            }
-        }
+        let mut generated = Vec::new();
+        let mut owners = Vec::new();
         let from = self.pending.len();
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
         let mut datas = std::mem::take(&mut self.datas);
         datas.clear();
         for mut p in ready {
+            // A subgraph can report an internal key below a failed object. Cut
+            // back to that object before checking which nulls it explains.
+            Self::trim_errors(run, &mut p);
             let start = datas.len();
             let path = &mut self.path;
             match part(
@@ -388,7 +313,8 @@ impl<'a> Incremental<'a> {
                     // the parts after it in this payload see what it delivered
                     self.went_out.insert((p.at.block, p.at.first));
                     let nulls = self.null_errors(run, written.nulls, &[&p.errors], &p.at.objects);
-                    p.errors.extend(nulls);
+                    owners.extend(std::iter::repeat_n(delivered.len(), nulls.len()));
+                    generated.extend(nulls);
                     let first_child = self.pending.len();
                     self.announce(run, written.announced_parts);
                     // errors on what a nested part delivers go with that part
@@ -408,37 +334,24 @@ impl<'a> Incremental<'a> {
                 }
                 Err(Failed(found)) => {
                     let nulls = self.null_errors(run, found, &[&p.errors], &p.at.objects);
-                    p.errors.extend(nulls);
+                    owners.extend(std::iter::repeat_n(delivered.len(), nulls.len()));
+                    generated.extend(nulls);
                     delivered.push((p, None));
                 }
             }
         }
-        if let Some((p, _)) = delivered.first_mut() {
-            for mut error in self.orphans(run) {
-                let matched = Self::matched(run, &p.at, &error).unwrap_or(0);
-                truncate_path(&mut error, matched);
-                p.errors.push(error);
+        self.place_children(run, &mut delivered[0].0.errors);
+        if !generated.is_empty() {
+            self.record_found(&generated);
+            if let Some(hooks) = hooks {
+                generated = (hooks.errors)(generated);
             }
-        }
-        for (p, _) in delivered.iter() {
-            self.record_found(&p.errors);
-        }
-        if let Some(hooks) = hooks {
-            // one `on_graphql_error` pass for the whole payload, so its status carries from one
-            // error to the next as for any response's errors. It gives back one per error
-            let lens: Vec<usize> = delivered.iter().map(|(p, _)| p.errors.len()).collect();
-            let all: Vec<GraphQLError> = delivered
-                .iter_mut()
-                .flat_map(|(p, _)| std::mem::take(&mut p.errors))
-                .collect();
-            if !all.is_empty() {
-                let mut all = (hooks.errors)(all).into_iter();
-                for ((p, _), n) in delivered.iter_mut().zip(lens) {
-                    p.errors = all.by_ref().take(n).collect();
-                }
+            for (error, i) in generated.into_iter().zip(owners) {
+                delivered[i].0.errors.push(error);
             }
         }
         for (p, data) in delivered.iter_mut() {
+            Self::trim_errors(run, p);
             self.mask(&mut p.errors);
             // a part that went null without an error of its own gets the generic one
             if let Some(record) = self
@@ -529,14 +442,11 @@ impl<'a> Incremental<'a> {
     }
 
     /// The payload that ends the response early (it timed out): every announced part fails
-    /// with `error`, a JSON object, after the errors already in for it. Each goes with the
-    /// part of its fragment with the most of its path (the first part when its fragment has
-    /// none), its path kept when it's under that part (`take_errors` cut it to the
-    /// selection), else cut to what they share. `on_error` is the plugins'
-    /// `on_graphql_error`, before masking: one call for all of it, `error` last.
-    pub(crate) fn fail_pending(
+    /// with `error` after the errors already in for it.
+    pub(crate) fn fail_pending<'p>(
         &mut self,
         program: &ExecutionProgram,
+        selection: impl FnOnce() -> OperationRun<'p, 'p>,
         error: GraphQLError,
         on_error: &mut dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError>,
     ) -> Option<Vec<u8>> {
@@ -544,45 +454,35 @@ impl<'a> Incremental<'a> {
             return None;
         }
         let mut pending = std::mem::take(&mut self.pending);
-        let paths: Vec<Vec<_>> = pending.iter().map(|p| p.at.path_values()).collect();
-        for b in 0..self.errors.len() {
-            for mut e in std::mem::take(&mut self.errors[b]) {
-                let path = error_path(&e).unwrap_or_default();
-                let shared = |n: usize| {
-                    let own = &paths[n];
-                    let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
-                    if same == own.len() {
-                        path.len()
-                    } else {
-                        same
-                    }
-                };
-                let best = (0..pending.len())
-                    .filter(|&n| slot(pending[n].at.block) == b)
-                    .max_by_key(|&n| (shared(n), std::cmp::Reverse(n)));
-                let n = best.unwrap_or(0);
-                let keep = shared(n);
-                truncate_path(&mut e, keep);
-                pending[n].errors.push(e);
-            }
-        }
-        // one batch through the hooks, so the status one sets carries to the next
-        let mut batch = Vec::new();
-        let mut counts = Vec::with_capacity(pending.len());
-        for p in &mut pending {
-            self.record_found(&p.errors);
-            counts.push(p.errors.len());
-            batch.append(&mut p.errors);
-        }
+        let run = (!self.waiting.is_empty()
+            || !self.unplaced.is_empty()
+            || pending.iter().any(|p| !p.errors.is_empty()))
+        .then(selection);
+        let (blocks, mut batch): (Vec<_>, Vec<_>) = self.waiting.drain(..).unzip();
         self.record_found(std::slice::from_ref(&error));
         batch.push(error.clone());
         // the hooks give one error back per error
         let mut batch = on_error(batch).into_iter();
-        for (p, count) in pending.iter_mut().zip(counts) {
-            p.errors = batch.by_ref().take(count).collect();
-            self.mask(&mut p.errors);
+        let incoming = blocks.into_iter().zip(batch.by_ref());
+        for (mut block, e) in self.unplaced.drain(..).chain(incoming) {
+            let Some(run) = &run else { break };
+            while block != NONE && !pending.iter().any(|p| p.at.block == block) {
+                block = program.blocks[block as usize].parent;
+            }
+            let n = (0..pending.len())
+                .filter(|&n| pending[n].at.block == block)
+                .max_by_key(|&n| (Self::matched(run, &pending[n].at, &e), std::cmp::Reverse(n)))
+                .unwrap_or(0);
+            pending[n].errors.push(e);
+        }
+        if let Some(run) = &run {
+            for p in &mut pending {
+                Self::trim_errors(run, p);
+                self.mask(&mut p.errors);
+            }
         }
         let mut error = batch.next().unwrap_or(error);
+        error.path = None;
         self.mask(std::slice::from_mut(&mut error));
         let error = sonic_rs::to_string(&error).unwrap_or_default();
         let error = error.as_str();

@@ -284,20 +284,15 @@ impl<'a> Build<'_, '_, 'a> {
 
     /// The signature of `raw`, the same for texts that only differ in whitespace, commas,
     /// comments or, with `args` (where its `(...)` sits in `raw`), argument order
-    /// `like`: what `raw` is compared as, when a router-only directive in it is left out
-    fn sig(
-        &mut self,
-        op: &mut Op<'a>,
-        raw: &'a str,
-        args: Option<(usize, usize)>,
-        like: Option<&str>,
-    ) -> u32 {
+    fn sig(&mut self, op: &mut Op<'a>, raw: &'a str, args: Option<(usize, usize)>) -> u32 {
         // `\` or `"""`: a string can be written other ways too
-        let plain = like.is_none()
-            && args.is_none()
-            && !raw
-                .bytes()
-                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | b'\\' | 0xEF))
+        let plain = args.is_none()
+            && !raw.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'@' | b' ' | b'\t' | b'\n' | b'\r' | b',' | b'#' | b'\\' | 0xEF
+                )
+            })
             && !raw.contains("\"\"\"");
         // a text with no separators is already written the one way (0xEF: a BOM maybe,
         // which the lexer skips like whitespace)
@@ -310,7 +305,7 @@ impl<'a> Build<'_, '_, 'a> {
         }
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
-        canonical(&mut out, like.unwrap_or(raw), args, &mut self.arg_starts);
+        canonical(&mut out, raw, args, &mut self.arg_starts);
         let id = if let Some(&first) = self.written.get(out.as_str()) {
             op.sigs.intern(first)
         } else if let Some(id) = op.sigs.get(&out) {
@@ -329,11 +324,10 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Spread(i) => {
                 let s = &self.doc.spreads[i as usize];
                 let name = span_of(src, s.name);
-                let dirs = drop_always(src, s.dirs_span);
+                let dirs = plan_dirs(src, s.dirs_span);
                 let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
-                let like = cut_gap(src, name.1, dirs);
                 let raw = &src[name.0 as usize..end as usize];
-                let code = 3 << 60 | self.sig(op, raw, None, like.as_deref()) as u64;
+                let code = 3 << 60 | self.sig(op, raw, None) as u64;
                 self.spread_names.push(s.name);
                 op.spreads.push(Spread { frag: NONE, dirs });
                 (Sel::Spread(op.spreads.len() as u32 - 1), code)
@@ -341,10 +335,10 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Inline(i) => {
                 let inl = &self.doc.inlines[i as usize];
                 let cond = inl.cond.map(|c| span_of(src, c));
-                let dirs = drop_always(src, inl.dirs_span);
+                let dirs = plan_dirs(src, inl.dirs_span);
                 let set = self.set(inl.set, op);
                 let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
-                let d = self.sig(op, op.text(dirs), None, None) as u64;
+                let d = self.sig(op, op.text(dirs), None) as u64;
                 let code = 2 << 60 | self.cons3([c, d, op.set_sig[set as usize] as u64]) as u64;
                 op.inlines.push(Inline { cond, dirs, set });
                 (Sel::Inline(op.inlines.len() as u32 - 1), code)
@@ -360,7 +354,7 @@ impl<'a> Build<'_, '_, 'a> {
         // `id: id` is just `id`
         let alias = f.alias.filter(|&a| a != f.name).map(|a| span_of(src, a));
         let first = alias.unwrap_or(name_span);
-        let (args, dirs) = (f.args_span, drop_always(src, f.dirs_span));
+        let (args, dirs) = (f.args_span, plan_dirs(src, f.dirs_span));
         // a field always has a selection set range when it has a sub-selection, never (0, 0)
         let set = if f.set == (0, 0) {
             NONE
@@ -382,18 +376,7 @@ impl<'a> Build<'_, '_, 'a> {
             let at = first.0 as usize;
             (args.0 as usize - at, args.1 as usize - at)
         });
-        let like = cut_gap(src, name_span.1.max(args.1), dirs).map(|d| {
-            format!(
-                "{}{d}",
-                &src[first.0 as usize..name_span.1.max(args.1) as usize]
-            )
-        });
-        let sig = self.sig(
-            op,
-            &src[first.0 as usize..end as usize],
-            sorted,
-            like.as_deref(),
-        );
+        let sig = self.sig(op, &src[first.0 as usize..end as usize], sorted);
         let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
             u64::MAX
@@ -534,6 +517,17 @@ enum Gap {
 fn push_tokens(out: &mut String, text: &str, last: &mut Gap) {
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {
+        if lx.tk == Tk::P(b'@') {
+            lx.bump();
+            if !plan_dir(&lx) {
+                lx.bump();
+                if lx.tk == Tk::P(b'(') {
+                    lx.skip_group();
+                }
+                continue;
+            }
+            push_token(out, "@", Tk::P(b'@'), last);
+        }
         push_token(out, &text[lx.start..lx.end], lx.tk, last);
         lx.bump();
     }
@@ -582,40 +576,22 @@ fn never(dirs: &str) -> bool {
     false
 }
 
-/// Only `@include(if: true)` / `@skip(if: false)`: always there, just like without. Directives
-/// only the router knows (all but `@include`, `@skip`, `@defer`) never reach a subgraph, so the
-/// span is cut down to the others. Done before the selection's signature is taken, so it matches
-/// the same selection written bare.
-fn drop_always(src: &str, dirs: Span) -> Span {
-    let dirs = plan_dirs(src, dirs);
-    if dirs.0 == dirs.1 || !always(&src[dirs.0 as usize..dirs.1 as usize]) {
-        return dirs;
-    }
-    (dirs.0, dirs.0)
-}
-
-/// ` <dirs>`, when something other than blanks sits between `from` (where the selection's name
-/// or arguments end) and `dirs`: directives `plan_dirs` cut off, left out of the signature
-fn cut_gap(src: &str, from: u32, dirs: Span) -> Option<String> {
-    if dirs.0 == dirs.1 {
-        return None;
-    }
-    let gap = &src[from as usize..dirs.0 as usize];
-    gap.bytes()
-        .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
-        .then(|| format!(" {}", &src[dirs.0 as usize..dirs.1 as usize]))
+fn plan_dir(lx: &Lex<'_>) -> bool {
+    lx.is("include") || lx.is("skip") || lx.is("defer")
 }
 
 /// `dirs` from its first `@include` / `@skip` / `@defer` to its last one.
-/// ponytail: a router-only directive between two of them stays in the span (and the signature),
-/// cut it out of the text if that shows up
+/// If all the guards always pass and there's no defer, it's a bare selection.
+/// `push_tokens` skips router-only directives inside this span too.
 fn plan_dirs(src: &str, dirs: Span) -> Span {
+    use super::cond::{parse_dir, Value};
     if dirs.0 == dirs.1 {
         return dirs;
     }
     let text = &src[dirs.0 as usize..dirs.1 as usize];
     let mut lx = Lex::new(text);
     let mut kept: Option<(usize, usize)> = None;
+    let mut always = true;
     while lx.tk != Tk::Eof {
         if lx.tk != Tk::P(b'@') {
             lx.bump();
@@ -623,41 +599,24 @@ fn plan_dirs(src: &str, dirs: Span) -> Span {
         }
         let start = lx.start;
         lx.bump();
-        let plan = lx.is("include") || lx.is("skip") || lx.is("defer");
+        let plan = plan_dir(&lx);
         lx.bump();
         if lx.tk == Tk::P(b'(') {
             lx.skip_group();
         }
         if plan {
+            always = always
+                && matches!(parse_dir(&text[start..lx.prev_end()]),
+                Some((include, Value::Lit(v))) if v == include);
             kept = Some((kept.map_or(start, |k| k.0), lx.prev_end()));
         }
+    }
+    if always {
+        return (dirs.0, dirs.0);
     }
     kept.map_or((dirs.0, dirs.0), |(a, b)| {
         (dirs.0 + a as u32, dirs.0 + b as u32)
     })
-}
-
-/// Nothing but `@include(if: true)` / `@skip(if: false)` in `dirs`
-fn always(dirs: &str) -> bool {
-    use super::cond::{parse_dir, Value};
-    let ranges = super::plan::cond_dir_ranges(dirs);
-    let mut rest = 0;
-    for &(a, b) in &ranges {
-        if !blank(&dirs[rest..a]) {
-            return false;
-        }
-        rest = b;
-        match parse_dir(&dirs[a..b]) {
-            Some((include, Value::Lit(v))) if v == include => {}
-            _ => return false,
-        }
-    }
-    !ranges.is_empty() && blank(&dirs[rest..])
-}
-
-/// Only whitespace, commas and comments: the lexer sees no token
-pub(crate) fn blank(s: &str) -> bool {
-    graphql_tools::lex::Lex::new(s).tk == graphql_tools::lex::Tk::Eof
 }
 
 /// Adds the written fields `rejected` (indexes into `doc`'s field table, `op` built from `doc`)

@@ -9,7 +9,7 @@
 
 use sonic_rs::Value as Json;
 
-use super::doc::{Doc, Op, OpKind, Range, Sel, Ty, Value};
+use super::doc::{Def, Doc, Op, OpKind, Range, Sel, Ty, Value};
 use super::lex::{Lex, Tk};
 use crate::pipeline::validation::fast::fmt::{same_value, vars_in};
 use crate::query_planner::state::supergraph_state::SupergraphState;
@@ -60,19 +60,10 @@ pub fn extract(
         .push(header(doc, op, &definitions.join(", "))?);
     // the other operations go: the new variables would be undefined in the fragments they
     // share. A definition ends where the next one starts.
-    let mut starts: Vec<usize> = (doc.ops.iter().map(|o| o.pos))
-        .chain(doc.frags.iter().map(|f| f.pos))
-        .map(|pos| pos as usize)
-        .collect();
-    starts.sort_unstable();
-    for other in doc.ops.iter().filter(|o| !std::ptr::eq(*o, op)) {
-        let start = other.pos as usize;
-        let end = starts
-            .iter()
-            .find(|&&s| s > start)
-            .copied()
-            .unwrap_or(doc.src.len());
-        extractor.edits.push((start, end, String::new()));
+    for (start, end) in dropped_operations(doc, op) {
+        extractor
+            .edits
+            .push((start as usize, end as usize, String::new()));
     }
     extractor.edits.sort_by_key(|(at, ..)| *at);
 
@@ -94,6 +85,27 @@ pub fn extract(
         })
         .collect();
     Some(Extracted { text, arguments })
+}
+
+/// Byte ranges the rewrite leaves out, in document order.
+pub(crate) fn dropped_operations<'d>(
+    doc: &'d Doc<'_>,
+    op: &Op<'_>,
+) -> impl Iterator<Item = Range> + 'd {
+    let keep = op.pos;
+    doc.defs.iter().enumerate().filter_map(move |(i, def)| {
+        let Def::Op(n) = *def else { return None };
+        let start = doc.ops[n as usize].pos;
+        if start == keep {
+            return None;
+        }
+        let end = match doc.defs.get(i + 1).copied() {
+            Some(Def::Op(n)) => doc.ops[n as usize].pos,
+            Some(Def::Frag(n)) => doc.frags[n as usize].pos,
+            None => doc.src.len() as u32,
+        };
+        Some((start, end))
+    })
 }
 
 struct Found<'d, 'a> {

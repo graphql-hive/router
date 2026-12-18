@@ -151,7 +151,6 @@ struct Pending {
     errors: Vec<GraphQLError>,
 }
 
-/// A part going out: `None` data when it went null
 /// A part going out: where its data is in the step's buffer, `None` when it went null
 type Delivered = (Pending, Option<std::ops::Range<usize>>);
 
@@ -174,8 +173,12 @@ pub(crate) struct Incremental<'a> {
     extensions_seen: usize,
     pending: Vec<Pending>,
     next_id: u32,
-    /// Errors per part they came from (the primary's first, then block `b`'s at `b + 1`)
-    errors: Vec<Vec<GraphQLError>>,
+    primary_errors: Vec<GraphQLError>,
+    /// Fetch errors in arrival order, before the error hook. Pending objects only
+    /// hold errors that have already gone through the hook.
+    waiting: Vec<(u32, GraphQLError)>,
+    /// Already hooked, but the parent hasn't announced these blocks yet.
+    unplaced: Vec<(u32, GraphQLError)>,
     /// Per part, the step it was first seen ready at: parts ready at the same step go out
     /// together
     ready_at: Vec<u64>,
@@ -186,11 +189,11 @@ pub(crate) struct Incremental<'a> {
     pub(crate) error_count: usize,
     /// Masking, applied as errors go out (after the plugins' hooks saw them)
     pub(crate) masking: Option<&'a ErrorMaskingRuntime>,
-    /// Takes the errors as they go out, before masking (the span and the error metric)
+    /// Takes newly collected errors before plugin edits and masking.
     pub(crate) record: Option<&'a Record<'a>>,
 }
 
-/// What `Incremental::record` calls with the errors going out
+/// What `Incremental::record` calls with the errors found
 pub(crate) type Record<'a> = dyn Fn(&[GraphQLError]) + Sync + 'a;
 
 /// Where part `p` (a block, `NONE` for the primary part) keeps things
@@ -227,8 +230,6 @@ pub(crate) type Merge<'a> = dyn Fn(&[(bytes::Bytes, u32, u32)], bool) -> Vec<u8>
 impl<'a> Incremental<'a> {
     /// `errors`: the primary part's from before the run (authorization's)
     pub(crate) fn new(format: IncrementalFormat, blocks: usize, errors: Vec<GraphQLError>) -> Self {
-        let mut all = vec![Vec::new(); blocks + 1];
-        all[0] = errors;
         Incremental {
             format,
             rejected: None,
@@ -241,7 +242,9 @@ impl<'a> Incremental<'a> {
             primary_sent: false,
             pending: Vec::new(),
             next_id: 0,
-            errors: all,
+            primary_errors: errors,
+            waiting: Vec::new(),
+            unplaced: Vec::new(),
             ready_at: vec![u64::MAX; blocks + 1],
             steps: 0,
             went_out: Default::default(),

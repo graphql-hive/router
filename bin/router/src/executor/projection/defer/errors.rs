@@ -2,6 +2,11 @@
 
 use super::*;
 
+enum Target {
+    Object(usize),
+    Block(u32),
+}
+
 /// An error's path cut back to what the operation selects, none when not even its first key
 /// is (a response without `@defer`: everything's in one part)
 pub(crate) fn cut_to_selection(run: &OperationRun, error: &mut GraphQLError) {
@@ -28,27 +33,6 @@ pub(super) fn truncate_path(error: &mut GraphQLError, matched: usize) {
 }
 
 impl<'a> Incremental<'a> {
-    /// The errors waiting for a fragment that can't go out anymore: neither it nor a fragment
-    /// it's in has a pending part (its object went null, or wasn't there). They go with the
-    /// payload that's being written
-    pub(super) fn orphans(&mut self, run: &OperationRun) -> Vec<GraphQLError> {
-        let blocks = &run.program.blocks;
-        let mut out = Vec::new();
-        for b in 0..blocks.len() as u32 {
-            if self.errors[slot(b)].is_empty() {
-                continue;
-            }
-            let mut at = b;
-            while at != NONE && !self.pending.iter().any(|p| p.at.block == at) {
-                at = blocks[at as usize].parent;
-            }
-            if at == NONE {
-                out.append(&mut self.errors[slot(b)]);
-            }
-        }
-        out
-    }
-
     /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
     /// list indexes on the way counted
     pub(super) fn matched_len(run: &OperationRun, layout: u32, part: u32, path: &[Seg]) -> usize {
@@ -150,14 +134,14 @@ impl<'a> Incremental<'a> {
         if found.is_empty() {
             return Vec::new();
         }
-        let waiting = self.errors.iter().map(|e| &e[..]);
+        let waiting = self.waiting.iter().chain(&self.unplaced).map(|(_, e)| e);
         let pending = self.pending.iter().map(|p| &p.errors[..]);
         let paths: Vec<&[Seg]> = own
             .iter()
             .copied()
-            .chain(waiting)
             .chain(pending)
             .flatten()
+            .chain(waiting)
             .filter_map(error_path)
             .collect();
         let failed = failed_places(run);
@@ -171,43 +155,80 @@ impl<'a> Incremental<'a> {
             .collect()
     }
 
-    /// Gives errors on fields a pending part delivers to that part, gives back the others with
-    /// their paths cut to what this part has
+    /// Keep a fetch error with its block even if it has no path. A nested block
+    /// can still show up while one of its parents is pending.
+    fn target(&self, run: &OperationRun, block: u32, error: &GraphQLError) -> Option<Target> {
+        let best = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.at.block == block)
+            .max_by_key(|(i, p)| (Self::matched(run, &p.at, error), std::cmp::Reverse(*i)));
+        if let Some((i, _)) = best {
+            return Some(Target::Object(i));
+        }
+        let mut parent = run.program.blocks[block as usize].parent;
+        while parent != NONE && !self.pending.iter().any(|p| p.at.block == parent) {
+            parent = run.program.blocks[parent as usize].parent;
+        }
+        (parent != NONE).then_some(Target::Block(block))
+    }
+
+    pub(super) fn place_children(&mut self, run: &OperationRun, leftovers: &mut Vec<GraphQLError>) {
+        for (block, error) in std::mem::take(&mut self.unplaced) {
+            match self.target(run, block, &error) {
+                Some(Target::Object(i)) => self.pending[i].errors.push(error),
+                Some(Target::Block(_)) => self.unplaced.push((block, error)),
+                None => leftovers.push(error),
+            }
+        }
+    }
+
+    /// Run the hook before grouping by object. Only primary errors set the HTTP status.
     pub(super) fn route(
         &mut self,
         run: &OperationRun,
         errors: Vec<GraphQLError>,
+        hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<GraphQLError> {
-        let mut own = Vec::new();
-        for mut error in errors {
+        let (mut own, mut held, mut owners) = (Vec::new(), Vec::new(), Vec::new());
+        for error in errors {
             let floor = error_path(&error).map_or(0, |path| {
                 Self::matched_len(run, run.program.root_layout, NONE, path)
             });
-            match self.owner(run, &error, 0, floor) {
-                Some((n, m)) => {
-                    truncate_path(&mut error, m);
-                    self.pending[n].errors.push(error);
-                }
-                None => {
-                    truncate_path(&mut error, floor);
-                    own.push(error);
-                }
+            if let Some((i, _)) = self.owner(run, &error, 0, floor) {
+                owners.push(Target::Object(i));
+                held.push(error);
+            } else {
+                own.push(error);
+            }
+        }
+        for (block, error) in std::mem::take(&mut self.waiting) {
+            if let Some(target) = self.target(run, block, &error) {
+                owners.push(target);
+                held.push(error);
+            } else {
+                own.push(error);
+            }
+        }
+        if let Some(hooks) = hooks {
+            if !held.is_empty() {
+                held = (hooks.errors)(held);
+            }
+            if !own.is_empty() {
+                own = if self.primary_sent {
+                    (hooks.errors)(own)
+                } else {
+                    (hooks.own)(own)
+                };
+            }
+        }
+        for (error, target) in held.into_iter().zip(owners) {
+            match target {
+                Target::Object(i) => self.pending[i].errors.push(error),
+                Target::Block(b) => self.unplaced.push((b, error)),
             }
         }
         own
-    }
-
-    /// Whether a deferred fragment's fields have more of `error`'s path than the primary
-    /// part's: the error goes with a later part. From the selection only, the data isn't
-    /// written yet
-    pub(super) fn later_part_has(run: &OperationRun, error: &GraphQLError) -> bool {
-        let Some(path) = error_path(error) else {
-            return false;
-        };
-        let root = run.program.root_layout;
-        let floor = Self::matched_len(run, root, NONE, path);
-        (0..run.buffers.effective_blocks.len() as u32)
-            .filter(|&b| run.buffers.effective_blocks[b as usize] == b)
-            .any(|b| Self::matched_len(run, root, b, path) > floor)
     }
 }

@@ -1056,6 +1056,8 @@ struct SelectionContext {
     /// right inside a `... @defer` fragment (its index): every field goes
     /// to an entity fetch of its own, in a deferred block
     defer: u32,
+    /// Guards to apply if a deferred field stays in this fetch.
+    local_guards: u32,
     /// which other subgraphs could fetch the object here too, and below a union field the
     /// members they all have (index into `scopes`, NONE for none), see `child_scope`
     scope: u32,
@@ -1077,6 +1079,7 @@ impl SelectionContext {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            local_guards: NONE,
             scope: NONE,
         }
     }

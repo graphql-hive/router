@@ -81,7 +81,7 @@ pub(crate) async fn defer_query_plan(
         }
         let mut status = StatusCode::OK;
         let mut early = None;
-        // errors go on the operation's span and in the metrics part by part, as they go out
+        // Record each batch when it's collected, before plugins edit it.
         let recorder = d
             .shared_state
             .telemetry_context
@@ -127,21 +127,26 @@ pub(crate) async fn defer_query_plan(
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
+            let expose = |run: &OperationRun, headers: &mut ResponseHeaderAggregator| {
+                let dc = d.demand_control.as_deref()?;
+                let vars = &d.variable_payload.variables_map;
+                let actual = actual_cost(run, cost, dc, vars, rejected);
+                cost_so_far.store(actual, std::sync::atomic::Ordering::Relaxed);
+                dc.apply_expose_headers(headers, actual);
+                Some(crate::plugins::hooks::on_execute::DemandControlCost {
+                    estimated: dc.evaluation.estimated_cost,
+                    max: dc.operation.operation_max_cost,
+                    actual,
+                })
+            };
             let done = match plugin_state.as_ref() {
                 Some(state) => {
                     // end hooks once, before the primary part. `on_graphql_error` runs for
                     // every part, only the primary part's status counts, the head goes with it
                     let mut primary = one_run_hook(|run, errors, members, has_next| {
                         let (callbacks, extensions) = started.take().unwrap_or_default();
-                        // the cost of the primary part, as in `x-cost-actual`
-                        let dc_cost = d.demand_control.as_deref().map(|dc| {
-                            let vars = &d.variable_payload.variables_map;
-                            crate::plugins::hooks::on_execute::DemandControlCost {
-                                estimated: dc.evaluation.estimated_cost,
-                                max: dc.operation.operation_max_cost,
-                                actual: actual_cost(run, cost, dc, vars, rejected),
-                            }
-                        });
+                        let dc_cost = expose(run, headers);
+                        cache_control::forbid(headers);
                         let ended = crate::pipeline::execution::run_deferred_end_hooks(
                             state, callbacks, extensions, run, rejected, errors, &members,
                             has_next, headers, sink, dc_cost, query_plan,
@@ -182,13 +187,10 @@ pub(crate) async fn defer_query_plan(
             // parts after it aren't in it
             if !sent && incremental.primary_sent {
                 let mut headers = std::mem::take(headers);
-                // the cost so far, the rest comes after the head is out
-                if let Some(dc) = d.demand_control.as_deref() {
-                    let vars = &d.variable_payload.variables_map;
-                    let actual = actual_cost(run, cost, dc, vars, rejected);
-                    cost_so_far.store(actual, std::sync::atomic::Ordering::Relaxed);
-                    dc.apply_expose_headers(&mut headers, actual);
+                if plugin_state.is_none() {
+                    expose(run, &mut headers);
                 }
+                // Hooks can't loosen the cache policy.
                 cache_control::forbid(&mut headers);
                 sink.store(headers);
             }
@@ -250,7 +252,12 @@ pub(crate) async fn defer_query_plan(
                         }
                         None => errors,
                     };
-                    if let Some(body) = incremental.fail_pending(&d.program, error, &mut on_error) {
+                    // The run was cancelled. Only a queued error needs its selection
+                    // rebuilt to check the path returned by the hook.
+                    let selection = || OperationRun::new(&d.program, fast.schema(), &d.variables);
+                    if let Some(body) =
+                        incremental.fail_pending(&d.program, selection, error, &mut on_error)
+                    {
                         counted.store(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,

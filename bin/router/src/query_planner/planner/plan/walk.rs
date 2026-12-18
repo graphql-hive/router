@@ -135,14 +135,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         let Some(cs) = inl.cond else {
             if deferred {
-                // where this subgraph can't key the position the fields stay here: they keep
-                // its `@skip` / `@include` (`conds` only goes along into other fetches)
-                let node = if self.bare_defer(inl.dirs) || self.key_here(c, c.ty, c.sg).is_some() {
-                    c.node
-                } else {
-                    self.wrap(c.node, inl.dirs)
-                };
-                return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
+                let c = self.deferred_guards(c, inl.dirs, conds);
+                return self.walk_set(c, inl.set);
             }
             let node = self.inline_node(c.node, iid);
             return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
@@ -274,6 +268,38 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.append_node(node, SelectionKind::Cond(dirs))
     }
 
+    // At a keyed position the escape needs the original node to reuse its keys.
+    // Wait until we know which fields stay here before adding a wrapper.
+    fn deferred_guards(&mut self, c: SelectionContext, dirs: Span, conds: u32) -> SelectionContext {
+        if conds == c.conds {
+            return c;
+        }
+        if self.key_here(c, c.ty, c.sg).is_none() {
+            let node = self.wrap(c.node, dirs);
+            return SelectionContext { node, conds, ..c };
+        }
+        let local_guards = self.push_cond(dirs, c.local_guards);
+        SelectionContext {
+            local_guards,
+            conds,
+            ..c
+        }
+    }
+
+    fn guarded_local(&mut self, mut c: SelectionContext, fid: u32) -> Option<SelectionContext> {
+        if c.local_guards == NONE {
+            return Some(c);
+        }
+        if self.has_here(c.node, c.ty, fid) {
+            return None;
+        }
+        for span in self.cond_list(c.local_guards) {
+            c.node = self.find_cond(c.node, span);
+        }
+        c.local_guards = NONE;
+        Some(c)
+    }
+
     pub(super) fn walk_spread(&mut self, c: SelectionContext, sid: u32) {
         let (s, op) = (self.s, self.op);
         let sp = &op.spreads[sid as usize];
@@ -303,15 +329,11 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.push_cond(sp.dirs, c.conds)
         };
         if c.defer != NONE {
-            // its @skip / @include go along into the block, and stay on the fields that stay
-            // here (a position this subgraph can't key)
+            // The spread guards apply to both local and deferred fields.
             let dc = if sp.dirs.0 == sp.dirs.1 || deferred && self.bare_defer(sp.dirs) {
                 c
-            } else if self.key_here(c, c.ty, c.sg).is_some() {
-                SelectionContext { conds, ..c }
             } else {
-                let node = self.wrap(c.node, sp.dirs);
-                SelectionContext { node, conds, ..c }
+                self.deferred_guards(c, sp.dirs, conds)
             };
             if self.defer_spread(dc, sid, t) {
                 return;
@@ -837,6 +859,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             if s.is_iobj(c.ty, c.sg) {
                 return self.fetch_real(c, Item::field(fid));
             }
+            let Some(c) = self.guarded_local(c, fid) else {
+                return;
+            };
             let sig = self.op.fields[fid as usize].field_signature;
             if !self.same_field.contains_key(&(c.node, sig)) {
                 let n = self.append_node(c.node, SelectionKind::Field(fid));
@@ -972,6 +997,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// its escapes replayed for this path.
     /// `alias`: the subgraph types it unlike a sibling type does (`typed_here`)
     pub(super) fn local(&mut self, c: SelectionContext, fid: u32, fd: u32, alias: bool) {
+        let Some(c) = self.guarded_local(c, fid) else {
+            return;
+        };
         let Some(node) = self.field_node(c, fid, alias) else {
             return;
         };
@@ -1158,6 +1186,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn local_provided(&mut self, c: SelectionContext, fid: u32, fd: u32) {
+        let Some(c) = self.guarded_local(c, fid) else {
+            return;
+        };
         self.ensure_sub(c.node, &self.s.requires[&(fd, c.sg)]);
         self.local(c, fid, fd, false);
     }

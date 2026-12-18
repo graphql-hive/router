@@ -7,7 +7,7 @@ use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::VariableDefinition;
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
-use crate::query_planner::planner::extract::{extract, ExtractedArgument};
+use crate::query_planner::planner::extract::{dropped_operations, extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use xxhash_rust::xxh3::Xxh3;
@@ -100,28 +100,43 @@ impl GraphQLNormalizationPayload {
         if self.rewritten_document.is_none() || rejected.is_empty() || doc.ops.len() < 2 {
             return rejected.into();
         }
-        let op = self.op();
-        let mut starts: Vec<u32> = (doc.ops.iter().map(|o| o.pos))
-            .chain(doc.frags.iter().map(|f| f.pos))
-            .collect();
-        starts.sort_unstable();
-        // byte ranges of the operations that were dropped
-        let dropped: Vec<(u32, u32)> = (doc.ops.iter().filter(|o| !std::ptr::eq(*o, op)))
-            .map(|o| {
-                let end = starts.iter().find(|&&s| s > o.pos).copied();
-                (o.pos, end.unwrap_or(u32::MAX))
-            })
-            .collect();
-        let is_dropped = |i: u32| {
-            let at = doc.fields[i as usize].pos;
-            dropped.iter().any(|&(a, b)| a <= at && at < b)
-        };
-        rejected
-            .iter()
-            .filter(|&&i| !is_dropped(i))
-            .map(|&i| i - (0..i).filter(|&j| is_dropped(j)).count() as u32)
-            .collect::<Vec<_>>()
-            .into()
+        // The filter gives us field indexes in order. Fields inside a definition are
+        // children first, but a whole definition is always one run of indexes.
+        let last = doc.fields[*rejected.last().unwrap() as usize].pos;
+        let mut rest = rejected;
+        let mut mapped = Vec::new();
+        let mut field = 0;
+        let mut removed = 0;
+        for (start, end) in dropped_operations(doc, self.op()) {
+            if start > last {
+                break;
+            }
+            while field < doc.fields.len() && doc.fields[field].pos < start {
+                field += 1;
+            }
+            let first = field;
+            while field < doc.fields.len() && doc.fields[field].pos < end {
+                field += 1;
+            }
+            if first == field {
+                continue;
+            }
+            while let Some((&i, tail)) = rest.split_first() {
+                if i >= field as u32 {
+                    break;
+                }
+                if i < first as u32 {
+                    mapped.push(i - removed);
+                }
+                rest = tail;
+            }
+            removed += (field - first) as u32;
+        }
+        if removed == 0 {
+            return rejected.into();
+        }
+        mapped.extend(rest.iter().map(|i| i - removed));
+        mapped.into()
     }
 
     /// The operation the request runs; there's always one, picking it is checked up front
@@ -447,6 +462,38 @@ fn literal_if(doc: &Doc<'_>, dir: &Dir<'_>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remap_rejected_fields_borrows_unchanged_indexes() {
+        let payload = |text: &str| {
+            GraphQLNormalizationPayload {
+            parsed: Arc::new(Parsed::new(text.into()).unwrap()),
+            operation_name: Some("Chosen".into()),
+            operation_kind: OperationKind::Query,
+            root_type_name: "Query".into(),
+            normalized_operation_hash: 0,
+            operation_identity: OperationIdentity {
+                name: None,
+                operation_type: OperationKind::Query,
+                client_document_hash: String::new(),
+            },
+            variable_definitions: Arc::default(),
+            may_defer: false,
+            has_unconditional_defer: false,
+            has_introspection: false,
+            introspects: false,
+            rewritten_document: Some(Arc::new(Parsed::new("query Chosen($v:Int){ public(n:$v) secret ...F } fragment F on Query { hidden }".into()).unwrap())),
+            extracted_arguments: Arc::default(),
+        }
+        };
+        let first = payload("query Chosen { public(n:1) secret ...F } fragment F on Query { hidden } query Other { ping }");
+        assert!(matches!(
+            first.remap_rejected_fields(&[1, 2]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let moved = payload("query A { a { b } } query Chosen { public(n:1) secret ...F } query Other { ping } fragment F on Query { hidden }");
+        assert_eq!(&*moved.remap_rejected_fields(&[0, 3, 4, 5]), &[1, 2]);
+    }
 
     fn walk(text: &str) -> (bool, RootFields) {
         let doc = crate::query_planner::planner::doc::parse(text).unwrap();
