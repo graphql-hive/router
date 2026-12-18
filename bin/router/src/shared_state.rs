@@ -307,7 +307,9 @@ pub struct SharedRouterStreamResponse {
     pub error_count: usize,
     // the leader gets the receiver that was subscribed before the pump was spawned, so
     // there is no window where the channel has zero receivers and events can be lost.
-    // joiners get None and subscribe via body.subscribe() when consumed.
+    // joiners subscribe via body.subscribe(). a deduplicated response must never be
+    // stored with a receiver: the dedupe entry lives as long as the upstream, and a
+    // receiver in it would keep the upstream alive after every client is gone.
     pub receiver: Option<tokio::sync::broadcast::Receiver<SubscriptionEvent>>,
 }
 

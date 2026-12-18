@@ -401,11 +401,22 @@ pub(crate) async fn execute_operation<'exec>(
     };
 
     let shared_response = if let Some(fp) = fingerprint {
+        // the leader's pre-subscribed receiver, kept out of the dedupe entry
+        let mut leader_receiver = None;
         let (shared_response, role) = if is_subscription {
             shared_state
                 .in_flight_requests
                 .claim(fp)
-                .get_or_try_init_with_guard(|guard| exec(Some(guard)))
+                .get_or_try_init_with_guard(|guard| async {
+                    let mut response = exec(Some(guard)).await?;
+                    // the dedupe entry lives until the upstream ends, and the upstream ends
+                    // when the channel has no receivers left - a receiver stored in the entry
+                    // would keep the upstream alive after the last client is gone
+                    if let SharedRouterResponse::Stream(stream) = &mut response {
+                        leader_receiver = stream.receiver.take();
+                    }
+                    Ok::<_, PipelineError>(response)
+                })
                 .await?
         } else {
             shared_state
@@ -421,7 +432,17 @@ pub(crate) async fn execute_operation<'exec>(
                 .request_dedupe
                 .record_joined(normalize_payload.operation_kind.as_str());
         }
-        Arc::unwrap_or_clone(shared_response)
+        let mut response = Arc::unwrap_or_clone(shared_response);
+        if let SharedRouterResponse::Stream(stream) = &mut response {
+            // joiners subscribe now rather than when the response is consumed, so they are
+            // counted as receivers as early as possible
+            stream.receiver = Some(
+                leader_receiver
+                    .take()
+                    .unwrap_or_else(|| stream.body.subscribe()),
+            );
+        }
+        response
     } else {
         exec(None).await?
     };
