@@ -1,215 +1,19 @@
-//! WebSocket peers whose every frame the test controls, for the cases the test subgraphs and
-//! the router's own client can't produce.
+//! A `graphql-transport-ws` client whose every frame the test controls, for the cases
+//! [`TestRouter::ws`](super::TestRouter::ws) can't produce: it never answers a ping or a close
+//! frame on its own, so it can stay silent, misbehave, and see exactly how the router closes the
+//! connection.
 //!
-//! - [`MockWebSocketSubgraph`] is a GraphQL over WebSocket (`graphql-transport-ws`) subgraph
-//!   with a slow or refused `connection_ack`, or connections that drop mid-subscription. Every
-//!   subscription gets the same events, `{"reviewAdded":{"id":"1"}}`, `{"reviewAdded":{"id":"2"}}`
-//!   and so on, whatever its query. Point the router's subgraphs at [`MockWebSocketSubgraph::url`]
-//!   and subscribe to `reviewAdded { id }`.
-//! - [`RawWebSocketClient`] never answers a ping, so it can stay silent and see exactly how the
-//!   router closes the connection.
+//! Every read waits at most [`RawWebSocketClient::DEFAULT_WAIT`] (or the bound given to
+//! [`RawWebSocketClient::with_wait`]) and panics after it, so a router that never answers fails
+//! the test instead of hanging it.
 
-use std::{
-    net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
-use axum::{
-    extract::{
-        ws::{CloseFrame, Message, WebSocket},
-        State, WebSocketUpgrade,
-    },
-    response::Response,
-    Router,
-};
 use hive_router::executor::executors::websocket_client;
 use ntex::{
     io::{Io, Sealed},
     ws,
 };
-use sonic_rs::{JsonValueTrait, Value};
-
-/// What a subscription does after it sent its events.
-#[derive(Clone, Copy, Debug)]
-pub enum StreamEnd {
-    /// Sends `complete`.
-    Complete,
-    /// Closes the connection with this close code.
-    Close(u16),
-    /// Keeps the subscription open without sending anything more.
-    Hold,
-}
-
-#[derive(Clone, Debug)]
-pub struct MockWebSocketSubgraphBuilder {
-    ack_delay: Duration,
-    refuse_init_with: Option<u16>,
-    events: usize,
-    end: StreamEnd,
-}
-
-impl Default for MockWebSocketSubgraphBuilder {
-    fn default() -> Self {
-        Self {
-            ack_delay: Duration::ZERO,
-            refuse_init_with: None,
-            events: 1,
-            end: StreamEnd::Complete,
-        }
-    }
-}
-
-impl MockWebSocketSubgraphBuilder {
-    /// Waits this long before answering `connection_init` with `connection_ack`.
-    pub fn ack_delay(mut self, delay: Duration) -> Self {
-        self.ack_delay = delay;
-        self
-    }
-
-    /// Answers `connection_init` by closing the connection with this close code.
-    pub fn refuse_init_with(mut self, code: u16) -> Self {
-        self.refuse_init_with = Some(code);
-        self
-    }
-
-    /// Sends this many events to every subscription, then ends it as `end` says.
-    pub fn events(mut self, events: usize, end: StreamEnd) -> Self {
-        self.events = events;
-        self.end = end;
-        self
-    }
-
-    pub async fn start(self) -> MockWebSocketSubgraph {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind the mock websocket subgraph");
-        let addr = listener
-            .local_addr()
-            .expect("the mock websocket subgraph has a local address");
-        let inits = Arc::new(AtomicUsize::new(0));
-        let state = MockState {
-            behavior: self,
-            inits: inits.clone(),
-        };
-        let app = Router::new().fallback(upgrade).with_state(state);
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("the mock websocket subgraph failed");
-        });
-        MockWebSocketSubgraph {
-            addr,
-            inits,
-            server,
-        }
-    }
-}
-
-pub struct MockWebSocketSubgraph {
-    addr: SocketAddr,
-    inits: Arc<AtomicUsize>,
-    server: tokio::task::JoinHandle<()>,
-}
-
-impl MockWebSocketSubgraph {
-    pub fn builder() -> MockWebSocketSubgraphBuilder {
-        MockWebSocketSubgraphBuilder::default()
-    }
-
-    /// The base url to give the router, like `TestRouterBuilder::with_subgraphs_url`. The mock
-    /// answers WebSocket upgrades on every path.
-    pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    /// How many `connection_init` messages the mock received.
-    pub fn inits(&self) -> usize {
-        self.inits.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for MockWebSocketSubgraph {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-#[derive(Clone)]
-struct MockState {
-    behavior: MockWebSocketSubgraphBuilder,
-    inits: Arc<AtomicUsize>,
-}
-
-async fn upgrade(State(state): State<MockState>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade
-        .protocols(["graphql-transport-ws"])
-        .on_upgrade(move |socket| serve(socket, state))
-}
-
-async fn serve(mut socket: WebSocket, state: MockState) {
-    let behavior = &state.behavior;
-    while let Some(Ok(message)) = socket.recv().await {
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let message: Value = sonic_rs::from_str(&text).expect("the router sent valid json");
-        match message["type"].as_str() {
-            Some("connection_init") => {
-                state.inits.fetch_add(1, Ordering::SeqCst);
-                if let Some(code) = behavior.refuse_init_with {
-                    close(&mut socket, code).await;
-                    return;
-                }
-                tokio::time::sleep(behavior.ack_delay).await;
-                send(&mut socket, r#"{"type":"connection_ack"}"#.to_string()).await;
-            }
-            Some("ping") => send(&mut socket, r#"{"type":"pong"}"#.to_string()).await,
-            Some("subscribe") => {
-                let id = message["id"]
-                    .as_str()
-                    .expect("subscribe has an id")
-                    .to_string();
-                for event in 1..=behavior.events {
-                    send(
-                        &mut socket,
-                        format!(
-                            r#"{{"type":"next","id":"{id}","payload":{{"data":{{"reviewAdded":{{"id":"{event}"}}}}}}}}"#
-                        ),
-                    )
-                    .await;
-                }
-                match behavior.end {
-                    StreamEnd::Complete => {
-                        send(&mut socket, format!(r#"{{"type":"complete","id":"{id}"}}"#)).await
-                    }
-                    StreamEnd::Close(code) => {
-                        close(&mut socket, code).await;
-                        return;
-                    }
-                    StreamEnd::Hold => {}
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-async fn send(socket: &mut WebSocket, text: String) {
-    let _ = socket.send(Message::Text(text.into())).await;
-}
-
-async fn close(socket: &mut WebSocket, code: u16) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: "closed by the mock subgraph".into(),
-        })))
-        .await;
-}
 
 /// A frame the router sent to a [`RawWebSocketClient`].
 #[derive(Debug, PartialEq, Eq)]
@@ -217,8 +21,11 @@ pub enum RawFrame {
     Text(String),
     Ping,
     Pong,
-    /// A close frame, with its close code when it has one.
-    Close(Option<u16>),
+    /// A close frame, with its close code and reason when it has them.
+    Close {
+        code: Option<u16>,
+        reason: Option<String>,
+    },
 }
 
 impl From<ws::Frame> for RawFrame {
@@ -229,65 +36,179 @@ impl From<ws::Frame> for RawFrame {
             }
             ws::Frame::Ping(_) => Self::Ping,
             ws::Frame::Pong(_) => Self::Pong,
-            ws::Frame::Close(reason) => Self::Close(reason.map(|reason| reason.code.into())),
+            ws::Frame::Close(reason) => Self::Close {
+                code: reason.as_ref().map(|reason| reason.code.into()),
+                reason: reason.and_then(|reason| reason.description),
+            },
             other => panic!("unexpected frame {other:?}"),
         }
     }
 }
 
-/// A `graphql-transport-ws` client that never answers pings or close frames, unlike
-/// [`TestRouter::ws`](super::TestRouter::ws). The test sends and reads every frame itself.
+/// How a connection ended, from [`RawWebSocketClient::until_close`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct RawClose {
+    /// The text frames the router sent before it closed the connection, in order.
+    pub texts: Vec<String>,
+    /// The close code, or `None` when the connection ended without a close frame or the close
+    /// frame had no code.
+    pub code: Option<u16>,
+    /// The close reason, when the close frame had one.
+    pub reason: Option<String>,
+}
+
 pub struct RawWebSocketClient {
     io: Io<Sealed>,
     codec: ws::Codec,
+    wait: Duration,
 }
 
 impl RawWebSocketClient {
+    /// How long a read waits for the router before it fails the test.
+    pub const DEFAULT_WAIT: Duration = Duration::from_secs(5);
+
     /// Opens a connection to the router at `addr` on `path`.
     pub async fn connect(addr: SocketAddr, path: &str) -> Self {
         let uri = format!("ws://{addr}{path}")
             .parse()
             .expect("a valid websocket url");
-        let (io, codec, _) = websocket_client::connect(&uri, None)
-            .await
-            .expect("failed to connect to the router")
-            .into_inner();
-        Self { io, codec }
+        let (io, codec, _) =
+            tokio::time::timeout(Self::DEFAULT_WAIT, websocket_client::connect(&uri, None))
+                .await
+                .expect("the router did not accept the websocket connection in time")
+                .expect("failed to connect to the router")
+                .into_inner();
+        Self {
+            io,
+            codec,
+            wait: Self::DEFAULT_WAIT,
+        }
     }
 
-    /// Sends a text frame.
-    pub async fn send_text(&mut self, text: &str) {
+    /// Waits at most `wait` on every later read, instead of [`Self::DEFAULT_WAIT`].
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// Sends a frame.
+    pub async fn send(&mut self, message: ws::Message) {
         self.io
-            .send(ws::Message::Text(text.to_string().into()), &self.codec)
+            .send(message, &self.codec)
             .await
             .expect("failed to send a frame");
     }
 
+    /// Sends a text frame.
+    pub async fn send_text(&mut self, text: &str) {
+        self.send(ws::Message::Text(text.to_string().into())).await;
+    }
+
+    /// Sends `connection_init`, with `payload` (a JSON object) when given, without waiting for
+    /// the router's answer.
+    pub async fn send_init(&mut self, payload: Option<&str>) {
+        match payload {
+            Some(payload) => {
+                self.send_text(&format!(
+                    r#"{{"type":"connection_init","payload":{payload}}}"#
+                ))
+                .await
+            }
+            None => self.send_text(r#"{"type":"connection_init"}"#).await,
+        }
+    }
+
     /// Sends `connection_init` and reads frames up to the router's `connection_ack`.
     pub async fn init(&mut self) {
-        self.send_text(r#"{"type":"connection_init"}"#).await;
+        self.init_with(None).await;
+    }
+
+    /// Sends `connection_init` with `payload` (a JSON object) when given, and reads frames up to
+    /// the router's `connection_ack`. Returns the `connection_ack` message.
+    pub async fn init_with(&mut self, payload: Option<&str>) -> String {
+        self.send_init(payload).await;
         loop {
             match self.next_frame().await {
-                Some(RawFrame::Text(text)) if text.contains("connection_ack") => return,
+                Some(RawFrame::Text(text)) if text.contains(r#""connection_ack""#) => return text,
                 Some(RawFrame::Ping | RawFrame::Pong) => continue,
                 other => panic!("expected connection_ack, got {other:?}"),
             }
         }
     }
 
-    /// The next frame, or `None` once the connection is gone.
-    pub async fn next_frame(&mut self) -> Option<RawFrame> {
-        let frame = self.io.recv(&self.codec).await.ok()??;
-        Some(frame.into())
+    /// Sends `subscribe` for `query` with the operation id `id`.
+    pub async fn subscribe(&mut self, id: &str, query: &str) {
+        let payload = sonic_rs::json!({
+            "id": id,
+            "type": "subscribe",
+            "payload": { "query": query },
+        });
+        self.send_text(&payload.to_string()).await;
     }
 
-    /// Reads frames, text ones included, until the router closes the connection. Returns the close
-    /// code, or `None` when the connection ended without a close frame.
-    pub async fn close_code(&mut self) -> Option<u16> {
+    /// Sends `complete` for the operation `id`.
+    pub async fn complete(&mut self, id: &str) {
+        self.send_text(&format!(r#"{{"type":"complete","id":"{id}"}}"#))
+            .await;
+    }
+
+    /// The next frame, or `None` once the connection is gone. Fails the test when nothing
+    /// arrives within the client's wait.
+    pub async fn next_frame(&mut self) -> Option<RawFrame> {
+        let wait = self.wait;
+        self.next_frame_within(wait)
+            .await
+            .unwrap_or_else(|| panic!("the router sent nothing within {wait:?}"))
+    }
+
+    /// The next frame within `wait`: `None` when nothing arrived in time, `Some(None)` once the
+    /// connection is gone. For asserting that the router stays quiet.
+    pub async fn next_frame_within(&mut self, wait: Duration) -> Option<Option<RawFrame>> {
+        let received = tokio::time::timeout(wait, self.io.recv(&self.codec))
+            .await
+            .ok()?;
+        Some(received.ok().flatten().map(RawFrame::from))
+    }
+
+    /// The next text frame, skipping pings and pongs. Fails the test on anything else.
+    pub async fn next_text(&mut self) -> String {
         loop {
-            if let RawFrame::Close(code) = self.next_frame().await? {
-                return code;
+            match self.next_frame().await {
+                Some(RawFrame::Text(text)) => return text,
+                Some(RawFrame::Ping | RawFrame::Pong) => continue,
+                other => panic!("expected a text frame, got {other:?}"),
             }
         }
+    }
+
+    /// Reads frames until the router closes the connection, keeping the text frames.
+    pub async fn until_close(&mut self) -> RawClose {
+        let mut texts = Vec::new();
+        loop {
+            match self.next_frame().await {
+                Some(RawFrame::Text(text)) => texts.push(text),
+                Some(RawFrame::Ping | RawFrame::Pong) => continue,
+                Some(RawFrame::Close { code, reason }) => {
+                    return RawClose {
+                        texts,
+                        code,
+                        reason,
+                    }
+                }
+                None => {
+                    return RawClose {
+                        texts,
+                        code: None,
+                        reason: None,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads frames until the router closes the connection. Returns the close code, or `None`
+    /// when the connection ended without a close frame.
+    pub async fn close_code(&mut self) -> Option<u16> {
+        self.until_close().await.code
     }
 }

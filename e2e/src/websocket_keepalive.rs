@@ -4,7 +4,8 @@ mod websocket_keepalive_e2e_tests {
 
     use crate::testkit::{
         some_header_map,
-        websocket::{MockWebSocketSubgraph, RawFrame, RawWebSocketClient, StreamEnd},
+        websocket::{RawFrame, RawWebSocketClient},
+        websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         TestRouter, TestSubgraphs,
     };
     use futures::StreamExt;
@@ -212,7 +213,7 @@ mod websocket_keepalive_e2e_tests {
 
     async fn subscribe_through_slow_ack_subgraph(traffic_shaping: &str) -> String {
         let subgraph = MockWebSocketSubgraph::builder()
-            .ack_delay(Duration::from_millis(500))
+            .init_reply(InitReply::Ack(Duration::from_millis(500)))
             .events(1, StreamEnd::Complete)
             .start()
             .await;
