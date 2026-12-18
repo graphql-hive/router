@@ -172,22 +172,6 @@ mod graceful_shutdown_tests {
     #[ntex::test]
     #[ignore = "painful to run locally, but that's the only real way to test a real shutdown through SIGTERM"]
     async fn should_gracefully_drain_in_flight_requests_on_real_sigterm() {
-        // This deliberately does NOT build the binary itself: invoking `cargo build` from
-        // inside a test spawned by `cargo nextest run` fights nextest's own build/process
-        // management (nested cargo invocations, and nextest's default 30s slow-test kill
-        // routinely fires before a cold build finishes). CI builds this binary as a
-        // separate step (see `.github/workflows/ci.yaml`); locally, build it once with:
-        //   cargo build -p hive-router --bin hive_router --features testing
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("e2e crate must be a workspace member");
-        let binary_path = workspace_root.join("target/debug/hive_router");
-        assert!(
-            binary_path.exists(),
-            "hive_router binary not found at {binary_path:?} — build it first with: \
-             cargo build -p hive-router --bin hive_router --features testing"
-        );
-
         let subgraphs = TestSubgraphs::builder()
             .with_delay(Duration::from_secs(2))
             .build()
@@ -198,35 +182,11 @@ mod graceful_shutdown_tests {
         let supergraph_temp_path =
             supergraph_temp_file_with_subgraphs(supergraph_path, &subgraphs.url());
 
-        let port = get_available_port();
-
-        let mut child = tokio::process::Command::new(&binary_path)
-            .env("SUPERGRAPH_FILE_PATH", &supergraph_temp_path)
-            .env("PORT", port.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("failed to spawn hive_router subprocess");
-        let pid = child.id().expect("spawned child must have a pid");
-
-        let client = reqwest::Client::new();
-        // /health is ok as soon as the listener is up, but the supergraph loads in the
-        // background. /readiness waits for the schema, otherwise graphql requests on slow ci
-        // runners get an instant error without ever reaching the subgraph
-        let readiness_url = format!("http://127.0.0.1:{port}/readiness");
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if let Ok(res) = client.get(&readiness_url).send().await {
-                    if res.status().is_success() {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .expect("hive_router subprocess did not become ready in time");
+        let (mut child, port) = spawn_router_binary(&[(
+            "SUPERGRAPH_FILE_PATH",
+            supergraph_temp_path.to_str().unwrap(),
+        )])
+        .await;
 
         let graphql_url = format!("http://127.0.0.1:{port}/graphql");
         // Spawned so it actually starts executing concurrently: an un-awaited reqwest
@@ -253,11 +213,7 @@ mod graceful_shutdown_tests {
         .expect("the in-flight request never reached the products subgraph");
 
         let sigterm_sent = Instant::now();
-        let kill_status = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .expect("failed to send SIGTERM to the hive_router subprocess");
-        assert!(kill_status.success(), "kill -TERM failed");
+        send_sigterm(&child);
 
         let exit_status = tokio::time::timeout(Duration::from_secs(15), child.wait())
             .await
@@ -310,6 +266,42 @@ mod graceful_shutdown_tests {
     #[ntex::test]
     #[ignore = "painful to run locally, but that's the only real way to test a real shutdown through SIGTERM"]
     async fn should_send_going_away_to_websockets_on_real_sigterm() {
+        let supergraph_path = concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql");
+        let (mut child, port) = spawn_router_binary(&[
+            ("SUPERGRAPH_FILE_PATH", supergraph_path),
+            ("WEBSOCKET_ENABLED", "true"),
+        ])
+        .await;
+
+        let addr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid socket address");
+        let mut websocket = RawWebSocketClient::connect(addr, "/graphql").await;
+        websocket.init().await;
+
+        send_sigterm(&child);
+
+        let code = tokio::time::timeout(Duration::from_secs(10), websocket.close_code())
+            .await
+            .expect("the websocket stayed open after SIGTERM");
+        assert_eq!(code, Some(1001), "expected a going away close frame");
+
+        tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .expect("hive_router subprocess did not exit after SIGTERM")
+            .expect("failed to wait on hive_router subprocess");
+    }
+
+    /// Starts the prebuilt `hive_router` binary with `envs` on a free port, and waits until it's
+    /// ready.
+    ///
+    /// This deliberately does NOT build the binary itself: invoking `cargo build` from inside a
+    /// test spawned by `cargo nextest run` fights nextest's own build/process management (nested
+    /// cargo invocations, and nextest's default 30s slow-test kill routinely fires before a cold
+    /// build finishes). CI builds this binary as a separate step (see `.github/workflows/ci.yaml`);
+    /// locally, build it once with:
+    ///   cargo build -p hive-router --bin hive_router --features testing
+    async fn spawn_router_binary(envs: &[(&str, &str)]) -> (tokio::process::Child, u16) {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("e2e crate must be a workspace member");
@@ -320,21 +312,20 @@ mod graceful_shutdown_tests {
              cargo build -p hive-router --bin hive_router --features testing"
         );
 
-        let supergraph_path = concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql");
         let port = get_available_port();
-
-        let mut child = tokio::process::Command::new(&binary_path)
-            .env("SUPERGRAPH_FILE_PATH", supergraph_path)
+        let child = tokio::process::Command::new(&binary_path)
+            .envs(envs.iter().copied())
             .env("PORT", port.to_string())
-            .env("WEBSOCKET_ENABLED", "true")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .expect("failed to spawn hive_router subprocess");
-        let pid = child.id().expect("spawned child must have a pid");
 
         let client = reqwest::Client::new();
+        // /health is ok as soon as the listener is up, but the supergraph loads in the
+        // background. /readiness waits for the schema, otherwise graphql requests on slow ci
+        // runners get an instant error without ever reaching the subgraph
         let readiness_url = format!("http://127.0.0.1:{port}/readiness");
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -349,26 +340,15 @@ mod graceful_shutdown_tests {
         .await
         .expect("hive_router subprocess did not become ready in time");
 
-        let addr = format!("127.0.0.1:{port}")
-            .parse()
-            .expect("valid socket address");
-        let mut websocket = RawWebSocketClient::connect(addr, "/graphql").await;
-        websocket.init().await;
+        (child, port)
+    }
 
+    fn send_sigterm(child: &tokio::process::Child) {
+        let pid = child.id().expect("spawned child must have a pid");
         let kill_status = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status()
             .expect("failed to send SIGTERM to the hive_router subprocess");
         assert!(kill_status.success(), "kill -TERM failed");
-
-        let code = tokio::time::timeout(Duration::from_secs(10), websocket.close_code())
-            .await
-            .expect("the websocket stayed open after SIGTERM");
-        assert_eq!(code, Some(1001), "expected a going away close frame");
-
-        tokio::time::timeout(Duration::from_secs(15), child.wait())
-            .await
-            .expect("hive_router subprocess did not exit after SIGTERM")
-            .expect("failed to wait on hive_router subprocess");
     }
 }

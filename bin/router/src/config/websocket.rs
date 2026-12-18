@@ -3,7 +3,13 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{de, Deserialize, Serialize};
 
-use crate::config::primitives::{absolute_path::AbsolutePath, http_header::HttpHeaderName};
+use crate::config::{
+    primitives::{absolute_path::AbsolutePath, http_header::HttpHeaderName},
+    traffic_shaping,
+};
+use crate::executor::executors::websocket_common::{
+    HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
+};
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -146,27 +152,24 @@ pub enum WebSocketHeartbeatTimeoutAction {
 }
 
 fn default_connection_init_timeout() -> Duration {
-    Duration::from_secs(10)
+    HANDSHAKE_TIMEOUT
 }
 
 fn default_heartbeat_interval() -> Duration {
-    Duration::from_secs(5)
+    HEARTBEAT_INTERVAL
 }
 
 fn default_heartbeat_timeout() -> Duration {
-    Duration::from_secs(10)
+    HEARTBEAT_TIMEOUT
 }
 
-/// `humantime_serde` that refuses `0s`, which would ping nonstop or disconnect right away.
+/// A required duration that refuses `0s`, which would ping nonstop or disconnect right away.
 fn deserialize_nonzero_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
     D: de::Deserializer<'de>,
 {
-    let value: Duration = humantime_serde::deserialize(deserializer)?;
-    if value.is_zero() {
-        return Err(de::Error::custom("must be more than 0s"));
-    }
-    Ok(value)
+    traffic_shaping::deserialize_nonzero_duration(deserializer)?
+        .ok_or_else(|| de::Error::custom("must be a duration"))
 }
 
 /// A timeout that isn't longer than the interval disconnects every client at the first ping.

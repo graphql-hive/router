@@ -72,7 +72,12 @@ impl<T> WsState<T> {
     }
 }
 
-/// How long the router waits for the peer's handshake message by default.
+/// Heartbeat ping interval, unless `websocket.heartbeat.interval` sets another.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Peer response to heartbeat timeout, unless `websocket.heartbeat.timeout` sets another.
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshake message received timeout, unless `websocket.connection_init_timeout` or
+/// `traffic_shaping.*.websocket.connection_ack_timeout` sets another.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ping peer every heartbeat interval, and close the connection with a peer that stopped

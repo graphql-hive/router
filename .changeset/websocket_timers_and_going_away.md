@@ -26,4 +26,4 @@ traffic_shaping:
 
 When the router shuts down, open WebSocket connections are now closed with `1001` (going away), so clients reconnect to another instance right away. Before, they were dropped without a close frame.
 
-For Rust API users: `WebSocketTarget` has a new `connection_ack_timeout` field, the `heartbeat` and `handshake_timeout` helpers take their settings as arguments, and the `HEARTBEAT_INTERVAL` and `HEARTBEAT_TIMEOUT` constants are replaced by `WebSocketHeartbeatConfig`.
+For Rust API users: `WebSocketTarget` has a new `connection_ack_timeout` field, `WsInitError` has a new `AcknowledgementTimeout` variant, and the `heartbeat` and `handshake_timeout` helpers take their settings as arguments. The `HEARTBEAT_INTERVAL`, `HEARTBEAT_TIMEOUT` and `HANDSHAKE_TIMEOUT` constants stay, as the defaults.

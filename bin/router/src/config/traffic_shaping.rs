@@ -9,6 +9,7 @@ use crate::config::primitives::{
     file_path::FilePath, http_header::HttpHeaderName, percentage::Percentage,
     single_or_multiple::SingleOrMultiple, toggle::ToggleWith,
 };
+use crate::executor::executors::websocket_common::HANDSHAKE_TIMEOUT;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +110,7 @@ impl SupergraphTrafficShapingConfig {
             .and_then(|config| config.websocket.as_ref())
             .and_then(|config| config.connection_ack_timeout)
             .or(self.all.websocket.connection_ack_timeout)
-            .unwrap_or(DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+            .unwrap_or(HANDSHAKE_TIMEOUT)
     }
 
     /// Returns the idle timeout used by HTTP and pooled WebSocket connections for a subgraph.
@@ -197,14 +198,14 @@ pub enum HttpClientMode {
     PerWorker,
 }
 
-const DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT: Duration = Duration::from_secs(10);
-
 fn default_pool_idle_timeout() -> Duration {
     Duration::from_secs(50)
 }
 
 /// `humantime_serde` that refuses `0s`, which would stop connection reuse or ping nonstop.
-fn deserialize_nonzero_duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+pub(super) fn deserialize_nonzero_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error>
 where
     D: de::Deserializer<'de>,
 {
