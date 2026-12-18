@@ -1,11 +1,10 @@
 ---
 hive-router: minor
-hive-connectors: patch
 ---
 
 # Event-driven subscriptions
 
-The router can now resolve subscription fields directly from events. An event subgraph declares which fields each message supplies. It needs no GraphQL server. The `hive-connectors` mapping API supports event selections, input analysis and channel rendering.
+The router can now resolve subscription fields directly from events. An event subgraph declares which fields each message supplies. It needs no GraphQL server.
 
 ```graphql
 extend schema

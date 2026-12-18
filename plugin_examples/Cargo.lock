@@ -3215,7 +3215,8 @@ dependencies = [
 
 [[package]]
 name = "hive-connectors"
-version = "0.1.0"
+version = "0.1.11"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=9e59bd93ffa2b0629dc07d02cd5e36ea85ae9caa#9e59bd93ffa2b0629dc07d02cd5e36ea85ae9caa"
 dependencies = [
  "base64 0.23.1",
  "heck 0.5.0",
