@@ -271,6 +271,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             *last_root
         } else if self.defer_walk.cur != NONE {
+            if self.piece_has(fid, wraps) {
+                return;
+            }
             let (f, found) = self.defer_root(fid, fd, wraps);
             if let Some((n, depth)) = found {
                 defer = self.plan.defers[self.defer_walk.cur as usize].inline;

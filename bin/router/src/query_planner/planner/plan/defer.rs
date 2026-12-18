@@ -246,6 +246,35 @@ impl<'s, 'o> Planner<'s, 'o> {
         })
     }
 
+    /// A primary root fetch has root field `fid` whole in a piece split off to its subgraph,
+    /// right at its root or below conditions of `wraps`: the deferred copy reads that, there's
+    /// nothing to plan. A piece is shared, so nothing goes in there
+    pub(super) fn piece_has(&self, fid: u32, wraps: &[Span]) -> bool {
+        self.root_memo.values().any(|&f| {
+            let mut at = self.plan.fetches[f as usize].root;
+            let mut path = vec![at];
+            for &d in wraps {
+                let Some(m) = self.cond_child(at, d) else {
+                    break;
+                };
+                at = m;
+                path.push(m);
+            }
+            path.iter().any(|&at| {
+                self.plan.children(at).any(|c| {
+                    let SelectionKind::Unit(u, _) = self.plan.nodes[c as usize].kind else {
+                        return false;
+                    };
+                    self.plan.children(u).any(|n| {
+                        matches!(self.plan.nodes[n as usize].kind,
+                            SelectionKind::Field(x) if self.same_written(x, fid))
+                            && self.field_covers(n, fid)
+                    })
+                })
+            })
+        })
+    }
+
     /// Field node `n` has all of `fid`'s selection, written the same (maybe more)
     pub(super) fn field_covers(&self, n: u32, fid: u32) -> bool {
         let set = self.op.fields[fid as usize].set;
@@ -270,13 +299,18 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
                 _ => false,
             };
-            self.plan
-                .children(n)
-                .any(|m| match self.plan.nodes[m as usize].kind {
-                    SelectionKind::Shared(r, _) => self.plan.children(r).any(found),
-                    _ => found(m),
-                })
+            self.plan.children(n).any(|m| self.in_piece(m, &found))
         })
+    }
+
+    /// `found` for node `m`, or for what's in it when it's a shared or split-off piece
+    fn in_piece(&self, m: u32, found: &dyn Fn(u32) -> bool) -> bool {
+        match self.plan.nodes[m as usize].kind {
+            SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => {
+                self.plan.children(r).any(|c| self.in_piece(c, found))
+            }
+            _ => found(m),
+        }
     }
 
     /// Field node `n` is written with `fid`'s whole selection

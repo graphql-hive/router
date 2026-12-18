@@ -1125,3 +1125,31 @@ fn deferred_copy_below_a_condition_spelled_another_way() -> Result<(), Box<dyn E
     assert_eq!(plan(spelled)?, plan(alike)?);
     Ok(())
 }
+
+/// `rows` is split between A (`x`) and B (`y`), `Row` has no key. The deferred copy asks for
+/// `y` only, which the primary part's piece to B has whole: it reads that, no second `rows`
+/// read from B laid over the first by position
+#[test]
+fn deferred_root_field_a_split_off_piece_has_reads_it() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let q = r#"{ rows(n: 1) { x y } ... @defer { rows(n: 1) { y } } }"#;
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/defer-keyless-root-field.supergraph.graphql",
+        parse_operation(q),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+
+    [0] a
+      out
+        { rows(n: 1) { x } }
+
+    [1] b
+      out
+        { rows(n: 1) { y } }
+    ");
+    Ok(())
+}
