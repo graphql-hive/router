@@ -205,9 +205,9 @@ fn slot(p: u32) -> usize {
 /// Where plugins get a say, see `Incremental::step`
 pub(crate) struct Hooks<'h, 'p> {
     /// Before the primary part goes out, with the run (plugins read its primary data), the
-    /// part's errors and `extensions` (empty for none), and whether more parts come. Gives the
-    /// run back, with the errors and extensions to write and what plugins changed in the data,
-    /// `None` when a plugin answered instead: then nothing more goes out
+    /// primary fetches' errors (later parts' too) and `extensions` (empty for none), and whether
+    /// more parts come. Gives the run back, with the errors and extensions left and what plugins
+    /// changed in the data, `None` when a plugin answered instead: then nothing more goes out
     #[allow(clippy::type_complexity)]
     pub(crate) primary: &'h mut (dyn FnMut(
         &mut OperationRun<'p, 'p>,
@@ -216,6 +216,8 @@ pub(crate) struct Hooks<'h, 'p> {
         bool,
     ) -> Option<(Vec<GraphQLError>, Vec<u8>, Option<Patch>)>
                  + Send),
+    /// The primary part's own errors, before they're written: their status is the response's
+    pub(crate) own: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
     /// A later part's errors, before they're written
     pub(crate) errors: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
 }

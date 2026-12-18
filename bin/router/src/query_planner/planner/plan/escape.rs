@@ -1507,7 +1507,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             &self.op.fields[x as usize],
             &self.op.fields[y as usize],
         );
-        fx.key == fy.key && same_conds(op.text(fx.dirs), op.text(fy.dirs)) && self.same_args(x, y)
+        fx.key == fy.key
+            && super::super::cond::same_dir(op.text(fx.dirs), op.text(fy.dirs))
+            && self.same_args(x, y)
     }
 
     /// Keyed by the field's whole written content, so the same field escaping
@@ -1691,28 +1693,5 @@ mod tests {
         );
         // must move: no entity option
         assert_eq!(deep_cover(&[cand(&[5], &[])], &[]), [Some(5)]);
-    }
-}
-
-/// Same `@include`/`@skip` in directive texts `a` and `b`, in the same order
-fn same_conds(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    fn conds(t: &str) -> impl Iterator<Item = &str> {
-        use super::super::cond::{parse_dir, Value};
-        cond_dir_ranges(t)
-            .into_iter()
-            .map(move |(i, j)| &t[i..j])
-            // `@include(if: true)` and `@skip(if: false)` always pass, same as no guard
-            .filter(|d| !matches!(parse_dir(d), Some((inc, Value::Lit(v))) if v == inc))
-    }
-    let (mut x, mut y) = (conds(a), conds(b));
-    loop {
-        match (x.next(), y.next()) {
-            (None, None) => return true,
-            (Some(p), Some(q)) if super::super::cond::same_dir(p, q) => {}
-            _ => return false,
-        }
     }
 }

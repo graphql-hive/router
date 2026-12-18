@@ -275,8 +275,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// The primary root fetches have root field `fid` whole between them: each of its fields is
     /// in some copy of `fid` there (in a fetch, or in a piece split off to a subgraph), right at
     /// the root or below conditions of `wraps`. The deferred copy is written from the primary's
-    /// data, there's nothing to plan. Pieces are shared, so nothing goes in there anyway
-    pub(super) fn primary_has(&self, fid: u32, wraps: &[Span]) -> bool {
+    /// data, there's nothing to plan. Pieces are shared, so nothing goes in there anyway. `ty`
+    /// is the type `fid` returns
+    pub(super) fn primary_has(&self, fid: u32, ty: TypeId, wraps: &[Span]) -> bool {
         let copies = std::cell::RefCell::new(Vec::new());
         for &f in self.root_memo.values() {
             let mut at = self.plan.fetches[f as usize].root;
@@ -289,12 +290,13 @@ impl<'s, 'o> Planner<'s, 'o> {
                 path.push(m);
             }
             for at in path {
+                let sg = Some(self.plan.fetches[f as usize].sg);
                 for c in self.plan.children(at) {
-                    self.in_piece(c, &|n| {
+                    self.in_piece(c, sg, &|n, sg| {
                         if matches!(self.plan.nodes[n as usize].kind,
                             SelectionKind::Field(x) if self.same_written(x, fid))
                         {
-                            copies.borrow_mut().push(n);
+                            copies.borrow_mut().push((n, sg));
                         }
                         false
                     });
@@ -306,10 +308,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         if set == NONE {
             return !copies.is_empty();
         }
-        self.op
-            .set(set)
-            .iter()
-            .all(|&sel| copies.iter().any(|&n| self.sel_covered(n, sel)))
+        self.op.set(set).iter().all(|&sel| {
+            copies
+                .iter()
+                .any(|&(n, sg)| self.sel_covered(n, ty, sg, sel))
+        })
     }
 
     /// `sg` has a field of `set` on `t` itself (the rest comes from other subgraphs)
@@ -347,43 +350,66 @@ impl<'s, 'o> Planner<'s, 'o> {
             })
     }
 
-    /// Field node `n` has all of `fid`'s selection, written the same (maybe more)
-    pub(super) fn field_covers(&self, n: u32, fid: u32) -> bool {
+    /// Field node `n` of subgraph `sg` has all of `fid`'s selection, written the same (maybe
+    /// more). `ty` is the type `fid` returns
+    pub(super) fn field_covers(&self, n: u32, ty: TypeId, sg: SubgraphId, fid: u32) -> bool {
         let set = self.op.fields[fid as usize].set;
-        set == NONE || self.node_covers(n, set)
+        set == NONE || self.node_covers(n, ty, Some(sg), set)
     }
 
     /// Every field of `set` is right below node `n`, written the same, all the way down. A
     /// fragment in `set` says no
-    fn node_covers(&self, n: u32, set: u32) -> bool {
-        self.op.set(set).iter().all(|&sel| self.sel_covered(n, sel))
+    fn node_covers(&self, n: u32, ty: TypeId, sg: Option<SubgraphId>, set: u32) -> bool {
+        self.op
+            .set(set)
+            .iter()
+            .all(|&sel| self.sel_covered(n, ty, sg, sel))
     }
 
-    /// Selection `sel` is right below node `n`, written the same, all the way down
-    fn sel_covered(&self, n: u32, sel: Sel) -> bool {
+    /// Selection `sel` on type `ty` is right below node `n`, written the same, all the way down.
+    /// `sg` is the subgraph `n` is read from, `None` when not known
+    fn sel_covered(&self, n: u32, ty: TypeId, sg: Option<SubgraphId>, sel: Sel) -> bool {
         let Sel::Field(x) = sel else {
             return false;
         };
         let fx = &self.op.fields[x as usize];
+        // any object's `__typename` comes along with it, but an interface object's subgraph
+        // only knows the interface's name: the real one is fetched apart (`fetch_real`)
         if fx.name == self.s.typename {
-            return true;
+            return match sg {
+                Some(g) => !self.s.is_iobj(ty, g),
+                None => !self.s.iobjs.contains(&ty),
+            };
         }
-        let found = |m: u32| match self.plan.nodes[m as usize].kind {
+        let Some(fd) = self.s.field(ty, fx.name) else {
+            return false;
+        };
+        let ret = self.s.fields[fd as usize].ret;
+        let found = |m: u32, sg| match self.plan.nodes[m as usize].kind {
             SelectionKind::Field(y) if self.same_written(x, y) => {
-                fx.set == NONE || self.node_covers(m, fx.set)
+                fx.set == NONE || self.node_covers(m, ret, sg, fx.set)
             }
             _ => false,
         };
-        self.plan.children(n).any(|m| self.in_piece(m, &found))
+        self.plan.children(n).any(|m| self.in_piece(m, sg, &found))
     }
 
-    /// `found` for node `m`, or for what's in it when it's a shared or split-off piece
-    fn in_piece(&self, m: u32, found: &dyn Fn(u32) -> bool) -> bool {
+    /// `found` for node `m` of subgraph `sg`, or for what's in it when it's a shared or
+    /// split-off piece (read from another subgraph: not known which here)
+    fn in_piece(
+        &self,
+        m: u32,
+        sg: Option<SubgraphId>,
+        found: &dyn Fn(u32, Option<SubgraphId>) -> bool,
+    ) -> bool {
         match self.plan.nodes[m as usize].kind {
-            SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => {
-                self.plan.children(r).any(|c| self.in_piece(c, found))
+            SelectionKind::Shared(r, _) => {
+                self.plan.children(r).any(|c| self.in_piece(c, sg, found))
             }
-            _ => found(m),
+            SelectionKind::Unit(r, _) => {
+                self.plan.children(r).any(|c| self.in_piece(c, None, found))
+            }
+            _ => found(m, sg),
         }
     }
 

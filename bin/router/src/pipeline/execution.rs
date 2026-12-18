@@ -572,13 +572,13 @@ pub(crate) struct DeferredHookContext {
 /// The end hooks of an operation with `@defer`, once, before its primary part. They get its
 /// data (the primary part's, from the run), its errors, and its extensions with the start
 /// hooks'. What they change in the data goes out in that part, later parts follow it.
-/// Gives back the errors and extensions to write and the status, or a plugin's response.
+/// Gives back the errors (before `on_graphql_error`: the caller first tells the primary part's
+/// from later parts') and extensions to write, or a plugin's response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_deferred_end_hooks<'exec>(
     state: &'exec PluginRequestState<'exec>,
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     mut extensions: HashMap<String, sonic_rs::Value>,
-    masking: Option<&ErrorMaskingRuntime>,
     run: &mut OperationRun<'exec, 'exec>,
     rejected: Option<&'exec Trie<'exec>>,
     errors: Vec<GraphQLError>,
@@ -617,11 +617,9 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
         extensions = done.extensions;
         patches = done.patches;
     }
-    let (errors, status) = plugin_errors(state, masking, errors);
     Ok(DeferredHookOutput {
         errors,
         extension_members_json: members_with_plan(extensions, query_plan),
-        status,
         patches,
     })
 }
@@ -755,7 +753,6 @@ pub(crate) struct DeferredHookOutput {
     pub(crate) errors: Vec<GraphQLError>,
     /// `extensions` members, as JSON
     pub(crate) extension_members_json: Vec<u8>,
-    pub(crate) status: http::StatusCode,
     /// What plugins changed in the data
     pub(crate) patches: Option<Patch>,
 }

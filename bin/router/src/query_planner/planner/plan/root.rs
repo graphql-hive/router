@@ -271,7 +271,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             *last_root
         } else if self.defer_walk.cur != NONE {
-            if self.primary_has(fid, wraps) {
+            if self.primary_has(fid, s.fields[fd as usize].ret, wraps) {
                 return;
             }
             let (f, found) = self.defer_root(fid, fd, wraps);
@@ -279,7 +279,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 defer = self.plan.defers[self.defer_walk.cur as usize].inline;
                 // that fetch has all of it, under the first `depth` conditions only: none of the
                 // rest (a `@defer(if:)`'s too), it reads that very field
-                if self.field_covers(n, fid) {
+                if self.field_covers(
+                    n,
+                    s.fields[fd as usize].ret,
+                    self.plan.fetches[f as usize].sg,
+                    fid,
+                ) {
                     for &d in wraps[depth..].iter().rev() {
                         debug_assert_eq!(self.plan.conds[conds as usize].0, d);
                         conds = self.plan.conds[conds as usize].1;

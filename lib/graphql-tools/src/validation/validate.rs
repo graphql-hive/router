@@ -1310,12 +1310,11 @@ impl<'x, 'a> V<'x, 'a> {
             }
         }
         let d = self.d;
-        let mut reported: Vec<&str> = Vec::new();
+        // reported ones join the reachable ones: a name written twice is reported once
         for f in &d.frags {
-            if reachable.contains(f.name) || reported.contains(&f.name) {
+            if !reachable.insert(f.name) {
                 continue;
             }
-            reported.push(f.name);
             let msg = format!("Fragment \"{}\" is never used.", f.name);
             self.err("NoUnusedFragments", msg, vec![]);
         }

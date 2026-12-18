@@ -235,6 +235,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     ) {
         let program = self.run.program;
         let s = &self.run.buffers;
+        // the object's own: an earlier one is at another place, or another object
+        let start = self.found.len();
         for a in l.anchors.iter() {
             if a.types != 0 && program.guards[a.types as usize].binary_search(&ty).is_err() {
                 continue;
@@ -253,9 +255,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 s.effective_blocks[parent as usize]
             };
             // one per object, even when the fragment shows up twice
-            let dup = self.found.iter().any(|i| {
-                i.block == b && i.first == first && i.path == self.path && i.layout == layout
-            });
+            let dup = self.found[start..].iter().any(|i| i.block == b);
             if parent == self.ctx && !dup {
                 self.found.push(DeferInstance {
                     block: b,

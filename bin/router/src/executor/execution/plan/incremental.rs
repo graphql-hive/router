@@ -143,12 +143,11 @@ pub(crate) async fn defer_query_plan(
                             }
                         });
                         let ended = crate::pipeline::execution::run_deferred_end_hooks(
-                            state, callbacks, extensions, None, run, rejected, errors, &members,
+                            state, callbacks, extensions, run, rejected, errors, &members,
                             has_next, headers, sink, dc_cost, query_plan,
                         );
                         match ended {
                             Ok(ended) => {
-                                status = ended.status;
                                 Some((ended.errors, ended.extension_members_json, ended.patches))
                             }
                             Err(output) => {
@@ -157,10 +156,17 @@ pub(crate) async fn defer_query_plan(
                             }
                         }
                     });
+                    let mut own = |errors| {
+                        let (errors, own_status) =
+                            crate::pipeline::execution::plugin_errors(state, None, errors);
+                        status = own_status;
+                        errors
+                    };
                     let mut later =
                         |errors| crate::pipeline::execution::plugin_errors(state, None, errors).0;
                     let hooks = Hooks {
                         primary: &mut primary,
+                        own: &mut own,
                         errors: &mut later,
                     };
                     incremental.step(run, Some(hooks), &mut payloads)

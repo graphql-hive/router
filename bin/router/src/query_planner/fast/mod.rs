@@ -438,6 +438,7 @@ impl PlanningInput<'_> {
 
 #[cfg(test)]
 mod tests {
+
     use super::{PlannerSchemas, PlanningInput};
     use crate::query_planner::planner::doc::Parsed;
 
@@ -3754,6 +3755,90 @@ type Dog implements Pet & Node @join__type(graph: A, key: "id") @join__implement
         }
     }
 
+    // two fragments whose guards start the same but aren't the same: each field goes with its
+    // own guards, every directive counts, not just the first
+    #[test]
+    fn fragments_with_the_same_first_guard_keep_their_own_guards() {
+        for q in [
+            "query($show: Boolean!, $hide: Boolean!) { me { id ... on User @include(if: $show) @skip(if: $hide) { bio } ... on User @include(if: $show) { name } } }",
+            "query($show: Boolean!, $hide: Boolean!) { me { id ... on User @include(if: $show) { name } ... on User @include(if: $show) @skip(if: $hide) { bio } } }",
+        ] {
+            let (response, sent) =
+                run_with_vars(ME_AND_BIO, q, br#"{"show":true,"hide":true}"#, |body| {
+                    if body.contains("_entities") {
+                        r#"{"data":{"_entities":[{"name":"N"}]}}"#
+                    } else {
+                        r#"{"data":{"me":{"__typename":"User","id":"1"}}}"#
+                    }
+                });
+            assert!(response.contains(r#""name":"N""#), "{q}\n{response}\n{sent:#?}");
+            // `bio` is skipped: it's asked for under its own `@skip`
+            let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+            assert!(
+                entities.contains("@skip(if:$hide){bio}"),
+                "{q}\n{sent:#?}"
+            );
+        }
+    }
+
+    // the same written the other way round is still the same guards: one fragment
+    #[test]
+    fn guards_in_another_order_are_the_same_guards() {
+        let q = "query($a: Boolean!, $b: Boolean!) { me { id ... on User @include(if: $a) @skip(if: $b) { bio } ... on User @skip(if: $b) @include(if: $a) { name } } }";
+        let texts = request_texts(ME_AND_BIO, q);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("@include(if:$a) @skip(if:$b){bio name}")),
+            "{texts:#?}"
+        );
+    }
+
+    // a skipped primary copy of a deferred root field doesn't have it for the deferred one: a
+    // copy under other guards that only start the same isn't one the deferred field is under
+    #[test]
+    fn deferred_root_field_isnt_read_by_a_copy_with_more_guards() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { marker: String price: Int }
+"#;
+        let q = "query($show: Boolean!, $hide: Boolean!) { marker ... on Query @include(if: $show) @skip(if: $hide) { price } ... @defer { ... on Query @include(if: $show) { price } } }";
+        let texts = request_texts(SDL, q);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("... @include(if:$show){price}")),
+            "{texts:#?}"
+        );
+        // the subgraph leaves the skipped copy out
+        let (all, sent) = run_deferred(SDL, q, br#"{"show":true,"hide":true}"#, |body| {
+            if body.contains("@include(if:$show){price}") {
+                r#"{"data":{"marker":"ok","price":42}}"#
+            } else {
+                r#"{"data":{"marker":"ok"}}"#
+            }
+        });
+        assert!(all.contains(r#""price":42"#), "{all}\n{sent:#?}");
+    }
+
+    // a deferred `__typename` of an interface object isn't the one its subgraph sends: the real
+    // type comes from a subgraph that knows it, as without `@defer`
+    #[test]
+    fn deferred_typename_of_an_interface_object_asks_for_the_real_type() {
+        let sdl = include_str!("../../../fixture/tests/simple-interface-object.supergraph.graphql");
+        let texts = request_texts(
+            sdl,
+            "{ accounts { name } ... @defer { accounts { __typename } } }",
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("_entities") && t.contains("...on Account{__typename}")),
+            "{texts:#?}"
+        );
+    }
+
     // a comma or a comment between two literal conditions is still nothing but them
     #[test]
     fn literal_conditions_with_a_comma_or_comment_share_the_list() {
@@ -3849,6 +3934,167 @@ type Dog implements Pet & Node @join__type(graph: A, key: "id") @join__implement
         (all, sent)
     }
 
+    /// `run_deferred` with plugin hooks: `end` stands in for the end hooks (it gets the primary
+    /// fetches' errors), each `_entities` reply comes with errors at `entity_errors` (JSON paths).
+    /// Gives every payload, and the messages each `on_graphql_error` pass got: (for the primary
+    /// part's own errors, messages)
+    fn hooked_run(
+        sdl: &str,
+        query: &str,
+        answer: impl Fn(&str) -> &'static str,
+        entity_errors: &[&str],
+        mut end: impl FnMut(&mut Vec<crate::executor::response::graphql_error::GraphQLError>) + Send,
+    ) -> (String, Vec<(bool, Vec<String>)>) {
+        use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
+        use crate::executor::response::graphql_error::GraphQLError;
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let passes = std::sync::Mutex::new(Vec::new());
+        let pass = |own: bool, errors: &[GraphQLError]| {
+            let messages = errors.iter().map(|e| e.message.clone()).collect();
+            passes.lock().unwrap().push((own, messages));
+        };
+        let (mut out, mut payloads) = (Vec::new(), Vec::new());
+        for _ in 0..100 {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let request = run.request_of(prepared.ticket);
+                run.complete(
+                    prepared.ticket,
+                    bytes::Bytes::from_static(answer(&body).as_bytes()),
+                );
+                if body.contains("_entities") {
+                    for path in entity_errors {
+                        run.error(format!(r#"{{"message":"boom","path":{path}}}"#).as_bytes());
+                    }
+                }
+                parts.take_errors(&mut run, Some(request));
+            }
+            let mut primary = |_: &mut crate::fast_exec::OperationRun<'_, '_>,
+                               mut errors: Vec<GraphQLError>,
+                               members: Vec<u8>,
+                               _| {
+                end(&mut errors);
+                Some((errors, members, None))
+            };
+            let mut own = |errors: Vec<GraphQLError>| {
+                pass(true, &errors);
+                errors
+            };
+            let mut later = |errors: Vec<GraphQLError>| {
+                pass(false, &errors);
+                errors
+            };
+            let hooks = Hooks {
+                primary: &mut primary,
+                own: &mut own,
+                errors: &mut later,
+            };
+            if parts.step(&mut run, Some(hooks), &mut payloads) {
+                break;
+            }
+        }
+        let all = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        (all, passes.into_inner().unwrap())
+    }
+
+    const ME_AND_NAME: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) {
+  me: User @join__field(graph: A)
+  users: [User] @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+
+    const ME_AND_BIO: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  bio: String @join__field(graph: B)
+  name: String @join__field(graph: B)
+}
+"#;
+
+    // an error an end hook adds at a deferred field goes with that field's part, like the
+    // fetches' ones there: it's no error of the primary part, its status doesn't count
+    #[test]
+    fn end_hook_error_at_a_deferred_field_goes_with_its_part() {
+        use crate::executor::response::graphql_error::{
+            GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
+        };
+        let (all, passes) = hooked_run(
+            ME_AND_NAME,
+            "{ me { id ... @defer { name } } }",
+            |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"name":"N"}]}}"#
+                } else {
+                    r#"{"data":{"me":{"__typename":"User","id":"1"}}}"#
+                }
+            },
+            &[],
+            |errors| {
+                let mut error = GraphQLError::from("hooked");
+                error.path = Some(GraphQLErrorPath {
+                    segments: vec![Seg::String("me".into()), Seg::String("name".into())],
+                });
+                errors.push(error);
+            },
+        );
+        let hooked = all.find("hooked").expect(&all);
+        assert!(all.find("incremental").is_some_and(|i| i < hooked), "{all}");
+        let own_hooked = passes
+            .iter()
+            .any(|(own, m)| *own && m.iter().any(|m| m == "hooked"));
+        assert!(!own_hooked, "{passes:?}\n{all}");
+    }
+
+    // the errors of one deferred payload go through `on_graphql_error` in one pass, its status
+    // carrying from one to the next, not a fresh pass per item's part
+    #[test]
+    fn deferred_payload_errors_go_through_the_hook_once() {
+        let (all, passes) = hooked_run(
+            ME_AND_NAME,
+            "{ users { id ... @defer { name } } }",
+            |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"name":null},{"name":null}]}}"#
+                } else {
+                    r#"{"data":{"users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"}]}}"#
+                }
+            },
+            &[r#"["users",0,"name"]"#, r#"["users",1,"name"]"#],
+            |_| {},
+        );
+        let later: Vec<_> = passes.iter().filter(|(own, _)| !own).collect();
+        assert!(
+            later.len() == 1 && later[0].1.len() == 2,
+            "{passes:?}\n{all}"
+        );
+    }
+
     // a failed request for an object above the deferred part explains the null in it: no
     // extra non-null error, same as without `@defer`
     #[test]
@@ -3910,6 +4156,47 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(all.contains(r#""users":null"#), "{all}\n{sent:#?}");
         assert!(!all.contains("pending"), "{all}\n{sent:#?}");
         assert!(!all.contains("incremental"), "{all}\n{sent:#?}");
+    }
+
+    // one deferred fragment under a list: each item's part is announced without looking
+    // through the other items' ones, so 32x the items takes nowhere near 1024x the time
+    #[test]
+    fn deferred_list_announces_in_linear_time() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+        let time = |n: usize| {
+            let users: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"__typename":"User","id":"{i}"}}"#))
+                .collect();
+            let reply = format!(r#"{{"data":{{"users":[{}]}}}}"#, users.join(","));
+            let reply: &'static str = Box::leak(reply.into_boxed_str());
+            let start = std::time::Instant::now();
+            let (all, _) = run_deferred(SDL, "{ users { id ... @defer { name } } }", b"{}", |b| {
+                if b.contains("_entities") {
+                    r#"{"data":{"_entities":[]}}"#
+                } else {
+                    reply
+                }
+            });
+            assert!(all.contains("pending"), "{}", &all[..200.min(all.len())]);
+            start.elapsed()
+        };
+        let small = (0..3).map(|_| time(1_000)).min().unwrap();
+        let large = (0..3).map(|_| time(32_000)).min().unwrap();
+        assert!(
+            large < small * 100,
+            "32x the items took {large:?} vs {small:?}"
+        );
     }
 
     // a deferred null on a field another part already delivered (or delivers in the same

@@ -253,21 +253,9 @@ impl<'a> Incremental<'a> {
             return Some(self.finish_primary(run, body, errors, &extensions));
         };
         // the hooks run before the part is written, so what they change in the data is
-        // written once. They get this part's errors: not those a later part's fields cover more
-        // of, those go with that part
-        let (later, own): (Vec<_>, Vec<_>) = errors
-            .into_iter()
-            .partition(|error| Self::later_part_has(run, error));
-        let own: Vec<GraphQLError> = own
-            .into_iter()
-            .map(|mut error| {
-                let floor = error_path(&error).map_or(0, |path| {
-                    Self::matched_len(run, run.program.root_layout, NONE, path)
-                });
-                truncate_path(&mut error, floor);
-                error
-            })
-            .collect();
+        // written once. They get all of the primary fetches' errors, those a later part's fields
+        // cover more of too
+        let (later, own) = Self::split_own(run, errors);
         let members = extensions
             .strip_prefix(b",\"extensions\":")
             .unwrap_or_default()
@@ -281,7 +269,13 @@ impl<'a> Incremental<'a> {
             .any(|(b, &e)| e == b as u32);
         // recorded as found, before the hooks change them
         self.record_found(&own);
-        let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
+        let mut errors = own;
+        errors.extend(later);
+        let (errors, members, patches) = (hooks.primary)(run, errors, members, has_next)?;
+        // what they left: the ones a later part covers more of (one they added too) go with
+        // that part, only the rest count for this part's status
+        let (later, own) = Self::split_own(run, errors);
+        let mut errors = (hooks.own)(own);
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
         let nulls = self.null_errors(run, written.nulls, &[&errors, &later], &[]);
@@ -302,6 +296,24 @@ impl<'a> Incremental<'a> {
             extensions.extend_from_slice(&members);
         }
         Some(self.finish_primary(run, body, errors, &extensions))
+    }
+
+    /// `errors` as (a later part's, the primary part's own): the ones a later part's fields cover
+    /// more of go with that part, the rest cut to the primary part's selection
+    fn split_own(
+        run: &OperationRun,
+        errors: Vec<GraphQLError>,
+    ) -> (Vec<GraphQLError>, Vec<GraphQLError>) {
+        let (later, mut own): (Vec<_>, Vec<_>) = errors
+            .into_iter()
+            .partition(|error| Self::later_part_has(run, error));
+        for error in &mut own {
+            let floor = error_path(error).map_or(0, |path| {
+                Self::matched_len(run, run.program.root_layout, NONE, path)
+            });
+            truncate_path(error, floor);
+        }
+        (later, own)
     }
 
     /// The primary part's payload after its `data`, its `errors` recorded already
@@ -412,8 +424,18 @@ impl<'a> Incremental<'a> {
             self.record_found(&p.errors);
         }
         if let Some(hooks) = hooks {
-            for (p, _) in delivered.iter_mut().filter(|(p, _)| !p.errors.is_empty()) {
-                p.errors = (hooks.errors)(std::mem::take(&mut p.errors));
+            // one `on_graphql_error` pass for the whole payload, so its status carries from one
+            // error to the next as for any response's errors. It gives back one per error
+            let lens: Vec<usize> = delivered.iter().map(|(p, _)| p.errors.len()).collect();
+            let all: Vec<GraphQLError> = delivered
+                .iter_mut()
+                .flat_map(|(p, _)| std::mem::take(&mut p.errors))
+                .collect();
+            if !all.is_empty() {
+                let mut all = (hooks.errors)(all).into_iter();
+                for ((p, _), n) in delivered.iter_mut().zip(lens) {
+                    p.errors = all.by_ref().take(n).collect();
+                }
             }
         }
         for (p, data) in delivered.iter_mut() {

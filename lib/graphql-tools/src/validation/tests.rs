@@ -687,3 +687,33 @@ fn many_operations_and_fragments_take_linear_time() {
         "8x the operations took {large:?} vs {small:?}"
     );
 }
+
+// thousands of fragments nothing spreads: each is reported once without looking through the
+// ones reported before it, so 16x the document takes nowhere near 256x the time
+#[test]
+fn many_unused_fragments_take_linear_time() {
+    let ast = sdl::parse("type Query { ping: Int }").unwrap();
+    let schema = super::Schema::new(&ast);
+    let time = |n: usize| {
+        let mut text = String::from("{ ping }\n");
+        for i in 0..n {
+            text.push_str(&format!("fragment F{i} on Query {{ ping }}\n"));
+        }
+        let doc = super::parse(&text).unwrap();
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let errors = super::validate(&schema, &doc, &Options::default());
+                assert_eq!(errors.len(), n);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let small = time(1_000);
+    let large = time(16_000);
+    assert!(
+        large < small * 64,
+        "16x the fragments took {large:?} vs {small:?}"
+    );
+}

@@ -227,9 +227,43 @@ pub(crate) enum Value<'o> {
     Lit(bool),
 }
 
-/// Two `@include` / `@skip` the same however they're spelled (`@skip( if: # c\n $x)`)
+/// Two directive lists with the same `@include` / `@skip`, however they're spelled
+/// (`@skip( if: # c\n $x)`) or ordered. All of them count, not just the first: `@include(if: $a)
+/// @skip(if: $b)` isn't `@include(if: $a)`
 pub(crate) fn same_dir(a: &str, b: &str) -> bool {
-    a == b || parse_dir(a).is_some_and(|d| Some(d) == parse_dir(b))
+    if a == b {
+        return true;
+    }
+    // one directive at most on each side, the usual case: no list to build
+    if let (Some(x), Some(y)) = (lone_cond(a), lone_cond(b)) {
+        return x == y;
+    }
+    let (Some(x), Some(y)) = (conds_of(a), conds_of(b)) else {
+        return false;
+    };
+    x.iter().all(|d| y.contains(d)) && y.iter().all(|d| x.contains(d))
+}
+
+/// `text` with at most one directive: its `@include` / `@skip`, if it has one that can fail.
+/// `None` when there may be more than one directive
+fn lone_cond(text: &str) -> Option<Option<(bool, Value<'_>)>> {
+    if text.bytes().filter(|&c| c == b'@').count() > 1 {
+        return None;
+    }
+    Some(parse_dir(text).filter(|d| !matches!(d, (include, Value::Lit(v)) if v == include)))
+}
+
+/// Each `@include` / `@skip` in `text`, without the ones that always pass. `None` when one
+/// can't be read
+fn conds_of(text: &str) -> Option<Vec<(bool, Value<'_>)>> {
+    let mut out = Vec::new();
+    for (i, j) in super::plan::cond_dir_ranges(text) {
+        let d = parse_dir(&text[i..j])?;
+        if !matches!(d, (include, Value::Lit(v)) if v == include) {
+            out.push(d);
+        }
+    }
+    Some(out)
 }
 
 /// `@include(if: $x)` -> (true, $x), `@skip(if: false)` -> (false, false). Read token by token,
