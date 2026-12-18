@@ -125,10 +125,9 @@ pub async fn handshake_timeout<T>(
 ) {
     tokio::select! {
         _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => {
-            // the handshake should never be complete here, but double check just to avoid any
-            // potential race conditions. a received handshake message isn't enough: the server
-            // runs the plugins' `connection_init` hooks before it acknowledges the connection
-            if !state.borrow().is_acknowledged() {
+            // handshake_received should always be here false, but double check
+            // just to avoid any potential race conditions
+            if !state.borrow().handshake_received {
                 warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket handshake timeout, closing connection");
 
                 let _ = sink.send(timeout_close_code.into()).await;

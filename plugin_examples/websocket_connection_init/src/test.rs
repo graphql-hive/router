@@ -1,92 +1,69 @@
 #[cfg(test)]
 mod tests {
-    use e2e::testkit::{TestRouter, TestSubgraphs};
-    use futures::StreamExt;
+    use e2e::testkit::{websocket::RawWebSocketClient, Started, TestRouter, TestSubgraphs};
     use hive_router::{
-        executor::executors::{
-            graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
-            websocket_client::WsClient,
-        },
-        ntex::{self, ws},
-        sonic_rs::json,
+        ntex,
+        sonic_rs::{self, JsonValueTrait},
     };
-    use std::collections::HashMap;
 
     const CONFIG: &str = "../plugin_examples/websocket_connection_init/router.config.yaml";
 
-    #[ntex::test]
-    async fn acknowledges_a_connection_with_the_field() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
+    async fn router(subgraphs: &TestSubgraphs<Started>) -> TestRouter<Started> {
+        TestRouter::builder()
+            .with_subgraphs(subgraphs)
             .file_config(CONFIG)
-            .register_plugin::<crate::plugin::RequireConnectionInitFieldPlugin>()
+            .register_plugin::<crate::plugin::WebSocketTokenAuthPlugin>()
             .build()
             .start()
-            .await;
+            .await
+    }
 
-        let mut client = WsClient::new(router.ws().await)
-            .init(Some(ConnectionInitPayload::new(HashMap::from([(
-                "token".to_string(),
-                json!("abc"),
-            )]))))
-            .await
-            .expect("the connection should be acknowledged");
-
-        let response = client
-            .subscribe(
-                SubscribePayload {
-                    query: "{ topProducts { name } }".to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .expect("failed to subscribe")
-            .next()
-            .await
-            .expect("expected a response")
-            .expect("websocket response failed");
-        assert!(response.errors.is_none(), "{:?}", response.errors);
+    async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
+        RawWebSocketClient::connect(router.serv().addr(), router.graphql_path()).await
     }
 
     #[ntex::test]
-    async fn closes_a_connection_without_the_field_before_acknowledging() {
-        let router = TestRouter::builder()
-            .file_config(CONFIG)
-            .register_plugin::<crate::plugin::RequireConnectionInitFieldPlugin>()
-            .build()
-            .start()
-            .await;
+    async fn a_known_token_authenticates_every_operation_of_the_connection() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(&subgraphs).await;
 
-        for payload in ["null", "{}", r#"{"token":""}"#, r#"{"other":"abc"}"#] {
-            let conn = router.ws().await;
-            let sink = conn.sink();
-            let mut receiver = conn.receiver();
-            sink.send(ws::Message::Text(
-                format!(r#"{{"type":"connection_init","payload":{payload}}}"#).into(),
-            ))
-            .await
-            .expect("failed to send connection_init");
+        let mut client = connect(&router).await;
+        client.init_with(Some(r#"{"token":"reader-token"}"#)).await;
 
-            let close = loop {
-                match receiver.next().await {
-                    Some(Ok(ws::Frame::Close(close))) => break close,
-                    Some(Ok(ws::Frame::Text(text))) => {
-                        panic!("expected no message before the close, got {text:?}")
-                    }
-                    Some(Ok(_)) => {}
-                    other => panic!("the connection ended without a close frame: {other:?}"),
-                }
-            };
-            assert_eq!(
-                close,
-                Some(ws::CloseReason {
-                    code: ws::CloseCode::from(4403),
-                    description: Some("Forbidden".to_string()),
-                }),
-                "payload {payload}"
+        for id in ["1", "2"] {
+            client
+                .subscribe(id, "{ me { id } topProducts(first: 1) { upc price } }")
+                .await;
+            let message: sonic_rs::Value =
+                sonic_rs::from_str(&client.next_text().await).expect("a json message");
+            let result = &message["payload"];
+            assert!(result["errors"].is_null(), "{result}");
+            assert_eq!(result["data"]["me"]["id"].as_str(), Some("1"), "{result}");
+            assert!(
+                result["data"]["topProducts"][0]["price"].is_number(),
+                "{result}"
             );
+            assert!(client.next_text().await.contains(r#""type":"complete""#));
+        }
+    }
+
+    #[ntex::test]
+    async fn connections_without_a_known_token_are_closed_before_the_acknowledgement() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(&subgraphs).await;
+
+        for (payload, code, reason) in [
+            (None, 4401, "Unauthorized"),
+            (Some("{}"), 4401, "Unauthorized"),
+            (Some(r#"{"token":42}"#), 4401, "Unauthorized"),
+            (Some(r#"{"token":"unknown"}"#), 4403, "Unknown token"),
+        ] {
+            let mut client = connect(&router).await;
+            client.send_init(payload).await;
+            let close = client.until_close().await;
+            assert!(close.texts.is_empty(), "no ack for {payload:?}: {close:?}");
+            assert_eq!(close.code, Some(code), "{payload:?}");
+            assert_eq!(close.reason.as_deref(), Some(reason), "{payload:?}");
         }
     }
 }

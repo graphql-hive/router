@@ -1,6 +1,6 @@
 # WebSocket Connection Init
 
-This example plugin closes WebSocket connections whose `connection_init` payload lacks a field, using the `on_websocket_connection_init` hook. The hook runs once per connection, before the router acknowledges it with `connection_ack`, so a rejected client never gets the acknowledgement.
+This example plugin authenticates WebSocket connections from a token in their `connection_init` payload, using the `on_websocket_connection_init` hook. The hook runs once per connection, before the router acknowledges it with `connection_ack`, so a refused client never gets the acknowledgement.
 
 ## How to run?
 
@@ -8,28 +8,27 @@ This example plugin closes WebSocket connections whose `connection_init` payload
 cargo run --package websocket-connection-init-plugin-example
 ```
 
-## Accepting or closing the connection
+Then connect with a `graphql-transport-ws` client and send `{"type":"connection_init","payload":{"token":"reader-token"}}`.
 
-The hook gets the `connection_init` payload the client sent, and returns `Proceed` to let the connection through or `Close` with a close code and reason:
+## Authenticating the connection
+
+The hook takes the token out of the `connection_init` payload, so the router doesn't propagate it to subgraphs as a header. A connection without a token is closed with `4401`, which `graphql-ws` clients don't retry, and one with an unknown token with `4403`, which they retry with a growing delay:
 
 ```rust
-async fn on_websocket_connection_init<'exec>(
-    &'exec self,
-    payload: &mut OnWebSocketConnectionInitHookPayload<'exec>,
-) -> OnWebSocketConnectionInitHookResult {
-    let has_field = payload
-        .connection_init_payload
-        .as_ref()
-        .and_then(|init| init.fields.get(&self.required_field))
-        .and_then(|value| value.as_str())
-        .is_some_and(|value| !value.is_empty());
+let Some(scopes) = self.tokens.get(token) else {
+    return payload.end_with_graphql_error(
+        GraphQLError::from_message_and_code("Unknown token", "FORBIDDEN"),
+        StatusCode::FORBIDDEN, // closes with 4403 "Unknown token"
+    );
+};
+```
 
-    if !has_field {
-        return OnWebSocketConnectionInitHookResult::close(4403, "Forbidden");
-    }
+A known token marks the connection as authenticated with the token's scopes. `@authenticated` and `@requiresScopes` are then checked against them for every operation of this connection:
 
-    OnWebSocketConnectionInitHookResult::Proceed
+```rust
+if let Ok(mut write) = payload.request_context.write() {
+    write.authentication().set_authenticated(scopes.iter().cloned());
 }
 ```
 
-What the hook writes to `payload.context` or `payload.request_context` is shared by every operation the client sends on the connection, and the router keeps the changes the hook makes to `payload.connection_init_payload`.
+The plugin also registers an `on_end` callback, which runs once the connection is closed and logs how it ended.

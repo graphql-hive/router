@@ -122,6 +122,7 @@ pub mod timeout;
 pub(crate) mod trie;
 pub mod usage_reporting;
 pub mod validation;
+pub mod websocket_connection_init;
 pub mod websocket_server;
 
 #[inline]

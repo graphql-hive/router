@@ -9,5 +9,5 @@ configure_global_allocator!();
 async fn main() -> Result<(), RouterInitError> {
     init_rustls_crypto_provider();
 
-    router_entrypoint(PluginRegistry::new().register::<websocket_connection_init_plugin_example::plugin::RequireConnectionInitFieldPlugin>()).await
+    router_entrypoint(PluginRegistry::new().register::<websocket_connection_init_plugin_example::plugin::WebSocketTokenAuthPlugin>()).await
 }
