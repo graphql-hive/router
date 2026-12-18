@@ -399,6 +399,17 @@ impl<'a> Build<'_, '_, 'a> {
     }
 }
 
+/// `a` and `b` are the same tokens: they differ in whitespace, commas or comments at most
+pub(crate) fn same_tokens(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (mut x, mut y, mut scratch) = (String::new(), String::new(), Vec::new());
+    canonical(&mut x, a, None, &mut scratch);
+    canonical(&mut y, b, None, &mut scratch);
+    x == y
+}
+
 /// `raw`'s tokens, a space only between two words or two strings, and with `args` (where its
 /// `(...)` sits in `raw`) the arguments and input object fields sorted by name. `entries` is a
 /// scratch list.

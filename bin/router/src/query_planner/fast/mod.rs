@@ -1592,6 +1592,226 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         assert_eq!(all.matches(r#""z":"z1""#).count(), 2, "{all}");
     }
 
+    /// `query` run with multipart parts. `reply` answers each request; the ones `hold` picks
+    /// only once nothing else is left, after the parts had their chance to go out (their
+    /// payloads start with `BEFORE:`, the rest with `AFTER:`). An `_entities` error in a held
+    /// reply goes to each place that entity went, as `subgraph_errors` does. Also gives the
+    /// request texts
+    fn held_run(
+        sdl: &str,
+        query: &str,
+        hold: impl Fn(&str) -> bool,
+        reply: impl Fn(&str) -> String,
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let parsed = parse(query);
+        let program = fast
+            .program(&input(&parsed, &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut log, mut sent) = (Vec::new(), Vec::new());
+        let (mut released, mut finished) = (false, false);
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            if out.is_empty() {
+                if held.is_empty() {
+                    break;
+                }
+                for _ in 0..5 {
+                    finished = parts.step(&mut run, None, &mut payloads);
+                }
+                for p in payloads.drain(..) {
+                    log.push(format!("BEFORE: {}", String::from_utf8(p).unwrap()));
+                }
+                released = true;
+                out.append(&mut held);
+            }
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body.clone()).unwrap();
+                let held_one = hold(&body);
+                if held_one && !released {
+                    held.push(prepared);
+                    continue;
+                }
+                let text = reply(&body);
+                sent.push(body);
+                let (ticket, request) = (prepared.ticket, run.request_of(prepared.ticket));
+                run.complete(ticket, bytes::Bytes::from(text.clone()));
+                let at = text.find(r#""_entities","#).filter(|_| held_one);
+                if let Some(at) = at {
+                    let i = text[at + 12..].split(',').next().unwrap().parse().unwrap();
+                    for path in run
+                        .entity_target_paths(ticket, "_entities", i)
+                        .unwrap_or_default()
+                    {
+                        let segs: Vec<String> = path
+                            .iter()
+                            .map(|s| match s {
+                                crate::fast_exec::PathSeg::Key(k) => format!("\"{k}\""),
+                                crate::fast_exec::PathSeg::Index(i) => i.to_string(),
+                            })
+                            .collect();
+                        let e =
+                            format!(r#"{{"message":"boom","path":[{},"name"]}}"#, segs.join(","));
+                        run.error(e.as_bytes());
+                    }
+                }
+                parts.take_errors(&mut run, Some(request));
+                finished = parts.step(&mut run, None, &mut payloads);
+            }
+        }
+        while !finished {
+            finished = parts.step(&mut run, None, &mut payloads);
+        }
+        for p in payloads.drain(..) {
+            log.push(format!("AFTER: {}", String::from_utf8(p).unwrap()));
+        }
+        (log, sent)
+    }
+
+    // A has users and cards, B has `User.name`
+    const USER_NAMES: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) {
+  user(id: ID!): User @join__field(graph: A)
+  local: Card @join__field(graph: A)
+  remote: User @join__field(graph: A)
+}
+type Card @join__type(graph: A) { id: ID name: String }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+}
+"#;
+
+    /// A's users 1 and 2 as `a` and `b`, or B's names in order
+    fn two_users(body: &str) -> String {
+        if !body.contains("_entities") {
+            return r#"{"data":{"a":{"__typename":"User","id":"1"},"b":{"__typename":"User","id":"2"}}}"#.into();
+        }
+        let n = body.matches(r#""__typename":"User""#).count();
+        let items: Vec<String> = (0..n).map(|i| format!(r#"{{"name":"n{i}"}}"#)).collect();
+        format!(r#"{{"data":{{"_entities":[{}]}}}}"#, items.join(","))
+    }
+
+    fn is_entities(body: &str) -> bool {
+        body.contains("_entities")
+    }
+
+    // the same `@defer` under two aliases, as a spread or written again (with another space):
+    // one request for both names, and each part waits for it
+    #[test]
+    fn repeated_deferred_fragment_under_two_aliases_waits_for_its_data() {
+        for q in [
+            r#"{ a: user(id: "1") { id ...N @defer } b: user(id: "2") { id ...N @defer } } fragment N on User { name }"#,
+            r#"{ a: user(id: "1") { id ... @defer(if:true) { name } } b: user(id: "2") { id ... @defer(if: true) { name } } }"#,
+            r#"{ a: user(id: "1") { id ... @defer { name } } b: user(id: "2") { id ... @defer { name } } }"#,
+        ] {
+            let (log, sent) = held_run(USER_NAMES, q, is_entities, two_users);
+            let all = log.join("\n");
+            assert_eq!(sent.len(), 2, "{q}: {sent:#?}");
+            // nothing deferred goes out before B answers
+            let mut early = log.iter().filter(|l| l.starts_with("BEFORE"));
+            assert!(early.all(|l| !l.contains("incremental")), "{q}: {all}");
+            assert!(
+                all.contains(r#""name":"n0""#) && all.contains(r#""name":"n1""#),
+                "{q}: {all}"
+            );
+            assert!(!all.contains("null"), "{q}: {all}");
+        }
+    }
+
+    // a keyless `Card`'s deferred `name` is in A's request: its part doesn't wait for B,
+    // which only the user's part needs
+    #[test]
+    fn deferred_part_read_from_the_primary_request_doesnt_wait_for_another_parts() {
+        let q = "{ local { id ... @defer { name } } remote { id ... @defer { name } } }";
+        let (log, _) = held_run(USER_NAMES, q, is_entities, |body| {
+            if is_entities(body) {
+                r#"{"data":{"_entities":[{"name":"Bob"}]}}"#.into()
+            } else {
+                r#"{"data":{"local":{"id":"1","name":"Alice"},"remote":{"__typename":"User","id":"2"}}}"#.into()
+            }
+        });
+        let before: Vec<&String> = log.iter().filter(|l| l.starts_with("BEFORE")).collect();
+        assert!(before.iter().any(|l| l.contains("Alice")), "{log:#?}");
+        assert!(before.iter().all(|l| !l.contains("Bob")), "{log:#?}");
+    }
+
+    // B fails on user 2: the error goes to `b`'s part, at `b`'s path
+    #[test]
+    fn error_of_a_shared_deferred_request_goes_to_its_own_part() {
+        let q = r#"{ a: user(id:"1") { id ... @defer { name } } b: user(id:"2") { id ... @defer { name } } }"#;
+        let (log, _) = held_run(USER_NAMES, q, is_entities, |body| {
+            if !is_entities(body) {
+                return two_users(body);
+            }
+            r#"{"data":{"_entities":[{"name":"n0"},{"name":null}]},"errors":[{"message":"boom","path":["_entities",1,"name"]}]}"#.into()
+        });
+        let all = log.join("\n");
+        assert!(all.contains(r#""path":["b","name"]"#), "{all}");
+    }
+
+    // a nested `@defer` with the same root list as the one it's in but other fields: one read
+    // of the list, the names by the users' keys, so each user gets their own
+    #[test]
+    fn nested_defer_with_the_same_root_list_reads_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { ping: String users: [User] }
+type User @join__type(graph: A, key: "id") { id: ID! name: String }
+"#;
+        let q = "{ ping ... @defer { users { id } ... @defer { users { name } } } }";
+        assert_eq!(reads(&request_texts(SDL, q), "users"), 1);
+        let (log, sent) = held_run(
+            SDL,
+            q,
+            |_| false,
+            |body| {
+                if body.contains("_entities") {
+                    // by key, whatever order they're asked in
+                    let names: Vec<&str> = body
+                        .match_indices(r#""id":""#)
+                        .map(|(at, _)| {
+                            if body[at + 6..].starts_with('1') {
+                                r#"{"name":"Alice"}"#
+                            } else {
+                                r#"{"name":"Bob"}"#
+                            }
+                        })
+                        .collect();
+                    format!(r#"{{"data":{{"_entities":[{}]}}}}"#, names.join(","))
+                } else if body.contains("users") && !body.contains("id") {
+                    // another read of the list comes back the other way around
+                    r#"{"data":{"users":[{"name":"Bob"},{"name":"Alice"}]}}"#.into()
+                } else if body.contains("users") {
+                    r#"{"data":{"users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"}]}}"#.into()
+                } else {
+                    r#"{"data":{"ping":"pong"}}"#.into()
+                }
+            },
+        );
+        let all = log.join("\n");
+        assert_eq!(
+            sent.iter().filter(|b| b.contains("users")).count(),
+            1,
+            "{sent:#?}"
+        );
+        assert!(
+            all.contains(r#"[{"name":"Alice"},{"name":"Bob"}]"#),
+            "{all}"
+        );
+    }
+
     // a nested `@defer` with the same root field as the one it's in: one set of requests,
     // read by both parts, and neither goes out before the data
     #[test]
@@ -3971,6 +4191,39 @@ type Product @join__type(graph: A, key: "id") { id: ID! name: String }
         let texts = request_texts(SDL, q);
         assert_eq!(reads(&texts, "products"), 1, "{texts:#?}");
         assert!(texts.iter().all(|t| !t.contains("audit")), "{texts:#?}");
+    }
+
+    // same with a guard that always passes next to it: `@include(if: true)` is no guard
+    #[test]
+    fn deferred_root_list_with_a_router_directive_and_a_constant_guard_reads_it_once() {
+        const SDL: &str = r#"
+schema { query: Query }
+directive @audit on FIELD
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { products: [Product] }
+type Product @join__type(graph: A, key: "id") { id: ID! name: String }
+"#;
+        for q in [
+            "{ products @audit @include(if: true) { id } ... @defer { products { name } } }",
+            "{ products @audit @skip(if: false) { id } ... @defer { products { name } } }",
+        ] {
+            let texts = request_texts(SDL, q);
+            assert_eq!(reads(&texts, "products"), 1, "{q}: {texts:#?}");
+            assert!(texts.iter().any(|t| t.contains("name")), "{q}: {texts:#?}");
+        }
+    }
+
+    // `Label` has no key, but B gets `Store.label` by the store's `id`: the deferred
+    // `label { code }` goes there from the primary part's list, no second `stores`
+    #[test]
+    fn deferred_root_list_with_a_keyless_child_from_another_subgraph_reads_it_once() {
+        let sdl = include_str!("../../../fixture/tests/defer-gaps.supergraph.graphql");
+        let texts = request_texts(
+            sdl,
+            "{ stores { id } ... @defer { stores { label { code } } } }",
+        );
+        assert_eq!(reads(&texts, "stores"), 1, "{texts:#?}");
+        assert!(texts.iter().any(|t| t.contains("code")), "{texts:#?}");
     }
 
     // a `@requires` field the primary part fetches, written again in a deferred fragment next

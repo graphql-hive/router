@@ -129,8 +129,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             let t = self.s.fields[fd as usize].ret;
             set == NONE || self.same_subtree(n, fid) || self.reach(g, t, set)
         });
-        // else an enclosing block's root fetch that has it whole: this block comes after that one
-        let primary = primary.or_else(|| self.enclosing_with(fid));
+        // else an enclosing block's root fetch that has it or can get it: this block comes after
+        // that one
+        let primary = primary.or_else(|| self.enclosing_with(fid, self.s.fields[fd as usize].ret));
         if let Some((f, n)) = primary {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
@@ -169,21 +170,24 @@ impl<'s, 'o> Planner<'s, 'o> {
         })
     }
 
-    /// An enclosing block's root fetch with root field `fid` and its whole selection, and that
-    /// field's node
-    fn enclosing_with(&self, fid: u32) -> Option<(u32, u32)> {
+    /// An enclosing block's root fetch with root field `fid` (of type `t`) that has its whole
+    /// selection or can get it, and that field's node
+    fn enclosing_with(&self, fid: u32, t: TypeId) -> Option<(u32, u32)> {
+        let set = self.op.fields[fid as usize].set;
         let mut b = self.plan.defers[self.defer_walk.cur as usize].parent;
         while b != NONE {
             let found = self.defer_walk.roots.iter().find_map(|(&(_, rb), &f)| {
                 if rb != b {
                     return None;
                 }
+                // same test as the primary's: it has it whole, or that subgraph can get the rest
+                let g = self.plan.fetches[f as usize].sg;
                 self.plan
                     .children(self.plan.fetches[f as usize].root)
                     .find(|&n| {
                         matches!(self.plan.nodes[n as usize].kind,
                         SelectionKind::Field(x) if self.same_written(x, fid))
-                            && self.same_subtree(n, fid)
+                            && (set == NONE || self.same_subtree(n, fid) || self.reach(g, t, set))
                     })
                     .map(|n| (f, n))
             });
@@ -343,11 +347,15 @@ impl<'s, 'o> Planner<'s, 'o> {
                 };
                 let r = s.fields[fd as usize].ret;
                 let below = |g| f.set == NONE || self.reach(g, r, f.set);
-                if s.owns(fd, sg) {
-                    return below(sg);
+                if s.owns(fd, sg) && below(sg) {
+                    return true;
                 }
-                // a key it selects, or one whose fields other subgraphs give (a hop)
+                // else another owner, through a key it selects, or one whose fields other
+                // subgraphs give (a hop). Even when `sg` has the field: the rest may be elsewhere
                 s.owners(fd).iter().any(|&o| {
+                    if o == sg {
+                        return false;
+                    }
                     let keyed =
                         self.key_for(t, o, sg).is_some() || self.hop_key(t, t, &[o], sg).is_some();
                     keyed && below(o)
@@ -838,6 +846,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 }
 
+/// (block, subgraph, path, parent) of a deferred entity fetch
+type MemoKey = (u32, SubgraphId, u32, u32);
+
 /// The `@defer` walk
 pub(super) struct DeferWalk {
     /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
@@ -845,9 +856,9 @@ pub(super) struct DeferWalk {
     /// (inline fragment, plain path) -> block
     ids: FxMap<(u32, u32), u32>,
     /// (block, subgraph, path) -> fetch
-    pub(super) memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
+    pub(super) memo: FxMap<MemoKey, u32>,
     /// (memo key, parent's part) -> fetch: `memo`'s for a parent in another part
-    pub(super) apart: FxMap<((u32, SubgraphId, u32, u32), u32), u32>,
+    pub(super) apart: FxMap<(MemoKey, u32), u32>,
     /// block the entity fetches made right now go to (see `defer_fetch`)
     pub(super) cur: u32,
     /// The first root fetch of a root-level `... @defer` block, per subgraph

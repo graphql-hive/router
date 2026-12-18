@@ -37,14 +37,34 @@ impl<'a> Incremental<'a> {
         array.push(b'[');
         array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
         array.push(b']');
-        let mut list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
+        let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
         let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
+        let Some(r) = last.filter(|_| part != NONE) else {
+            self.errors[slot(part)].extend(list);
+            return;
+        };
         // a deferred part's errors cut to what its fragment selects now, while the run is here:
-        // `later` does the same, and a timeout (`fail_pending`) has no run to do it with
-        if part != NONE {
-            self.cut_to_fragment(run, part, &mut list);
+        // `later` does the same, and a timeout (`fail_pending`) has no run to do it with. A
+        // request several parts wait for: each error to the one with most of its path
+        for mut error in list {
+            let best = (self.pending.iter())
+                .filter(|p| Self::waits_for(run, p.at.block, r))
+                .filter_map(|p| Some((Self::matched(run, &p.at, &error)?, p.at.block)))
+                .max_by_key(|&(matched, b)| (matched, b == part));
+            let Some((matched, block)) = best else {
+                self.errors[slot(part)].push(error);
+                continue;
+            };
+            truncate_path(&mut error, matched);
+            self.errors[slot(block)].push(error);
         }
-        self.errors[slot(part)].extend(list);
+    }
+
+    /// Part `b` waits for request `r`
+    fn waits_for(run: &OperationRun, b: u32, r: u32) -> bool {
+        let program = run.program;
+        (program.block_requests.iter())
+            .any(|p| p.0 == r && run.buffers.effective_blocks[p.1 as usize] == b)
     }
 
     /// Cuts part `part`'s errors to what its fragment selects, by the pending part with most

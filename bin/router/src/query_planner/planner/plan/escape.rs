@@ -1674,7 +1674,12 @@ fn same_conds(a: &str, b: &str) -> bool {
         return true;
     }
     fn conds(t: &str) -> impl Iterator<Item = &str> {
-        cond_dir_ranges(t).into_iter().map(move |(i, j)| &t[i..j])
+        use super::super::cond::{parse_dir, Value};
+        cond_dir_ranges(t)
+            .into_iter()
+            .map(move |(i, j)| &t[i..j])
+            // `@include(if: true)` and `@skip(if: false)` always pass, same as no guard
+            .filter(|d| !matches!(parse_dir(d), Some((inc, Value::Lit(v))) if v == inc))
     }
     conds(a).eq(conds(b))
 }

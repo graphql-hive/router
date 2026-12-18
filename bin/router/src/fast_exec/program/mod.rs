@@ -628,12 +628,16 @@ fn build_inner(
 
 /// Which blocks each deferred request is for. The planner defers fewer fragments than are
 /// written (none at the root, say), so a planned block goes to every block of its fragment
-/// under a match of its parent.
+/// under a match of its parent. And it plans a selection written twice the same way once, for
+/// the first fragment in it: a fragment written like that one, where the request puts its
+/// data, is for it too.
 fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[(u32, u32)]> {
-    fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32) -> bool {
+    fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32, fetches: &[u32]) -> bool {
         let planned = &p.defers[d as usize];
         let frag = blocks[b as usize].frag;
-        if frag != planned.inline && !same_inline(p, frag, planned.inline) {
+        if frag != planned.inline
+            && !(same_written(p, frag, planned.inline) && on_path(p, frag, fetches))
+        {
             return false;
         }
         if planned.parent == NONE {
@@ -641,7 +645,7 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
         }
         let mut a = blocks[b as usize].parent;
         while a != NONE {
-            if matches(p, blocks, a, planned.parent) {
+            if matches(p, blocks, a, planned.parent, fetches) {
                 return true;
             }
             a = blocks[a as usize].parent;
@@ -653,8 +657,13 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
         if r.defer == NONE {
             continue;
         }
+        let fetches: Vec<u32> = r
+            .aliases
+            .iter()
+            .flat_map(|a| a.fetches.iter().copied())
+            .collect();
         for b in 0..blocks.len() as u32 {
-            if matches(p, blocks, b, r.defer) && !out.contains(&(i as u32, b)) {
+            if matches(p, blocks, b, r.defer, &fetches) && !out.contains(&(i as u32, b)) {
                 out.push((i as u32, b));
             }
         }
@@ -669,7 +678,7 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
             continue;
         };
         for b in 0..blocks.len() as u32 {
-            if matches(p, blocks, b, d) && !out.contains(&(i as u32, b)) {
+            if matches(p, blocks, b, d, &[f]) && !out.contains(&(i as u32, b)) {
                 out.push((i as u32, b));
             }
         }
@@ -677,18 +686,50 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
     out.into()
 }
 
-/// An inline fragment no block was planned for that's written like `planned`'s: the planner
-/// planned the same selection once for both (one `... @defer` under two type conditions), so
-/// its block is that one's
-fn same_inline(p: &Plan, frag: u32, planned: u32) -> bool {
-    if frag & SPREAD != 0 || planned & SPREAD != 0 || p.defers.iter().any(|d| d.inline == frag) {
+/// A written fragment with no block of its own that's written like `planned`'s, compared as
+/// the planner compares selections: same tokens, same fragment for a spread
+fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
+    use crate::query_planner::planner::op::same_tokens;
+    if (frag ^ planned) & SPREAD != 0 || p.defers.iter().any(|d| d.inline == frag) {
         return false;
     }
     let op = &p.op;
+    if frag & SPREAD != 0 {
+        let a = &op.spreads[(frag & !SPREAD) as usize];
+        let b = &op.spreads[(planned & !SPREAD) as usize];
+        return a.frag == b.frag && same_tokens(op.text(a.dirs), op.text(b.dirs));
+    }
     let (a, b) = (&op.inlines[frag as usize], &op.inlines[planned as usize]);
     op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
-        && op.text(a.dirs) == op.text(b.dirs)
+        && same_tokens(op.text(a.dirs), op.text(b.dirs))
         && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
+}
+
+/// Is written fragment `frag` on the way to where one of `fetches` puts its data: in a
+/// selection at that path or above it. Another fragment written the same way elsewhere isn't
+fn on_path(p: &Plan, frag: u32, fetches: &[u32]) -> bool {
+    fetches.iter().any(|&f| {
+        let segs = p.paths.segments(p.fetches[f as usize].path);
+        let keys: Vec<u32> = segs.iter().map(|s| s.0).collect();
+        along(p.op, p.op.root, &keys, frag)
+    })
+}
+
+/// Is `frag` in `set`, or below it by response keys `keys`, through fragments
+// ponytail: a fragment spread many times on the way is walked each time; fine for paths a
+// request has, memo by (set, depth) if it ever shows
+fn along(op: &Op, set: u32, keys: &[u32], frag: u32) -> bool {
+    op.set(set).iter().any(|&sel| match sel {
+        Sel::Field(fid) => {
+            let f = &op.fields[fid as usize];
+            keys.first() == Some(&f.key) && along(op, f.set, &keys[1..], frag)
+        }
+        Sel::Inline(i) => i == frag || along(op, op.inlines[i as usize].set, keys, frag),
+        Sel::Spread(sp) => {
+            let fr = op.spreads[sp as usize].frag;
+            sp | SPREAD == frag || fr != NONE && along(op, op.frags[fr as usize].set, keys, frag)
+        }
+    })
 }
 
 /// A leaf field of a selection, as matched for entity reuse: by key, name and arguments
