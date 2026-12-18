@@ -823,6 +823,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             _ if e.query => root,
             _ => self.get_or_append_child(root, SelectionKind::On(e.ty)),
         };
+        // fields under `@include`/`@skip` merge with the ones next to them: clashes are
+        // looked for at this level, not in the condition's node
+        let level = node;
         for span in if here {
             Vec::new()
         } else {
@@ -876,7 +879,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         match if key == NONE {
             None
         } else {
-            self.unit_keys.get(&(node, key)).copied()
+            self.unit_keys.get(&(level, key)).copied()
         } {
             Some(other) if other != unit && self.units_clash(other, unit) => {
                 let plain = self.plan.paths.plain[self.plan.fetches[ef as usize].path as usize];
@@ -892,9 +895,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             Some(_) => {}
             None if key != NONE => {
-                self.unit_keys.insert((node, key), unit);
+                self.unit_keys.insert((level, key), unit);
             }
             None => {}
+        }
+        // only a deferred part puts a second entity fetch at the same place
+        if self.defer && !here && key != NONE {
+            self.clash_across(ef, e.ty, key, unit);
         }
         self.append_node(node, SelectionKind::Unit(unit, e.ty));
         let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
@@ -1398,6 +1405,25 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
                 _ => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
             }
+        }
+    }
+
+    /// Another entity fetch at `ef`'s plain path may fill the same objects: the same response
+    /// key in it can't be another field either (a plain copy next to a deferred one, under two
+    /// union members whose field returns one entity type). Recorded like a clash in one fetch,
+    /// so the second pass keys both by their typed paths
+    fn clash_across(&mut self, ef: u32, ty: TypeId, key: u32, unit: u32) {
+        if self.plan.stats.second_pass {
+            return;
+        }
+        let plain = self.plan.paths.plain[self.plan.fetches[ef as usize].path as usize];
+        let at = (plain, ty, key);
+        let Some(&(other, f)) = self.path_units.get(&at) else {
+            self.path_units.insert(at, (unit, ef));
+            return;
+        };
+        if f != ef && other != unit && self.units_clash(other, unit) {
+            self.clash.record(plain, &self.plan.paths);
         }
     }
 

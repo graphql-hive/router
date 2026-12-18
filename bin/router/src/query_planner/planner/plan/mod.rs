@@ -1285,6 +1285,9 @@ struct Planner<'s, 'o> {
     mut_keys: Vec<MutationKey>,
     /// (selection node, response key) -> unit planned there
     unit_keys: FxMap<(u32, u32), u32>,
+    /// (entity fetch's plain path, type, response key) -> (unit, fetch): `unit_keys` across
+    /// fetches, first pass only
+    path_units: FxMap<(u32, TypeId, u32), (u32, u32)>,
     /// plain escapes into entity fetches: what `split_branches` rebuilds a fetch from
     unit_at: Vec<UnitAt>,
     /// entity fetches with more than units in them: never split
@@ -1399,6 +1402,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         Planner {
             plan: Plan::new(s, op),
             unit_keys: map_for(op.fields.len() * 6),
+            path_units: FxMap::default(),
             sel_keys: false,
             ctx_sels: if s.ctx_args.is_empty() {
                 Vec::new()

@@ -993,3 +993,48 @@ async fn list_deferred_under_one_union_member_and_plain_under_another() {
     g_fb8c7d612a446970: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_c6ae0608542b5f7c}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"2"}]}
     "#);
 }
+
+// one response key with and without arguments under two union members
+
+fn union_arguments_mocks() -> Value {
+    let item = |ty: &str, id: &str| json!({ "__typename": ty, "f_661b4ebfe1fd4f84": { "__typename": "T_500814ecdfc937d2", "f_891e20d3d0e58e07": id } });
+    let entity = |id: &str, plain: i64, argued: i64| {
+        json!({
+            "__typename": "T_500814ecdfc937d2",
+            "f_891e20d3d0e58e07": id,
+            "f_65c569bec4608171": { "f_36b13dfbb5214d6e": plain },
+            "f_65c569bec4608171(a_55980370d4ecd02b: 1476000634)": { "f_36b13dfbb5214d6e": argued }
+        })
+    };
+    json!({
+        "g_b1002edc1deac73b": {
+            "query": {
+                "f_922b319783fe44b3": [item("T_8811f18bde9cd8cb", "1"), item("T_46d0195c96bf5f96", "2")]
+            }
+        },
+        "g_99fac573dbfe4cd7": {
+            "entities": [entity("1", 1, 101), entity("2", 2, 102)]
+        }
+    })
+}
+
+#[ntex::test]
+/// The copy with arguments is in a deferred fetch of its own, the plain one isn't: each fills
+/// only its own union member's objects (`1` for the first item, `102` for the second).
+async fn same_key_other_arguments_in_another_deferred_fetch() {
+    let setup = start_full(&path("union-arguments"), mocks(union_arguments_mocks()), "").await;
+    let run = setup
+        .check(
+            "query ($d: Boolean) { ... @defer { f_922b319783fe44b3 { ... on T_8811f18bde9cd8cb { f_661b4ebfe1fd4f84 { f_65c569bec4608171 { f_36b13dfbb5214d6e } } } ... on T_46d0195c96bf5f96 { f_661b4ebfe1fd4f84 { ... @defer(if: $d) { f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { ... @defer { f_36b13dfbb5214d6e } } } } } } } }",
+            Some(json!({ "d": false })),
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{},"pending":[{"id":"0","path":[]}],"hasNext":true}
+    {"pending":[{"id":"1","path":["f_922b319783fe44b3",1,"f_661b4ebfe1fd4f84","f_65c569bec4608171"]}],"incremental":[{"id":"0","data":{"f_922b319783fe44b3":[{"f_661b4ebfe1fd4f84":{"f_65c569bec4608171":{"f_36b13dfbb5214d6e":1}}},{"f_661b4ebfe1fd4f84":{"f_65c569bec4608171":{}}}]}}],"completed":[{"id":"0"}]}
+    {"incremental":[{"id":"1","data":{"f_36b13dfbb5214d6e":102}}],"completed":[{"id":"1"}]}
+    g_99fac573dbfe4cd7: query($representations:[_Any!]!){_entities(representations:$representations){...on T_500814ecdfc937d2{f_65c569bec4608171{f_36b13dfbb5214d6e}}}} {"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"1"}]}
+    g_99fac573dbfe4cd7: query($representations:[_Any!]!,$_v0:Int){_entities(representations:$representations){...on T_500814ecdfc937d2{f_65c569bec4608171(a_55980370d4ecd02b:$_v0){f_36b13dfbb5214d6e}}}} {"_v0":1476000634,"representations":[{"__typename":"T_500814ecdfc937d2","f_891e20d3d0e58e07":"2"}]}
+    g_b1002edc1deac73b: {f_922b319783fe44b3{...on T_8811f18bde9cd8cb{f_661b4ebfe1fd4f84{..._s5}} ...on T_46d0195c96bf5f96{f_661b4ebfe1fd4f84{..._s5}} __typename}} fragment _s5 on T_500814ecdfc937d2{__typename f_891e20d3d0e58e07}
+    "#);
+}

@@ -255,6 +255,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         self.fetch_memo.retain(|_, f| !dead[*f as usize]);
         self.unit_keys.clear();
+        self.path_units.clear();
         // place again what went into them, now keyed by typed paths
         let placed = std::mem::take(&mut self.replays.placed);
         for &(ef, c, e) in &placed {

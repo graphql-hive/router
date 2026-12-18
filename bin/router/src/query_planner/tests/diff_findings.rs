@@ -876,3 +876,121 @@ fn list_deferred_under_one_union_member_and_plain_under_another() -> Result<(), 
     ");
     Ok(())
 }
+
+/// One response key with and without arguments under two union members, one copy in the
+/// not-deferred side of `@defer(if:)`: its `@include` doesn't hide the clash, the two go to
+/// fetches by typed path
+#[test]
+fn same_key_other_arguments_in_the_not_deferred_copy() -> Result<(), Box<dyn Error>> {
+    let q = "query ($d: Boolean) { f_922b319783fe44b3 { ... on T_8811f18bde9cd8cb { f_661b4ebfe1fd4f84 { f_65c569bec4608171 { f_36b13dfbb5214d6e } } } ... on T_46d0195c96bf5f96 { f_661b4ebfe1fd4f84 { ... @defer(if: $d) { f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { f_36b13dfbb5214d6e } } } } } }";
+    insta::assert_snapshot!(plan_in("defer-union-arguments", q)?, @r"
+    fetches
+      fetch                   after
+      [0] g_b1002edc1deac73b  -
+      [1] g_99fac573dbfe4cd7  [0]
+      [2] g_99fac573dbfe4cd7  [0]
+
+    [0] g_b1002edc1deac73b
+      out
+        {
+          f_922b319783fe44b3 {
+            ... on T_8811f18bde9cd8cb { f_661b4ebfe1fd4f84 { __typename f_891e20d3d0e58e07 } }
+            ... on T_46d0195c96bf5f96 {
+              f_661b4ebfe1fd4f84 {
+                ... on T_500814ecdfc937d2 @include(if: $__none_0) { __typename f_891e20d3d0e58e07 }
+                __typename
+                f_891e20d3d0e58e07
+              }
+            }
+            __typename
+          }
+        }
+
+    [1] g_99fac573dbfe4cd7   after [0]
+      defer
+        [0] at f_922b319783fe44b3.@|[T_46d0195c96bf5f96].f_661b4ebfe1fd4f84
+      merge
+        f_922b319783fe44b3.@|[T_46d0195c96bf5f96].f_661b4ebfe1fd4f84
+      in
+        ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+      out
+        ... on T_500814ecdfc937d2 {
+          ... on T_500814ecdfc937d2 @include(if: $__none_1) {
+            f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { f_36b13dfbb5214d6e }
+          }
+        }
+
+    [2] g_99fac573dbfe4cd7   after [0]
+      alias _e0
+        merge
+          f_922b319783fe44b3.@|[T_8811f18bde9cd8cb].f_661b4ebfe1fd4f84
+        in
+          ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+        out
+          ... on T_500814ecdfc937d2 { f_65c569bec4608171 { ..._s22 } }
+      alias _e1
+        merge
+          f_922b319783fe44b3.@|[T_46d0195c96bf5f96].f_661b4ebfe1fd4f84
+        in
+          ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+        out
+          ... on T_500814ecdfc937d2 {
+            ... on T_500814ecdfc937d2 @include(if: $__none_0) {
+              f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { ..._s22 }
+            }
+          }
+      fragments
+        fragment _s22 on T_c0a65c8eb47c4ad5 { f_36b13dfbb5214d6e }
+    ");
+    Ok(())
+}
+
+/// The same, with the copy that has arguments in a deferred fetch of its own: the two fetches
+/// fill the same objects, so both go by typed path too
+#[test]
+fn same_key_other_arguments_in_another_deferred_fetch() -> Result<(), Box<dyn Error>> {
+    let q = "query ($d: Boolean) { ... @defer { f_922b319783fe44b3 { ... on T_8811f18bde9cd8cb { f_661b4ebfe1fd4f84 { f_65c569bec4608171 { f_36b13dfbb5214d6e } } } ... on T_46d0195c96bf5f96 { f_661b4ebfe1fd4f84 { ... @defer(if: $d) { f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { ... @defer { f_36b13dfbb5214d6e } } } } } } } }";
+    insta::assert_snapshot!(plan_in("defer-union-arguments", q)?, @r"
+    fetches
+      fetch                   after
+      [0] g_b1002edc1deac73b  -
+      [1] g_99fac573dbfe4cd7  [0]
+      [2] g_99fac573dbfe4cd7  [0]
+
+    [0] g_b1002edc1deac73b
+      defer
+        [0] at (root)
+      out
+        {
+          f_922b319783fe44b3 {
+            ... on T_8811f18bde9cd8cb { f_661b4ebfe1fd4f84 { ..._s5 } }
+            ... on T_46d0195c96bf5f96 { f_661b4ebfe1fd4f84 { ..._s5 } }
+            __typename
+          }
+        }
+        fragment _s5 on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+
+    [1] g_99fac573dbfe4cd7   after [0]
+      defer
+        [0] at (root)
+      merge
+        f_922b319783fe44b3.@|[T_8811f18bde9cd8cb].f_661b4ebfe1fd4f84
+      in
+        ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+      out
+        ... on T_500814ecdfc937d2 { f_65c569bec4608171 { f_36b13dfbb5214d6e } }
+
+    [2] g_99fac573dbfe4cd7   after [0]
+      defer
+        [1] at f_922b319783fe44b3.@|[T_46d0195c96bf5f96].f_661b4ebfe1fd4f84
+      merge
+        f_922b319783fe44b3.@|[T_46d0195c96bf5f96].f_661b4ebfe1fd4f84
+      in
+        ... on T_500814ecdfc937d2 { __typename f_891e20d3d0e58e07 }
+      out
+        ... on T_500814ecdfc937d2 {
+          f_65c569bec4608171(a_55980370d4ecd02b: 1476000634) { f_36b13dfbb5214d6e }
+        }
+    ");
+    Ok(())
+}
