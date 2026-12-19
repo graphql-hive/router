@@ -690,6 +690,9 @@ struct Printer<'a, 'p> {
     ctx: Vec<u32>,
     /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
+    /// client leaves of the selection being printed: (mark, start, where its conditions
+    /// start, end), for `drop_covered`
+    leaves: Vec<(usize, usize, usize, usize)>,
     /// a @fromContext argument was printed with no value for it (see `ctx_args`)
     unlinked: bool,
 }
@@ -741,6 +744,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             sg: 0,
             ctx: Vec::new(),
             keys: Vec::new(),
+            leaves: Vec::new(),
             unlinked: false,
         }
     }
@@ -786,12 +790,37 @@ impl<'a, 'p> Printer<'a, 'p> {
         let start = self.out.len();
         let mut seen = Leaves::default();
         let mut first = true;
+        let outer = std::mem::take(&mut self.leaves);
         self.items(n, ty, &mut seen, &mut first);
+        self.drop_covered(start);
+        self.leaves = outer;
         if self.p.s.fold {
             self.fold(start);
         }
         self.out.push('}');
         self.out.len() > start + 1
+    }
+
+    /// A client leaf under `@include` / `@skip` next to the same leaf without them: the plain
+    /// one already fetches it. Leaves add no `KeyStep`s, so taking one back is safe.
+    fn drop_covered(&mut self, start: usize) {
+        let out = &self.out;
+        let plain = |t: &str| (self.leaves.iter()).any(|&(_, s, c, e)| c >= e && out[s..e] == *t);
+        let mut cut: Vec<(usize, usize)> = (self.leaves.iter())
+            .filter(|&&(_, s, c, e)| c < e && plain(&out[s..c]))
+            .map(|&(m, s, _, e)| {
+                // the first item takes the space after it instead of the one before
+                if m == start && out.as_bytes().get(e) == Some(&b' ') {
+                    (s, e + 1)
+                } else {
+                    (m, e)
+                }
+            })
+            .collect();
+        cut.sort_unstable();
+        for (a, b) in cut.into_iter().rev() {
+            self.out.replace_range(a..b, "");
+        }
     }
 
     /// `...on T` and the like over `{…}`, taken back (with the space before it) when nothing
@@ -1016,6 +1045,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                 | SelectionKind::Typed(..) => {
                     // written straight out; a repeated leaf is taken back below
                     let was_first = *first;
+                    let mut cond_at = usize::MAX;
                     let mark = self.out.len();
                     self.sep(first);
                     let start = self.out.len();
@@ -1049,6 +1079,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                                     &mut self.unlinked,
                                 );
                             }
+                            cond_at = head.len();
                             push_conds(head, op.text(f.dirs));
                             f.name
                         }
@@ -1086,6 +1117,8 @@ impl<'a, 'p> Printer<'a, 'p> {
                         if seen.repeated(&self.out, start) {
                             self.out.truncate(mark);
                             *first = was_first;
+                        } else if matches!(kind, SelectionKind::Field(_)) {
+                            self.leaves.push((mark, start, cond_at, self.out.len()));
                         }
                         continue;
                     }

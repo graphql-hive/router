@@ -1533,13 +1533,12 @@ fn per_type_contextual_fields_under_other_aliases_stay_apart() -> Result<(), Box
           ... on Wallet @skip(if: $v15) {
             discount(plan: $__context_0)
             a3_discount: discount(plan: $__context_0) @skip(if: $v6)
-            discount(plan: $__context_0) @skip(if: $v4)
           }
         }
       context
         $__context_0 = accounts.@ { plan }
       vars
-        $v15, $v4, $v6
+        $v15, $v6
     ");
 
     Ok(())

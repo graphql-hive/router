@@ -1541,3 +1541,18 @@ fn deferred_fields_kept_in_place_keep_their_condition() -> Result<(), Box<dyn Er
     ");
     Ok(())
 }
+
+/// `a @include(if: $c)` next to a plain `a` in one selection: the plain one already fetches it
+#[test]
+fn conditional_leaf_next_to_the_plain_one_is_written_once() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan("query($c: Boolean!) { me { profile { a @include(if: $c) b a } } }")?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { me { profile { b a } } }
+    ");
+    Ok(())
+}
