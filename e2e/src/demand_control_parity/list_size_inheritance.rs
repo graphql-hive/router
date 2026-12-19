@@ -88,7 +88,8 @@ actual_cost_mode: by_subgraph
         run_case(radio_highlights(), "radio", 10, Some(2), Some(3), 6.0, 5.0).await
     }
 
-    // only the hike/route pairs use the trips override; both terrain fetches use the default
+    // the hike/route pairs use the trips override, and so does the terrain entity fetch that
+    // extends the route of each hike; the terrain root fetch uses the default
     #[ntex::test]
     async fn trail_maps_1_null_null() {
         run_case(trail_maps(), "trips", 1, None, None, 6.0, 12.0).await
@@ -99,11 +100,11 @@ actual_cost_mode: by_subgraph
     }
     #[ntex::test]
     async fn trail_maps_1_null_3() {
-        run_case(trail_maps(), "trips", 1, None, Some(3), 10.0, 12.0).await
+        run_case(trail_maps(), "trips", 1, None, Some(3), 14.0, 12.0).await
     }
     #[ntex::test]
     async fn trail_maps_1_2_3() {
-        run_case(trail_maps(), "trips", 1, Some(2), Some(3), 14.0, 12.0).await
+        run_case(trail_maps(), "trips", 1, Some(2), Some(3), 16.0, 12.0).await
     }
     #[ntex::test]
     async fn trail_maps_10_null_null() {
@@ -115,10 +116,10 @@ actual_cost_mode: by_subgraph
     }
     #[ntex::test]
     async fn trail_maps_10_null_3() {
-        run_case(trail_maps(), "trips", 10, None, Some(3), 46.0, 12.0).await
+        run_case(trail_maps(), "trips", 10, None, Some(3), 32.0, 12.0).await
     }
     #[ntex::test]
     async fn trail_maps_10_2_3() {
-        run_case(trail_maps(), "trips", 10, Some(2), Some(3), 14.0, 12.0).await
+        run_case(trail_maps(), "trips", 10, Some(2), Some(3), 16.0, 12.0).await
     }
 }

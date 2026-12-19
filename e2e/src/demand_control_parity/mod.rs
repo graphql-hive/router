@@ -12,6 +12,8 @@ mod common;
 #[cfg(test)]
 mod actual_cost_modes;
 #[cfg(test)]
+mod entity_fetch_sizing;
+#[cfg(test)]
 mod estimated_cost;
 #[cfg(test)]
 mod exceeds_max;
