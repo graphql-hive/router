@@ -234,6 +234,17 @@ fn equivalent_forms_plan_the_same() {
             "{ me { ... @defer @include(if: true) { reviews { body } } ... @defer { reviews { body } } } }"
         ),
     );
+    // a mutation root key repeated in a bare fragment still runs once, next to the first copy
+    assert_eq!(
+        ops(
+            MUTATE,
+            "mutation($v: Boolean!) { create @skip(if: $v) { name } create { isExpensive } }"
+        ),
+        ops(
+            MUTATE,
+            "mutation($v: Boolean!) { ... { create @skip(if: $v) { name } create { isExpensive } } }"
+        ),
+    );
 }
 
 #[test]

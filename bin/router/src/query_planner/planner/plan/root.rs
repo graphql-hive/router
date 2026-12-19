@@ -1023,7 +1023,7 @@ pub(super) struct MutationKey {
 
 /// The root field just before `fid` at the top of the operation, when it has the same key
 fn root_prev_same_key(op: &Op, fid: u32) -> Option<u32> {
-    let set = op.set(op.root);
+    let set = root_seq(op);
     let at = set
         .iter()
         .position(|s| matches!(s, Sel::Field(f) if *f == fid))?;
@@ -1036,7 +1036,7 @@ fn root_prev_same_key(op: &Op, fid: u32) -> Option<u32> {
 
 /// The root fields right after `fid` at the top of the operation with its key
 fn root_run_after(op: &Op, fid: u32) -> Vec<u32> {
-    let set = op.set(op.root);
+    let set = root_seq(op);
     let Some(at) = set
         .iter()
         .position(|s| matches!(s, Sel::Field(f) if *f == fid))
@@ -1051,6 +1051,34 @@ fn root_run_after(op: &Op, fid: u32) -> Vec<u32> {
             _ => None,
         })
         .collect()
+}
+
+/// The root selections in order, with fragments that have no directives opened up: `root_set`
+/// plans their fields as if written at the root
+fn root_seq(op: &Op) -> Vec<Sel> {
+    fn open(op: &Op, set: u32, out: &mut Vec<Sel>) {
+        for &sel in op.set(set) {
+            let (dirs, inner) = match sel {
+                Sel::Field(_) => {
+                    out.push(sel);
+                    continue;
+                }
+                Sel::Inline(i) => (op.inlines[i as usize].dirs, op.inlines[i as usize].set),
+                Sel::Spread(sid) => {
+                    let sp = &op.spreads[sid as usize];
+                    (sp.dirs, op.frags[sp.frag as usize].set)
+                }
+            };
+            if dirs.0 != dirs.1 {
+                out.push(sel);
+                continue;
+            }
+            open(op, inner, out);
+        }
+    }
+    let mut out = Vec::new();
+    open(op, op.root, &mut out);
+    out
 }
 
 /// (fetch, node, the field's own directives, the conditions the node is under)
