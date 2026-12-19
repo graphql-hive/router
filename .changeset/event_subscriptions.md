@@ -72,7 +72,7 @@ plugins:
 ```
 
 - Providers are named at the top level. `kind: plugin` binds the name to a router plugin. The plugin's settings live under `plugins`, as usual.
-- The router fails to start if the plugin is not configured and enabled or does not register the provider. A plugin that disables itself or fails to initialize loses its registrations, even with `warn_on_error: true`.
+- Before initializing plugins, the router checks that each provider names a configured, enabled plugin. Startup also fails if the plugin does not register the provider.
 - Providers live for the lifetime of the router. Reloads and plugin-selected supergraphs share the same instances. A reference to an unknown provider prevents the new supergraph from activating.
 - Slow downstream fetches can fill `subscriptions.subgraph_buffer_capacity`. By default, the router drops incoming messages without ending the subscription. Each drop increments `hive.router.subscriptions.subgraphs.dropped_messages_total` for the `events` transport.
 - For snapshots, set `subscriptions.subgraph_buffer_overflow: drop_oldest` and `subscriptions.subgraph_buffer_capacity: 1` to keep only the latest pending message across all channels of a subscription.
@@ -120,7 +120,7 @@ See the HTTP event provider example in `plugin_examples/event_provider_http_serv
 - A subgraph timeout can cancel setup. Roll back partial registrations. Dropping the stream must unsubscribe even if it was never polled.
 - Delivery is best effort. Handle reconnects and recoverable failures inside the provider. A yielded `Err` ends the subscription. A stream error's message can reach clients, subject to error masking, so pass only client-safe messages to `EventProviderError::new`. Never include channel names or message contents.
 - Every router replica must receive events independently. Never share a Kafka consumer group or JetStream durable consumer across replicas.
-- `on_plugin_init` is synchronous. Connect lazily in `subscribe` or in a background task. Perform asynchronous cleanup in `on_shutdown`.
+- `on_plugin_init` is synchronous. Connect lazily in `subscribe` or use `payload.register_background_task`. The router keeps providers and starts registered tasks only if that plugin returns `Ok(Some(plugin))`. If it disables itself or fails to initialize, the router discards both, even with `warn_on_error: true`. Perform asynchronous cleanup in `on_shutdown`.
 
 ## Provider metrics
 
