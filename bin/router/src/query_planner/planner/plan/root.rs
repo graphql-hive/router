@@ -561,7 +561,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             scope,
         );
         let idle = !self.has_local(root);
-        let mut used = vec![g];
+        let mut used = SgSet::new(s.sg_names.len());
+        used.insert(g);
         self.tree_sgs(range, g, &mut used);
         // a piece planned before comes back from its memo without its issues again: use the
         // count from the first time
@@ -574,7 +575,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         let n = issues * ROOT_ISSUE
             + self.keyless_cost(range) * ROOT_KEYLESS
-            + used.len() * ROOT_SUBGRAPH
+            + used.len * ROOT_SUBGRAPH
             + idle as usize * ROOT_IDLE
             + self.deep_escapes(range);
         let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
@@ -603,7 +604,7 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// Subgraphs the escapes in a list (and what they escape in turn) go
     /// to, added to `used`: of several owners, one already in it.
-    fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut Vec<SubgraphId>) {
+    fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut SgSet) {
         for i in a..b {
             let e = self.escapes[i as usize];
             if e.field == Item::LIST {
@@ -616,9 +617,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let o = if e.at != NONE { e.at } else { e.ty };
                 for (n, sub) in &sel.fields {
                     if let Ok(Some((h, _))) = self.provider_in(o, *n, sub, from, &mut Vec::new()) {
-                        if !used.contains(&h) {
-                            used.push(h);
-                        }
+                        used.insert(h);
                     }
                 }
             }
@@ -630,7 +629,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 owners
                     .iter()
                     .copied()
-                    .find(|g| used.contains(g))
+                    .find(|&g| used.contains(g))
                     .unwrap_or(e.sg)
             } else {
                 e.sg
@@ -638,9 +637,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if g == NOBODY {
                 continue;
             }
-            if !used.contains(&g) {
-                used.push(g);
-            }
+            used.insert(g);
             if e.field.written().is_some()
                 && e.key != NONE
                 && self.op.fields[e.field.field_id() as usize].set != NONE
@@ -1152,3 +1149,43 @@ pub(super) struct DeferredRoot {
     parent: u32,
 }
 // `id` NONE: the not-deferred copy of a `@defer(if: $v)`, planned in `parent` itself
+
+/// Subgraphs, as bits: `tree_sgs` asks "in there?" for every escape
+struct SgSet {
+    bits: Vec<u64>,
+    /// `NOBODY`'s bit, after the subgraphs'
+    nobody: usize,
+    len: usize,
+}
+
+impl SgSet {
+    fn new(subgraphs: usize) -> Self {
+        SgSet {
+            bits: vec![0; subgraphs / 64 + 1],
+            nobody: subgraphs,
+            len: 0,
+        }
+    }
+
+    fn bit(&self, g: SubgraphId) -> usize {
+        if g == NOBODY {
+            self.nobody
+        } else {
+            g as usize
+        }
+    }
+
+    fn contains(&self, g: SubgraphId) -> bool {
+        let b = self.bit(g);
+        self.bits[b / 64] & 1 << (b % 64) != 0
+    }
+
+    fn insert(&mut self, g: SubgraphId) {
+        let b = self.bit(g);
+        let w = &mut self.bits[b / 64];
+        if *w & 1 << (b % 64) == 0 {
+            *w |= 1 << (b % 64);
+            self.len += 1;
+        }
+    }
+}
