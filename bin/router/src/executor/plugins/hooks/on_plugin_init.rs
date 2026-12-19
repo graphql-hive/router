@@ -1,7 +1,8 @@
-use std::error::Error;
+use std::{collections::hash_map::Entry, error::Error, sync::Arc};
 
 use crate::background_tasks::{BackgroundTask, BackgroundTasksManager};
-use crate::config::HiveRouterConfig;
+use crate::config::{subscriptions::EventProviderConfig, HiveRouterConfig};
+use crate::executor::executors::event_provider::{EventProvider, EventProviders};
 use crate::executor::plugin_trait::RouterPlugin;
 use crate::BoxError;
 
@@ -9,6 +10,7 @@ pub struct OnPluginInitPayload<'a, TRouterPlugin: RouterPlugin> {
     config: &'a serde_json::Value,
     router_config: &'a HiveRouterConfig,
     bg_tasks_manager: &'a mut BackgroundTasksManager,
+    pub(crate) event_providers: Option<&'a mut EventProviders>,
     phantom: std::marker::PhantomData<TRouterPlugin>,
 }
 
@@ -27,6 +29,7 @@ where
             config,
             router_config,
             bg_tasks_manager,
+            event_providers: None,
             phantom: std::marker::PhantomData,
         }
     }
@@ -36,6 +39,53 @@ where
     /// router-wide settings (e.g. the configured GraphQL path or telemetry setup).
     pub fn router_config(&self) -> &HiveRouterConfig {
         self.router_config
+    }
+
+    /// Names bound to this plugin via `event_providers.<name>: { kind: plugin, plugin: <this plugin> }`.
+    pub fn event_provider_names(&self) -> impl Iterator<Item = &'a str> + 'a {
+        self.router_config
+            .event_providers
+            .iter()
+            .filter_map(|(name, config)| match config {
+                EventProviderConfig::Plugin { plugin }
+                    if plugin == TRouterPlugin::plugin_name() =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+    }
+
+    /// Registers a provider for the lifetime of the router, across supergraph reloads.
+    /// The name must be bound to this plugin and registered exactly once. Registrations
+    /// take effect only if the plugin initializes successfully and remains enabled.
+    pub fn register_event_provider(
+        &mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn EventProvider>,
+    ) -> Result<(), Box<dyn Error>> {
+        let name = name.into();
+        let plugin_name = TRouterPlugin::plugin_name();
+        if !matches!(self.router_config.event_providers.get(&name),
+            Some(EventProviderConfig::Plugin { plugin }) if plugin == plugin_name)
+        {
+            return Err(
+                format!("Event provider '{name}' is not bound to plugin '{plugin_name}'").into(),
+            );
+        }
+        let providers = self
+            .event_providers
+            .as_mut()
+            .ok_or("Event providers can only be registered during router initialization")?;
+        match providers.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(provider);
+                Ok(())
+            }
+            Entry::Occupied(entry) => {
+                Err(format!("Event provider '{}' is already registered", entry.key()).into())
+            }
+        }
     }
 
     /// Parse the plugin config into the expected config struct for the plugin.

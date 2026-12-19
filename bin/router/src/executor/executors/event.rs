@@ -31,7 +31,7 @@ use super::{
         operation::{Operation, Untyped},
         parse_operation, InputObjects,
     },
-    event_provider::EventProvider,
+    event_provider::{EventProvider, EventSubscription},
     subscription_buffer,
 };
 
@@ -156,7 +156,11 @@ impl SubgraphExecutor for EventExecutor {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value)),
         );
-        let subscribe = provider.subscribe(&channels);
+        let subscription = EventSubscription {
+            channels: &channels,
+            subgraph_name: &graph.name,
+        };
+        let subscribe = provider.subscribe(&subscription);
         let messages = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, subscribe)
                 .await
@@ -189,7 +193,7 @@ impl SubgraphExecutor for EventExecutor {
             let _active = subscriptions.active_subgraph_operation(&graph.name);
             let interface_objects = BTreeSet::new();
             while let Some(message) = messages.next().await {
-                let bytes = message?;
+                let bytes = message?.payload;
                 let response = event.format.decode(&bytes).and_then(|input| {
                     let mapped = event.selection.apply_event(&input, &vars)?;
                     let mut untyped = Untyped::new(&interface_objects);
@@ -219,7 +223,7 @@ mod tests {
     use crate::{
         executor::{
             execution::error::{IntoPlanExecutionError, LazyPlanContext},
-            executors::event_provider::EventProviderError,
+            executors::event_provider::{EventMessage, EventProviderError},
             introspection::schema::SchemaWithMetadata,
             response::graphql_error::GraphQLError,
         },
@@ -249,34 +253,37 @@ mod tests {
     impl EventProvider for TestProvider {
         async fn subscribe(
             &self,
-            _: &[String],
-        ) -> Result<BoxStream<'static, Result<Bytes, EventProviderError>>, EventProviderError>
+            subscription: &EventSubscription<'_>,
+        ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>
         {
+            assert_eq!(subscription.subgraph_name, "events");
             let event = Bytes::from_static(br#"{"__typename":"Stock","id":7}"#);
             match self {
                 Self::Flood(sent) => {
                     let sent = sent.clone();
                     Ok(futures::stream::iter((1..=4096).map(move |n| {
                         sent.send_replace(n);
-                        Ok(Bytes::new())
+                        Ok(EventMessage::new(Bytes::new()))
                     }))
                     .boxed())
                 }
                 Self::Snapshots => Ok(futures::stream::iter((1..=3).map(|id| {
-                    Ok(Bytes::from(format!(
+                    Ok(EventMessage::new(format!(
                         r#"{{"__typename":"Stock","id":{id}}}"#
                     )))
                 }))
                 .boxed()),
-                Self::InvalidThenValid => {
-                    Ok(futures::stream::iter([Ok(Bytes::new()), Ok(event)]).boxed())
-                }
-                Self::Offline => Err(EventProviderError("unavailable".into())),
-                Self::Online => Ok(futures::stream::iter([Ok(event)]).boxed()),
+                Self::InvalidThenValid => Ok(futures::stream::iter([
+                    Ok(EventMessage::new(Bytes::new())),
+                    Ok(EventMessage::new(event)),
+                ])
+                .boxed()),
+                Self::Offline => Err(EventProviderError::new("unavailable")),
+                Self::Online => Ok(futures::stream::iter([Ok(EventMessage::new(event))]).boxed()),
                 Self::Disconnect => Ok(futures::stream::iter([
-                    Ok(event.clone()),
-                    Ok(event),
-                    Err(EventProviderError("disconnected".into())),
+                    Ok(EventMessage::new(event.clone())),
+                    Ok(EventMessage::new(event)),
+                    Err(EventProviderError::new("disconnected")),
                 ])
                 .boxed()),
             }

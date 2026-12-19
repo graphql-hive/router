@@ -14,6 +14,7 @@ use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
     executors::{
         error::SubgraphExecutorError,
+        event_provider::EventProviders,
         map::{HttpCallbackRuntimeConfig, LocalSubgraphBuildContext},
     },
     hooks::on_supergraph_load::{
@@ -482,6 +483,7 @@ impl RouterSupergraphRuntime {
             );
             subgraph_executor_map
                 .register_local_subgraphs(LocalSubgraphBuildContext {
+                    event_providers: &context.event_providers,
                     planner: &snapshot.planner,
                     schema: &schema,
                     document: &snapshot.supergraph_schema,
@@ -599,6 +601,7 @@ impl Drop for RouterSupergraphRuntime {
 }
 
 pub struct RouterSupergraphRuntimeContext {
+    event_providers: EventProviders,
     telemetry: Arc<TelemetryContext>,
     /// Cache limits every supergraph runtime starts from.
     /// A plugin variant can override each of these through `SupergraphOptions::cache`.
@@ -988,6 +991,7 @@ impl SchemaState {
         telemetry_context: Arc<TelemetryContext>,
         router_config: &'static HiveRouterConfig,
         plugins: Option<Arc<Vec<RouterPluginBoxed>>>,
+        event_providers: EventProviders,
         active_subscriptions: ActiveSubscriptions,
         storage_manager: Arc<StorageManager>,
         persisted_documents_background_tasks: PersistedDocumentsBackgroundTaskController,
@@ -1003,6 +1007,7 @@ impl SchemaState {
         // would silently break callback routing and heartbeat enforcement for it
         let callback_subscriptions: CallbackSubscriptionsMap = Arc::new(DashMap::new());
         let runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers,
             telemetry: telemetry_context.clone(),
             cache: router_config.cache.supergraph.clone(),
             callback_subscriptions: callback_subscriptions.clone(),
@@ -1405,6 +1410,7 @@ mod plugin_runtime_cache_tests {
         let (hive_usage_reporting_background_tasks, _) =
             crate::pipeline::usage_reporting::HiveUsageReportingBackgroundTasks::new();
         let runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: Default::default(),
             telemetry: telemetry_context.clone(),
             cache: Default::default(),
             callback_subscriptions: callback_subscriptions.clone(),
@@ -1435,6 +1441,7 @@ mod plugin_runtime_cache_tests {
     fn test_schema_state_with_hive_usage_reporting() -> SchemaState {
         let mut state = test_schema_state();
         state.runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: state.runtime_context.event_providers.clone(),
             telemetry: state.runtime_context.telemetry.clone(),
             cache: Default::default(),
             callback_subscriptions: state.runtime_context.callback_subscriptions.clone(),
@@ -1483,6 +1490,7 @@ mod plugin_runtime_cache_tests {
         let mut state = test_schema_state();
         let context = state.runtime_context.clone();
         state.runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: context.event_providers.clone(),
             telemetry: context.telemetry.clone(),
             cache,
             callback_subscriptions: context.callback_subscriptions.clone(),
@@ -1932,6 +1940,7 @@ mod plugin_runtime_cache_tests {
             RouterSupergraphRuntime::build(
                 &owner.snapshot(),
                 &RouterSupergraphRuntimeContext {
+                    event_providers: Default::default(),
                     telemetry: Arc::new(TelemetryContext::from_propagation_config(
                         &Default::default(),
                         &Default::default(),
