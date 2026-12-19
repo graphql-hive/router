@@ -74,9 +74,16 @@ use crate::{
 /// The router also stops when that Tokio runtime does, as when `main` returns, and then
 /// without the graceful part: its telemetry isn't flushed and the plugins' `on_shutdown`
 /// doesn't run. The runtime's shutdown waits for the router's thread to stop, for
-/// `http.shutdown_timeout` at most. So call [`Router::shutdown`] before the runtime stops.
-/// A `Router` that outlives its runtime is shut down: it isn't ready, and
-/// [`Router::execute`] fails with [`ExecuteError::ShutDown`], from other runtimes too.
+/// `http.shutdown_timeout` at most, and that's for each router on the runtime. So call
+/// [`Router::shutdown`] before the runtime stops. A `Router` that outlives its runtime is shut
+/// down: it isn't ready, and [`Router::execute`] fails with [`ExecuteError::ShutDown`], from
+/// other runtimes too.
+///
+/// A router thread that's busy for longer than `http.shutdown_timeout` (blocked in a plugin,
+/// say) is left behind: the runtime stops without it. When the thread gets back to its work,
+/// what it polls next that uses a timer panics with `A Tokio 1.x context was found, but it is
+/// being shutdown`. The thread ends either way, but the panic is printed, and it aborts an
+/// application built with `panic = "abort"`.
 #[derive(Clone)]
 pub struct Router {
     inner: Arc<RouterInner>,
@@ -350,6 +357,10 @@ impl RouterBuilder {
 /// so a task holds this, and its drop holds the runtime there until the router thread polls
 /// nothing anymore. A check on the router thread alone can't do that: the thread may be in
 /// the middle of a turn, with timers still to poll in it.
+///
+/// The runtime isn't held forever for a thread that's stuck: after `wait` it stops, and what
+/// that thread polls next that uses a timer panics. The thread ends either way: Tokio catches
+/// the panic of a task, and one in the router's own start or stop unwinds the thread.
 struct RuntimeWatch {
     /// Dropped to tell the router thread that the runtime is stopping. `None` once the router
     /// thread has ended by itself.
@@ -388,7 +399,7 @@ impl Drop for RuntimeWatch {
             warn!(
                 target: targets::CORE,
                 timeout = ?self.wait,
-                "the embedded router's thread is still busy after `http.shutdown_timeout`, its Tokio runtime stops without waiting for it"
+                "the embedded router's thread is still busy after `http.shutdown_timeout`, its Tokio runtime stops without waiting for it: that thread may panic with `A Tokio 1.x context was found, but it is being shutdown`"
             );
         }
     }
