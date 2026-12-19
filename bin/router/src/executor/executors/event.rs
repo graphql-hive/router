@@ -156,10 +156,7 @@ impl SubgraphExecutor for EventExecutor {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value)),
         );
-        let subscription = EventSubscription {
-            channels: &channels,
-            subgraph_name: &graph.name,
-        };
+        let subscription = EventSubscription::new(&channels, &graph.name);
         let subscribe = provider.subscribe(&subscription);
         let messages = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, subscribe)
@@ -193,8 +190,8 @@ impl SubgraphExecutor for EventExecutor {
             let _active = subscriptions.active_subgraph_operation(&graph.name);
             let interface_objects = BTreeSet::new();
             while let Some(message) = messages.next().await {
-                let bytes = message?.payload;
-                let response = event.format.decode(&bytes).and_then(|input| {
+                let message = message?;
+                let response = event.format.decode(message.payload()).and_then(|input| {
                     let mapped = event.selection.apply_event(&input, &vars)?;
                     let mut untyped = Untyped::new(&interface_objects);
                     let value = operation.project(&mapped, &group, schema, field_type, &mut untyped);
@@ -256,7 +253,7 @@ mod tests {
             subscription: &EventSubscription<'_>,
         ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>
         {
-            assert_eq!(subscription.subgraph_name, "events");
+            assert_eq!(subscription.subgraph_name(), "events");
             let event = Bytes::from_static(br#"{"__typename":"Stock","id":7}"#);
             match self {
                 Self::Flood(sent) => {

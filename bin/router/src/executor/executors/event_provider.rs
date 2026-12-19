@@ -1,8 +1,11 @@
+//! Implement an event provider with the types in `hive_router::plugins::event_provider`.
+//! The module also re-exports [`BoxStream`] for the [`EventProvider::subscribe`] signature.
+
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
+pub use futures::stream::BoxStream;
 
 pub(crate) type EventProviders = HashMap<String, Arc<dyn EventProvider>>;
 
@@ -19,9 +22,10 @@ impl EventProviderError {
 }
 
 /// A subscription prepared by the router for an event subgraph.
+#[derive(Debug, Clone, Copy)]
 pub struct EventSubscription<'a> {
-    pub(crate) channels: &'a [String],
-    pub(crate) subgraph_name: &'a str,
+    channels: &'a [String],
+    subgraph_name: &'a str,
 }
 
 impl<'a> EventSubscription<'a> {
@@ -46,7 +50,7 @@ impl<'a> EventSubscription<'a> {
 
 /// A raw event. The router decodes the payload according to the field's `@eventStream` format.
 pub struct EventMessage {
-    pub(crate) payload: Bytes,
+    payload: Bytes,
 }
 
 impl EventMessage {
