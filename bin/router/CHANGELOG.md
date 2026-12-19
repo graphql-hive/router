@@ -116,6 +116,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.6.2 (2026-12-19)
+
+### Features
+
+#### The default build no longer compiles `ring`
+
+A `hive-router` built with its default features (`aws-lc-rs`) still had [`ring`](https://docs.rs/ring) in it, next to AWS-LC. Three dependencies asked for it with a feature of their own. Now each build has one crypto backend: AWS-LC with the default features, `ring` with `default-features = false, features = ["ring"]`. A CI check covers both.
+
+What changed to get there:
+
+- **The router's HTTP clients** (Hive Console CDN and usage reporting, JWKS, Apollo GraphOS) took `reqwest` with a `ring` fallback, for a process with no rustls crypto provider installed. They now take it without a backend and use the installed provider, as the rest of the router's TLS does. The router's binary installs one at startup, and an embedded router already refuses to build without one. A custom binary has to call `init_rustls_crypto_provider()` (or install another provider) before `router_entrypoint`, as the plugin system's setup does. `router_entrypoint` now checks for it, and fails with the new `RouterInitError::NoCryptoProvider` when there's none. Before, a binary built with the default features started without one and panicked when it loaded its first supergraph: its rustls had two backends to pick from. A binary built with `ring` alone could run without the call, as rustls picks its only backend by itself. It gets the error now too, so add the call.
+- **The OTLP gRPC exporter** took its TLS with `ring`. It now takes it without a backend.
+- **Expressions lose three VRL functions**: `http_request`, `dns_lookup` and `reverse_dns`. VRL's network functions depend on a `reqwest` that compiles `ring` in, so they're turned off. An expression that calls one of them is now an invalid expression: the router logs VRL's `undefined function` diagnostic and refuses it, as it does for any expression that doesn't compile. The rest of the VRL standard library is unchanged.
+
+### `hive-console-sdk`
+
+The SDK has a new feature, `ring`, on by default. It keeps what the SDK did before: its HTTP clients fall back to `ring` when the process has installed no rustls crypto provider.
+
+Without it, the SDK compiles no crypto backend, and the application has to install a provider before it creates a client (creating one panics otherwise):
+
+```toml
+hive-console-sdk = { version = "0.3", default-features = false }
+```
+
+The three VRL functions above are gone from the SDK's expressions too.
+
+### Fixes
+
+#### The `graphql.operation` span of an embedded router is an `internal` span
+
+A router embedded in an application (`RouterBuilder`, with `spans(true)`) marked the `graphql.operation` span of each `Router::execute` call as a `server` span, as the router's HTTP server does. No request crosses a process boundary there: the application owns the server span of the request it serves, so a trace had two server spans for one request, or a server span with no request behind it.
+
+The span's `otel.kind` is now `internal` for operations run with `Router::execute`. Its name, its attributes and its place in the trace are unchanged, and so are the spans of the router's HTTP and WebSocket servers.
+
+#### An embedded router stops quietly when its Tokio runtime stops
+
+A router embedded in an application (`RouterBuilder`) runs its background work on one thread of its own, on top of the application's Tokio runtime. When that runtime stopped while the router was still running, as when `main` returns without a call to `Router::shutdown`, that thread panicked with `A Tokio 1.x context was found, but it is being shutdown`: it polled a timer of a runtime that was gone. The panic changed nothing, as the process was on its way out, but it could print at every exit.
+
+The router thread now stops when the runtime does. The runtime's shutdown waits for it to get there: a millisecond or two when the thread is idle, longer when it's in the middle of something (loading a supergraph, say), and `http.shutdown_timeout` at most, for each router on the runtime.
+
+A router thread that's busy for longer than that is left behind, and the panic is still possible there: the runtime stops, and what the thread polls next that uses a timer panics with the same message. The router logs a warning when it gives up waiting.
+
+A router that stops this way doesn't shut down gracefully: its telemetry and usage reports aren't flushed, and the plugins' `on_shutdown` doesn't run. It logs a warning that says so. Call `Router::shutdown` before the runtime stops to get those.
+
+A `Router` that outlives its runtime is shut down, as after `Router::shutdown`: `is_ready()` returns `false` and `execute()` fails with `ExecuteError::ShutDown`, also when it's called from another runtime.
+
+#### `insta` is a dev-dependency only
+
+`insta` was listed under both `[dependencies]` and `[dev-dependencies]` of `hive-router`, but only tests use it. It is now a dev-dependency only, so projects that depend on the `hive-router` crate no longer compile `insta` and its dependencies.
+
+#### Deduplicated subscriptions close their upstream when the last client leaves
+
+With `traffic_shaping.router.dedupe.enabled: true`, a deduplicated subscription kept its upstream subgraph subscription open after every client had disconnected or sent `complete`. It stayed open until a supergraph reload or a restart, and later identical subscriptions joined the leaked upstream.
+
+The router now closes the upstream subscription as soon as its last client leaves, the same as without deduplication. A client subscribing while that cleanup is in progress starts a new upstream subscription instead of joining the one that is closing.
+
 ## 0.6.1 (2026-12-17)
 
 ### Features
