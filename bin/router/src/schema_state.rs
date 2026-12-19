@@ -1637,6 +1637,168 @@ mod plugin_runtime_cache_tests {
         ));
     }
 
+    mod event_providers {
+        use super::*;
+        use crate::{
+            config::{subscriptions::EventProviderConfig, PluginConfig},
+            executor::{
+                executors::event_provider::{
+                    EventMessage, EventProvider, EventProviderError, EventSubscription,
+                },
+                hooks::on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                plugin_trait::RouterPlugin,
+            },
+            PluginRegistry,
+        };
+        use futures::stream::BoxStream;
+
+        struct TestPlugin;
+
+        #[async_trait]
+        impl EventProvider for TestPlugin {
+            async fn subscribe(
+                &self,
+                _: &EventSubscription<'_>,
+            ) -> Result<
+                BoxStream<'static, Result<EventMessage, EventProviderError>>,
+                EventProviderError,
+            > {
+                unreachable!()
+            }
+        }
+
+        impl RouterPlugin for TestPlugin {
+            type Config = String;
+
+            fn plugin_name() -> &'static str {
+                "test"
+            }
+
+            fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                let mode = payload.config()?;
+                assert_eq!(payload.event_provider_names().collect::<Vec<_>>(), ["bus"]);
+                if mode != "skip" {
+                    payload.register_event_provider("bus", Arc::new(Self))?;
+                }
+                match mode.as_str() {
+                    "disable" => return payload.disable_plugin(),
+                    "error" => return Err("failed".into()),
+                    "duplicate" => payload.register_event_provider("bus", Arc::new(Self))?,
+                    "unbound" => payload.register_event_provider("other", Arc::new(Self))?,
+                    _ => {}
+                }
+                payload.initialize_plugin(Self)
+            }
+        }
+
+        async fn start(
+            mode: &str,
+        ) -> Result<(&'static HiveRouterConfig, Arc<SchemaState>), crate::error::RouterInitError>
+        {
+            crate::init_rustls_crypto_provider();
+            let mut config = HiveRouterConfig::default();
+            config.supergraph = SupergraphSource::Plugin;
+            config.event_providers.insert(
+                "bus".into(),
+                EventProviderConfig::Plugin {
+                    plugin: "test".into(),
+                },
+            );
+            if mode != "missing" {
+                config.plugins.insert(
+                    "test".into(),
+                    PluginConfig {
+                        enabled: mode != "disabled",
+                        warn_on_error: mode == "error",
+                        config: mode.into(),
+                    },
+                );
+            }
+            let config = config.into_static();
+            let (_, state) = crate::configure_app_from_config(
+                config,
+                TelemetryContext::from_propagation_config(&Default::default(), &Default::default()),
+                &mut BackgroundTasksManager::new(),
+                PluginRegistry::new().register::<TestPlugin>(),
+            )
+            .await?;
+            Ok((config, state))
+        }
+
+        #[ntex::test]
+        async fn rejects_missing_or_disabled_plugins() {
+            for mode in ["missing", "disabled"] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "Event provider 'bus' requires plugin 'test' to be configured and enabled"
+                );
+            }
+        }
+
+        #[ntex::test]
+        async fn requires_registration_and_discards_disabled_or_failed_plugins() {
+            for mode in ["skip", "disable", "error"] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "Plugin 'test' did not register event provider 'bus'"
+                );
+            }
+        }
+
+        #[ntex::test]
+        async fn rejects_duplicate_and_unbound_registrations() {
+            for (mode, reason) in [
+                ("duplicate", "Event provider 'bus' is already registered"),
+                (
+                    "unbound",
+                    "Event provider 'other' is not bound to plugin 'test'",
+                ),
+            ] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    format!("Failed to initialize the plugin 'test': {reason}")
+                );
+            }
+        }
+
+        #[ntex::test]
+        async fn reuses_the_registered_provider_across_reloads_and_plugin_selections() {
+            let (config, state) = start("register").await.unwrap();
+            let sdl = include_str!("query_planner/tests/fixtures/events/supergraph.graphql");
+            let provider = &state.runtime_context.event_providers["bus"];
+            for schema in [sdl.to_owned(), sdl.replace("updates(", "changes(")] {
+                let next = ConfiguredSupergraph::build(
+                    schema,
+                    &state.configured,
+                    config,
+                    None,
+                    &state.runtime_context,
+                )
+                .await
+                .unwrap();
+                assert!(Arc::ptr_eq(
+                    provider,
+                    next.runtime
+                        .subgraph_executor_map
+                        .event_provider("events", "quote")
+                ));
+                state.configured.store(Arc::new(Some(next)));
+            }
+            let selected =
+                Supergraph::from_sdl("variant", sdl, SupergraphOptions::default()).unwrap();
+            let runtime = state.resolve_runtime(&selected.snapshot()).await.unwrap();
+            assert!(Arc::ptr_eq(
+                provider,
+                runtime
+                    .subgraph_executor_map
+                    .event_provider("events", "quote")
+            ));
+        }
+    }
+
     #[ntex::test]
     async fn graph_bound_options_stay_isolated_between_live_owners() {
         crate::init_rustls_crypto_provider();
