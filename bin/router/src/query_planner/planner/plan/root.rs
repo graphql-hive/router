@@ -15,7 +15,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         let op = self.op;
         let root_ty = self.plan.root_ty();
         let mut last_root = NONE;
-        if !op.mutation {
+        if op.mutation {
+            self.root_seq = RootSeq::new(op);
+        } else {
             self.root_needs(op.root, root_ty);
         }
         self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
@@ -83,6 +85,12 @@ impl<'s, 'o> Planner<'s, 'o> {
         for &sel in op.set(set) {
             let (cond, dirs, inner) = match sel {
                 Sel::Field(fid) => {
+                    // out of time: the plan is thrown away, the rest isn't worth planning (only
+                    // with fetches, like `build`: one without had nothing to plan)
+                    let timed = self.deadline.is_some() && !self.plan.fetches.is_empty();
+                    if self.late || timed && self.past_deadline() {
+                        return;
+                    }
                     self.root_field(fid, root_ty, wraps, conds, last_root);
                     // fields below it with several owners get their fetches now: the next
                     // field only joins its request when nothing comes after it
@@ -204,9 +212,18 @@ impl<'s, 'o> Planner<'s, 'o> {
         } else {
             None
         };
+        // where it's written at the root (fragments without directives opened up). A field in
+        // a fragment is one field at each spread, the spread decides which copy this is.
+        let at = (op.mutation && wraps.is_empty())
+            .then(|| self.root_seq.at(fid))
+            .flatten();
+        let me = op
+            .mutation
+            .then(|| self.root_seq.copy_at.get(&(fid, wraps.to_vec())).copied())
+            .flatten();
         // right after the previous copy at the root, nothing between: it runs at the same
         // position, so it goes next to that copy's places as is (a subgraph merges the two)
-        let next_to = seen.filter(|&i| root_prev_same_key(op, fid) == Some(self.mut_keys[i].last));
+        let next_to = seen.filter(|&i| at.is_some_and(|a| a > 0 && self.mut_keys[i].last == a - 1));
         if let Some(i) = seen {
             // merged into each place it may run already (skipping the ones it was walked
             // into up front, see `walk_later_ones`, and the places of its own run: the copy
@@ -217,10 +234,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if next_to.is_some() && p >= run {
                     continue;
                 }
-                let done = self.mut_keys[i]
-                    .prewalked
-                    .iter()
-                    .any(|(q, f, w)| *q == p && *f == fid && w.as_slice() == wraps);
+                let done = me.is_some_and(|k| self.mut_keys[i].prewalked.contains(&(p as u32, k)));
                 if done {
                     continue;
                 }
@@ -231,20 +245,24 @@ impl<'s, 'o> Planner<'s, 'o> {
         // (before the check below: the copy it sits next to may always run)
         if let Some(i) = next_to {
             let dirs = op.fields[fid as usize].dirs;
+            let mine = cond_dirs(op, dirs);
             for p in self.mut_keys[i].run.clone() {
-                let (fetch, node, _, conds) = self.mut_keys[i].places[p];
+                let (fetch, node, own, conds) = self.mut_keys[i].places[p];
                 self.root_walk(fetch, node, root_ty, conds, fid);
+                // no directives on either: that very place, the copies after this one were
+                // walked into it already
+                if mine.is_empty() && cond_dirs(op, own).is_empty() {
+                    continue;
+                }
                 self.mut_keys[i].places.push((fetch, node, dirs, conds));
                 let q = self.mut_keys[i].places.len() - 1;
-                self.walk_later_ones(i, q, fid, wraps, root_ty);
+                self.walk_later_ones(i, q, fid, wraps, at, root_ty);
             }
-            let mine = cond_dirs(op, dirs);
-            self.mut_keys[i].occurrences.push(mine);
-            self.mut_keys[i].last = fid;
+            self.mut_keys[i].push_occurrence(mine, at);
             return;
         }
         // ...and here only when none of those is included
-        if seen.is_some_and(|i| self.mut_keys[i].occurrences.iter().any(|o| o.is_empty())) {
+        if seen.is_some_and(|i| self.mut_keys[i].always) {
             return;
         }
         // a root fetch of another part: what can be fetched apart from here is deferred
@@ -338,17 +356,20 @@ impl<'s, 'o> Planner<'s, 'o> {
             .flat_map(|&d| cond_dirs(op, d))
             .collect();
         let Some(i) = seen else {
-            self.mut_keys.push(MutationKey {
+            let mut key = MutationKey {
                 key: op.fields[fid as usize].key,
-                occurrences: vec![mine],
+                occurrences: Vec::new(),
+                always: false,
                 places: vec![(fetch, node, dirs, conds)],
-                prewalked: Vec::new(),
+                prewalked: FxSet::default(),
                 run: 0..1,
-                last: fid,
-            });
+                last: NONE,
+            };
+            key.push_occurrence(mine, at);
+            self.mut_keys.push(key);
             self.root_walk(fetch, node, root_ty, conds, fid);
             let i = self.mut_keys.len() - 1;
-            return self.walk_later_ones(i, 0, fid, wraps, root_ty);
+            return self.walk_later_ones(i, 0, fid, wraps, at, root_ty);
         };
         // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
         // directives or more would double the copies per occurrence, so those are one
@@ -391,14 +412,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let start = self.mut_keys[i].places.len();
         self.mut_keys[i].run = start..start + leaves.len();
-        self.mut_keys[i].last = fid;
         for (n, c) in leaves {
             self.root_walk(fetch, n, root_ty, c, fid);
             self.mut_keys[i].places.push((fetch, n, dirs, c));
             let p = self.mut_keys[i].places.len() - 1;
-            self.walk_later_ones(i, p, fid, wraps, root_ty);
+            self.walk_later_ones(i, p, fid, wraps, at, root_ty);
         }
-        self.mut_keys[i].occurrences.push(mine);
+        self.mut_keys[i].push_occurrence(mine, at);
     }
 
     /// A mutation field the document repeats is one field at each place it may run first
@@ -406,35 +426,43 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// there now, before the next root field can join its request. Planned when reached, the
     /// next field could already sit in the request, or go next to the fetches below. Later
     /// ones inside a fragment go there under its directives (only `@include`/`@skip` decide
-    /// when it runs).
-    fn walk_later_ones(&mut self, i: usize, p: usize, fid: u32, wraps: &[Span], root_ty: TypeId) {
+    /// when it runs). `at`: where it's written at the root, if it is.
+    fn walk_later_ones(
+        &mut self,
+        i: usize,
+        p: usize,
+        fid: u32,
+        wraps: &[Span],
+        at: Option<u32>,
+        root_ty: TypeId,
+    ) {
         let op = self.op;
-        let key = op.fields[fid as usize].key;
-        let mut later = Vec::new();
-        same_key_fields(op, op.root, key, &mut Vec::new(), &mut later);
-        // the ones written after this one (all others when it's in a fragment that isn't
-        // listed)
-        let me = |(f, w): &(u32, Vec<Span>)| *f == fid && w.as_slice() == wraps;
-        match later.iter().position(me) {
-            Some(at) => {
-                later.drain(..=at);
-            }
-            None => later.retain(|x| !me(x)),
-        }
-        later.retain(|(f, _)| !op.masked(*f));
-        // the copies right after it at the root go next to it when they're reached
-        let run = root_run_after(op, fid);
-        later.retain(|(f, w)| !(w.is_empty() && run.contains(f)));
-        if later.is_empty() {
+        let seq = &self.root_seq;
+        let Some(copies) = seq.copies.get(&op.fields[fid as usize].key) else {
             return;
-        }
+        };
+        // the ones written after this one (all of them when it isn't listed)
+        let start = seq
+            .copy_at
+            .get(&(fid, wraps.to_vec()))
+            .map_or(0, |&k| k as usize + 1);
+        // the copies right after it at the root go next to it when they're reached: they're
+        // the first ones listed after it
+        let run = at.map_or(0..0, |a| a + 1..seq.run_end[a as usize]);
+        let later: Vec<(u32, u32, Vec<Span>)> = copies
+            .iter()
+            .enumerate()
+            .skip(start)
+            .skip_while(|(_, (_, w, pos))| w.is_empty() && run.contains(pos))
+            .filter(|(_, (f, ..))| !op.masked(*f))
+            .map(|(k, (f, w, _))| (k as u32, *f, w.clone()))
+            .collect();
         let place = self.mut_keys[i].places[p];
-        for (f, wraps) in &later {
-            let (node, conds) = self.in_place(place, wraps);
-            self.root_walk(place.0, node, root_ty, conds, *f);
+        for (k, f, w) in later {
+            let (node, conds) = self.in_place(place, &w);
+            self.root_walk(place.0, node, root_ty, conds, f);
+            self.mut_keys[i].prewalked.insert((p as u32, k));
         }
-        let walked = later.into_iter().map(|(f, w)| (p, f, w));
-        self.mut_keys[i].prewalked.extend(walked);
     }
 
     // At every level of a mutation root, only neighbours can share a guard.
@@ -1007,57 +1035,85 @@ pub(super) struct MutationKey {
     key: u32,
     /// the `@include`/`@skip` of each occurrence
     occurrences: Vec<Vec<Span>>,
+    /// an occurrence without any: the key always runs by then
+    always: bool,
     /// where it may run
     places: Vec<Place>,
-    /// later occurrences already walked into a place: (place, field, its fragments' directives)
-    prewalked: Vec<(usize, u32, Vec<Span>)>,
+    /// later occurrences already walked into a place: (place, its spot in `RootSeq::copies`)
+    prewalked: FxSet<(u32, u32)>,
     /// the places of the last occurrence that isn't right after another one: the copies
     /// right after it go next to these
     run: std::ops::Range<usize>,
-    /// the last occurrence walked
+    /// where the last occurrence walked is written at the root, NONE inside a fragment with
+    /// directives
     last: u32,
 }
 
-/// The root field just before `fid` at the top of the operation, when it has the same key
-fn root_prev_same_key(op: &Op, fid: u32) -> Option<u32> {
-    let set = root_seq(op);
-    let at = set
-        .iter()
-        .position(|s| matches!(s, Sel::Field(f) if *f == fid))?;
-    let key = op.fields[fid as usize].key;
-    match set[..at].last()? {
-        Sel::Field(f) if op.fields[*f as usize].key == key => Some(*f),
-        _ => None,
+impl MutationKey {
+    fn push_occurrence(&mut self, mine: Vec<Span>, at: Option<u32>) {
+        self.always |= mine.is_empty();
+        self.occurrences.push(mine);
+        self.last = at.unwrap_or(NONE);
     }
 }
 
-/// The root fields right after `fid` at the top of the operation with its key
-fn root_run_after(op: &Op, fid: u32) -> Vec<u32> {
-    let set = root_seq(op);
-    let Some(at) = set
-        .iter()
-        .position(|s| matches!(s, Sel::Field(f) if *f == fid))
-    else {
-        return Vec::new();
-    };
-    let key = op.fields[fid as usize].key;
-    set[at + 1..]
-        .iter()
-        .map_while(|s| match s {
-            Sel::Field(f) if op.fields[*f as usize].key == key => Some(*f),
-            _ => None,
-        })
-        .collect()
+/// A mutation's root, worked out once per plan
+#[derive(Default)]
+pub(super) struct RootSeq {
+    /// the root selections in order, with fragments that have no directives opened up
+    /// (`root_set` plans their fields as if written at the root): a field, or NONE for a
+    /// fragment with directives
+    fields: Vec<u32>,
+    /// per position: where the same-key fields from there on end
+    run_end: Vec<u32>,
+    /// where the next field written at the root is looked for in `fields`
+    cursor: usize,
+    /// each response key's root fields through fragments, in written order, each (field,
+    /// directives of the fragments it's in) once, with its position in `fields` (NONE inside
+    /// a fragment with directives). A fragment spread twice under other directives is two
+    /// copies of its fields.
+    copies: FxMap<u32, Vec<(u32, Vec<Span>, u32)>>,
+    /// a copy's spot in its key's `copies`
+    copy_at: FxMap<(u32, Vec<Span>), u32>,
 }
 
-/// The root selections in order, with fragments that have no directives opened up: `root_set`
-/// plans their fields as if written at the root
-fn root_seq(op: &Op) -> Vec<Sel> {
-    fn open(op: &Op, set: u32, out: &mut Vec<Sel>) {
+impl RootSeq {
+    fn new(op: &Op) -> Self {
+        let mut seq = RootSeq::default();
+        seq.collect(op, op.root, &mut Vec::new());
+        let n = seq.fields.len();
+        seq.run_end = vec![0; n];
+        let key = |f: u32| (f != NONE).then(|| op.fields[f as usize].key);
+        for j in (0..n).rev() {
+            let same = j + 1 < n
+                && key(seq.fields[j]).is_some()
+                && key(seq.fields[j]) == key(seq.fields[j + 1]);
+            seq.run_end[j] = if same {
+                seq.run_end[j + 1]
+            } else {
+                j as u32 + 1
+            };
+        }
+        seq
+    }
+
+    fn collect(&mut self, op: &Op, set: u32, wraps: &mut Vec<Span>) {
         for &sel in op.set(set) {
             let (dirs, inner) = match sel {
-                Sel::Field(_) => {
-                    out.push(sel);
+                Sel::Field(f) => {
+                    let mut pos = NONE;
+                    if wraps.is_empty() {
+                        pos = self.fields.len() as u32;
+                        self.fields.push(f);
+                    }
+                    let std::collections::hash_map::Entry::Vacant(e) =
+                        self.copy_at.entry((f, wraps.clone()))
+                    else {
+                        continue;
+                    };
+                    let list = self.copies.entry(op.fields[f as usize].key).or_default();
+                    e.insert(list.len() as u32);
+                    list.push((f, wraps.clone(), pos));
                     continue;
                 }
                 Sel::Inline(i) => (op.inlines[i as usize].dirs, op.inlines[i as usize].set),
@@ -1066,55 +1122,29 @@ fn root_seq(op: &Op) -> Vec<Sel> {
                     (sp.dirs, op.frags[sp.frag as usize].set)
                 }
             };
-            if dirs.0 != dirs.1 {
-                out.push(sel);
+            if dirs.0 == dirs.1 {
+                self.collect(op, inner, wraps);
                 continue;
             }
-            open(op, inner, out);
+            if wraps.is_empty() {
+                self.fields.push(NONE);
+            }
+            wraps.push(dirs);
+            self.collect(op, inner, wraps);
+            wraps.pop();
         }
     }
-    let mut out = Vec::new();
-    open(op, op.root, &mut out);
-    out
+
+    /// The position of `fid`, written at the root, reached next in written order
+    fn at(&mut self, fid: u32) -> Option<u32> {
+        let j = self.cursor + self.fields[self.cursor..].iter().position(|&f| f == fid)?;
+        self.cursor = j + 1;
+        Some(j as u32)
+    }
 }
 
 /// (fetch, node, the field's own directives, the conditions the node is under)
 type Place = (u32, u32, Span, u32);
-
-/// Root fields with response key `key` in `set`, through fragments, each with the directives
-/// of the fragments it's in (`wraps`)
-fn same_key_fields(
-    op: &Op,
-    set: u32,
-    key: u32,
-    wraps: &mut Vec<Span>,
-    out: &mut Vec<(u32, Vec<Span>)>,
-) {
-    for &sel in op.set(set) {
-        let (dirs, inner) = match sel {
-            Sel::Field(f) => {
-                // a fragment spread twice under other directives is two copies of its fields
-                let mine = op.fields[f as usize].key == key;
-                if mine && !out.iter().any(|(x, w)| *x == f && w == wraps) {
-                    out.push((f, wraps.clone()));
-                }
-                continue;
-            }
-            Sel::Inline(i) => (op.inlines[i as usize].dirs, op.inlines[i as usize].set),
-            Sel::Spread(sid) => {
-                let sp = &op.spreads[sid as usize];
-                (sp.dirs, op.frags[sp.frag as usize].set)
-            }
-        };
-        if dirs.0 == dirs.1 {
-            same_key_fields(op, inner, key, wraps, out);
-            continue;
-        }
-        wraps.push(dirs);
-        same_key_fields(op, inner, key, wraps, out);
-        wraps.pop();
-    }
-}
 
 /// A root-level `... @defer` fragment, planned after the rest of the root
 impl<'s, 'o> Planner<'s, 'o> {

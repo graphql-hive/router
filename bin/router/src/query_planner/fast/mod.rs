@@ -4283,6 +4283,50 @@ type Query @join__type(graph: A) { marker: String price: Int }
         }
     }
 
+    const BUMP: &str = r#"
+      schema { query: Query mutation: Mutation }
+      enum join__Graph { A @join__graph(name:"a", url:"") }
+      type Query @join__type(graph:A) { ping: Int }
+      type Mutation @join__type(graph:A) { bump: Int! }
+    "#;
+
+    // the guarded spreads are off, the bare ones collect into one `bump`: it runs, once
+    // (a fragment's field is the same field at each spread, the guarded spread's copy
+    // isn't the bare one)
+    #[test]
+    fn guarded_spreads_keep_a_bare_mutation_copy() {
+        let frags = "fragment A on Mutation{bump} fragment B on Mutation{bump}";
+        let bodies = [
+            "...A @include(if:$a) ...B @include(if:$b) ...A ...B",
+            "...B @include(if:$b) ...A @include(if:$a) ...B ...A",
+            "...A @include(if:$a) ...A ...B",
+            "...A ...A ...B ...B",
+        ];
+        let vars = [
+            r#"{"a":false,"b":false}"#,
+            r#"{"a":true,"b":false}"#,
+            r#"{"a":false,"b":true}"#,
+            r#"{"a":true,"b":true}"#,
+        ];
+        for (body, vars) in bodies.iter().flat_map(|b| vars.map(|v| (b, v))) {
+            let q = format!("mutation M($a:Boolean!,$b:Boolean!){{ {body} }} {frags}");
+            // one request: the subgraph collects every included copy into one `bump`
+            let (body, sent) =
+                run_with_vars(BUMP, &q, vars.as_bytes(), |_| r#"{"data":{"bump":1}}"#);
+            assert_eq!(sent.len(), 1, "{q} {vars} {sent:?}");
+            assert!(body.contains(r#""bump":1"#), "{q} {vars} {body} {sent:?}");
+        }
+    }
+
+    // 2,000 copies of one mutation field are one field, planned in one request
+    #[test]
+    fn many_copies_of_a_mutation_field_plan_once() {
+        let q = format!("mutation {{ {} }}", "bump ".repeat(2_000));
+        let texts = request_texts(BUMP, &q);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert_eq!(texts[0].matches("bump").count(), 1, "{texts:?}");
+    }
+
     #[test]
     fn mutation_fallback_guards_keep_written_order() {
         let sdl = r#"

@@ -24,7 +24,7 @@ mod walk;
 use self::defer::DeferWalk;
 use self::escape::{DeepPass, UnitKey};
 use self::requires::ReqSite;
-use self::root::{DeferredRoot, MutationKey};
+use self::root::{DeferredRoot, MutationKey, RootSeq};
 use self::walk::{PieceKey, ReplayDone, ReplayKey, VariantKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1286,6 +1286,7 @@ struct Planner<'s, 'o> {
     rec: Vec<Escape>,
     tmp: Vec<TypeId>,
     mut_keys: Vec<MutationKey>,
+    root_seq: RootSeq,
     /// (selection node, response key) -> unit planned there
     unit_keys: FxMap<(u32, u32), u32>,
     /// (entity fetch's plain path, type, response key) -> (unit, fetch): `unit_keys` across
@@ -1463,6 +1464,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             rec: Vec::new(),
             tmp: Vec::new(),
             mut_keys: Vec::new(),
+            root_seq: RootSeq::default(),
             cond_twins: cond_twins(op),
             apart_at: Vec::new(),
             apart_owner: NONE,

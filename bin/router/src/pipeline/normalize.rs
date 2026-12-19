@@ -55,6 +55,8 @@ pub struct GraphQLNormalizationPayload {
     /// A `@defer` that's on whatever the variables say: a client that can't take parts is
     /// refused before anything runs
     pub has_unconditional_defer: bool,
+    /// When the variables turn a `@defer` on (`defer_enabled_for`), with `may_defer`
+    pub defer_guards: DeferGuards,
     /// `__schema` or `__type` at the root
     pub has_introspection: bool,
     /// `__schema` or `__type` anywhere (a field returning the query type has them too): the
@@ -71,16 +73,7 @@ impl GraphQLNormalizationPayload {
     /// Whether a `@defer` is on with these variables: its `if:` isn't false, under no
     /// `@skip`/`@include` that leaves it out
     pub fn defer_enabled_for(&self, variables: &CoerceVariablesPayload) -> bool {
-        let doc = self.doc();
-        let Ok(op) = select_operation(doc, self.operation_name.as_deref()) else {
-            return false;
-        };
-        SelectionWalker {
-            doc,
-            visited_fragments: Vec::new(),
-            vars: Some(variables),
-        }
-        .defers(op.set)
+        self.defer_guards.any_holds(self.doc(), variables)
     }
 
     pub fn doc(&self) -> &Doc<'_> {
@@ -227,12 +220,16 @@ fn summarize(
     let mut walk = SelectionWalker {
         doc,
         visited_fragments: Vec::new(),
-        vars: None,
     };
     let has_defer = supergraph.options.query_planner.defer && walk.defers(op.set);
     walk.visited_fragments.clear();
     let defers_surely = has_defer && walk.has_unconditional_defer(op.set);
     walk.visited_fragments.clear();
+    let defer_guards = if has_defer {
+        DeferGuards::of(doc, op)
+    } else {
+        DeferGuards::default()
+    };
     let mut root = RootFields::default();
     walk.collect_root_field_kinds(op.set, &mut root);
     let extracted = supergraph
@@ -267,6 +264,7 @@ fn summarize(
         variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
         may_defer: has_defer,
         has_unconditional_defer: defers_surely,
+        defer_guards,
         has_introspection: root.introspection,
         // the walk only when the document names them somewhere
         introspects: root.introspection
@@ -316,8 +314,6 @@ struct RootFields {
 struct SelectionWalker<'d> {
     doc: &'d Doc<'d>,
     visited_fragments: Vec<&'d str>,
-    /// The request's variables, for an `if: $v`; without them only literals count
-    vars: Option<&'d CoerceVariablesPayload>,
 }
 
 impl<'d> SelectionWalker<'d> {
@@ -424,27 +420,164 @@ impl<'d> SelectionWalker<'d> {
     }
 
     /// `@skip(if: true)` and `@include(if: false)` written as literals turn a selection off for
-    /// every request; a variable may turn it on. With the variables in hand an `@include` that
-    /// isn't true (null and unbound too) is off
+    /// every request; a variable may turn it on
     fn may_execute(&self, dirs: &[Dir<'_>]) -> bool {
         dirs.iter().all(|dir| match dir.name {
             "skip" => self.if_value(dir) != Some(true),
-            "include" if self.vars.is_some() => self.if_value(dir) == Some(true),
             "include" => self.if_value(dir) != Some(false),
             _ => true,
         })
     }
 
-    /// `if:` as written, or the variable's value when the walk has them
+    /// `if:` as written
     fn if_value(&self, dir: &Dir<'_>) -> Option<bool> {
-        if let Some(vars) = self.vars {
-            let arg = self.doc.args(dir.args).iter().find(|arg| arg.name == "if");
-            if let Some(Value::Var(v)) = arg.map(|arg| &arg.value) {
-                return vars.variable(v).and_then(sonic_rs::JsonValueTrait::as_bool);
-            }
-        }
         literal_if(self.doc, dir)
     }
+}
+
+/// When the variables turn a `@defer` on, worked out once per operation: it's on when every
+/// check of one of `terms` holds. Never a variable's value, so the operation's cached summary
+/// fits every request.
+#[derive(Debug, Clone, Default)]
+pub struct DeferGuards {
+    terms: Vec<Vec<IfCheck>>,
+}
+
+/// An `if: $v` that must hold: (the argument's index in the document's args, what it wants)
+type IfCheck = (u32, IfWants);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IfWants {
+    /// `@skip(if: $v)`: runs unless `$v` is true
+    NotTrue,
+    /// `@include(if: $v)`: runs only when `$v` is true (null and unbound leave it out)
+    True,
+    /// `@defer(if: $v)`: deferred unless `$v` is false
+    NotFalse,
+}
+
+impl DeferGuards {
+    fn of(doc: &Doc<'_>, op: &Op<'_>) -> Self {
+        let mut fragments = std::collections::HashMap::new();
+        DeferGuards {
+            terms: guards_in(doc, op.set, &mut fragments),
+        }
+    }
+
+    fn any_holds(&self, doc: &Doc<'_>, variables: &CoerceVariablesPayload) -> bool {
+        let holds = |&(arg, wants): &IfCheck| {
+            let Value::Var(v) = doc.args[arg as usize].value else {
+                return true;
+            };
+            let value = variables
+                .variable(v)
+                .and_then(sonic_rs::JsonValueTrait::as_bool);
+            match wants {
+                IfWants::NotTrue => value != Some(true),
+                IfWants::True => value == Some(true),
+                IfWants::NotFalse => value != Some(false),
+            }
+        };
+        self.terms.iter().any(|term| term.iter().all(holds))
+    }
+}
+
+/// The `DeferGuards` terms of the `@defer`s under `set`. A fragment's are worked out once,
+/// wherever it's spread.
+fn guards_in<'d>(
+    doc: &'d Doc<'d>,
+    set: Range,
+    fragments: &mut std::collections::HashMap<&'d str, Vec<Vec<IfCheck>>>,
+) -> Vec<Vec<IfCheck>> {
+    let mut terms = Vec::new();
+    for &sel in doc.set(set) {
+        let dirs = doc.sel_dirs(sel);
+        // the `@skip`/`@include` checks it runs under; a literal that's off: never runs
+        let mut checks = Vec::new();
+        let runs = dirs
+            .iter()
+            .filter(|dir| dir.name != "defer")
+            .all(|dir| push_if_check(doc, dir, &mut checks));
+        if !runs {
+            continue;
+        }
+        if !matches!(sel, Sel::Field(_)) {
+            for dir in dirs.iter().filter(|dir| dir.name == "defer") {
+                let mut term = checks.clone();
+                if push_if_check(doc, dir, &mut term) {
+                    add_term(&mut terms, term);
+                }
+            }
+        }
+        let inner = match sel {
+            Sel::Field(i) => guards_in(doc, doc.fields[i as usize].set, fragments),
+            Sel::Inline(i) => guards_in(doc, doc.inlines[i as usize].set, fragments),
+            Sel::Spread(i) => fragment_guards(doc, doc.spreads[i as usize].name, fragments),
+        };
+        for mut term in inner {
+            term.extend_from_slice(&checks);
+            add_term(&mut terms, term);
+        }
+    }
+    terms
+}
+
+fn fragment_guards<'d>(
+    doc: &'d Doc<'d>,
+    name: &'d str,
+    fragments: &mut std::collections::HashMap<&'d str, Vec<Vec<IfCheck>>>,
+) -> Vec<Vec<IfCheck>> {
+    if let Some(terms) = fragments.get(name) {
+        return terms.clone();
+    }
+    // (a cycle is caught by validation, this just keeps the walk finite)
+    fragments.insert(name, Vec::new());
+    let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) else {
+        return Vec::new();
+    };
+    let terms = guards_in(doc, fragment.set, fragments);
+    fragments.insert(name, terms.clone());
+    terms
+}
+
+/// The check `dir`'s `if:` adds onto `out`; false when it's a literal that turns it off
+/// (`@skip(if: true)`, `@include(if: false)`, `@defer(if: false)`)
+fn push_if_check(doc: &Doc<'_>, dir: &Dir<'_>, out: &mut Vec<IfCheck>) -> bool {
+    let wants = match dir.name {
+        "skip" => IfWants::NotTrue,
+        "include" => IfWants::True,
+        "defer" => IfWants::NotFalse,
+        _ => return true,
+    };
+    let (start, _) = dir.args;
+    let Some(n) = doc.args(dir.args).iter().position(|a| a.name == "if") else {
+        return true;
+    };
+    match doc.args[start as usize + n].value {
+        Value::Var(_) => {
+            out.push((start + n as u32, wants));
+            true
+        }
+        Value::Bool(b) => match wants {
+            IfWants::NotTrue => !b,
+            IfWants::True => b,
+            IfWants::NotFalse => b,
+        },
+        _ => true,
+    }
+}
+
+/// `term` into `terms`, leaving out what another term already covers: a term that holds
+/// whenever a shorter one does adds nothing
+fn add_term(terms: &mut Vec<Vec<IfCheck>>, mut term: Vec<IfCheck>) {
+    term.sort_unstable();
+    term.dedup();
+    let covers = |small: &[IfCheck], big: &[IfCheck]| small.iter().all(|c| big.contains(c));
+    if terms.iter().any(|t| covers(t, &term)) {
+        return;
+    }
+    terms.retain(|t| !covers(&term, t));
+    terms.push(term);
 }
 
 fn literal_if(doc: &Doc<'_>, dir: &Dir<'_>) -> Option<bool> {
@@ -480,6 +613,7 @@ mod tests {
             variable_definitions: Arc::default(),
             may_defer: false,
             has_unconditional_defer: false,
+            defer_guards: DeferGuards::default(),
             has_introspection: false,
             introspects: false,
             rewritten_document: Some(Arc::new(Parsed::new("query Chosen($v:Int){ public(n:$v) secret ...F } fragment F on Query { hidden }".into()).unwrap())),
@@ -501,7 +635,6 @@ mod tests {
         let mut walk = SelectionWalker {
             doc: &doc,
             visited_fragments: Vec::new(),
-            vars: None,
         };
         let defers = walk.defers(op.set);
         walk.visited_fragments.clear();
@@ -520,6 +653,41 @@ mod tests {
         assert!(!walk("{ a { ...F @include(if: false) } } fragment F on A { ... @defer { b } }").0);
         assert!(walk("query($v: Boolean!) { a @skip(if: $v) { ... @defer { b } } }").0);
         assert!(!walk("{ a { ... { b } } }").0);
+    }
+
+    // worked out once without the values, read per request with them
+    #[test]
+    fn defer_guards_read_the_variables() {
+        let on = |text: &str, vars: &str| {
+            let doc = crate::query_planner::planner::doc::parse(text).unwrap();
+            let op = select_operation(&doc, None).unwrap();
+            let variables = CoerceVariablesPayload {
+                variables_map: Some(sonic_rs::from_str(vars).unwrap()),
+            };
+            DeferGuards::of(&doc, op).any_holds(&doc, &variables)
+        };
+        let q = "query($d: Boolean, $s: Boolean, $i: Boolean) { a @skip(if: $s) { ...F @include(if: $i) } } fragment F on A { ... @defer(if: $d) { b } }";
+        assert!(on(q, r#"{"i": true}"#));
+        assert!(on(q, r#"{"i": true, "d": null, "s": false}"#));
+        assert!(!on(q, r#"{"i": true, "d": false}"#));
+        assert!(!on(q, r#"{"i": true, "s": true}"#));
+        assert!(!on(q, r#"{"i": null}"#));
+        assert!(!on(q, r#"{}"#));
+        // the same fragment under another guard is another way on
+        let q = "query($d: Boolean!, $i: Boolean!) { a { ...F @include(if: $i) ...F } } fragment F on A { ... @defer(if: $d) { b } }";
+        assert!(on(q, r#"{"i": false, "d": true}"#));
+        assert!(!on(q, r#"{"i": true, "d": false}"#));
+        // literals: off for good, or no check at all
+        assert!(!on("{ a @skip(if: true) { ... @defer { b } } }", "{}"));
+        assert!(!on("{ a { ... @defer(if: false) { b } } }", "{}"));
+        assert!(on(
+            "{ a @include(if: true) { ... @defer(if: true) { b } } }",
+            "{}"
+        ));
+        assert!(on(
+            "query($v: Boolean!) { a { ... @defer(if: false) { ... @defer(if: $v) { b } } } }",
+            r#"{"v": true}"#
+        ));
     }
 
     #[test]
@@ -544,7 +712,6 @@ mod tests {
             SelectionWalker {
                 doc: &doc,
                 visited_fragments: Vec::new(),
-                vars: None,
             }
             .introspects(op.set)
         };

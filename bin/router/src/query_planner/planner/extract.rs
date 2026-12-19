@@ -11,7 +11,7 @@ use sonic_rs::Value as Json;
 
 use super::doc::{Def, Doc, Op, OpKind, Range, Sel, Ty, Value};
 use super::lex::{Lex, Tk};
-use crate::pipeline::validation::fast::fmt::{same_value, vars_in};
+use crate::pipeline::validation::fast::fmt::vars_in;
 use crate::query_planner::state::supergraph_state::SupergraphState;
 
 /// A hard-coded argument value turned into a variable
@@ -43,6 +43,7 @@ pub fn extract(
         client_variables: doc.vars(op.vars).iter().map(|v| v.name).collect(),
         next_index: 0,
         found: Vec::new(),
+        by_literal: std::collections::HashMap::new(),
         edits: Vec::new(),
         seen: Vec::new(),
     };
@@ -108,11 +109,9 @@ pub(crate) fn dropped_operations<'d>(
     })
 }
 
-struct Found<'d, 'a> {
+struct Found<'d> {
     name: String,
     ty: &'d Ty<'d>,
-    /// the literal, with `ty` what makes two of them share a variable
-    literal: &'d Value<'a>,
     value: Json,
     argument: String,
 }
@@ -122,7 +121,9 @@ struct Extractor<'d, 'a> {
     supergraph: &'d SupergraphState<'d>,
     client_variables: Vec<&'a str>,
     next_index: usize,
-    found: Vec<Found<'d, 'a>>,
+    found: Vec<Found<'d>>,
+    /// (type, the literal by what it stands for: `literal_key`) -> its spot in `found`
+    by_literal: std::collections::HashMap<String, usize>,
     /// (start, end, replacement) byte ranges of the text
     edits: Vec<(usize, usize, String)>,
     /// fragments already rewritten, a fragment's text is the same wherever it's spread
@@ -212,13 +213,12 @@ impl<'d, 'a> Extractor<'d, 'a> {
     ) -> String {
         // by what they stand for, not how they're written: `"a"` and `"""a"""` are one value,
         // `{a: 1, b: 2}` and `{b: 2, a: 1}` too, `"a\n"` and `"a"` aren't
-        if let Some(found) = self
-            .found
-            .iter()
-            .find(|f| f.ty == ty && same_literal(f.literal, value))
-        {
-            return found.name.clone();
+        let mut key = format!("{ty} ");
+        literal_key(self.doc, value, &mut key);
+        if let Some(&at) = self.by_literal.get(&key) {
+            return self.found[at].name.clone();
         }
+        self.by_literal.insert(key, self.found.len());
         let name = loop {
             let name = format!("_v{}", self.next_index);
             self.next_index += 1;
@@ -229,7 +229,6 @@ impl<'d, 'a> Extractor<'d, 'a> {
         self.found.push(Found {
             name: name.clone(),
             ty,
-            literal: value,
             value: json(self.doc, value),
             argument: argument(),
         });
@@ -252,26 +251,47 @@ fn always_skipped(doc: &Doc<'_>, sel: Sel) -> bool {
     })
 }
 
-/// Like `same_value`, but floats by their bits: `0.0` and `-0.0` are different values
-fn same_literal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
-        (Value::List(a), Value::List(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_literal(a, b))
+/// A literal by what it stands for, onto `out`: equal for equal values. Strings decoded (the
+/// parser did that already), floats by their bits (`0.0` and `-0.0` are two values), object
+/// fields in any order. Each part says how long it is or where it ends, so two values never
+/// run together into a third.
+fn literal_key(doc: &Doc<'_>, value: &Value<'_>, out: &mut String) {
+    use std::fmt::Write;
+    match value {
+        Value::Null | Value::Var(_) => out.push('n'),
+        Value::Bool(b) => out.push(if *b { 't' } else { 'f' }),
+        Value::Int(n) => {
+            let _ = write!(out, "i{n};");
         }
-        (Value::Object(a), Value::Object(b)) => {
-            let mut matched = vec![false; b.len()];
-            a.len() == b.len()
-                && a.iter().all(|(ka, va)| {
-                    let found = (b.iter().enumerate())
-                        .position(|(i, (kb, vb))| !matched[i] && ka == kb && same_literal(va, vb));
-                    found.is_some_and(|i| {
-                        matched[i] = true;
-                        true
-                    })
+        Value::Float(f) => {
+            let _ = write!(out, "d{};", f.to_bits());
+        }
+        Value::Str(raw) => {
+            let text = doc.string(raw);
+            let _ = write!(out, "s{}:{text}", text.len());
+        }
+        Value::Enum(name) => {
+            let _ = write!(out, "e{}:{name}", name.len());
+        }
+        Value::List(items) => {
+            out.push('[');
+            items.iter().for_each(|item| literal_key(doc, item, out));
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            let mut members: Vec<String> = fields
+                .iter()
+                .map(|(name, item)| {
+                    let mut member = format!("{}:{name}", name.len());
+                    literal_key(doc, item, &mut member);
+                    member
                 })
+                .collect();
+            members.sort_unstable();
+            out.push('{');
+            members.iter().for_each(|m| out.push_str(m));
+            out.push('}');
         }
-        _ => same_value(a, b),
     }
 }
 
@@ -499,6 +519,21 @@ mod tests {
             run(r#"{ a: user(id: "x\ny") { id } b: user(id: "x\ny\n") { id } }"#),
             "query($_v0: ID!, $_v1: ID!){ a: user(id: $_v0) { id } b: user(id: $_v1) { id } }\n\
              _v0 = \"x\\ny\" at Query.user(id:)\n_v1 = \"x\\ny\\n\" at Query.user(id:)"
+        );
+    }
+
+    // a string by what it stands for, however it's written
+    #[test]
+    fn escaped_and_block_strings_share_a_variable() {
+        let out = run(
+            r#"{ a: user(id: "\u0061b") { id } b: user(id: "ab") { id } c: user(id: """ab""") { id } d: user(id: "a") { id } }"#,
+        );
+        assert!(
+            out.contains("a: user(id: $_v0)")
+                && out.contains("b: user(id: $_v0)")
+                && out.contains("c: user(id: $_v0)")
+                && out.contains("d: user(id: $_v1)"),
+            "{out}"
         );
     }
 
