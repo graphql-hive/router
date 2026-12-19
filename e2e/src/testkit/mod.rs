@@ -1,4 +1,6 @@
 pub mod coprocessor;
+#[cfg(test)]
+pub(crate) mod event_provider;
 pub mod mock_subgraphs;
 pub mod otel;
 pub mod s3_mock;

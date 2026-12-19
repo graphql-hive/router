@@ -20,7 +20,10 @@ use serde_json::{json, Value};
 use sonic_rs::JsonValueTrait;
 use tokio::time::timeout;
 
-use crate::testkit::{coprocessor::TestCoprocessor, Gate, Started, TestRouter};
+use crate::testkit::{
+    coprocessor::TestCoprocessor, event_provider::EventProviderHttpServerPlugin, Gate, Started,
+    TestRouter,
+};
 
 const CONFIG: &str = r#"
 supergraph:
@@ -32,18 +35,30 @@ subscriptions:
 websocket:
   enabled: true
 event_providers:
-  bus: { kind: memory }
+  bus: { kind: plugin, plugin: event_provider_http_server }
 error_masking:
   all: { enabled: false }
+plugins:
+  event_provider_http_server: { enabled: true }
 "#;
 
+async fn publish(router: &TestRouter<Started>, channel: &str, message: Bytes) -> bool {
+    let response = router
+        .serv()
+        .post(format!("/event-provider/bus/{channel}"))
+        .send_body(message.to_vec())
+        .await
+        .unwrap();
+    match response.status() {
+        http::StatusCode::ACCEPTED => true,
+        http::StatusCode::NOT_FOUND => false,
+        status => panic!("unexpected publish status: {status}"),
+    }
+}
+
 async fn publish_when_ready(router: &TestRouter<Started>, channel: &str, message: Bytes) {
-    let runtime = router.schema_state().configured_runtime().unwrap();
     timeout(Duration::from_secs(5), async {
-        while !runtime
-            .subgraph_executor_map
-            .publish_event("bus", channel, message.clone())
-        {
+        while !publish(router, channel, message.clone()).await {
             tokio::task::yield_now().await;
         }
     })
@@ -84,9 +99,8 @@ impl RouterPlugin for RewriteChannel {
 #[ntex::test]
 async fn subscription_plugin_hooks_can_change_the_event_channel() {
     let router = TestRouter::builder()
-        .inline_config(format!(
-            "{CONFIG}\nplugins:\n  rewrite_channel: {{ enabled: true }}"
-        ))
+        .register_plugin::<EventProviderHttpServerPlugin>()
+        .inline_config(format!("{CONFIG}  rewrite_channel: {{ enabled: true }}"))
         .register_plugin::<RewriteChannel>()
         .build()
         .start()
@@ -139,6 +153,7 @@ async fn should_map_events_from_argument_and_context_channels_and_fetch_main_onl
         .expect(1)
         .create();
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(format!(
             r#"{CONFIG}
 coprocessor:
@@ -156,8 +171,6 @@ coprocessor:
         .build()
         .start()
         .await;
-    let runtime = router.schema_state().configured_runtime().unwrap();
-    let bus = &runtime.subgraph_executor_map;
     let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
     let mut stream = client.subscribe(SubscribePayload {
         query: "subscription Watch($id: ID!) { tick: quote(instrumentId: $id) { id price name } }".into(),
@@ -168,20 +181,23 @@ coprocessor:
     // graphql-ws doesn't acknowledge individual subscriptions
     publish_when_ready(&router, "quote:7", vec![0xc1].into()).await;
     timeout(Duration::from_secs(5), async {
-        assert!(bus.publish_event(
-            "bus",
-            "quote:7",
-            rmp_serde::to_vec_named(&json!({"wrong":true}))
-                .unwrap()
-                .into()
-        ));
+        assert!(
+            publish(
+                &router,
+                "quote:7",
+                rmp_serde::to_vec_named(&json!({"wrong":true}))
+                    .unwrap()
+                    .into()
+            )
+            .await
+        );
         let mut responses = Vec::new();
         for (channel, event) in [
             ("quote:7", json!({"id":7,"price":"4.20"})),
             ("user:alice", json!({"id":7})),
         ] {
             let bytes = rmp_serde::to_vec_named(&json!({"payload":event})).unwrap();
-            assert!(bus.publish_event("bus", channel, bytes.into()));
+            assert!(publish(&router, channel, bytes.into()).await);
             responses.push(payload(stream.next().await.unwrap().unwrap()));
         }
         insta::assert_json_snapshot!(responses, @r#"
@@ -234,6 +250,7 @@ async fn should_not_share_an_event_subscription_across_analysis_contexts() {
             .create()
     });
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(format!(
             r#"{CONFIG}
 traffic_shaping:
@@ -308,8 +325,20 @@ coprocessor:
 #[ntex::test]
 async fn should_isolate_operation_contexts_on_one_websocket() {
     let mut coprocessor = TestCoprocessor::new().await;
+    let publishes = coprocessor
+        .mock_stage_with_matcher("router.request", |request| {
+            request["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/event-provider/"))
+        })
+        .with_header("content-type", "application/json")
+        .with_body(json!({"version":1,"control":"continue"}).to_string())
+        .expect_at_least(1)
+        .create();
     let upgrade = coprocessor
-        .mock_stage("router.request")
+        .mock_stage_with_matcher("router.request", |request| {
+            request["path"].as_str() == Some("/graphql")
+        })
         .with_header("content-type", "application/json")
         .with_body(
             json!({"version":1,"control":"continue","context":{"tenant":"acme"}}).to_string(),
@@ -336,6 +365,7 @@ async fn should_isolate_operation_contexts_on_one_websocket() {
         .expect(3)
         .create();
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(format!(
             r#"{CONFIG}
 coprocessor:
@@ -344,7 +374,7 @@ coprocessor:
   stages:
     router:
       request:
-        include: {{ context: true }}
+        include: {{ context: true, path: true }}
     graphql:
       request:
         include: {{ context: true }}
@@ -380,11 +410,7 @@ coprocessor:
         );
 
         drop(alice);
-        let runtime = router.schema_state().configured_runtime().unwrap();
-        while runtime
-            .subgraph_executor_map
-            .publish_event("bus", "user:alice", Bytes::new())
-        {
+        while publish(&router, "user:alice", Bytes::new()).await {
             tokio::task::yield_now().await;
         }
         let mut later = client
@@ -410,6 +436,7 @@ coprocessor:
     })
     .await
     .unwrap();
+    publishes.assert_async().await;
     upgrade.assert_async().await;
     patch.assert_async().await;
 }
@@ -431,13 +458,13 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
         .create_async()
         .await;
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(CONFIG)
         .with_subgraphs_url(main.url())
         .with_subgraph_origins(&["http://main"])
         .build()
         .start()
         .await;
-    let runtime = router.schema_state().configured_runtime().unwrap();
     let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
     let mut stream = client
         .subscribe(
@@ -454,11 +481,7 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
         assert_eq!(gate.arrivals(1).await, ["main"]);
         // keep the first entity fetch in flight while overflowing the 128-message channel
         for _ in 0..129 {
-            assert!(runtime.subgraph_executor_map.publish_event(
-                "bus",
-                "quote:7",
-                r#"{"id":8}"#.into()
-            ));
+            assert!(publish(&router, "quote:7", r#"{"id":8}"#.into()).await);
         }
         gate.release();
         let first = payload(stream.next().await.unwrap().unwrap());
@@ -492,6 +515,7 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
 #[ntex::test]
 async fn should_not_trip_the_breaker_on_invalid_event_subscriptions() {
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(format!(
             r#"{CONFIG}
 traffic_shaping:
@@ -553,6 +577,7 @@ traffic_shaping:
 #[ntex::test]
 async fn should_report_no_channels_and_complete_the_subscription() {
     let router = TestRouter::builder()
+        .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(CONFIG)
         .build()
         .start()
