@@ -64,11 +64,16 @@ subscriptions:
 websocket:
   enabled: true
 event_providers:
-  bus: { kind: memory }
+  bus: { kind: plugin, plugin: event_provider_http_server }
+plugins:
+  event_provider_http_server:
+    enabled: true
+    config: {}
 ```
 
-- Providers are named at the top level. A reference to an unknown provider prevents the new supergraph from activating.
-- `memory` is the only provider in this release. It is for in-process tests, not a production message broker. The `testing` feature exposes `SubgraphExecutorMap::publish_event` to publish bytes without a network endpoint. Messages are not replayed. If a subscriber falls behind the memory provider's 128-message channel buffer, it skips lost messages and continues with the oldest available message.
+- Providers are named at the top level. `kind: plugin` binds the name to a router plugin. The plugin's settings live under `plugins`, as usual.
+- The router fails to start if the plugin is not configured and enabled or does not register the provider. A plugin that disables itself or fails to initialize loses its registrations, even with `warn_on_error: true`.
+- Providers live for the lifetime of the router. Reloads and plugin-selected supergraphs share the same instances. A reference to an unknown provider prevents the new supergraph from activating.
 - Slow downstream fetches can fill `subscriptions.subgraph_buffer_capacity`. By default, the router drops incoming messages without ending the subscription. Each drop increments `hive.router.subscriptions.subgraphs.dropped_messages_total` for the `events` transport.
 - For snapshots, set `subscriptions.subgraph_buffer_overflow: drop_oldest` and `subscriptions.subgraph_buffer_capacity: 1` to keep only the latest pending message across all channels of a subscription.
 - Clients use the existing subscription transports. Do not link the Apollo Connect spec in an event subgraph. `@connect` still does not support subscriptions.
@@ -82,16 +87,52 @@ event_providers:
 - The router checks that the selection can produce the fields the event subgraph declares on the return type. Use `selection: "$"` for messages that already match the schema. Map `__typename` for abstract types.
 - Events that cannot be decoded or mapped are skipped. The router logs a debug message without the payload and increments `hive.router.subscriptions.subgraphs.dropped_events_total` for the subgraph.
 
+## Implement a provider
+
+Implement `EventProvider` from `hive_router::executor::executors::event_provider`. The router supplies the event subgraph name and up to 100 rendered, deduplicated channels. Return raw payloads with `EventMessage::new(bytes)`. The router handles decoding and mapping.
+
+```rust
+#[async_trait]
+pub trait EventProvider: Send + Sync {
+    async fn subscribe(
+        &self,
+        subscription: &EventSubscription<'_>,
+    ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>;
+}
+```
+
+Register each provider in your plugin's `RouterPlugin` implementation. A name must be bound to this plugin and registered exactly once.
+
+```rust
+fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+    for name in payload.event_provider_names() {
+        payload.register_event_provider(name, Arc::new(MyProvider::default()))?;
+    }
+    payload.initialize_plugin_with_defaults()
+}
+```
+
+See [the HTTP event provider example](../plugin_examples/event_provider_http_server) for a complete plugin and a WebSocket round trip.
+
+- The router calls `subscribe` once per client subscription with all channels. Multiplex subscribers onto shared upstream subscriptions.
+- Channel names are literal and can contain client arguments. Never treat them as NATS wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.
+- A subgraph timeout can cancel setup. Roll back partial registrations. Dropping the stream must unsubscribe even if it was never polled.
+- Delivery is best effort. Handle reconnects and recoverable failures inside the provider. A yielded `Err` ends the subscription. Messages passed to `EventProviderError::new` are client-visible. Never include channel names or message contents.
+- Every router replica must receive events independently. Never share a Kafka consumer group or JetStream durable consumer across replicas.
+- `on_plugin_init` is synchronous. Connect lazily in `subscribe` or in a background task. Perform asynchronous cleanup in `on_shutdown`.
+
 ## Provider metrics
 
-Metrics under `hive.router.event_providers.*` use `event_provider.name`, never channel names.
+The router records metrics under `hive.router.event_providers.*` with `event_provider.name`, never channel names. Providers need no instrumentation.
 
 - `channels.active` counts distinct channels. `listeners.active` counts each subscription once per channel. Divide listeners by channels to get average fan-out.
-- `messages.received_total` counts messages before fan-out. `messages.dropped_total` counts losses per listener by `reason`. For `memory`, `reason=lagged` counts messages skipped when a listener falls behind the channel buffer.
-- `subscribe.duration` and `unsubscribe.duration` measure seconds by `outcome` (`success` or `error`).
-- `connected` (1 or 0) and `reconnects_total` apply only to providers with a connection. The `memory` provider emits neither.
+- `messages.received_total` counts each message delivered to a subscription after provider fan-out, before the router buffers or decodes it.
+- `subscribe.duration` measures seconds spent setting up the subscription by `outcome` (`success` or `error`). Canceled setup counts as an error.
+- `unsubscribe.duration` measures seconds spent dropping the provider stream by `outcome`. A normal drop records `success`.
 
 ## Errors
+
+At load time, `EVENT_PROVIDER_UNKNOWN` means that an `@eventStream` field references an undeclared provider. On reload, the router keeps the previous runtime.
 
 Subscription setup failures use the router's standard error response. Errors from an established stream include the event subgraph name in `extensions.service`.
 
@@ -101,3 +142,5 @@ Subscription setup failures use the router's standard error response. Errors fro
 | `EVENT_SUBSCRIPTION_TOO_MANY_CHANNELS` | More than 100 distinct channels rendered for one subscription. |
 | `EVENT_SUBSCRIPTION_MULTIPLE_LISTS` | More than one expression in a template returned a list. Statically known cases fail at load time. |
 | `EVENT_PROVIDER_ERROR` | The provider could not subscribe or its stream failed. The subscription ends. |
+| `EVENT_INVALID_OPERATION` | The event subgraph received something other than a single subscription field. |
+| `EVENT_CONTEXT_UNAVAILABLE` | The router could not read the request context. |
