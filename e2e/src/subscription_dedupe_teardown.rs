@@ -1,15 +1,9 @@
-//! Reproducer: deduplicated subscriptions leak their upstream after every client is gone.
+//! Deduplicated subscriptions must close their upstream when the last client leaves.
 //!
-//! With `traffic_shaping.router.dedupe.enabled: true`, the dedupe map keeps the
-//! `Arc<SharedRouterResponse>` alive for as long as the subscription is live. That forces
-//! `Arc::unwrap_or_clone` down the clone path, and the hand-written `Clone` for
-//! `SharedRouterStreamResponse` hands the leader `receiver: None`. The leader's pre-subscribed
-//! `broadcast::Receiver` is left inside the dedupe map, so the broadcast channel never reaches
-//! zero receivers, `sender().closed()` in the pump never resolves, and the upstream
-//! subscription (plus the dedupe entry) lives until a schema reload.
-//!
-//! Every test here is a scenario that should pass. On the affected versions the tests that
-//! enable dedupe fail; `control_without_dedupe_*` passes and shows the expected behaviour.
+//! With `traffic_shaping.router.dedupe.enabled: true`, identical subscriptions share one
+//! upstream subgraph subscription through the dedupe map. Once every client has disconnected
+//! or sent `complete`, the upstream has to close and the dedupe entry has to be removed, the
+//! same as without deduplication.
 #[cfg(test)]
 mod subscription_dedupe_teardown_e2e_tests {
     use std::time::Duration;
@@ -18,7 +12,7 @@ mod subscription_dedupe_teardown_e2e_tests {
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
-    use ntex::http;
+    use ntex::{client::ClientResponse, http};
 
     use crate::testkit::{some_header_map, Started, TestRouter, TestSubgraphs};
 
@@ -59,22 +53,30 @@ mod subscription_dedupe_teardown_e2e_tests {
     /// Without dedupe this takes a few milliseconds.
     const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
-    async fn assert_upstream_count_reaches(
+    /// Waits until the subgraph has `expected` active subscriptions. When `expected` is 0, also
+    /// waits for the router's dedupe map to be empty.
+    async fn assert_teardown_reaches(
+        router: &TestRouter<Started>,
         subgraphs: &TestSubgraphs<Started>,
         expected: usize,
         why: &str,
     ) {
+        let in_flight = &router.shared_state().in_flight_requests;
+        let done = || {
+            subgraphs.active_subscriptions() == expected && (expected > 0 || in_flight.is_empty())
+        };
         let reached = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
-            while subgraphs.active_subscriptions() != expected {
+            while !done() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
         assert!(
             reached.is_ok(),
-            "{why}: expected {expected} active upstream subscription(s) within {TEARDOWN_TIMEOUT:?}, \
-             still {}",
-            subgraphs.active_subscriptions()
+            "{why}: expected {expected} active upstream subscription(s) and an empty dedupe map \
+             within {TEARDOWN_TIMEOUT:?}, still {} upstream(s), dedupe map empty: {}",
+            subgraphs.active_subscriptions(),
+            in_flight.is_empty()
         );
     }
 
@@ -84,9 +86,24 @@ mod subscription_dedupe_teardown_e2e_tests {
         }
     }
 
-    /// Control: without dedupe, dropping the only client closes the upstream.
+    /// Reads the next SSE chunk and asserts it is a `next` event with subscription data, not a
+    /// `complete` event or a heartbeat.
+    async fn expect_next_event(client: &mut ClientResponse, who: &str) {
+        let chunk = client
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("{who}: stream ended, expected an event"))
+            .unwrap_or_else(|err| panic!("{who}: stream returned an error: {err}"));
+        let chunk = String::from_utf8_lossy(&chunk);
+        assert!(
+            chunk.starts_with("event: next\n") && chunk.contains("reviewAddedLooping"),
+            "{who}: expected a next event with data, got {chunk:?}"
+        );
+    }
+
+    /// Without dedupe, dropping the only client closes the upstream.
     #[ntex::test]
-    async fn control_without_dedupe_sse_disconnect_closes_upstream() {
+    async fn without_dedupe_sse_disconnect_closes_upstream() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
@@ -99,20 +116,21 @@ mod subscription_dedupe_teardown_e2e_tests {
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(client.status().is_success());
-        client
-            .next()
-            .await
-            .expect("expected a first event")
-            .expect("stream returned an error");
+        expect_next_event(&mut client, "client").await;
         assert_eq!(subgraphs.active_subscriptions(), 1);
 
         drop(client);
 
-        assert_upstream_count_reaches(&subgraphs, 0, "after the only SSE client disconnected")
-            .await;
+        assert_teardown_reaches(
+            &router,
+            &subgraphs,
+            0,
+            "after the only SSE client disconnected",
+        )
+        .await;
     }
 
-    /// Scenario 1 (SSE): one client subscribes, gets an event and disconnects.
+    /// One SSE client subscribes, gets an event and disconnects.
     #[ntex::test]
     async fn dedupe_sse_disconnect_closes_upstream() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -127,22 +145,23 @@ mod subscription_dedupe_teardown_e2e_tests {
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(client.status().is_success());
-        client
-            .next()
-            .await
-            .expect("expected a first event")
-            .expect("stream returned an error");
+        expect_next_event(&mut client, "client").await;
         assert_eq!(subgraphs.active_subscriptions(), 1);
+        assert!(!router.shared_state().in_flight_requests.is_empty());
 
         drop(client);
 
-        // FAILS on affected versions: the upstream count stays at 1.
-        assert_upstream_count_reaches(&subgraphs, 0, "after the only SSE client disconnected")
-            .await;
+        assert_teardown_reaches(
+            &router,
+            &subgraphs,
+            0,
+            "after the only SSE client disconnected",
+        )
+        .await;
     }
 
-    /// Scenario 1 (WebSocket): one client subscribes, gets an event and sends `complete`.
-    /// The WebSocket connection itself stays open. This is the setup from the original report.
+    /// One WebSocket client subscribes, gets an event and sends `complete`. The WebSocket
+    /// connection itself stays open.
     #[ntex::test]
     async fn dedupe_ws_complete_closes_upstream() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -177,15 +196,19 @@ mod subscription_dedupe_teardown_e2e_tests {
         // dropping the stream sends `complete` for this subscription
         drop(stream);
 
-        // FAILS on affected versions: the upstream count stays at 1.
-        assert_upstream_count_reaches(&subgraphs, 0, "after the only WS client sent complete")
-            .await;
+        assert_teardown_reaches(
+            &router,
+            &subgraphs,
+            0,
+            "after the only WS client sent complete",
+        )
+        .await;
 
         drop(ws_client);
     }
 
-    /// Scenario 2: two deduped clients share one upstream. When the first leaves, the second
-    /// keeps receiving. When the second leaves, the upstream must close.
+    /// Two deduped clients share one upstream. When the first leaves, the second keeps
+    /// receiving. When the second leaves, the upstream closes.
     #[ntex::test]
     async fn dedupe_two_clients_last_disconnect_closes_upstream() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -200,21 +223,13 @@ mod subscription_dedupe_teardown_e2e_tests {
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(first.status().is_success());
-        first
-            .next()
-            .await
-            .expect("first client: expected an event")
-            .expect("stream returned an error");
+        expect_next_event(&mut first, "first client").await;
 
         let mut second = router
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(second.status().is_success());
-        second
-            .next()
-            .await
-            .expect("second client: expected an event")
-            .expect("stream returned an error");
+        expect_next_event(&mut second, "second client").await;
 
         assert_eq!(
             subgraphs
@@ -226,27 +241,25 @@ mod subscription_dedupe_teardown_e2e_tests {
         );
         assert_eq!(subgraphs.active_subscriptions(), 1);
 
-        // partial disconnect: works as expected on affected versions
         drop(first);
-        second
-            .next()
-            .await
-            .expect("second client: expected an event after the first client left")
-            .expect("stream returned an error");
+        expect_next_event(&mut second, "second client after the first client left").await;
         assert_eq!(subgraphs.active_subscriptions(), 1);
 
-        // full disconnect
         drop(second);
 
-        // FAILS on affected versions: the upstream count stays at 1.
-        assert_upstream_count_reaches(&subgraphs, 0, "after both deduped clients disconnected")
-            .await;
+        assert_teardown_reaches(
+            &router,
+            &subgraphs,
+            0,
+            "after both deduped clients disconnected",
+        )
+        .await;
     }
 
-    /// Scenario 3: after the only client disconnects, the dedupe entry must be gone, so the
-    /// next identical subscription starts a fresh upstream instead of joining the old one.
+    /// After the only client disconnects, the next identical subscription starts a fresh
+    /// upstream instead of joining the old one.
     #[ntex::test]
-    async fn dedupe_entry_is_removed_after_last_disconnect() {
+    async fn dedupe_resubscribe_after_last_disconnect_starts_fresh_upstream() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
@@ -259,28 +272,23 @@ mod subscription_dedupe_teardown_e2e_tests {
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(client.status().is_success());
-        client
-            .next()
-            .await
-            .expect("expected a first event")
-            .expect("stream returned an error");
+        expect_next_event(&mut client, "first client").await;
         drop(client);
 
-        // give a working router time to tear down
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_teardown_reaches(
+            &router,
+            &subgraphs,
+            0,
+            "after the only SSE client disconnected",
+        )
+        .await;
 
         let mut next_client = router
             .send_graphql_request(QUERY, None, sse_headers())
             .await;
         assert!(next_client.status().is_success());
-        next_client
-            .next()
-            .await
-            .expect("expected an event")
-            .expect("stream returned an error");
+        expect_next_event(&mut next_client, "next client").await;
 
-        // FAILS on affected versions: the new client silently joins the leaked upstream,
-        // so only one upstream request is ever made.
         assert_eq!(
             subgraphs
                 .get_requests_log("reviews")

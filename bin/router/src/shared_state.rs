@@ -107,6 +107,22 @@ pub enum SharedRouterResponse {
 }
 
 impl SharedRouterResponse {
+    /// Clones a deduplicated response for a joining client. A stream joiner gets its own
+    /// receiver. Returns `None` when the joiner would be the stream's only receiver, which
+    /// means every other client is gone and the upstream may already be closing.
+    pub(crate) fn try_join(&self) -> Option<Self> {
+        let mut response = self.clone();
+        if let Self::Stream(stream) = &mut response {
+            stream.receiver = Some(stream.body.subscribe());
+            // subscribe first so the last client can't leave between the check and the join.
+            // if we're alone, the pump may already have seen the channel close
+            if stream.body.receiver_count() == 1 {
+                return None;
+            }
+        }
+        Some(response)
+    }
+
     pub fn error_count(&self) -> usize {
         match self {
             SharedRouterResponse::Single(resp) => resp.error_count,
@@ -307,9 +323,10 @@ pub struct SharedRouterStreamResponse {
     pub error_count: usize,
     // the leader gets the receiver that was subscribed before the pump was spawned, so
     // there is no window where the channel has zero receivers and events can be lost.
-    // joiners subscribe via body.subscribe(). a deduplicated response must never be
-    // stored with a receiver: the dedupe entry lives as long as the upstream, and a
-    // receiver in it would keep the upstream alive after every client is gone.
+    // the cached clone gets None and joiners subscribe via body.subscribe() when joining.
+    // a deduplicated response must never be stored with a receiver: the dedupe entry lives
+    // as long as the upstream, and a receiver in it would keep the upstream alive after
+    // every client is gone.
     pub receiver: Option<tokio::sync::broadcast::Receiver<SubscriptionEvent>>,
 }
 
@@ -621,6 +638,56 @@ mod tests {
     use crate::config::traffic_shaping::{
         TrafficShapingRouterDedupeHeadersConfig, TrafficShapingRouterDedupeHeadersKeyword,
     };
+
+    #[tokio::test]
+    async fn joining_a_stopping_subscription_replaces_only_the_old_producer() {
+        use super::{
+            ActiveSubscriptions, InboundRequestFingerprint, RouterInflightRequestsMap,
+            SharedRouterResponse, SharedRouterStreamResponse,
+        };
+        use crate::executor::executors::inflight::InFlightRole;
+        use std::future::ready;
+
+        let requests = RouterInflightRequestsMap::default();
+        let key = InboundRequestFingerprint::from_hash(1);
+        let active = ActiveSubscriptions::new(1);
+        let mut producers = Vec::new();
+        let mut start = |guard| {
+            let (producer, receiver) = active.register(Some(guard));
+            let body = producer.sender().clone();
+            producers.push(producer);
+            ready(Ok::<_, ()>(SharedRouterResponse::Stream(
+                SharedRouterStreamResponse {
+                    body,
+                    headers: Default::default(),
+                    error_count: 0,
+                    receiver: Some(receiver),
+                },
+            )))
+        };
+
+        let (first, _) = requests
+            .claim(key)
+            .get_or_try_init_with_guard(&mut start, SharedRouterResponse::try_join)
+            .await
+            .unwrap();
+        // the last client left but the pump hasn't dropped its guard yet
+        drop(first);
+        let (_second, role) = requests
+            .claim(key)
+            .get_or_try_init_with_guard(start, SharedRouterResponse::try_join)
+            .await
+            .unwrap();
+        assert_eq!(role, InFlightRole::Leader);
+
+        drop(producers.remove(0));
+        let (_, role) = requests
+            .claim(key)
+            .get_or_try_init_with_guard(|_| ready(Err(())), SharedRouterResponse::try_join)
+            .await
+            .unwrap();
+        assert_eq!(role, InFlightRole::Joiner);
+    }
 
     #[test]
     fn should_map_header_variants_to_policy() {
