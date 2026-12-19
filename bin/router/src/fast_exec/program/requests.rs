@@ -716,28 +716,40 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 /// When each writer writes under all of them, every place gets the same, no copy needed.
 fn mark_copy_shared(out: &mut [RequestTemplate]) {
     let has_ctx = out.iter().any(|r| r.ctx.is_some());
-    // every writer: (request, alias or `u32::MAX` for a nested root query, its path)
-    let mut writers: Vec<(u32, u32, &Path)> = Vec::new();
+    // only the cells count here, type filters aside: paths with the same cells get the same
+    // writers, so each is kept once
+    let cells = |path: &Path| -> Vec<u16> { path.iter().map(|s| s.field).collect() };
+    // every writer: (request, alias or `u32::MAX` for a nested root query, its path's cells)
+    let mut writers: Vec<(u32, u32, Vec<u16>)> = Vec::new();
     for (j, r) in out.iter().enumerate() {
         match &r.kind {
             RequestKind::Root => {}
-            RequestKind::Query(path) => writers.push((j as u32, u32::MAX, path)),
+            RequestKind::Query(path) => writers.push((j as u32, u32::MAX, cells(path))),
             RequestKind::Entities(aliases) => {
                 for (a, alias) in aliases.iter().enumerate() {
                     for path in alias.paths.iter() {
-                        writers.push((j as u32, a as u32, path));
+                        writers.push((j as u32, a as u32, cells(path)));
                     }
                 }
             }
         }
     }
+    writers.sort_unstable();
+    writers.dedup();
     let mut flags: Vec<(usize, usize)> = Vec::new();
     for (i, r) in out.iter().enumerate() {
         let RequestKind::Entities(aliases) = &r.kind else {
             continue;
         };
         for (a, alias) in aliases.iter().enumerate() {
-            if has_ctx || shared_spot(&writers, (i as u32, a as u32), &alias.paths) {
+            if has_ctx {
+                flags.push((i, a));
+                continue;
+            }
+            let mut paths: Vec<Vec<u16>> = alias.paths.iter().map(cells).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            if shared_spot(&writers, (i as u32, a as u32), &paths) {
                 flags.push((i, a));
             }
         }
@@ -751,22 +763,21 @@ fn mark_copy_shared(out: &mut [RequestTemplate]) {
 }
 
 /// Some writer other than `me` reaches a spot below one path of `paths` but not the same spot
-/// below another path that's written too
-fn shared_spot(writers: &[(u32, u32, &Path)], me: (u32, u32), paths: &[Path]) -> bool {
+/// below another path that's written too. Paths and writers as cells.
+fn shared_spot(writers: &[(u32, u32, Vec<u16>)], me: (u32, u32), paths: &[Vec<u16>]) -> bool {
     if paths.len() < 2 {
         return false;
     }
     // (the cells below it, which path it's under, writer), sorted so each spot's writers
     // per path sit together
-    let mut below: Vec<(Vec<u16>, usize, (u32, u32))> = Vec::new();
-    for &(j, a, path) in writers {
-        if (j, a) == me {
+    let mut below: Vec<(&[u16], usize, (u32, u32))> = Vec::new();
+    for (j, a, path) in writers {
+        if (*j, *a) == me {
             continue;
         }
         for (k, p) in paths.iter().enumerate() {
-            if path.len() > p.len() && same_fields(&path[..p.len()], p) {
-                let cells = path[p.len()..].iter().map(|s| s.field).collect();
-                below.push((cells, k, (j, a)));
+            if path.len() > p.len() && path.starts_with(p) {
+                below.push((&path[p.len()..], k, (*j, *a)));
             }
         }
     }
@@ -778,11 +789,6 @@ fn shared_spot(writers: &[(u32, u32, &Path)], me: (u32, u32), paths: &[Path]) ->
         let first: Vec<_> = per_path.next().unwrap().iter().map(|x| x.2).collect();
         per_path.any(|w| !w.iter().map(|x| x.2).eq(first.iter().copied()))
     })
-}
-
-/// The same cells step by step, type filters aside
-fn same_fields(a: &[Step], b: &[Step]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.field == y.field)
 }
 
 /// A rep field read from cell `field`, nothing below it yet
