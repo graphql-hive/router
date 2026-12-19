@@ -1,0 +1,31 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key", "@external", "@provides", "@requires"])
+
+type Query {
+  stockById(id: ID!, filter: StockFilter): Stock @provides(fields: "color")
+}
+
+extend type Stock
+  @key(fields: "id")
+  @key(fields: "warehouse { postcode }", resolvable: false)
+  @key(fields: "leadTime", resolvable: false) {
+  id: ID!
+  warehouse: Warehouse
+  leadTime: Int
+  color: Color @external
+  visible: Boolean @requires(fields: "color")
+}
+
+enum Color { RED GREEN }
+
+type Warehouse {
+  postcode: String!
+}
+
+input StockFilter {
+  color: Color! = GREEN
+  warehouse: WarehouseFilter
+}
+
+input WarehouseFilter {
+  name: String
+}

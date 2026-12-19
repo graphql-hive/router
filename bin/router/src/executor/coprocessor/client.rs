@@ -1,5 +1,6 @@
 use crate::config::coprocessor::{CoprocessorConfig, CoprocessorEndpoint, CoprocessorProtocol};
 use crate::config::traffic_shaping::ClientTLSConfig;
+use crate::executor::executors::http::endpoint_host_port;
 use crate::executor::executors::tls::build_https_client_config;
 use crate::telemetry::external_wait;
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
@@ -232,6 +233,8 @@ impl CoprocessorClient {
             &request,
             request_body_size,
             None,
+            None,
+            Some(endpoint_host_port(request.uri())),
         );
         let http_request_span = HttpClientRequestSpan::from_request(&request);
 

@@ -1,0 +1,4 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key"])
+type Query { recent: [Book], screenings: [Film] }
+type Book @key(fields: "id", resolvable: false) { id: ID! }
+type Film @key(fields: "id", resolvable: false) { id: ID! }
