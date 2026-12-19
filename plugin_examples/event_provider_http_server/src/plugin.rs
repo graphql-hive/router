@@ -2,20 +2,20 @@ use std::{collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
 use futures::{
-    stream::{self, BoxStream, SelectAll},
+    stream::{self, SelectAll},
     StreamExt,
 };
 use hive_router::{
     async_trait,
-    executor::executors::event_provider::{
-        EventMessage, EventProvider, EventProviderError, EventSubscription,
-    },
     http::{Method, StatusCode},
     ntex::{
         http::Response,
         url::quoting::{unquote, Component},
     },
     plugins::{
+        event_provider::{
+            BoxStream, EventMessage, EventProvider, EventProviderError, EventSubscription,
+        },
         hooks::{
             on_http_request::{OnHttpRequestHookFuture, OnHttpRequestHookPayload},
             on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},

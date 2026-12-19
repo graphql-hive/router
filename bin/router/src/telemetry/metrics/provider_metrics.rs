@@ -134,7 +134,7 @@ impl EventProvider for MeteredProvider {
         timer.succeeded = true;
         drop(timer);
 
-        for channel in subscription.channels {
+        for channel in subscription.channels() {
             let mut count = metrics.channel_counts.entry(channel.clone()).or_default();
             *count += 1;
             if *count == 1 {
@@ -143,10 +143,10 @@ impl EventProvider for MeteredProvider {
         }
         metrics
             .listeners
-            .add(subscription.channels.len() as i64, &metrics.attrs);
+            .add(subscription.channels().len() as i64, &metrics.attrs);
         Ok(Box::pin(MeteredStream {
             metrics: metrics.clone(),
-            channels: subscription.channels.to_vec(),
+            channels: subscription.channels().to_vec(),
             stream: Some(stream),
         }))
     }
@@ -275,7 +275,7 @@ mod tests {
             subscription: &EventSubscription<'_>,
         ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>
         {
-            match subscription.subgraph_name {
+            match subscription.subgraph_name() {
                 "offline" => Err(EventProviderError::new("offline")),
                 "slow" => futures::future::pending().await,
                 _ => Ok(Box::pin(futures::stream::iter([
@@ -290,13 +290,11 @@ mod tests {
     async fn counts_failed_and_cancelled_setup() {
         use futures::FutureExt;
         let probe = ProviderProbe::new();
-        let mut subscription = EventSubscription {
-            channels: &["a".into()],
-            subgraph_name: "offline",
-        };
-        assert!(probe.bus.subscribe(&subscription).await.is_err());
-        subscription.subgraph_name = "slow";
-        assert!(probe.bus.subscribe(&subscription).now_or_never().is_none());
+        let channels = ["a".into()];
+        let offline = EventSubscription::new(&channels, "offline");
+        let slow = EventSubscription::new(&channels, "slow");
+        assert!(probe.bus.subscribe(&offline).await.is_err());
+        assert!(probe.bus.subscribe(&slow).now_or_never().is_none());
         probe.assert_metric(
             "subscribe.duration",
             2,
@@ -312,18 +310,13 @@ mod tests {
             probe.assert_metric("channels.active", channels, &[]);
             probe.assert_metric("listeners.active", listeners, &[]);
         };
-        let subscription = EventSubscription {
-            channels: &["a".into(), "b".into()],
-            subgraph_name: "events",
-        };
+        let channels = ["a".into(), "b".into()];
+        let subscription = EventSubscription::new(&channels, "events");
         let mut first = probe.bus.subscribe(&subscription).await.unwrap();
         let unpolled = probe.bus.subscribe(&subscription).await.unwrap();
         let mut second = probe
             .bus
-            .subscribe(&EventSubscription {
-                channels: &["b".into()],
-                ..subscription
-            })
+            .subscribe(&EventSubscription::new(&channels[1..], "events"))
             .await
             .unwrap();
         active(2, 5);
