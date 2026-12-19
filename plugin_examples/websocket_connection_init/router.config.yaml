@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=../../router-config.schema.json
+supergraph:
+  source: file
+  path: ../../e2e/supergraph-authz.graphql
+websocket:
+  enabled: true
+plugins:
+  websocket_token_auth:
+    enabled: true
+    config:
+      # the scopes of each token a client can send in its `connection_init` payload
+      tokens:
+        reader-token:
+          - read:price

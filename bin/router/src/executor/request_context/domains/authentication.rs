@@ -21,6 +21,7 @@ impl CanWriteAuthentication for hooks::OnGraphqlParams {}
 impl CanWriteAuthentication for hooks::OnGraphqlParse {}
 impl CanWriteAuthentication for hooks::OnGraphqlValidation {}
 impl CanWriteAuthentication for hooks::OnGraphqlAnalysis {}
+impl CanWriteAuthentication for hooks::OnWebSocketConnectionInit {}
 
 pub(crate) const JWT_SCOPES_KEY: &str = "hive::authentication::jwt_scopes";
 pub(crate) const JWT_STATUS_KEY: &str = "hive::authentication::jwt_status";

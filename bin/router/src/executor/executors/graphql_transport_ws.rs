@@ -15,6 +15,13 @@ use crate::executor::{
 
 pub const WS_SUBPROTOCOL: &str = "graphql-transport-ws";
 
+/// The most a close frame's reason can hold: a control frame's payload is at most 125 bytes,
+/// two of which are the close code (RFC 6455, section 5.5).
+pub const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// A close frame the router sends to a GraphQL over WebSocket peer. Every close the router
+/// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
     SubprotocolNotAcceptable,
     ConnectionInitTimeout,
@@ -26,54 +33,58 @@ pub enum CloseCode {
     BadResponse(&'static str),
     SubscriberAlreadyExists(String),
     InternalServerError(Option<String>),
+    /// Any other close a server can send, like one a plugin chose. See [`CloseFrame::new`].
+    Custom(CloseFrame),
+}
+
+impl CloseCode {
+    /// The close code sent on the wire.
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::SubprotocolNotAcceptable => 4406,
+            Self::ConnectionInitTimeout => 4408,
+            Self::ConnectionAcknowledgementTimeout => 4504,
+            Self::TooManyInitialisationRequests => 4429,
+            Self::Unauthorized => 4401,
+            Self::Forbidden(_) => 4403,
+            Self::BadRequest(_) => 4400,
+            Self::BadResponse(_) => 4004,
+            Self::SubscriberAlreadyExists(_) => 4409,
+            Self::InternalServerError(_) => 4500,
+            Self::Custom(frame) => frame.code,
+        }
+    }
+
+    /// The close reason sent on the wire, before it is cut to [`MAX_CLOSE_REASON_BYTES`].
+    fn into_reason(self) -> String {
+        match self {
+            Self::SubprotocolNotAcceptable => "Subprotocol not acceptable".into(),
+            Self::ConnectionInitTimeout => "Connection initialisation timeout".into(),
+            Self::ConnectionAcknowledgementTimeout => "Connection acknowledgement timeout".into(),
+            Self::TooManyInitialisationRequests => "Too many initialisation requests".into(),
+            Self::Unauthorized => "Unauthorized".into(),
+            Self::Forbidden(reason) => reason,
+            Self::BadRequest(reason) => reason.into(),
+            Self::BadResponse(reason) => reason.into(),
+            Self::SubscriberAlreadyExists(id) => format!("Subscriber for {id} already exists"),
+            Self::InternalServerError(reason) => {
+                reason.unwrap_or_else(|| "Internal Server Error".into())
+            }
+            Self::Custom(frame) => frame.reason,
+        }
+    }
 }
 
 impl From<CloseCode> for ws::Message {
-    fn from(msg: CloseCode) -> Self {
-        match msg {
-            CloseCode::SubprotocolNotAcceptable => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4406),
-                description: Some("Subprotocol not acceptable".into()),
-            })),
-            CloseCode::ConnectionInitTimeout => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4408),
-                description: Some("Connection initialisation timeout".into()),
-            })),
-            CloseCode::ConnectionAcknowledgementTimeout => {
-                ws::Message::Close(Some(ws::CloseReason {
-                    code: ws::CloseCode::from(4504),
-                    description: Some("Connection acknowledgement timeout".into()),
-                }))
-            }
-            CloseCode::TooManyInitialisationRequests => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4429),
-                description: Some("Too many initialisation requests".into()),
-            })),
-            CloseCode::Unauthorized => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4401),
-                description: Some("Unauthorized".into()),
-            })),
-            CloseCode::Forbidden(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4403),
-                description: Some(reason),
-            })),
-            CloseCode::BadRequest(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4400),
-                description: Some(reason.into()),
-            })),
-            CloseCode::BadResponse(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4004),
-                description: Some(reason.into()),
-            })),
-            CloseCode::SubscriberAlreadyExists(id) => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4409),
-                description: Some(format!("Subscriber for {id} already exists")),
-            })),
-            CloseCode::InternalServerError(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4500),
-                description: reason.or(Some("Internal Server Error".into())),
-            })),
-        }
+    fn from(close: CloseCode) -> Self {
+        let code = close.code();
+        let mut reason = close.into_reason();
+        // a longer reason makes the close frame invalid, so cut it on a character boundary
+        reason.truncate(reason.floor_char_boundary(MAX_CLOSE_REASON_BYTES));
+        ws::Message::Close(Some(ws::CloseReason {
+            code: ws::CloseCode::from(code),
+            description: Some(reason),
+        }))
     }
 }
 
@@ -287,6 +298,22 @@ impl ConnectionInitPayload {
     pub fn new(fields: HashMap<String, Value>) -> Self {
         Self { fields }
     }
+
+    /// The headers the router reads from the payload: its `headers` object when it has one, all
+    /// its fields otherwise. Values that aren't strings, numbers or booleans are left out.
+    ///
+    /// Whether the router propagates them to the connection's operations depends on the
+    /// `websocket.headers` configuration.
+    pub fn headers(&self) -> ntex::http::HeaderMap {
+        match self
+            .fields
+            .get("headers")
+            .and_then(|headers| headers.as_object())
+        {
+            Some(headers) => headers_from_fields(headers.iter()),
+            None => headers_from_fields(self.fields.iter().map(|(k, v)| (k.as_str(), v))),
+        }
+    }
 }
 
 impl From<http::HeaderMap> for ConnectionInitPayload {
@@ -302,6 +329,41 @@ impl From<http::HeaderMap> for ConnectionInitPayload {
             .collect();
         Self::new(fields)
     }
+}
+
+/// Parses headers from JSON fields. Only stringifiable values are included; nulls, arrays,
+/// objects and other non-primitive values are ignored.
+pub(crate) fn headers_from_fields<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> ntex::http::HeaderMap {
+    use ntex::http::header::{HeaderName, HeaderValue};
+
+    let mut header_map = ntex::http::HeaderMap::new();
+
+    for (key, value) in fields {
+        let Ok(name) = HeaderName::try_from(key) else {
+            continue;
+        };
+        let header_value = if let Some(s) = value.as_str() {
+            HeaderValue::try_from(s).ok()
+        } else if let Some(b) = value.as_bool() {
+            Some(HeaderValue::from_static(if b { "true" } else { "false" }))
+        } else if let Some(n) = value.as_i64() {
+            Some(HeaderValue::from(n))
+        } else if let Some(n) = value.as_u64() {
+            Some(HeaderValue::from(n))
+        } else if let Some(f) = value.as_f64() {
+            // f64 has no HeaderValue::From impl, string alloc unavoidable
+            HeaderValue::try_from(f.to_string()).ok()
+        } else {
+            None // ignore nulls, arrays, objects
+        };
+        if let Some(val) = header_value {
+            header_map.insert(name, val);
+        }
+    }
+
+    header_map
 }
 
 #[derive(
@@ -406,6 +468,20 @@ impl ServerMessage {
         ServerMessage::ConnectionAck {}.into()
     }
 
+    /// `connection_ack`, carrying `payload` when there is one.
+    pub fn ack_with_payload(payload: Option<&sonic_rs::Object>) -> ws::Message {
+        let Some(payload) = payload else {
+            return Self::ack();
+        };
+        match sonic_rs::to_string(&ConnectionAckWithPayload { payload }) {
+            Ok(text) => ws::Message::Text(text.into()),
+            Err(e) => {
+                error!(target: targets::WEBSOCKET_SERVER, error = ?e, "Failed to serialize connection_ack payload to JSON");
+                CloseCode::InternalServerError(None).into()
+            }
+        }
+    }
+
     pub fn ping() -> ws::Message {
         ServerMessage::Ping {}.into()
     }
@@ -453,6 +529,62 @@ impl From<ServerMessage> for ws::Message {
             }
         }
     }
+}
+
+/// A `connection_ack` with a payload, a type of its own so [`ServerMessage::ConnectionAck`]
+/// keeps its shape.
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "connection_ack")]
+struct ConnectionAckWithPayload<'a> {
+    payload: &'a sonic_rs::Object,
+}
+
+/// The code and reason of a close frame.
+///
+/// [`CloseFrame::new`] only builds closes a server can send, so a [`CloseCode::Custom`] always
+/// goes out as built. A frame the router reports after the peer closed the connection carries
+/// the peer's code as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseFrame {
+    code: u16,
+    reason: String,
+}
+
+impl CloseFrame {
+    /// A close with this code and reason, or `None` when a server can't send the code
+    /// (RFC 6455, section 7.4): only `1000` to `1003`, `1007` to `1009`, `1011` to `1014` and
+    /// `3000` to `4999` can be sent. A reason longer than [`MAX_CLOSE_REASON_BYTES`] is cut
+    /// short on a character boundary when the frame is sent.
+    pub fn new(code: u16, reason: impl Into<String>) -> Option<Self> {
+        is_sendable_close_code(code).then(|| Self {
+            code,
+            reason: reason.into(),
+        })
+    }
+
+    /// The close code.
+    pub fn code(&self) -> u16 {
+        self.code
+    }
+
+    /// The close reason, empty when the frame had none.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// A close frame as it was sent or received, whatever its code.
+    pub(crate) fn from_close_reason(close: &ws::CloseReason) -> Self {
+        Self {
+            code: close.code.into(),
+            reason: close.description.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// Whether a server can send this code in a close frame (RFC 6455, section 7.4). `1010` is
+/// for clients only, and `1004`, `1005`, `1006` and `1015` are never sent.
+fn is_sendable_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1009 | 1011..=1014 | 3000..=4999)
 }
 
 #[cfg(test)]
@@ -524,5 +656,136 @@ mod tests {
             SubscribePayload::try_from(request),
             Err(SubgraphExecutorError::VariablesSerializationFailure(name, _)) if name == "id"
         ));
+    }
+
+    #[test]
+    fn custom_closes_only_take_codes_a_server_can_send() {
+        for code in [
+            1000, 1001, 1002, 1003, 1007, 1008, 1009, 1011, 1012, 1013, 1014,
+        ] {
+            assert!(CloseFrame::new(code, "").is_some(), "{code}");
+        }
+        for code in [3000, 4000, 4403, 4504, 4999] {
+            assert!(CloseFrame::new(code, "").is_some(), "{code}");
+        }
+        for code in [0, 999, 1004, 1005, 1006, 1010, 1015, 1016, 2000, 2999, 5000] {
+            assert_eq!(CloseFrame::new(code, ""), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn custom_close_frames_carry_their_code_and_reason() {
+        let frame = CloseFrame::new(4429, "Too many connections").expect("a sendable code");
+        assert_eq!(frame.code(), 4429);
+        assert_eq!(frame.reason(), "Too many connections");
+        assert_eq!(
+            close_frame(CloseCode::Custom(frame)),
+            (4429, "Too many connections".to_string())
+        );
+
+        let exact = "x".repeat(MAX_CLOSE_REASON_BYTES);
+        let frame = CloseFrame::new(4000, exact.clone()).expect("a sendable code");
+        assert_eq!(close_frame(CloseCode::Custom(frame)).1, exact);
+
+        let frame = CloseFrame::new(4000, "x".repeat(200)).expect("a sendable code");
+        assert_eq!(
+            close_frame(CloseCode::Custom(frame)).1,
+            "x".repeat(MAX_CLOSE_REASON_BYTES)
+        );
+
+        // an empty reason is sent as just the code, like no reason at all
+        let frame = CloseFrame::new(4000, "").expect("a sendable code");
+        assert_eq!(close_frame(CloseCode::Custom(frame)), (4000, String::new()));
+    }
+
+    #[test]
+    fn connection_ack_carries_a_payload_only_when_set() {
+        let ws::Message::Text(ack) = ServerMessage::ack_with_payload(None) else {
+            panic!("expected a text frame");
+        };
+        assert_eq!(&ack[..], r#"{"type":"connection_ack"}"#);
+
+        let payload = sonic_rs::json!({ "user": "1", "scopes": ["read"] });
+        let ws::Message::Text(ack) = ServerMessage::ack_with_payload(payload.as_object()) else {
+            panic!("expected a text frame");
+        };
+        let ack: Value = sonic_rs::from_str(&ack).expect("valid json");
+        assert_eq!(
+            ack,
+            sonic_rs::json!({
+                "type": "connection_ack",
+                "payload": { "user": "1", "scopes": ["read"] },
+            })
+        );
+    }
+
+    #[test]
+    fn connection_init_payload_headers_come_from_its_headers_object_or_its_fields() {
+        let payload = ConnectionInitPayload::new(HashMap::from([
+            (
+                "headers".to_string(),
+                sonic_rs::json!({ "x-token": "abc", "x-n": 1 }),
+            ),
+            ("x-ignored".to_string(), Value::from("top-level")),
+        ]));
+        let headers = payload.headers();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.get("x-token").expect("from headers"), "abc");
+        assert_eq!(headers.get("x-n").expect("from headers"), "1");
+
+        let payload = ConnectionInitPayload::new(HashMap::from([
+            ("x-token".to_string(), Value::from("abc")),
+            ("x-flag".to_string(), Value::from(true)),
+            ("x-object".to_string(), sonic_rs::json!({ "a": 1 })),
+            ("x-null".to_string(), Value::new()),
+        ]));
+        let headers = payload.headers();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.get("x-token").expect("a field"), "abc");
+        assert_eq!(headers.get("x-flag").expect("a field"), "true");
+    }
+
+    fn close_frame(close: CloseCode) -> (u16, String) {
+        let ws::Message::Close(Some(reason)) = close.into() else {
+            panic!("expected a close frame with a reason");
+        };
+        (
+            reason.code.into(),
+            reason.description.expect("every close has a reason"),
+        )
+    }
+
+    #[test]
+    fn close_frames_carry_their_code_and_reason() {
+        assert_eq!(
+            close_frame(CloseCode::ConnectionInitTimeout),
+            (4408, "Connection initialisation timeout".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::Forbidden("Forbidden".into())),
+            (4403, "Forbidden".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::InternalServerError(None)),
+            (4500, "Internal Server Error".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::SubscriberAlreadyExists("1".into())),
+            (4409, "Subscriber for 1 already exists".to_string())
+        );
+    }
+
+    #[test]
+    fn close_reasons_fit_in_a_close_frame() {
+        let (_, reason) = close_frame(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
+        assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
+
+        let exact = "x".repeat(MAX_CLOSE_REASON_BYTES);
+        let (_, reason) = close_frame(CloseCode::Forbidden(exact.clone()));
+        assert_eq!(reason, exact, "a reason that fits is kept whole");
+
+        // "é" is two bytes, so 123 bytes would split the 62nd one
+        let (_, reason) = close_frame(CloseCode::Forbidden("é".repeat(100)));
+        assert_eq!(reason, "é".repeat(61));
     }
 }

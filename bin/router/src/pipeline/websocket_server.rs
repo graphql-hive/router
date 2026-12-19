@@ -3,13 +3,13 @@ use futures::StreamExt;
 use hive_console_sdk::agent::usage_agent::RequestDetails;
 use http::Method;
 use ntex::channel::oneshot;
-use ntex::http::{header::HeaderName, header::HeaderValue, HeaderMap};
+use ntex::http::HeaderMap;
 use ntex::router::Path;
 use ntex::rt;
 use ntex::service::{Ctx, Service};
 use ntex::url::Url;
 use ntex::web::{ws, HttpRequest, HttpResponse};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
@@ -19,11 +19,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn, Instrument};
 
+use crate::executor::executors::graphql_transport_ws::headers_from_fields;
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
     handshake_timeout, heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState,
+    HANDSHAKE_TIMEOUT,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest};
@@ -43,6 +45,7 @@ use crate::pipeline::header::{ResponseMode, SingleContentType, StreamContentType
 use crate::pipeline::operation::{
     execute_operation, OperationOutcome, OperationRequest, Transport,
 };
+use crate::pipeline::websocket_connection_init::{AcceptedConnectionInit, ConnectionInitHooks};
 use crate::schema_state::SchemaState;
 use crate::shared_state::{RouterSharedState, SharedRouterResponse};
 use crate::telemetry::logging::request_id::WithRequestIdentifiers;
@@ -121,6 +124,9 @@ struct WsConnectionService {
     pending_tasks: RefCell<Option<(oneshot::Receiver<()>, oneshot::Receiver<()>)>>,
     heartbeat_tx: RefCell<Option<oneshot::Sender<()>>>,
     conn_guard: RefCell<Option<ActiveClientConnectionGuard>>,
+    /// The plugins' `on_websocket_connection_init` hooks, `None` without plugins or when the
+    /// subprotocol was refused.
+    init_hooks: Option<ConnectionInitHooks>,
 }
 
 impl WsConnectionService {
@@ -160,6 +166,20 @@ impl WsConnectionService {
             }
         }
 
+        let init_hooks = match (
+            has_accepted_subprotocol,
+            &shared_state.plugins,
+            &plugin_context,
+        ) {
+            (true, Some(plugins), Some(context)) => Some(ConnectionInitHooks::new(
+                plugins.clone(),
+                context.clone(),
+                // the timeout the handshake timeout task waits, from about the same moment
+                tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
+            )),
+            _ => None,
+        };
+
         let (heartbeat_tx, heartbeat_rx) = oneshot::channel();
         let (acknowledged_tx, acknowledged_rx) = oneshot::channel();
 
@@ -177,6 +197,7 @@ impl WsConnectionService {
             pending_tasks: RefCell::new(Some((heartbeat_rx, acknowledged_rx))),
             heartbeat_tx: RefCell::new(Some(heartbeat_tx)),
             conn_guard: RefCell::new(conn_guard),
+            init_hooks,
         }
     }
 }
@@ -217,7 +238,10 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         frame: ws::Frame,
         ctx: Ctx<'_, Self, ws::WsSink>,
     ) -> Result<Self::Res, Self::Error> {
-        match parse_frame_to_text(frame, &self.state) {
+        if let Some(init_hooks) = &self.init_hooks {
+            init_hooks.record_received(&frame);
+        }
+        let response = match parse_frame_to_text(frame, &self.state) {
             Ok(text) => Ok(handle_text_frame(
                 text,
                 ctx.st().clone(),
@@ -230,6 +254,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 &self.ws_uri,
                 &self.ws_path,
                 &self.upgrade_headers,
+                self.init_hooks.as_ref(),
             )
             .await),
             Err(FrameNotParsedToText::Message(msg)) => Ok(Some(msg)),
@@ -238,10 +263,15 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 Ok(None)
             }
             Err(FrameNotParsedToText::None) => Ok(None),
+        };
+        if let (Some(init_hooks), Ok(message)) = (&self.init_hooks, &response) {
+            init_hooks.record_sent(message.as_ref());
         }
+        response
     }
 
     async fn shutdown(&self, _: Ctx<'_, Self, ws::WsSink>) {
+        let acknowledged = self.state.borrow().is_acknowledged();
         // stop heartbeat and handshake timeout tasks on shutdown
         if let Some(tx) = self.heartbeat_tx.borrow_mut().take() {
             let _ = tx.send(());
@@ -255,6 +285,24 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         self.state.borrow_mut().subscriptions.clear();
         // drop conn_guard here to decrement the connection counter
         self.conn_guard.borrow_mut().take();
+        // last, the connection is gone by now
+        if let Some(init_hooks) = &self.init_hooks {
+            init_hooks.run_end_callbacks(&self.request_context, acknowledged);
+        }
+    }
+}
+
+impl Drop for WsConnectionService {
+    fn drop(&mut self) {
+        // the end callbacks ran in `shutdown`, unless the connection was dropped without one
+        let Some(init_hooks) = &self.init_hooks else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let acknowledged = self.state.borrow().is_acknowledged();
+        init_hooks.run_end_callbacks(&self.request_context, acknowledged);
     }
 }
 
@@ -301,6 +349,7 @@ async fn handle_text_frame(
     ws_uri: &Url,
     ws_path: &Path<Url>,
     upgrade_headers: &HeaderMap,
+    init_hooks: Option<&ConnectionInitHooks>,
 ) -> Option<ws::Message> {
     // IMPORTANT: we intentionally check if a supergraph is selected this "late" because
     // browsers cannot interpret a rejected HTTP Upgrade request and will show a cryptic
@@ -337,10 +386,22 @@ async fn handle_text_frame(
                 return Some(CloseCode::TooManyInitialisationRequests.into());
             }
             state.borrow_mut().handshake_received = true;
-            state.borrow_mut().init_payload = payload;
+
+            let accepted = match init_hooks {
+                Some(init_hooks) => init_hooks.run(req, &sink, request_context, payload).await,
+                None => Some(AcceptedConnectionInit::without_hooks(payload)),
+            };
+            // `None`: a plugin closed the connection, the hooks timed out or the client is gone
+            let accepted = accepted?;
+
+            state.borrow_mut().init_payload = accepted.init_payload;
             state.borrow_mut().complete_handshake();
 
-            let _ = sink.send(ServerMessage::ack()).await;
+            let _ = sink
+                .send(ServerMessage::ack_with_payload(
+                    accepted.ack_payload.as_ref(),
+                ))
+                .await;
 
             debug!(target: targets::WEBSOCKET_SERVER, "websocket connection acknowledged");
 
@@ -820,56 +881,15 @@ async fn forward_early_response(
 /// values are included; nulls, arrays, objects and other non-primitive values
 /// are ignored.
 fn parse_headers_from_object(headers_obj: &sonic_rs::Object) -> HeaderMap {
-    let mut header_map = HeaderMap::new();
-
-    for (key, value) in headers_obj.iter() {
-        let Ok(name) = HeaderName::try_from(key as &str) else {
-            continue;
-        };
-        let header_value = if let Some(s) = value.as_str() {
-            HeaderValue::try_from(s).ok()
-        } else if let Some(b) = value.as_bool() {
-            Some(HeaderValue::from_static(if b { "true" } else { "false" }))
-        } else if let Some(n) = value.as_i64() {
-            Some(HeaderValue::from(n))
-        } else if let Some(n) = value.as_u64() {
-            Some(HeaderValue::from(n))
-        } else if let Some(f) = value.as_f64() {
-            // f64 has no HeaderValue::From impl, string alloc unavoidable
-            HeaderValue::try_from(f.to_string()).ok()
-        } else {
-            None // ignore nulls, arrays, objects
-        };
-        if let Some(val) = header_value {
-            header_map.insert(name, val);
-        }
-    }
-
-    header_map
+    headers_from_fields(headers_obj.iter())
 }
 
 fn parse_headers_from_connection_init_payload(
     payload: Option<&ConnectionInitPayload>,
 ) -> HeaderMap {
-    let mut header_map = HeaderMap::new();
-    if let Some(payload) = payload {
-        // First check if there's a nested "headers" object
-        if let Some(headers_prop) = payload.fields.get("headers") {
-            if let Some(headers_obj) = headers_prop.as_object() {
-                header_map = parse_headers_from_object(headers_obj);
-                return header_map;
-            }
-        }
-
-        // If no nested "headers" object, treat all top-level fields as potential headers
-        // Convert the entire fields HashMap to a sonic_rs::Object
-        let mut obj = sonic_rs::Object::new();
-        for (k, v) in payload.fields.iter() {
-            obj.insert(k, v.clone());
-        }
-        header_map = parse_headers_from_object(&obj);
-    }
-    header_map
+    payload
+        .map(ConnectionInitPayload::headers)
+        .unwrap_or_default()
 }
 
 fn parse_headers_from_extensions(extensions: Option<&HashMap<String, Value>>) -> HeaderMap {

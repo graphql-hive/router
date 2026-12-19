@@ -10,6 +10,7 @@ pub mod on_query_plan;
 pub mod on_subgraph_execute;
 pub mod on_subgraph_http_request;
 pub mod on_supergraph_load;
+pub mod on_websocket_connection_init;
 
 mod sealed {
     pub trait Sealed {}
@@ -27,6 +28,7 @@ pub struct OnExecute;
 pub struct OnSubgraphExecute;
 pub struct OnSubgraphHttp;
 pub struct OnGraphqlError;
+pub struct OnWebSocketConnectionInit;
 
 impl sealed::Sealed for OnGraphqlAnalysis {}
 impl sealed::Sealed for OnHttpRequest {}
@@ -38,6 +40,7 @@ impl sealed::Sealed for OnExecute {}
 impl sealed::Sealed for OnSubgraphExecute {}
 impl sealed::Sealed for OnSubgraphHttp {}
 impl sealed::Sealed for OnGraphqlError {}
+impl sealed::Sealed for OnWebSocketConnectionInit {}
 
 impl HookMarker for OnGraphqlAnalysis {}
 impl HookMarker for OnHttpRequest {}
@@ -49,3 +52,4 @@ impl HookMarker for OnExecute {}
 impl HookMarker for OnSubgraphExecute {}
 impl HookMarker for OnSubgraphHttp {}
 impl HookMarker for OnGraphqlError {}
+impl HookMarker for OnWebSocketConnectionInit {}

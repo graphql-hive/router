@@ -18,6 +18,9 @@ use crate::executor::{
             OnSubgraphHttpRequestHookPayload, OnSubgraphHttpRequestHookResult,
         },
         on_supergraph_load::{OnSupergraphLoadStartHookPayload, OnSupergraphLoadStartHookResult},
+        on_websocket_connection_init::{
+            OnWebSocketConnectionInitStartHookPayload, OnWebSocketConnectionInitStartHookResult,
+        },
     },
     response::graphql_error::GraphQLError,
 };
@@ -464,6 +467,13 @@ pub trait RouterPlugin: Send + Sync + 'static {
         payload.proceed()
     }
     #[inline]
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        start_payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
+        start_payload.proceed()
+    }
+    #[inline]
     async fn on_shutdown<'exec>(&'exec self) {}
 }
 
@@ -513,6 +523,14 @@ pub trait DynRouterPlugin: Send + Sync + 'static {
         &'req self,
         payload: OnGraphQLErrorHookPayload<'req>,
     ) -> OnGraphQLErrorHookResult<'req>;
+    // the only method here with a default: this trait is public, so a new required method would
+    // break code that implements it directly instead of `RouterPlugin`
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        start_payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
+        start_payload.proceed()
+    }
     async fn on_shutdown<'exec>(&'exec self);
 }
 
@@ -596,6 +614,13 @@ where
         payload: OnGraphQLErrorHookPayload<'req>,
     ) -> OnGraphQLErrorHookResult<'req> {
         RouterPlugin::on_graphql_error(self, payload)
+    }
+    #[inline]
+    async fn on_websocket_connection_init<'exec>(
+        &'exec self,
+        start_payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+    ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
+        RouterPlugin::on_websocket_connection_init(self, start_payload).await
     }
     #[inline]
     async fn on_shutdown<'exec>(&'exec self) {
