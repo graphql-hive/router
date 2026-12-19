@@ -11,6 +11,28 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
+/// The request for a subgraph fetch, including subscription setup. The hook runs for every
+/// query and mutation fetch, and once when the router subscribes to the subgraph a subscription
+/// starts with, never for each event. [`Self::is_subscription`] tells the two apart.
+///
+/// For a subscription:
+/// - request changes apply, and the router calls `subscribe` on the executor the plugins leave,
+///   so replacing `executor` replaces where the events come from.
+/// - a response from `end_with_response` is the subscription's only event, then it completes,
+///   without contacting the subgraph. Earlier end callbacks run over it.
+/// - otherwise end callbacks don't run: not when the stream is created, not for its events and
+///   not when it completes.
+/// - the fetches to other subgraphs that resolve each event (or a plugin's response) don't run
+///   this hook.
+/// - over a pooled subgraph WebSocket (`reuse_connections`, the default), only the subscription
+///   that opens a connection sends its headers in `connection_init`. The pool key is
+///   `execution_request.connection_fingerprint`, which a plugin can set with
+///   [`ConnectionFingerprint::from_hash`](crate::executor::executors::common::ConnectionFingerprint::from_hash)
+///   to give each identity its own connections.
+/// - with inbound request deduplication on, identical subscriptions share one leader, and the
+///   hook only runs for it.
+/// - when the router can't resolve the subgraph's endpoint or build its subscription executor,
+///   the subscription fails before the hook runs, so a plugin can't stand in for that executor.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.
@@ -32,10 +54,16 @@ pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The name of the subgraph for which the execution is happening.
     pub subgraph_name: &'exec str,
     /// The executor instance that will be used to execute the query plan for the incoming GraphQL request.
+    /// For a subscription, it's the subgraph's subscription executor and its `subscribe` is called.
     pub executor: SubgraphExecutorBoxedArc,
 
     /// The execution request object that contains all the details about the execution such as the query plan, variables, etc.
     pub execution_request: SubgraphExecutionRequest<'exec>,
+
+    /// `true` when the router sets up a subscription with this request, and calls the executor's
+    /// `subscribe`. `false` for a fetch the router calls `execute` for: a query or mutation, or
+    /// an entity fetch.
+    pub is_subscription: bool,
 }
 
 impl<'exec> StartHookPayload<OnSubgraphExecuteEndHookPayload<'exec>, SubgraphResponse<'exec>>

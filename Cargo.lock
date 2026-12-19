@@ -2008,6 +2008,8 @@ name = "e2e"
 version = "0.0.1"
 dependencies = [
  "arc-swap",
+ "async-graphql",
+ "async-graphql-axum",
  "async-trait",
  "axum",
  "axum-server",

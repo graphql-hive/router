@@ -1,3 +1,4 @@
+pub mod connection_init_log;
 pub mod coprocessor;
 pub mod mock_subgraphs;
 pub mod otel;

@@ -24,7 +24,8 @@ members = [
   "custom_logger_correlation",
   "dedupe_partition",
   "custom_policy",
-  "embedded_axum"
+  "embedded_axum",
+  "subscription_event_limit"
 ]
 
 [workspace.dependencies]
