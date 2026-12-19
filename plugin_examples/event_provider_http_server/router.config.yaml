@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=../../router-config.schema.json
+supergraph:
+  source: file
+  path: ../../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
+subscriptions:
+  enabled: true
+websocket:
+  enabled: true
+event_providers:
+  bus: { kind: plugin, plugin: event_provider_http_server }
+plugins:
+  event_provider_http_server:
+    enabled: true
+    config: {}
