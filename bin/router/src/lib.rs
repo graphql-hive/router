@@ -98,6 +98,7 @@ use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTrack
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
 use crate::telemetry::metrics::http_server_metrics::ResponseFacts;
+use crate::telemetry::metrics::provider_metrics::ProviderMetrics;
 use crate::telemetry::{
     logging::{summary, targets},
     traces::spans::http_request::HttpServerRequestSpan,
@@ -877,6 +878,11 @@ pub(crate) async fn configure_app(
         bg_tasks_manager,
         &mut event_providers,
     )?;
+    if let Some(meter) = telemetry_context.meter() {
+        for (name, provider) in &mut event_providers {
+            *provider = ProviderMetrics::wrap(meter, name, provider.clone());
+        }
+    }
 
     let active_subscriptions =
         ActiveSubscriptions::new(router_config.subscriptions.broadcast_capacity);
