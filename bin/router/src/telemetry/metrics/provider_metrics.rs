@@ -47,6 +47,7 @@ impl ProviderMetrics {
             names::EVENT_PROVIDERS_CHANNELS_ACTIVE,
             names::EVENT_PROVIDERS_LISTENERS_ACTIVE,
             names::EVENT_PROVIDERS_MESSAGES_RECEIVED_TOTAL,
+            names::EVENT_PROVIDERS_UNSUBSCRIBE_DURATION,
         ] {
             debug_assert_attrs(metric, &attrs);
         }
@@ -70,12 +71,12 @@ impl ProviderMetrics {
                 .build(),
             subscribe_duration: meter
                 .f64_histogram(names::EVENT_PROVIDERS_SUBSCRIBE_DURATION)
-                .with_description("Time spent subscribing to an event provider, by outcome.")
+                .with_description("Time spent subscribing to an event provider, by result.")
                 .with_unit(units::SECONDS)
                 .build(),
             unsubscribe_duration: meter
                 .f64_histogram(names::EVENT_PROVIDERS_UNSUBSCRIBE_DURATION)
-                .with_description("Time spent dropping an event provider stream, by outcome.")
+                .with_description("Time spent dropping an event provider stream.")
                 .with_unit(units::SECONDS)
                 .build(),
         };
@@ -83,14 +84,6 @@ impl ProviderMetrics {
             provider,
             metrics: Arc::new(metrics),
         })
-    }
-
-    fn outcome_attrs(&self, succeeded: bool) -> [KeyValue; 2] {
-        let outcome = if succeeded { "success" } else { "error" };
-        [
-            self.attrs[0].clone(),
-            KeyValue::new(labels::OUTCOME, outcome),
-        ]
     }
 }
 
@@ -108,7 +101,13 @@ struct SubscribeTimer<'a> {
 
 impl Drop for SubscribeTimer<'_> {
     fn drop(&mut self) {
-        let attrs = self.metrics.outcome_attrs(self.succeeded);
+        let attrs = [
+            self.metrics.attrs[0].clone(),
+            KeyValue::new(
+                labels::RESULT,
+                if self.succeeded { "success" } else { "error" },
+            ),
+        ];
         #[cfg(debug_assertions)]
         debug_assert_attrs(names::EVENT_PROVIDERS_SUBSCRIBE_DURATION, &attrs);
         self.metrics
@@ -175,28 +174,22 @@ impl Drop for MeteredStream {
         let metrics = &self.metrics;
         let started = Instant::now();
         drop(self.stream.take());
-        let elapsed = started.elapsed();
-        let attrs = metrics.outcome_attrs(true);
-        #[cfg(debug_assertions)]
-        debug_assert_attrs(names::EVENT_PROVIDERS_UNSUBSCRIBE_DURATION, &attrs);
         metrics
             .unsubscribe_duration
-            .record(elapsed.as_secs_f64(), &attrs);
+            .record(started.elapsed().as_secs_f64(), &metrics.attrs);
 
         metrics
             .listeners
             .add(-(self.channels.len() as i64), &metrics.attrs);
         for channel in &self.channels {
-            if metrics
-                .channel_counts
-                .remove_if_mut(channel, |_, count| {
-                    *count -= 1;
-                    *count == 0
-                })
-                .is_some()
-            {
-                metrics.channels.add(-1, &metrics.attrs);
-            }
+            metrics.channel_counts.remove_if_mut(channel, |_, count| {
+                *count -= 1;
+                let last = *count == 0;
+                if last {
+                    metrics.channels.add(-1, &metrics.attrs);
+                }
+                last
+            });
         }
     }
 }
@@ -295,11 +288,7 @@ mod tests {
         let slow = EventSubscription::new(&channels, "slow");
         assert!(probe.bus.subscribe(&offline).await.is_err());
         assert!(probe.bus.subscribe(&slow).now_or_never().is_none());
-        probe.assert_metric(
-            "subscribe.duration",
-            2,
-            &[KeyValue::new("outcome", "error")],
-        );
+        probe.assert_metric("subscribe.duration", 2, &[KeyValue::new("result", "error")]);
     }
 
     #[tokio::test]
@@ -330,8 +319,11 @@ mod tests {
         drop(second);
         active(0, 0);
         probe.assert_metric("messages.received_total", 2, &[]);
-        let success = [KeyValue::new("outcome", "success")];
-        probe.assert_metric("subscribe.duration", 3, &success);
-        probe.assert_metric("unsubscribe.duration", 3, &success);
+        probe.assert_metric(
+            "subscribe.duration",
+            3,
+            &[KeyValue::new("result", "success")],
+        );
+        probe.assert_metric("unsubscribe.duration", 3, &[]);
     }
 }

@@ -50,6 +50,55 @@ mod subscription_metrics_e2e_tests {
     }
 
     #[ntex::test]
+    async fn event_provider_metrics_count_listeners_and_delivered_messages() {
+        use crate::events::{publish_when_ready, CONFIG};
+        use crate::testkit::event_provider::EventProviderHttpServerPlugin;
+
+        let collector = OtlpCollector::start().await.unwrap();
+        let router = TestRouter::builder()
+            .register_plugin::<EventProviderHttpServerPlugin>()
+            .inline_config(format!(
+                "{CONFIG}\n{}",
+                otlp_metrics_config(&collector.http_metrics_endpoint())
+            ))
+            .build()
+            .start()
+            .await;
+        let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+        let mut stream = client
+            .subscribe(
+                SubscribePayload {
+                    query: "subscription { updates(ids: [7]) { id } }".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        publish_when_ready(&router, "quote:7", r#"{"id":7}"#.into()).await;
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        wait_for_metrics_export().await;
+        let metrics = collector.metrics_view().await;
+        let attrs = [(labels::EVENT_PROVIDER_NAME, "bus")];
+        assert_eq!(
+            metrics.latest_counter("hive.router.event_providers.listeners.active", &attrs),
+            1.0
+        );
+        assert_eq!(
+            metrics.latest_counter(
+                "hive.router.event_providers.messages.received_total",
+                &attrs
+            ),
+            1.0
+        );
+    }
+
+    #[ntex::test]
     async fn sse_subscription_lifecycle_metrics_return_to_zero() {
         let otlp_collector = OtlpCollector::start()
             .await
