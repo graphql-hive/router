@@ -76,6 +76,7 @@ plugins:
 - Providers live for the lifetime of the router. Reloads and plugin-selected supergraphs share the same instances. A reference to an unknown provider prevents the new supergraph from activating.
 - Slow downstream fetches can fill `subscriptions.subgraph_buffer_capacity`. By default, the router drops incoming messages without ending the subscription. Each drop increments `hive.router.subscriptions.subgraphs.dropped_messages_total` for the `events` transport.
 - For snapshots, set `subscriptions.subgraph_buffer_overflow: drop_oldest` and `subscriptions.subgraph_buffer_capacity: 1` to keep only the latest pending message across all channels of a subscription.
+- An event subgraph is a synthetic subgraph. `subscriptions.broadcast_capacity`, `subgraph_buffer_capacity`, `subgraph_buffer_overflow` and the `traffic_shaping` timeout and circuit breaker for its name apply to it like to any subgraph. `subscriptions.callback` and `subscriptions.websocket` don't, because the provider is its transport.
 - Clients use the existing subscription transports. Do not link the Apollo Connect spec in an event subgraph. `@connect` still does not support subscriptions.
 
 ## Behavior
