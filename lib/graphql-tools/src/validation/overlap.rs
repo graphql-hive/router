@@ -74,7 +74,9 @@ struct Cx<'v, 'x, 'a> {
 
 impl<'x, 'a> Overlap<'x, 'a> {
     pub fn within(&mut self, v: &mut V<'x, 'a>, parent: u32, r: Range) {
-        if self.clear.contains(&(parent, r)) || self.quick(v, parent, r) {
+        // documents with spreads always take the walk below, skip the lookups
+        let quick = v.d.spreads.is_empty();
+        if quick && (self.clear.contains(&(parent, r)) || self.quick(v, parent, r)) {
             return;
         }
         let mut visited = Vec::new();
@@ -326,9 +328,6 @@ impl<'x, 'a> Overlap<'x, 'a> {
     fn quick(&mut self, v: &V<'x, 'a>, parent: u32, r: Range) -> bool {
         #[cfg(test)]
         if PAIRWISE_ONLY.with(|x| x.get()) {
-            return false;
-        }
-        if !v.d.spreads.is_empty() {
             return false;
         }
         let mut q = Quick {
