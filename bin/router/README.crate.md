@@ -53,14 +53,14 @@ async fn main() -> Result<(), RouterInitError> {
 
 The router's TLS is [rustls](https://docs.rs/rustls), and the crate has a feature for each of its crypto backends, named as rustls names them:
 
-- `aws-lc-rs`, on by default: AWS-LC, which the router's binary and Docker image use.
+- `aws-lc-rs`, on by default: AWS-LC, which the router's binary and Docker image use. That build has no `ring` in it.
 - `ring`: [`ring`](https://docs.rs/ring). Without the default features, the build has no AWS-LC in it:
 
   ```toml
   hive-router = { version = "0.3", default-features = false, features = ["ring"] }
   ```
 
-One of the two has to be on. `init_rustls_crypto_provider()` installs the one the crate is built with, and AWS-LC when it's built with both. An application can install another rustls provider instead, and the router's TLS uses it.
+One of the two has to be on. `init_rustls_crypto_provider()` installs the one the crate is built with, and AWS-LC when it's built with both. An application can install another rustls provider instead, and the router's TLS uses it. The process needs one before the router starts: without it, `router_entrypoint` fails with `RouterInitError::NoCryptoProvider`, and `RouterBuilder::build` with `RouterBuildError::NoCryptoProvider`.
 
 - To learn more about the router itself, see the [router documentation](https://the-guild.dev/graphql/hive/docs/router).
 - To learn how to extend the router, see the [extensibility guide](https://the-guild.dev/graphql/hive/docs/router/guides/extending-the-router).

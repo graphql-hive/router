@@ -151,6 +151,7 @@ fn main() {
         },
     ];
 
+    hive_router::init_rustls_crypto_provider();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

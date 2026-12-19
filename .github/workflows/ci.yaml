@@ -150,20 +150,29 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           components: clippy
-      # A dependency can turn AWS-LC back on with a feature of its own, on any target.
-      - name: no AWS-LC in the build
+      # A dependency can turn the other backend on with a feature of its own, on any target.
+      - name: one crypto backend in each build
         run: |
           tree() { cargo tree --color never -p hive-router --edges normal,build --target all "$@"; }
           tree --prefix none --no-default-features --features ring > "$RUNNER_TEMP/ring.txt"
           tree --prefix none > "$RUNNER_TEMP/default.txt"
-          # the default build has AWS-LC in it, so the search that follows is able to find it
+          # each build has its own backend in it, so the searches that follow are able to find one
           if ! grep -q '^aws-lc-sys ' "$RUNNER_TEMP/default.txt"; then
             echo "::error::aws-lc-sys isn't in the default build of hive-router, so this check can't tell that the ring build is free of it"
+            exit 1
+          fi
+          if ! grep -q '^ring ' "$RUNNER_TEMP/ring.txt"; then
+            echo "::error::ring isn't in the ring build of hive-router, so this check can't tell that the default build is free of it"
             exit 1
           fi
           if grep '^aws-lc' "$RUNNER_TEMP/ring.txt"; then
             echo "::error::hive-router depends on AWS-LC when built with the ring feature alone"
             tree --no-default-features --features ring --invert aws-lc-rs || true
+            exit 1
+          fi
+          if grep '^ring ' "$RUNNER_TEMP/default.txt"; then
+            echo "::error::hive-router depends on ring when built with its default features"
+            tree --invert ring || true
             exit 1
           fi
       - name: cargo clippy
