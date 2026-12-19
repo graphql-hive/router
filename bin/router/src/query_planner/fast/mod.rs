@@ -4132,6 +4132,158 @@ type Query @join__type(graph: A) { marker: String price: Int }
     const USERS_DEFER: &str = "{ users { id ... @defer { name } } }";
 
     #[test]
+    fn deferred_ready_siblings_share_one_update() {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let fast = PlannerSchemas::new(r#"
+          schema { query: Query }
+          enum join__Graph { A @join__graph(name:"a", url:"") B @join__graph(name:"b", url:"") C @join__graph(name:"c", url:"") }
+          type Query @join__type(graph:A) @join__type(graph:B) @join__type(graph:C) {
+            slow:Int @join__field(graph:A) a:Int @join__field(graph:B) b:Int @join__field(graph:C)
+          }
+        "#).unwrap();
+        let q = parse("{ slow ... @defer { a } ... @defer { b } }");
+        let program = fast
+            .program(&input(&q, &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut requests = vec![];
+        run.prepare_ready_requests(&mut requests);
+        assert_eq!(requests.len(), 3);
+        requests.sort_by_key(|r| String::from_utf8_lossy(&r.body).contains("slow"));
+        let mut out = vec![];
+        for r in requests {
+            let service = &program.requests[run.request_of(r.ticket) as usize].sg_name;
+            let data = match service.as_ref() {
+                "a" => r#"{"data":{"slow":0}}"#,
+                "b" => r#"{"data":{"a":1}}"#,
+                "c" => r#"{"data":{"b":2}}"#,
+                _ => unreachable!(),
+            };
+            run.complete(r.ticket, bytes::Bytes::from_static(data.as_bytes()));
+            parts.step(&mut run, None, &mut out);
+        }
+        assert_eq!(out.len(), 1);
+        assert!(parts.ready);
+        assert!(parts.step(&mut run, None, &mut out));
+        assert_eq!(out.len(), 2);
+        let update = String::from_utf8(out.pop().unwrap()).unwrap();
+        assert!(
+            update.contains("\"a\":1")
+                && update.contains("\"b\":2")
+                && update.contains("\"hasNext\":false"),
+            "{update}"
+        );
+    }
+
+    #[test]
+    fn deferred_status_stays_with_its_hook_batch() {
+        let (body, passes) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[],
+            vec![],
+            |errors| errors.extend([user_error(0, "name"), user_error(1, "name")]),
+            |e| {
+                if e.message == "error1" {
+                    e.path = user_error(1, "id").path
+                }
+            },
+            |_| {},
+        );
+        assert!(
+            body.find("error1").unwrap() < body.find("incremental").unwrap(),
+            "{body}"
+        );
+        assert_eq!(passes, [(false, vec!["error0".into(), "error1".into()])]);
+    }
+
+    #[test]
+    fn deferred_hooks_visit_held_before_primary() {
+        let (_, passes) = hooked_run(ME_AND_NAME, USERS_DEFER, users_reply, &[], |errors| {
+            errors.extend([user_error(0, "id"), user_error(1, "name")]);
+        });
+        assert_eq!(
+            passes,
+            [
+                (false, vec!["error1".into()]),
+                (true, vec!["error0".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn deferred_primary_error_order() {
+        let sdl = ME_AND_NAME.replace("me: User", "color: Color me: User")
+            + "\nenum Color @join__type(graph:A) { RED BLUE }";
+        let (body, _) = hooked_run(
+            &sdl,
+            "{ color users { id ... @defer { name } } }",
+            |b| {
+                if b.contains("_entities") {
+                    users_reply(b)
+                } else {
+                    r#"{"data":{"color":"OLD","users":[{"__typename":"User","id":"1"}]}}"#
+                }
+            },
+            &[],
+            |errors| errors.push(user_error(0, "id")),
+        );
+        assert!(
+            body.find("error0").unwrap() < body.find("not a valid enum value").unwrap(),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn deferred_enum_errors_check_linear_number_of_paths() {
+        use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat, MATCHES};
+        let fast = PlannerSchemas::new(
+            r#"
+          schema { query: Query }
+          enum join__Graph { A @join__graph(name:"a", url:"") }
+          type Query @join__type(graph:A) { users:[User] }
+          type User @join__type(graph:A) { id:ID name:Color }
+          enum Color @join__type(graph:A) { RED BLUE }
+        "#,
+        )
+        .unwrap();
+        let program = fast
+            .program(
+                &input(&parse(USERS_DEFER), &[], true),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut requests = vec![];
+        run.prepare_ready_requests(&mut requests);
+        assert_eq!(requests.len(), 1);
+        let users = vec![r#"{"id":"1","name":"OLD"}"#; 10_000].join(",");
+        run.complete(
+            requests.pop().unwrap().ticket,
+            format!(r#"{{"data":{{"users":[{users}]}}}}"#).into(),
+        );
+        for hooked in [false, true] {
+            let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+            let mut out = vec![];
+            MATCHES.set(0);
+            assert!(!parts.step(&mut run, None, &mut out));
+            let hooks = Hooks {
+                primary: &mut |_, _, _, _| unreachable!(),
+                error: &mut |e, status| (e, status),
+            };
+            assert!(parts.step(&mut run, hooked.then_some(hooks), &mut out));
+            let data = String::from_utf8(out.pop().unwrap()).unwrap();
+            assert_eq!(data.matches("not a valid enum value").count(), 10_000);
+            assert!(data.contains(r#""path":["users",9999,"name"]"#));
+            assert!(MATCHES.get() <= 40_000);
+        }
+    }
+
+    #[test]
     fn mutation_fallback_guards_keep_written_order() {
         let sdl = r#"
           schema { query: Query mutation: Mutation }
@@ -4277,6 +4429,13 @@ type Query @join__type(graph: A) { marker: String price: Int }
         );
         let mut payloads = vec![];
         parts.step(&mut run, None, &mut payloads);
+        if parts.ready {
+            assert!(parts.step(&mut run, None, &mut payloads));
+            return (
+                payloads.len(),
+                String::from_utf8(payloads.pop().unwrap()).unwrap(),
+            );
+        }
         let timeout = parts.fail_pending(
             &program,
             make_run,
@@ -4293,11 +4452,11 @@ type Query @join__type(graph: A) { marker: String price: Int }
     }
 
     #[test]
-    fn ready_deferred_data_waits_for_the_next_poll() {
+    fn ready_deferred_data_survives_deadline_between_reads() {
         let (sent, body) = timeout_after_head(true, "name");
-        assert_eq!(sent, 1);
+        assert_eq!(sent, 2);
         assert!(
-            body.contains("timeout") && !body.contains("\"data\""),
+            !body.contains("timeout") && body.contains(r#""name":"a""#),
             "{body}"
         );
     }

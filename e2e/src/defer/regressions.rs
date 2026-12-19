@@ -611,17 +611,34 @@ async fn two_defers_share_a_failing_field() {
         &["two"],
     )
     .await;
-    let parts = setup
-        .run(
+    let mut run = setup
+        .send(
             r#"{ f_d530a496b9429b00: f_d3909865adb294bf { f_d9ee707ed3090974: f_61470ae6d2052e69 ... @defer(label: "s_0c0781aabff979d7") { f_6c11f64099b60e57: f_d9e05c2d971e2420 f_e94ac4f362e52199 } ... @defer(label: "s_77d5c81132274493") { f_6c11f64099b60e57: f_d9e05c2d971e2420 } } }"#,
             None,
-            Plain::Skip,
         )
         .await;
+    // Whichever sibling arrives first delivers the shared field. Check it
+    // there, then snapshot the rest of each fragment independently.
+    assert_eq!(run.parts.len(), 3);
+    let first = &mut run.parts[1];
+    let entries = first["incremental"].as_array_mut().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (entry, (i, value)) in entries.iter_mut().zip([(0, "one"), (2, "three")]) {
+        let id = entry["id"].as_str().unwrap().parse::<usize>().unwrap();
+        assert!(id == i || id == i + 3);
+        let data = entry["data"].as_object_mut().unwrap();
+        assert_eq!(data.remove("f_6c11f64099b60e57"), Some(json!(value)));
+    }
+    if entries.iter().all(|e| e["data"] == json!({})) {
+        first.as_object_mut().unwrap().remove("incremental");
+    }
+    let mut lines = canonical_parts(&run.parts);
+    lines.extend(run.text.lines().skip(run.parts.len()).map(str::to_owned));
+    let parts = lines.join("\n");
     assert_snapshot!(parts, @r#"
     {"data":{"f_d530a496b9429b00":[{"f_d9ee707ed3090974":"one"},{"f_d9ee707ed3090974":"two"},{"f_d9ee707ed3090974":"three"}]},"pending":[{"id":"0","path":["f_d530a496b9429b00",0],"label":"s_0c0781aabff979d7"},{"id":"1","path":["f_d530a496b9429b00",1],"label":"s_0c0781aabff979d7"},{"id":"2","path":["f_d530a496b9429b00",2],"label":"s_0c0781aabff979d7"},{"id":"3","path":["f_d530a496b9429b00",0],"label":"s_77d5c81132274493"},{"id":"4","path":["f_d530a496b9429b00",1],"label":"s_77d5c81132274493"},{"id":"5","path":["f_d530a496b9429b00",2],"label":"s_77d5c81132274493"}],"hasNext":true}
     {"completed":[{"id":"3"},{"id":"4","errors":[{"message":"Unexpected error","path":["f_d530a496b9429b00",1],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"g_cef27d63ccf35884","affectedPath":"f_d530a496b9429b00.@"}}]},{"id":"5"}]}
-    {"incremental":[{"id":"0","data":{"f_6c11f64099b60e57":"one","f_e94ac4f362e52199":"one"}},{"id":"2","data":{"f_6c11f64099b60e57":"three","f_e94ac4f362e52199":"three"}}],"completed":[{"id":"0"},{"id":"1","errors":[{"message":"Unexpected error","path":["f_d530a496b9429b00",1],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"g_cef27d63ccf35884","affectedPath":"f_d530a496b9429b00.@"}}]},{"id":"2"}]}
+    {"incremental":[{"id":"0","data":{"f_e94ac4f362e52199":"one"}},{"id":"2","data":{"f_e94ac4f362e52199":"three"}}],"completed":[{"id":"0"},{"id":"1","errors":[{"message":"Unexpected error","path":["f_d530a496b9429b00",1],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"g_cef27d63ccf35884","affectedPath":"f_d530a496b9429b00.@"}}]},{"id":"2"}]}
     g_b23f0141d00dbffa: {f_d530a496b9429b00:f_d3909865adb294bf{f_d9ee707ed3090974:f_61470ae6d2052e69 __typename f_61470ae6d2052e69}}
     g_cef27d63ccf35884: query($representations:[_Any!]!){_entities(representations:$representations){...on T_0a7d72663b6a2897{f_6c11f64099b60e57:f_d9e05c2d971e2420 f_e94ac4f362e52199}}} {"representations":[{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"one"},{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"two"},{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"three"}]}
     g_cef27d63ccf35884: query($representations:[_Any!]!){_entities(representations:$representations){...on T_0a7d72663b6a2897{f_6c11f64099b60e57:f_d9e05c2d971e2420}}} {"representations":[{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"one"},{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"two"},{"__typename":"T_0a7d72663b6a2897","f_61470ae6d2052e69":"three"}]}

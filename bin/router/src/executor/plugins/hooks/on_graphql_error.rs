@@ -25,8 +25,11 @@ pub struct OnGraphQLErrorHookPayload<'req> {
     /// }
     /// ```
     pub error: GraphQLError,
-    /// The HTTP status code that will be sent in the response for this error.
-    /// The plugin can modify the status code before proceeding.
+    /// The status carries from one error to the next within a batch. For incremental
+    /// responses we visit held errors first, then primary execution errors, then
+    /// errors found while writing the response. Each batch starts at 200 and keeps
+    /// arrival order. Only the primary execution batch sets the HTTP status.
+    /// Editing a path moves the error without changing its status batch.
     /// Example:
     /// ```
     /// fn on_graphql_error<'req>(

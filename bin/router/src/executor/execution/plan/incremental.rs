@@ -121,6 +121,9 @@ pub(crate) async fn defer_query_plan(
             )
         });
         let cost_so_far = std::sync::atomic::AtomicU64::new(0);
+        // Shared by the two futures polled on this task. A read can drain
+        // ready data after the deadline, but can't wait for another answer.
+        let ready = std::sync::atomic::AtomicBool::new(false);
         let mut progress = one_run(|run, last, bodies, headers, cost| {
             if by_subgraph {
                 cost_so_far.store(cost, std::sync::atomic::Ordering::Relaxed);
@@ -128,7 +131,10 @@ pub(crate) async fn defer_query_plan(
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
-            if sent && d.deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            if sent
+                && !incremental.ready
+                && d.deadline.is_some_and(|at| std::time::Instant::now() >= at)
+            {
                 // The timer owns the timeout payload.
                 return Poll::Pending;
             }
@@ -204,6 +210,7 @@ pub(crate) async fn defer_query_plan(
                 std::sync::atomic::Ordering::Relaxed,
             );
             if let Some(body) = payloads.pop() {
+                ready.store(incremental.ready, std::sync::atomic::Ordering::Relaxed);
                 let mut head = part(body);
                 head.status = incremental.status;
                 let _ = tx.unbounded_send(Ok(head));
@@ -242,6 +249,9 @@ pub(crate) async fn defer_query_plan(
                     deadline.saturating_duration_since(std::time::Instant::now()),
                 );
                 let timer = std::future::poll_fn(|cx| {
+                    if ready.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Poll::Pending;
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Poll::Ready(());
                     }
@@ -249,7 +259,7 @@ pub(crate) async fn defer_query_plan(
                 });
                 let executed = Box::pin(executed);
                 let raced = futures::future::select(timer, executed).await;
-                // the timer goes first, when both are done the deadline wins
+                // The timer goes first when we're waiting for data.
                 let finished = settled(raced);
                 let Some(executed) = finished else {
                     let error = crate::pipeline::error::PipelineError::from(
@@ -314,8 +324,7 @@ pub(crate) async fn defer_query_plan(
     let run = run
         .instrument(tracing::Span::current())
         .instrument(operation_span);
-    // A progress callback that sent a part yields here. Only the next read
-    // polls the timer and the run again, even if another part is ready.
+    // A progress callback that sent a part yields until the next read.
     let mut run = Box::pin(run.fuse());
     let mut stream = futures::stream::poll_fn(move |cx| {
         let _ = run.poll_unpin(cx);

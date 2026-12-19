@@ -364,10 +364,22 @@ async fn me_defer_fragment_spread() {
 #[ntex::test]
 async fn top_sibling_defers() {
     let d = check(r#"{ topProducts(first: 2) { upc ... @defer { name price } ... @defer { inStock } reviews { id } } }"#).await;
-    assert_snapshot!(d.text, @r#"
+    // Both siblings can finish before reviews. Snapshot their entries together
+    // whether they arrived in one update or two.
+    let mut update = serde_json::json!({});
+    for key in ["incremental", "completed"] {
+        let mut entries: Vec<_> = d.parts[1..]
+            .iter()
+            .flat_map(|p| p[key].as_array().unwrap())
+            .collect();
+        entries.sort_by_key(|e| e["id"].as_str().unwrap());
+        update[key] = serde_json::json!(entries);
+    }
+    let mut lines = vec![d.parts[0].to_string(), update.to_string()];
+    lines.extend(d.text.lines().skip(d.parts.len()).map(str::to_owned));
+    assert_snapshot!(lines.join("\n"), @r#"
     {"data":{"topProducts":[{"upc":"1","reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]},{"upc":"2","reviews":[{"id":"5"},{"id":"6"},{"id":"7"},{"id":"8"}]}]},"pending":[{"id":"0","path":["topProducts",0]},{"id":"1","path":["topProducts",1]},{"id":"2","path":["topProducts",0]},{"id":"3","path":["topProducts",1]}],"hasNext":true}
-    {"incremental":[{"id":"2","data":{"inStock":true}},{"id":"3","data":{"inStock":false}}],"completed":[{"id":"2"},{"id":"3"}]}
-    {"incremental":[{"id":"0","data":{"name":"Table","price":899}},{"id":"1","data":{"name":"Couch","price":1299}}],"completed":[{"id":"0"},{"id":"1"}]}
+    {"incremental":[{"id":"0","data":{"name":"Table","price":899}},{"id":"1","data":{"name":"Couch","price":1299}},{"id":"2","data":{"inStock":true}},{"id":"3","data":{"inStock":false}}],"completed":[{"id":"0"},{"id":"1"},{"id":"2"},{"id":"3"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
     products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":2}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name price}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}

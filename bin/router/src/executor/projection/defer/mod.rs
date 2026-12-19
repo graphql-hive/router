@@ -5,7 +5,7 @@
 //! a fragment applies to (`ObjectLayout::anchors`) is announced as a pending part.
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::{write_cell_raw, OperationRun};
+use crate::executor::execution::plan::{write_cell_raw, OperationRun, PathSeg};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout, NO_DUP};
 use crate::executor::projection::response::{
@@ -39,8 +39,7 @@ pub enum IncrementalFormat {
 /// An object a deferred fragment applies to: one pending part
 pub(crate) struct DeferInstance {
     pub(crate) block: u32,
-    /// Its path, as JSON array items with a comma before each
-    pub(crate) path: Vec<u8>,
+    path: Vec<Seg>,
     layout: u32,
     ty: TypeId,
     first: u32,
@@ -54,11 +53,7 @@ pub(crate) struct DeferInstance {
 impl DeferInstance {
     /// `[…]`
     pub(crate) fn write_path_json(&self, out: &mut Vec<u8>) {
-        out.push(b'[');
-        if self.path.len() > 1 {
-            out.extend_from_slice(&self.path[1..]);
-        }
-        out.push(b']');
+        let _ = sonic_rs::to_writer(out, &self.path);
     }
 }
 
@@ -126,7 +121,7 @@ struct PartWriter<'r, 'p, 's> {
     ctx: u32,
     /// The parts written with data before this one: (block, its object)
     went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
-    path: Vec<u8>,
+    path: smallvec::SmallVec<[PathSeg<'r>; 8]>,
     found: Vec<DeferInstance>,
     /// Entries this part wrote so far
     owned: usize,
@@ -163,9 +158,8 @@ pub(crate) struct Incremental<'a> {
     pub(crate) rejected: Option<&'a Trie<'a>>,
     /// What plugins changed in the primary part's data: later parts follow it too
     patches: Option<Patch>,
-    /// The parts' data of a step, then the writer's path: kept, so a part allocates nothing
+    /// Reuse the data buffer between updates.
     datas: Vec<u8>,
-    path: Vec<u8>,
     pub(crate) primary_sent: bool,
     pub(crate) status: StatusCode,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
@@ -181,10 +175,9 @@ pub(crate) struct Incremental<'a> {
     waiting: Vec<(u32, GraphQLError)>,
     /// Already hooked, but the parent hasn't announced these blocks yet.
     unplaced: Vec<(u32, GraphQLError)>,
-    /// Per part, the step it was first seen ready at: parts ready at the same step go out
-    /// together
-    ready_at: Vec<u64>,
-    steps: u64,
+    /// The next read needs no more answers.
+    pub(crate) ready: bool,
+    index: PartIndex,
     /// The parts written with data so far: (block, its object)
     went_out: rustc_hash::FxHashSet<(u32, u32)>,
     /// Errors of the parts out so far
@@ -235,7 +228,6 @@ impl<'a> Incremental<'a> {
             rejected: None,
             patches: None,
             datas: Vec::new(),
-            path: Vec::new(),
             merge: None,
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,
@@ -246,20 +238,12 @@ impl<'a> Incremental<'a> {
             primary_errors: errors,
             waiting: Vec::new(),
             unplaced: Vec::new(),
-            ready_at: vec![u64::MAX; blocks + 1],
-            steps: 0,
+            ready: false,
+            index: PartIndex::default(),
             went_out: Default::default(),
             error_count: 0,
             masking: None,
             record: None,
         }
-    }
-}
-
-impl DeferInstance {
-    fn path_values(&self) -> Vec<Seg> {
-        let mut json = Vec::new();
-        self.write_path_json(&mut json);
-        sonic_rs::from_slice(&json).unwrap_or_default()
     }
 }

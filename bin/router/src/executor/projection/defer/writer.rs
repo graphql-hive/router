@@ -10,7 +10,7 @@ pub(crate) fn primary<'p>(
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
 ) -> PartWriteResult<'p> {
-    let mut w = PartWriter::new(run, rejected, NONE, None, Vec::new());
+    let mut w = PartWriter::new(run, rejected, NONE, None);
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
         return w.done();
@@ -33,22 +33,20 @@ pub(crate) fn primary<'p>(
     w.done()
 }
 
-/// The changes under `path`, an instance's path (JSON items, a comma before each). Response
-/// keys are names, so they have no escapes.
-pub(super) fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch> {
+pub(super) fn patch_at<'a>(patches: &'a Patch, path: &[Seg]) -> Option<&'a Patch> {
     let mut node = patches;
-    for item in path.split(|&b| b == b',').skip(1) {
+    for item in path {
         node = match item {
-            [b'"', key @ .., b'"'] => node.key(std::str::from_utf8(key).ok()?)?,
-            digits => node.index(std::str::from_utf8(digits).ok()?.parse().ok()?)?,
+            Seg::String(key) => node.key(key)?,
+            Seg::Index(i) => node.index(*i as u32)?,
         };
     }
     Some(node)
 }
 
 /// A deferred part's `data`, its object's fields
-/// `patches`: what plugins changed in the primary part, from the root. `path`: a buffer for the
-/// writer's path, kept between parts. `went_out`: the parts written with data before this one,
+/// `patches`: what plugins changed in the primary part, from the root.
+/// `went_out`: the parts written with data before this one,
 /// in an earlier payload or earlier in this one: (block, its object)
 pub(crate) fn part<'p>(
     run: &OperationRun<'p, '_>,
@@ -56,13 +54,13 @@ pub(crate) fn part<'p>(
     patches: Option<&Patch>,
     went_out: &rustc_hash::FxHashSet<(u32, u32)>,
     at: &DeferInstance,
-    path: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<PartWriteResult<'p>, Failed<'p>> {
-    let mut buf = std::mem::take(path);
-    buf.clear();
-    buf.extend_from_slice(&at.path);
-    let mut w = PartWriter::new(run, rejected, at.block, Some(went_out), buf);
+    let mut w = PartWriter::new(run, rejected, at.block, Some(went_out));
+    w.path.extend(at.path.iter().map(|s| match s {
+        Seg::String(k) => PathSeg::Key(k),
+        Seg::Index(i) => PathSeg::Index(*i),
+    }));
     // the objects above the part's own, its own goes on when it's written
     w.objects
         .extend_from_slice(&at.objects[..at.objects.len().saturating_sub(1)]);
@@ -73,7 +71,6 @@ pub(crate) fn part<'p>(
     } else {
         w.object::<false>(at.layout, at.ty, at.first, None, None, 0, out)
     };
-    *path = std::mem::take(&mut w.path);
     if written == W::Null {
         out.truncate(mark);
         return Err(Failed(w.nulls));
@@ -87,14 +84,13 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         rejected: Option<&'r Trie<'r>>,
         ctx: u32,
         went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
-        path: Vec<u8>,
     ) -> Self {
         PartWriter {
             run,
             rejected,
             ctx,
             went_out,
-            path,
+            path: Default::default(),
             found: Vec::new(),
             owned: 0,
             nulls: Vec::new(),
@@ -120,22 +116,21 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
+    fn owned_path(&self) -> Vec<Seg> {
+        self.path
+            .iter()
+            .map(|&s| match s {
+                PathSeg::Key(k) => Seg::String(k.into()),
+                PathSeg::Index(i) => Seg::Index(i),
+            })
+            .collect()
+    }
+
     #[cold]
     pub(super) fn record(&mut self, bad_enum: bool) {
-        let path = self
-            .path
-            .split(|&b| b == b',')
-            .skip(1)
-            .map(|item| match item {
-                [b'"', key @ .., b'"'] => Seg::String(String::from_utf8_lossy(key).into()),
-                digits => {
-                    Seg::Index(std::str::from_utf8(digits).map_or(0, |d| d.parse().unwrap_or(0)))
-                }
-            })
-            .collect();
         // the field and the objects it's in come on the way back up
         self.nulls.push(Found {
-            path,
+            path: self.owned_path(),
             field: None,
             objects: Vec::new(),
         });
@@ -259,7 +254,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             if parent == self.ctx && !dup {
                 self.found.push(DeferInstance {
                     block: b,
-                    path: self.path.clone(),
+                    path: self.owned_path(),
                     layout,
                     ty,
                     first,
@@ -387,8 +382,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
             let path_mark = self.path.len();
-            self.path.extend_from_slice(b",");
-            json_string(&mut self.path, entry_key(e));
+            self.path.push(PathSeg::Key(entry_key(e)));
             self.forced = forced;
             let result = self.value::<CHANGED>(
                 e,
@@ -535,9 +529,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                         }
                     }
                     let path_mark = self.path.len();
-                    self.path.push(b',');
-                    self.path
-                        .extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
+                    self.path.push(PathSeg::Index(i as usize));
                     let item_mark = (out.len(), self.found.len(), self.nulls.len());
                     let (open_mark, owned) = (self.open.len(), self.owned);
                     let result =

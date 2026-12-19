@@ -105,12 +105,7 @@ impl<'a> Incremental<'a> {
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
         let busy = Self::busy(run);
-        for (at, busy) in self.ready_at.iter_mut().zip(&busy) {
-            if !busy && *at == u64::MAX {
-                *at = self.steps;
-            }
-        }
-        self.steps += 1;
+        let ready = |p: &Pending| !busy[slot(p.at.block)];
         if !self.primary_sent {
             if busy[0] {
                 return false;
@@ -122,40 +117,27 @@ impl<'a> Incremental<'a> {
             };
             out.push(body);
             self.primary_sent = true;
+            self.ready = self.pending.iter().any(ready);
             return self.pending.is_empty();
         }
-        // the parts that got ready first, all of them in one payload
-        if self.pending.is_empty() {
-            return true;
-        }
-        let first = self
-            .pending
-            .iter()
-            .map(|p| self.ready_at[slot(p.at.block)])
-            .min();
-        let Some(first) = first.filter(|&at| at != u64::MAX) else {
-            return false;
+        let Some(first) = self.pending.iter().position(ready) else {
+            return self.pending.is_empty();
         };
         // All answers since the previous payload share one hook pass. If the
         // deadline wins first they share that pass with the timeout instead.
         if !self.waiting.is_empty() {
             let leftovers = self.route(run, Vec::new(), Vec::new(), hooks.as_mut());
-            if let Some(p) = self
-                .pending
-                .iter_mut()
-                .find(|p| self.ready_at[slot(p.at.block)] == first)
-            {
-                p.errors.extend(leftovers);
-            }
+            self.pending[first].errors.extend(leftovers);
         }
-        let ready: Vec<Pending> = {
-            let (ready, waiting) = std::mem::take(&mut self.pending)
-                .into_iter()
-                .partition(|p| self.ready_at[slot(p.at.block)] == first);
-            self.pending = waiting;
-            ready
-        };
-        out.push(self.later(run, ready, hooks.as_mut()));
+        // All announced parts ready now share this update. Children it
+        // announces can go out on the next read.
+        let (going, waiting) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(ready);
+        self.pending = waiting;
+        self.index = PartIndex::default();
+        out.push(self.later(run, going, hooks.as_mut()));
+        self.ready = self.pending.iter().any(ready);
         self.pending.is_empty()
     }
 
@@ -204,7 +186,13 @@ impl<'a> Incremental<'a> {
             }
         }
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
-        let nulls = self.null_errors(run, written.nulls, &[&errors], &[]);
+        let nulls = self.null_errors(
+            run,
+            written.nulls,
+            &errors,
+            &[],
+            &mut Explanations::default(),
+        );
         self.record_found(&nulls);
         self.announce(written.announced_parts);
         let errors = self.route(run, errors, nulls, hooks);
@@ -246,6 +234,7 @@ impl<'a> Incremental<'a> {
         mut hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<u8> {
         let mut generated = Vec::new();
+        let mut explanations = Explanations::default();
         let mut owners = Vec::new();
         let from = self.pending.len();
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
@@ -253,14 +242,12 @@ impl<'a> Incremental<'a> {
         datas.clear();
         for mut p in ready {
             let start = datas.len();
-            let path = &mut self.path;
             let (found, data) = match part(
                 run,
                 self.rejected,
                 self.patches.as_ref(),
                 &self.went_out,
                 &p.at,
-                path,
                 &mut datas,
             ) {
                 Ok(written) => {
@@ -284,7 +271,7 @@ impl<'a> Incremental<'a> {
             };
             // Cut internal keys back to the failed object before checking its nulls.
             Self::trim_errors(run, &mut p);
-            let nulls = self.null_errors(run, found, &[&p.errors], &p.at.objects);
+            let nulls = self.null_errors(run, found, &p.errors, &p.at.objects, &mut explanations);
             owners.extend(std::iter::repeat_n(delivered.len(), nulls.len()));
             generated.extend(nulls);
             delivered.push((p, data));
@@ -293,14 +280,22 @@ impl<'a> Incremental<'a> {
         if !generated.is_empty() {
             self.record_found(&generated);
             let mut status = StatusCode::OK;
-            for (mut error, source) in generated.into_iter().zip(owners) {
-                if let Some(hooks) = hooks.as_mut() {
-                    (error, status) = (hooks.error)(error, status);
+            let mut index = PartIndex::default();
+            if hooks.is_some() {
+                for (p, _) in &delivered {
+                    index.add(p);
                 }
-                let best = delivered
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (p, _))| {
+            }
+            for (mut error, source) in generated.into_iter().zip(owners) {
+                let Some(hooks) = hooks.as_mut() else {
+                    delivered[source].0.errors.push(error);
+                    continue;
+                };
+                (error, status) = (hooks.error)(error, status);
+                let best = index
+                    .candidates(&error)
+                    .filter_map(|i| {
+                        let p = &delivered[i].0;
                         Some((Self::matched(run, &p.at, &error)?, i == source, i))
                     })
                     .max();
@@ -432,8 +427,8 @@ impl<'a> Incremental<'a> {
                 .into_iter()
                 .chain(incoming)
             {
-                let pending = &self.pending;
-                while block != NONE && !pending.iter().any(|p| p.at.block == block) {
+                self.index_pending();
+                while block != NONE && !self.has_block(block) {
                     block = program.blocks[block as usize].parent;
                 }
                 let mut leftovers = Vec::new();
