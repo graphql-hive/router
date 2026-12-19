@@ -424,11 +424,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         });
         // under the field's own `@include`/`@skip`, like its providers: nothing's fetched for
-        // it when it's off. Not when the parent fetches those fields anyway
+        // it when it's off. Not when the parent fetches those fields anyway, as written
+        // with no alias, arguments or condition of their own
         let dirs = cond_dirs(self.op, self.req.dirs);
         let target = match target {
             Some(t)
-                if !dirs.is_empty() && !sel.fields.iter().any(|(n, _)| self.has_field(t, *n)) =>
+                if !dirs.is_empty()
+                    && !sel.fields.iter().any(|(n, _)| self.selected_plain(t, *n)) =>
             {
                 Some(
                     dirs.into_iter()
@@ -1058,18 +1060,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
     }
 
-    /// Is field `name` selected right under `node`, with or without a sub-selection?
-    fn has_field(&self, node: u32, name: u32) -> bool {
-        self.plan
-            .children(node)
-            .any(|c| match self.plan.nodes[c as usize].kind {
-                SelectionKind::Added(n) => n == name,
-                SelectionKind::Field(fid) => self.op.fields[fid as usize].name == name,
-                _ => false,
-            })
-    }
-
-    /// Is leaf `name` selected under `node` as written, unaliased, with no
+    /// Is field `name` selected under `node` as written, unaliased, with no
     /// arguments or directives?
     fn selected_plain(&self, node: u32, name: u32) -> bool {
         let op = self.op;

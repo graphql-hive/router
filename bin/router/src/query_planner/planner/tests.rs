@@ -415,6 +415,26 @@ fn required_path_keeps_the_field_condition() {
     );
 }
 
+#[test]
+fn required_path_keeps_the_field_condition_next_to_a_guarded_or_aliased_copy() {
+    // the parent's own `org` has a condition or an alias: it doesn't fetch the key
+    // for `label`, so the key path still goes under `label`'s condition
+    for (q, want) in [
+        (
+            "query($v: Boolean!, $w: Boolean!) { users { org @include(if: $w) { id } label @include(if: $v) } }",
+            "query($v:Boolean!,$w:Boolean!){users{org @include(if:$w){id} ...on User @include(if:$v){__typename id org{__typename id}}}}",
+        ),
+        (
+            "query($v: Boolean!) { users { o: org { id } label @include(if: $v) } }",
+            "query($v:Boolean!){users{o:org{id} ...on User @include(if:$v){__typename id org{__typename id}}}}",
+        ),
+    ] {
+        let out = run(NESTED_REQUIRES, q);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.ops[0].2, want, "{q}");
+    }
+}
+
 const PARENT_REQUIRES: &str = r#"
 type Query @join__type(graph: A) @join__type(graph: B) {
   t: T @join__field(graph: A) @join__field(graph: B)
