@@ -29,6 +29,8 @@ pub struct Overlap<'x, 'a> {
     /// selection sets (by parent type) the quick check went through without a conflict,
     /// nested ones included: nothing left to compare in them
     clear: HashSet<(u32, Range), BuildHasherDefault<crate::lex::Fx>>,
+    /// sets the quick check went through for shape only, at every depth: names are left
+    shaped: HashSet<(u32, Range), BuildHasherDefault<crate::lex::Fx>>,
 }
 
 type Collected<'a, 'x> = (FieldMap<'a, 'x>, Vec<&'a str>);
@@ -333,14 +335,24 @@ impl<'x, 'a> Overlap<'x, 'a> {
             s: v.s,
             v,
             seen: Vec::new(),
+            shaped: Vec::new(),
         };
         let mut list = Vec::new();
-        if !q.gather(parent, r, true, &mut list) || !q.both(list) {
+        if !q.gather(parent, r, true, &mut list) {
+            return false;
+        }
+        let ok = if self.shaped.contains(&(parent, r)) {
+            q.common(list)
+        } else {
+            q.both(list)
+        };
+        if !ok {
             return false;
         }
         #[cfg(test)]
         QUICK_CLEARED.with(|x| x.set(x.get() + 1));
         self.clear.extend(q.seen);
+        self.shaped.extend(q.shaped);
         true
     }
 
@@ -436,6 +448,8 @@ struct Quick<'v, 'x, 'a> {
     v: &'v V<'x, 'a>,
     /// sets checked for shape and names both, by parent type: nothing left in them
     seen: Vec<(u32, Range)>,
+    /// sets checked for shape only
+    shaped: Vec<(u32, Range)>,
 }
 
 impl<'x, 'a> Quick<'_, 'x, 'a> {
@@ -445,6 +459,8 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         let d = self.v.d;
         if mark {
             self.seen.push((parent, r));
+        } else {
+            self.shaped.push((parent, r));
         }
         let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
         for &sel in d.set(r) {
