@@ -18,9 +18,12 @@ use ulid::Ulid;
 use crate::telemetry::metrics::subscription_metrics::SubscriptionTransport;
 use crate::telemetry::TelemetryContext;
 
+use crate::executor::executors::aws_sigv4::AwsSigV4Signer;
 use crate::executor::executors::common::{SubgraphExecutionRequest, SubgraphExecutor};
 use crate::executor::executors::error::SubgraphExecutorError;
-use crate::executor::executors::http::{build_request_body, HttpClientProvider};
+use crate::executor::executors::http::{
+    build_request_body, sign_request, wait_for_aws_credentials, HttpClientProvider,
+};
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::subgraph_response::SubgraphResponse;
@@ -78,6 +81,12 @@ pub struct HttpCallbackSubgraphExecutor {
     pub heartbeat_interval_ms: u64,
     pub active_subscriptions: CallbackSubscriptionsMap,
     pub telemetry_context: Arc<TelemetryContext>,
+}
+
+/// An [`HttpCallbackSubgraphExecutor`] that signs its requests with AWS SigV4.
+pub(crate) struct SignedHttpCallbackSubgraphExecutor {
+    pub(crate) executor: HttpCallbackSubgraphExecutor,
+    pub(crate) aws_sigv4: AwsSigV4Signer,
 }
 
 impl HttpCallbackSubgraphExecutor {
@@ -161,11 +170,60 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
         Err(SubgraphExecutorError::HttpCallbackNoSingle)
     }
 
-    #[tracing::instrument(level = "trace", skip_all, fields(subgraph_name = %self.subgraph_name))]
     async fn subscribe<'a>(
+        &self,
+        execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+    ) -> Result<
+        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+        SubgraphExecutorError,
+    > {
+        self.subscribe_with(execution_request, timeout, None).await
+    }
+}
+
+#[async_trait]
+impl SubgraphExecutor for SignedHttpCallbackSubgraphExecutor {
+    fn executor_name(&self) -> &str {
+        self.executor.executor_name()
+    }
+
+    fn endpoint(&self) -> &http::Uri {
+        self.executor.endpoint()
+    }
+
+    async fn execute<'a>(
+        &self,
+        execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+        plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        (self.executor)
+            .execute(execution_request, timeout, plugin_req_state)
+            .await
+    }
+
+    async fn subscribe<'a>(
+        &self,
+        execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+    ) -> Result<
+        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+        SubgraphExecutorError,
+    > {
+        (self.executor)
+            .subscribe_with(execution_request, timeout, Some(&self.aws_sigv4))
+            .await
+    }
+}
+
+impl HttpCallbackSubgraphExecutor {
+    #[tracing::instrument(level = "trace", skip_all, fields(subgraph_name = %self.subgraph_name))]
+    async fn subscribe_with<'a>(
         &self,
         mut execution_request: SubgraphExecutionRequest<'a>,
         timeout: Option<Duration>,
+        aws_sigv4: Option<&AwsSigV4Signer>,
     ) -> Result<
         BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
         SubgraphExecutorError,
@@ -176,6 +234,9 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
         let verifier = Ulid::generate().to_string();
 
         let body = self.build_request_body(&mut execution_request, &subscription_id, &verifier)?;
+
+        // before the subscription is registered, so the heartbeat check can't expire it meanwhile
+        let timeout = wait_for_aws_credentials(aws_sigv4, timeout).await?;
 
         // all subscriptions emit events into the shared active subscriptions broadcaster
         // which itself handles back-pressure by dropping old events when the buffer is full,
@@ -221,11 +282,8 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
             "sending HTTP callback subscription request to subgraph",
         );
 
-        let res = self
-            .http_client
-            .request(req, timeout)
-            .await?
-            .map_err(SubgraphExecutorError::RequestFailure)?;
+        let (req, timeout) = sign_request(aws_sigv4, req, timeout)?;
+        let res = self.http_client.request(req, timeout).await??;
 
         debug!(
             target: targets::HTTP_CALLBACK,
@@ -239,7 +297,11 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
         if !res.status().is_success() {
             let status = res.status();
             let (_, body) = res.into_parts();
-            let body_bytes = body.collect().await.ok().map(|b| b.to_bytes());
+            let body_bytes = match aws_sigv4 {
+                // an AWS rejection can quote the signed request, session token included
+                Some(_) => Some(Bytes::from_static(b"(not logged for AWS SigV4 requests)")),
+                None => body.collect().await.ok().map(|b| b.to_bytes()),
+            };
             let body_str = body_bytes
                 .as_ref()
                 .and_then(|b| std::str::from_utf8(b).ok())

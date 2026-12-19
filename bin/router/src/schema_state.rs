@@ -6,6 +6,7 @@ use crate::config::{
     supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
+use crate::executor::executors::aws_sigv4::{AwsCredentials, AwsCredentialsTask};
 use crate::executor::executors::http_callback::{CallbackMessage, CallbackSubscriptionsMap};
 use crate::executor::response::graphql_error::GraphQLErrorExtensions;
 use crate::executor::{
@@ -270,15 +271,18 @@ impl RouterSupergraphRuntime {
             );
         }
 
-        let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            &snapshot.planner.supergraph().subgraph_endpoint_map,
-            snapshot.options.traffic_shaping.clone(),
-            snapshot.options.override_subgraph_urls.clone(),
-            snapshot.options.subscriptions.clone(),
-            context.callback.clone(),
-            context.telemetry.clone(),
-            context.callback_subscriptions.clone(),
-        )?);
+        let subgraph_executor_map = Arc::new(
+            SubgraphExecutorMap::from_http_endpoint_map_with_aws_credentials(
+                &snapshot.planner.supergraph().subgraph_endpoint_map,
+                snapshot.options.traffic_shaping.clone(),
+                snapshot.options.override_subgraph_urls.clone(),
+                snapshot.options.subscriptions.clone(),
+                context.callback.clone(),
+                context.telemetry.clone(),
+                context.callback_subscriptions.clone(),
+                Some(context.aws_credentials.clone()),
+            )?,
+        );
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
             snapshot.planner.supergraph().known_subgraphs.values(),
@@ -400,6 +404,8 @@ pub struct RouterSupergraphRuntimeContext {
     /// runtime, not on ntex's. A supergraph that needs the ntex runtime to run an operation
     /// is refused when its runtime is built.
     in_process: bool,
+    /// AWS SigV4 credentials, kept across supergraph reloads.
+    aws_credentials: Arc<AwsCredentials>,
 }
 
 /// One selected supergraph for a request: the schema snapshot plus the router runtime built for
@@ -788,6 +794,8 @@ impl SchemaState {
         // the heartbeat enforcer below watches it too. building a runtime with a *different* map
         // would silently break callback routing and heartbeat enforcement for it
         let callback_subscriptions: CallbackSubscriptionsMap = Arc::new(DashMap::new());
+        let (aws_credentials, aws_credentials_task) = AwsCredentialsTask::new();
+        bg_tasks_manager.register_task(aws_credentials_task);
         let runtime_context = Arc::new(RouterSupergraphRuntimeContext {
             telemetry: telemetry_context.clone(),
             cache: router_config.cache.supergraph.clone(),
@@ -799,6 +807,7 @@ impl SchemaState {
             storage_manager: storage_manager.clone(),
             graphql_endpoint: router_config.http.graphql_endpoint.clone(),
             in_process,
+            aws_credentials,
         });
 
         // `supergraph.source: plugin` has no configured source at all... no loader, no polling
@@ -1177,6 +1186,7 @@ mod plugin_runtime_cache_tests {
             storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
             graphql_endpoint: "/graphql".to_string(),
             in_process: false,
+            aws_credentials: AwsCredentialsTask::new().0,
         });
         SchemaState {
             configured: Arc::new(ArcSwap::from(Arc::new(None))),
@@ -1224,6 +1234,7 @@ mod plugin_runtime_cache_tests {
             storage_manager: state.runtime_context.storage_manager.clone(),
             graphql_endpoint: state.runtime_context.graphql_endpoint.clone(),
             in_process: false,
+            aws_credentials: state.runtime_context.aws_credentials.clone(),
         });
         state
     }
@@ -1259,6 +1270,7 @@ mod plugin_runtime_cache_tests {
             storage_manager: context.storage_manager.clone(),
             graphql_endpoint: context.graphql_endpoint.clone(),
             in_process: false,
+            aws_credentials: context.aws_credentials.clone(),
         });
         state
     }
@@ -1694,6 +1706,7 @@ mod plugin_runtime_cache_tests {
                     storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
                     graphql_endpoint: "/graphql".to_string(),
                     in_process: false,
+                    aws_credentials: AwsCredentialsTask::new().0,
                 },
             )
             .await

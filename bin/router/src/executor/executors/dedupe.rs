@@ -10,6 +10,8 @@ use crate::executor::executors::http::SendRequestOpts;
 
 impl Hash for SendRequestOpts<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // subgraphs on the same URL can send with different TLS identities or AWS SigV4 policies
+        self.subgraph_name.hash(state);
         self.method.hash(state);
         self.endpoint.hash(state);
         hash_headers(&self.headers, state);

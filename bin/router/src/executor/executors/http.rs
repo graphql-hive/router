@@ -48,6 +48,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use smallvec::SmallVec;
 
+use crate::executor::executors::aws_sigv4::{AwsSigV4Error, AwsSigV4Signer};
 use crate::executor::executors::connection_age::{self, AgedConnector};
 use crate::executor::executors::tls::build_https_connector;
 use thread_local::ThreadLocal;
@@ -81,6 +82,7 @@ pub struct HTTPSubgraphExecutor {
     apq: SubgraphApq,
     /// Waits for a slot under `max_connections_per_host`.
     slot_wait_metrics: SlotWaitMetrics,
+    aws_sigv4: Option<AwsSigV4Signer>,
 }
 
 /// How long APQ stays off after a subgraph says it doesn't support it.
@@ -525,7 +527,13 @@ impl HTTPSubgraphExecutor {
             compression,
             apq: SubgraphApq::new(apq_enabled),
             slot_wait_metrics,
+            aws_sigv4: None,
         }
+    }
+
+    pub(crate) fn with_aws_sigv4(mut self, aws_sigv4: Option<AwsSigV4Signer>) -> Self {
+        self.aws_sigv4 = aws_sigv4;
+        self
     }
 }
 
@@ -593,6 +601,61 @@ async fn until<F: std::future::Future>(
         Some(deadline) => tokio::time::timeout_at(deadline, fut).await,
         None => Ok(fut.await),
     }
+}
+
+/// Waits for the AWS credentials of a subgraph that signs, counting the wait toward the timeout.
+/// Returns the time left for the request.
+pub(crate) async fn wait_for_aws_credentials(
+    aws_sigv4: Option<&AwsSigV4Signer>,
+    timeout: Option<Duration>,
+) -> Result<Option<Duration>, SubgraphExecutorError> {
+    let Some(aws_sigv4) = aws_sigv4.filter(|aws_sigv4| !aws_sigv4.has_credentials()) else {
+        return Ok(timeout);
+    };
+    let _waiting = external_wait::enter();
+    let started = Instant::now();
+    until(
+        timeout.map(|timeout| tokio::time::Instant::now() + timeout),
+        aws_sigv4.wait_for_credentials(),
+    )
+    .await
+    .unwrap_or(Err(AwsSigV4Error::CredentialsTimedOut))?;
+    Ok(timeout.map(|timeout| timeout.saturating_sub(started.elapsed())))
+}
+
+/// Signs `req` with AWS SigV4 if the subgraph signs, and returns it with the time left to send
+/// it. The credentials must already be loaded: signing doesn't wait for them. Not async, so the
+/// futures that send the request don't keep a second copy of it.
+pub(crate) fn sign_request(
+    aws_sigv4: Option<&AwsSigV4Signer>,
+    req: hyper::Request<Full<Bytes>>,
+    timeout: Option<Duration>,
+) -> Result<(hyper::Request<Full<Bytes>>, Option<Duration>), SubgraphExecutorError> {
+    let Some(aws_sigv4) = aws_sigv4 else {
+        return Ok((req, timeout));
+    };
+    let started = Instant::now();
+    let (parts, body) = req.into_parts();
+    let req = hyper::Request::from_parts(parts, body.into_inner().unwrap_or_default());
+    let req = aws_sigv4
+        .sign(req)
+        .inspect_err(|error| {
+            warn!(
+                target: targets::HTTP_CLIENT,
+                %error,
+                "failed to sign a subgraph request with AWS SigV4"
+            );
+        })?
+        .map(Full::new);
+    // a signed payload hashes the body, which counts toward the timeout too
+    let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+    // Tokio polls the request before checking the timeout, even with no time left.
+    if timeout == Some(Duration::ZERO) {
+        let error = AwsSigV4Error::SigningTimedOut;
+        warn!(target: targets::HTTP_CLIENT, %error, "skipping AWS SigV4 request");
+        return Err(error.into());
+    }
+    Ok((req, timeout))
 }
 
 pub(crate) fn endpoint_host_port(endpoint: &http::Uri) -> (&str, u16) {
@@ -686,6 +749,7 @@ where
 
 async fn send_request<'a>(
     opts: SendRequestOpts<'a>,
+    aws_sigv4: Option<&AwsSigV4Signer>,
 ) -> Result<FetchedSubgraphResponse<'a>, SubgraphExecutorError> {
     let SendRequestOpts {
         http_client,
@@ -743,6 +807,7 @@ async fn send_request<'a>(
 
         // one deadline for the headers and the body, so a subgraph can't stall mid-body forever
         let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+        let (req, timeout) = sign_request(aws_sigv4, req, timeout)?;
         let res = http_client.request(req, timeout).await??;
 
         http_request_span.record_response(&res);
@@ -906,6 +971,8 @@ impl HTTPSubgraphExecutor {
         let mut response = match response {
             Some(resp) => resp,
             None => {
+                // before deduplication and the slot, so neither waits on AWS
+                let timeout = wait_for_aws_credentials(self.aws_sigv4.as_ref(), timeout).await?;
                 let send_request_opts = SendRequestOpts {
                     http_client: &self.http_client,
                     endpoint: &self.endpoint,
@@ -926,10 +993,13 @@ impl HTTPSubgraphExecutor {
                     )
                     .await?;
                     let external_wait_guard = external_wait::enter();
-                    let fetched_response = send_request(SendRequestOpts {
-                        timeout,
-                        ..send_request_opts
-                    })
+                    let fetched_response = send_request(
+                        SendRequestOpts {
+                            timeout,
+                            ..send_request_opts
+                        },
+                        self.aws_sigv4.as_ref(),
+                    )
                     .await;
                     drop(external_wait_guard);
                     let fetched_response = fetched_response?;
@@ -964,10 +1034,13 @@ impl HTTPSubgraphExecutor {
                                     &self.slot_wait_metrics,
                                 )
                                 .await?;
-                                send_request(SendRequestOpts {
-                                    timeout,
-                                    ..send_request_opts
-                                })
+                                send_request(
+                                    SendRequestOpts {
+                                        timeout,
+                                        ..send_request_opts
+                                    },
+                                    self.aws_sigv4.as_ref(),
+                                )
                                 .await
                                 .map(|fetched_response| {
                                     *leader_capture = Some(HttpRequestTelemetryCapture {
@@ -1224,6 +1297,10 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
             "establishing subscription connection"
         );
 
+        let connection_timeout =
+            wait_for_aws_credentials(self.aws_sigv4.as_ref(), connection_timeout).await?;
+        let (req, connection_timeout) =
+            sign_request(self.aws_sigv4.as_ref(), req, connection_timeout)?;
         let res = self.http_client.request(req, connection_timeout).await??;
 
         debug!(
