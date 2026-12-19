@@ -9,6 +9,13 @@ repository = "https://github.com/graphql-hive/router"
 homepage = "https://github.com/graphql-hive/router"
 authors = ["The Guild"]
 
+[features]
+default = ["ring"]
+# Compiles `ring` into the SDK's HTTP clients, as the crypto backend their TLS falls back to when
+# the process has installed no rustls crypto provider. Without it, the application has to install
+# one before it creates a client.
+ring = ["reqwest/rustls-tls"]
+
 [dependencies]
 graphql-tools =  { path = "../graphql-tools", version = "0.5.15" }
 
