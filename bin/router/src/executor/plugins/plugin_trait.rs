@@ -435,6 +435,14 @@ pub trait RouterPlugin: Send + Sync + 'static {
     ) -> OnExecuteStartHookResult<'exec> {
         start_payload.proceed()
     }
+    /// Runs before subgraph execution, after the router has decided whether to share
+    /// the original operation across clients. Only the original `@eventStream` definition
+    /// is checked for `$context` to exclude it from inbound deduplication.
+    ///
+    /// If this hook rewrites an event channel based on identity, partition requests
+    /// by identity with [`OnGraphQLParamsStartHookPayload::add_inbound_dedupe_partition`]
+    /// in `on_graphql_params` or disable inbound deduplication. Otherwise clients can
+    /// share the first client's channel.
     #[inline]
     async fn on_subgraph_execute<'exec>(
         &'exec self,

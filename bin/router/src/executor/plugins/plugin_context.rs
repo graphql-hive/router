@@ -39,9 +39,12 @@ impl<'a> From<&'a HttpRequest> for RouterHttpRequest<'a> {
     }
 }
 
+/// Stores typed plugin data. WebSocket operations can read entries from the upgrade
+/// request, but inserts and mutable lookups only affect the current operation.
 #[derive(Default)]
 pub struct PluginContext {
     inner: DashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    parent: Option<Arc<PluginContext>>,
 }
 
 /// Extra partition component contributed by a plugin, mixed into the router's inbound
@@ -106,6 +109,13 @@ impl<'a, T: Any + Send + Sync> DerefMut for PluginContextMutEntry<'a, T> {
 }
 
 impl PluginContext {
+    pub(crate) fn with_parent(parent: Arc<Self>) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Default::default()
+        }
+    }
+
     /// Check if the context contains an entry of type T.
     ///
     /// This can be used by plugins to check for the presence of other plugins' context entries before trying to access them.
@@ -121,11 +131,11 @@ impl PluginContext {
     /// }
     /// ```
     pub fn contains<T: Any + Send + Sync>(&self) -> bool {
-        let type_id = TypeId::of::<T>();
-        self.inner.contains_key(&type_id)
+        self.get_ref::<T>().is_some()
     }
     /// Insert a value of type T into the context.
     /// If an entry of that type already exists, it will be replaced and the old value will be returned.
+    /// An inherited entry is hidden, not replaced or returned.
     ///
     /// Example:
     /// ```
@@ -168,12 +178,16 @@ impl PluginContext {
     /// ```
     pub fn get_ref<'a, T: Any + Send + Sync>(&'a self) -> Option<PluginContextRefEntry<'a, T>> {
         let type_id = TypeId::of::<T>();
-        self.inner.get(&type_id).map(|entry| PluginContextRefEntry {
-            entry,
-            phantom: std::marker::PhantomData,
-        })
+        self.inner
+            .get(&type_id)
+            .map(|entry| PluginContextRefEntry {
+                entry,
+                phantom: std::marker::PhantomData,
+            })
+            .or_else(|| self.parent.as_ref()?.get_ref())
     }
     /// Get a mutable reference to the entry of type T in the context, if it exists.
+    /// Entries inherited from the WebSocket upgrade request are not available here.
     /// If no entry of that type exists, None is returned.
     ///
     /// Example:
@@ -288,6 +302,29 @@ mod tests {
         let ctx_ref: &TestCtx = &ctx.get_ref().unwrap();
         assert_eq!(ctx_ref.value, 42);
     }
+
+    #[test]
+    fn operation_shadows_connection_entries_without_mutating_them() {
+        use super::{Arc, PluginContext};
+
+        let connection = Arc::new(PluginContext::default());
+        connection.insert(1u32);
+        connection.add_inbound_dedupe_partition(10);
+        let operation = PluginContext::with_parent(connection.clone());
+        assert!(operation.contains::<u32>());
+        assert_eq!(*operation.get_ref::<u32>().unwrap(), 1);
+        assert!(operation.get_mut::<u32>().is_none());
+        assert_eq!(operation.inbound_dedupe_partition(), Some(10));
+
+        assert!(operation.insert(2u32).is_none());
+        *operation.get_mut::<u32>().unwrap() = 3;
+        operation.add_inbound_dedupe_partition(20);
+        assert_eq!(*operation.get_ref::<u32>().unwrap(), 3);
+        assert_eq!(operation.inbound_dedupe_partition(), Some(20));
+        assert_eq!(*connection.get_ref::<u32>().unwrap(), 1);
+        assert_eq!(connection.inbound_dedupe_partition(), Some(10));
+    }
+
     #[test]
     fn inserts_and_mutates_with_mut_ref() {
         use super::PluginContext;

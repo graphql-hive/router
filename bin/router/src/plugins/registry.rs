@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use crate::background_tasks::BackgroundTasksManager;
-use crate::config::HiveRouterConfig;
+use crate::config::{subscriptions::EventProviderConfig, HiveRouterConfig};
+use crate::executor::executors::event_provider::EventProviders;
 use crate::executor::{
-    hooks::on_plugin_init::OnPluginInitPayload,
+    hooks::on_plugin_init::{BackgroundTaskRegistration, OnPluginInitPayload},
     plugin_trait::{RouterPlugin, RouterPluginBoxed},
 };
 use crate::telemetry::logging::targets;
@@ -13,7 +14,8 @@ type PluginFactory = Box<
     dyn Fn(
             &serde_json::Value,
             &HiveRouterConfig,
-            &mut BackgroundTasksManager,
+            &mut Vec<BackgroundTaskRegistration>,
+            &mut EventProviders,
         ) -> Result<Option<RouterPluginBoxed>, PluginRegistryError>
         + Send
         + Sync,
@@ -39,6 +41,10 @@ pub enum PluginRegistryError {
         "Plugin '{0}' is not registered in the registry but is specified in the configuration"
     )]
     MissingInRegistry(String),
+    #[error("Event provider '{name}' requires plugin '{plugin}' to be configured and enabled")]
+    EventProviderPluginDisabled { name: String, plugin: String },
+    #[error("Plugin '{plugin}' did not register event provider '{name}'")]
+    EventProviderNotRegistered { name: String, plugin: String },
 }
 
 impl PluginRegistry {
@@ -54,9 +60,14 @@ impl PluginRegistry {
             Box::new(
                 |plugin_config: &serde_json::Value,
                  router_config: &HiveRouterConfig,
-                 bg_tasks_manager: &mut BackgroundTasksManager| {
-                    let payload =
-                        OnPluginInitPayload::new(plugin_config, router_config, bg_tasks_manager);
+                 background_tasks: &mut Vec<BackgroundTaskRegistration>,
+                 event_providers: &mut EventProviders| {
+                    let payload = OnPluginInitPayload::staged(
+                        plugin_config,
+                        router_config,
+                        background_tasks,
+                        event_providers,
+                    );
                     let plugin = P::on_plugin_init(payload).map_err(|err| {
                         PluginRegistryError::Initialization(plugin_name, err.to_string())
                     })?;
@@ -67,11 +78,42 @@ impl PluginRegistry {
         self
     }
 
+    /// Initializes the enabled plugins in registration order.
+    ///
+    /// Event providers the plugins register are checked against `event_providers` and then
+    /// dropped, because only the router's own startup keeps them. Run the router through
+    /// [`crate::router_entrypoint`] or the embedded router to serve event subscriptions.
     pub fn initialize_plugins(
         &self,
         router_config: &HiveRouterConfig,
         bg_tasks_manager: &mut BackgroundTasksManager,
     ) -> Result<Option<Arc<Vec<RouterPluginBoxed>>>, PluginRegistryError> {
+        self.initialize_plugins_with_providers(
+            router_config,
+            bg_tasks_manager,
+            &mut EventProviders::new(),
+        )
+    }
+
+    pub(crate) fn initialize_plugins_with_providers(
+        &self,
+        router_config: &HiveRouterConfig,
+        bg_tasks_manager: &mut BackgroundTasksManager,
+        event_providers: &mut EventProviders,
+    ) -> Result<Option<Arc<Vec<RouterPluginBoxed>>>, PluginRegistryError> {
+        for (name, EventProviderConfig::Plugin { plugin }) in &router_config.event_providers {
+            if !router_config
+                .plugins
+                .get(plugin)
+                .is_some_and(|config| config.enabled)
+            {
+                return Err(PluginRegistryError::EventProviderPluginDisabled {
+                    name: name.clone(),
+                    plugin: plugin.clone(),
+                });
+            }
+        }
+
         let mut plugins_unordered = Vec::with_capacity(router_config.plugins.len());
 
         for (plugin_name, plugin_config_value) in router_config.plugins.iter() {
@@ -83,8 +125,14 @@ impl PluginRegistry {
                 .iter()
                 .find_map(|(name, factory)| (*name == plugin_name).then_some(factory))
             {
-                let plugin_init_result =
-                    factory(&plugin_config_value.config, router_config, bg_tasks_manager);
+                let mut background_tasks = Vec::new();
+                let mut staged = EventProviders::new();
+                let plugin_init_result = factory(
+                    &plugin_config_value.config,
+                    router_config,
+                    &mut background_tasks,
+                    &mut staged,
+                );
                 match plugin_init_result {
                     Err(plugin_init_error) => {
                         if plugin_config_value.warn_on_error {
@@ -100,6 +148,10 @@ impl PluginRegistry {
                     Ok(maybe_plugin) => {
                         if let Some(plugin) = maybe_plugin {
                             info!(target: targets::PLUGIN_SYSTEM, plugin_name, "plugin successfully enabled");
+                            event_providers.extend(staged);
+                            for register in background_tasks {
+                                register(bg_tasks_manager);
+                            }
                             plugins_unordered.push((plugin_name.as_str(), plugin));
                         } else {
                             warn!(target: targets::PLUGIN_SYSTEM, plugin_name, "plugin disabled during initialization");
@@ -110,6 +162,15 @@ impl PluginRegistry {
                 return Err(PluginRegistryError::MissingInRegistry(
                     plugin_name.to_string(),
                 ));
+            }
+        }
+
+        for (name, EventProviderConfig::Plugin { plugin }) in &router_config.event_providers {
+            if !event_providers.contains_key(name) {
+                return Err(PluginRegistryError::EventProviderNotRegistered {
+                    name: name.clone(),
+                    plugin: plugin.clone(),
+                });
             }
         }
 

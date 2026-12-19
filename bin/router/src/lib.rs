@@ -98,6 +98,7 @@ use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTrack
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
 use crate::telemetry::metrics::http_server_metrics::ResponseFacts;
+use crate::telemetry::metrics::provider_metrics::ProviderMetrics;
 use crate::telemetry::{
     logging::{summary, targets},
     traces::spans::http_request::HttpServerRequestSpan,
@@ -850,7 +851,17 @@ pub(crate) async fn configure_app(
         false => None,
     };
 
-    let plugins_arc = plugin_registry.initialize_plugins(router_config, bg_tasks_manager)?;
+    let mut event_providers = executor::executors::event_provider::EventProviders::new();
+    let plugins_arc = plugin_registry.initialize_plugins_with_providers(
+        router_config,
+        bg_tasks_manager,
+        &mut event_providers,
+    )?;
+    if let Some(meter) = telemetry_context.meter() {
+        for (name, provider) in &mut event_providers {
+            *provider = ProviderMetrics::wrap(meter, name, provider.clone());
+        }
+    }
 
     let active_subscriptions =
         ActiveSubscriptions::new(router_config.subscriptions.broadcast_capacity);
@@ -869,6 +880,7 @@ pub(crate) async fn configure_app(
         telemetry_context_arc.clone(),
         router_config,
         plugins_arc.clone(),
+        event_providers,
         active_subscriptions.clone(),
         storage_manager.clone(),
         persisted_documents_background_tasks,

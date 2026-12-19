@@ -1510,6 +1510,120 @@ mod subscriptions_e2e_tests {
     }
 
     #[ntex::test]
+    async fn deduplicated_subscription_closes_upstream_after_last_disconnect() {
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    router:
+                        dedupe:
+                            enabled: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let query = "subscription { reviewAddedLooping(intervalInMs: 50) { id } }";
+        let headers = some_header_map! {
+            http::header::ACCEPT => "text/event-stream"
+        };
+        let mut first = router
+            .send_graphql_request(query, None, headers.clone())
+            .await;
+        first.next().await.unwrap().unwrap();
+        let mut second = router.send_graphql_request(query, None, headers).await;
+        second.next().await.unwrap().unwrap();
+        assert_eq!(subgraphs.get_requests_log("reviews").unwrap().len(), 1);
+        assert_eq!(subgraphs.active_subscriptions(), 1);
+        let in_flight = &router.shared_state().in_flight_requests;
+        assert!(!in_flight.is_empty());
+
+        drop(first);
+        second.next().await.unwrap().unwrap();
+        drop(second);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while subgraphs.active_subscriptions() != 0 || !in_flight.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upstream subscription or dedupe entry survived the last client");
+    }
+
+    #[ntex::test]
+    async fn deduplicated_subscriptions_isolate_identities_and_close_on_reload() {
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let file = crate::testkit::supergraph_temp_file_with_subgraphs(
+            "supergraph.graphql",
+            &subgraphs.url(),
+            &[crate::testkit::DEFAULT_SUBGRAPH_ORIGIN],
+        );
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: {}
+                    poll_interval: 100ms
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    router:
+                        dedupe:
+                            enabled: true
+                "#,
+                file.display()
+            ))
+            .build()
+            .start()
+            .await;
+
+        let mut clients = Vec::new();
+        for user in ["alice", "alice", "bob"] {
+            let mut client = router
+                .send_graphql_request(
+                    "subscription { reviewAddedLooping(intervalInMs: 50) { id } }",
+                    None,
+                    some_header_map! {
+                        http::header::ACCEPT => "text/event-stream",
+                        http::header::AUTHORIZATION => format!("Bearer {user}"),
+                    },
+                )
+                .await;
+            client.next().await.unwrap().unwrap();
+            clients.push(client);
+        }
+        assert_eq!(subgraphs.active_subscriptions(), 2);
+
+        std::fs::write(&file, "type Query { changed: String }").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for client in clients {
+                let body = client.string_body().await;
+                assert!(body.contains("SUBSCRIPTION_SCHEMA_RELOAD"), "{body}");
+                assert!(body.contains("event: complete"), "{body}");
+            }
+        })
+        .await
+        .expect("subscriptions did not close on schema reload");
+        assert!(router.shared_state().in_flight_requests.is_empty());
+    }
+
+    #[ntex::test]
     async fn active_subscriptions_deduplication_promotion() {
         use futures::StreamExt;
 

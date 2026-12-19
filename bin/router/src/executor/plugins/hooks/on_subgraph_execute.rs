@@ -11,6 +11,12 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
+/// The request for a subgraph fetch, including subscription setup for GraphQL and event subgraphs.
+///
+/// Subscription setup normally returns a stream, not a response. Request changes apply, but
+/// end callbacks do not run on stream creation, individual events, or stream completion.
+/// If a plugin returns a response instead, previously registered end callbacks run on that
+/// response. The subscription delivers the result once and ends.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.

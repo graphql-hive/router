@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use crate::config::subscriptions::{SubgraphBufferConfig, SubgraphBufferOverflow};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::{
     logging::targets,
@@ -28,7 +29,7 @@ use crate::executor::{
         common::{ConnectionFingerprint, SubgraphExecutionRequest, SubgraphExecutor},
         error::SubgraphExecutorError,
         graphql_transport_ws::SubscribePayload,
-        subscription_buffer::drain_into,
+        subscription_buffer::{self, drain_into},
         websocket_client::{self, WsClient, WsClientError},
     },
     plugin_context::PluginRequestState,
@@ -109,7 +110,7 @@ enum PoolEntry {
 pub struct WebSocketInit {
     pub headers: HeaderMap,
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
-    pub buffer_capacity: usize,
+    pub buffer: SubgraphBufferConfig,
     pub idle_timeout: Duration,
     pub telemetry_context: Arc<TelemetryContext>,
 }
@@ -380,12 +381,12 @@ async fn initialize_connection(
         .await
         .map_err(|error| PoolInitError::Handshake(error.to_string()))?;
     let dispatcher_done = client.take_dispatcher_done();
-    let (commands, task_commands) = mpsc::channel(init.buffer_capacity);
+    let (commands, task_commands) = mpsc::channel(init.buffer.capacity);
     let endpoint = Arc::<str>::from(id.target.endpoint.to_string());
     let executor = Arc::new(PooledWebSocketExecutor {
         commands,
         telemetry_context: init.telemetry_context.clone(),
-        buffer_capacity: init.buffer_capacity,
+        buffer: init.buffer,
         entries: Arc::downgrade(entries),
         id: id.clone(),
         endpoint: endpoint.clone(),
@@ -407,14 +408,14 @@ async fn initialize_connection(
 struct ConnectionCommand {
     payload: SubscribePayload,
     custom_scalar_paths: Option<CustomScalarPaths>,
-    responses: mpsc::Sender<SubscriptionItem>,
+    responses: subscription_buffer::Sender<SubscriptionItem>,
     ready: oneshot::Sender<Result<(), WsClientError>>,
 }
 
 pub struct PooledWebSocketExecutor {
     commands: mpsc::Sender<ConnectionCommand>,
     telemetry_context: Arc<TelemetryContext>,
-    buffer_capacity: usize,
+    buffer: SubgraphBufferConfig,
     entries: Weak<PoolEntries>,
     id: WebSocketConnectionId,
     endpoint: Arc<str>,
@@ -446,8 +447,8 @@ impl PooledWebSocketExecutor {
     async fn submit(
         &self,
         execution_request: SubgraphExecutionRequest<'_>,
-        response_capacity: usize,
-    ) -> Result<mpsc::Receiver<SubscriptionItem>, SubgraphExecutorError> {
+        buffer: SubgraphBufferConfig,
+    ) -> Result<subscription_buffer::Receiver<SubscriptionItem>, SubgraphExecutorError> {
         // reserve first so canceled callers do not build payloads or occupy response buffers while
         // waiting behind a full shared command queue.
         let permit = self.commands.reserve().await.map_err(|_| {
@@ -463,7 +464,7 @@ impl PooledWebSocketExecutor {
 
         let custom_scalar_paths = execution_request.custom_scalar_paths.cloned();
         let payload = SubscribePayload::try_from(execution_request)?;
-        let (responses, receiver) = mpsc::channel(response_capacity);
+        let (responses, receiver) = subscription_buffer::channel(buffer);
         let (ready, ready_rx) = oneshot::channel();
         permit.send(ConnectionCommand {
             payload,
@@ -523,7 +524,15 @@ impl SubgraphExecutor for PooledWebSocketExecutor {
                 WebSocketPoolOperationType::Execute,
             );
         let operation = async {
-            let mut responses = self.submit(execution_request, 1).await?;
+            let mut responses = self
+                .submit(
+                    execution_request,
+                    SubgraphBufferConfig {
+                        capacity: 1,
+                        overflow: SubgraphBufferOverflow::DropNewest,
+                    },
+                )
+                .await?;
             responses.recv().await.ok_or_else(|| {
                 SubgraphExecutorError::WebSocketStreamClosedEmpty(self.endpoint.to_string())
             })?
@@ -548,7 +557,7 @@ impl SubgraphExecutor for PooledWebSocketExecutor {
                 WebSocketPoolOperationType::Subscribe,
             );
         // timeout covers queueing and the subscribe write, not the lifetime of the returned stream.
-        let mut responses = self.submit(execution_request, self.buffer_capacity).await?;
+        let mut responses = self.submit(execution_request, self.buffer).await?;
         let subscription_operation_guard = self
             .telemetry_context
             .metrics
@@ -665,7 +674,7 @@ impl ConnectionOwner {
                         break ConnectionShutdown::CommandsClosed;
                     };
 
-                    if responses.is_closed() {
+                    if responses.ready.is_closed() {
                         continue;
                     }
 
@@ -683,7 +692,7 @@ impl ConnectionOwner {
                         tokio::pin!(subscribe);
                         tokio::select! {
                             result = &mut subscribe => Some(result),
-                            _ = responses.closed() => None,
+                            _ = responses.ready.closed() => None,
                             dispatcher = &mut self.dispatcher_done => {
                                 let error = dispatcher
                                     .unwrap_or(WsClientError::MessageDispatcherClosed);

@@ -43,6 +43,8 @@ use crate::executor::{
             ConnectorExecutor,
         },
         error::{ConnectorBuildError, SubgraphExecutorError},
+        event::{EventExecutor, EventGraph},
+        event_provider::EventProviders,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
         },
@@ -52,7 +54,8 @@ use crate::executor::{
         websocket_pool::{WebSocketConnectionId, WebSocketPool, WebSocketTarget},
     },
     hooks::on_subgraph_execute::{
-        OnSubgraphExecuteEndHookPayload, OnSubgraphExecuteStartHookPayload,
+        OnSubgraphExecuteEndHookPayload, OnSubgraphExecuteEndHookResult,
+        OnSubgraphExecuteStartHookPayload,
     },
     hooks::on_supergraph_load::SupergraphOptions,
     introspection::schema::SchemaMetadata,
@@ -75,8 +78,9 @@ type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
 
 #[derive(Clone, Copy)]
-pub(crate) struct ConnectorBuildContext<'a> {
-    pub definitions: &'a crate::query_planner::connectors::ConnectorDefinitions,
+pub(crate) struct LocalSubgraphBuildContext<'a> {
+    pub event_providers: &'a EventProviders,
+    pub planner: &'a crate::query_planner::planner::Planner,
     pub schema: &'a Arc<SchemaMetadata>,
     pub document: &'a graphql_tools::static_graphql::schema::Document,
     pub options: &'a SupergraphOptions,
@@ -168,9 +172,9 @@ impl SubgraphCircuitBreaker {
     pub(super) async fn call<T, E>(
         &self,
         future: impl Future<Output = Result<T, E>>,
-        is_slot_timeout: impl Fn(&E) -> bool,
+        exclude: impl Fn(&E) -> bool,
     ) -> Result<Result<T, recloser::Error<E>>, E> {
-        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
+        call_unless_excluded(&self.recloser, future, exclude).await
     }
 
     pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
@@ -189,20 +193,20 @@ pub(super) fn http_origin(endpoint: &Uri) -> String {
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
-/// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
-/// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
-/// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-/// `is_slot_timeout` tells which errors are slot timeouts.
-async fn call_unless_slot_timeout<T, E>(
+/// Runs `fut` through the circuit breaker, excluding errors such as slot timeouts that never
+/// reached the subgraph. Recloser records a skipped error as a success but a dropped future as
+/// nothing, so for excluded errors we park the inner future, drop the breaker's, and return the
+/// outer `Err`.
+async fn call_unless_excluded<T, E>(
     recloser: &AsyncRecloser,
     fut: impl std::future::Future<Output = Result<T, E>>,
-    is_slot_timeout: impl Fn(&E) -> bool,
+    exclude: impl Fn(&E) -> bool,
 ) -> Result<Result<T, recloser::Error<E>>, E> {
-    let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
+    let (excluded_tx, excluded_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err) if is_slot_timeout(&err) => {
-                let _ = slot_timeout_tx.send(err);
+            Err(err) if exclude(&err) => {
+                let _ = excluded_tx.send(err);
                 std::future::pending().await
             }
             other => other,
@@ -211,7 +215,7 @@ async fn call_unless_slot_timeout<T, E>(
     tokio::select! {
         biased;
         res = recloser.call(fut) => Ok(res),
-        Ok(slot_timeout) = slot_timeout_rx => Err(slot_timeout),
+        Ok(err) = excluded_rx => Err(err),
     }
 }
 
@@ -259,8 +263,94 @@ struct SubgraphExecutorConfig {
     callback: Option<HttpCallbackRuntimeConfig>,
 }
 
+pub enum SubgraphSubscription<'exec> {
+    Stream(BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>),
+    Response(SubgraphResponse<'exec>),
+}
+
+type OnSubgraphExecuteEndCallback<'exec> = Box<
+    dyn FnOnce(OnSubgraphExecuteEndHookPayload<'exec>) -> OnSubgraphExecuteEndHookResult<'exec>
+        + Send
+        + 'exec,
+>;
+
+async fn run_start_hooks<'exec>(
+    plugin_req_state: &'exec PluginRequestState<'exec>,
+    subgraph_name: &'exec str,
+    executor: SubgraphExecutorBoxedArc,
+    execution_request: SubgraphExecutionRequest<'exec>,
+) -> (
+    OnSubgraphExecuteStartHookPayload<'exec>,
+    Vec<OnSubgraphExecuteEndCallback<'exec>>,
+    Option<SubgraphResponse<'exec>>,
+) {
+    let mut on_end_callbacks = vec![];
+    let mut execution_result = None;
+    let mut start_payload = OnSubgraphExecuteStartHookPayload {
+        router_http_request: &plugin_req_state.router_http_request,
+        context: &plugin_req_state.context,
+        request_context: plugin_req_state
+            .request_context
+            .for_plugin::<hooks::OnSubgraphExecute>(),
+        subgraph_name,
+        executor,
+        execution_request,
+    };
+    for plugin in plugin_req_state.plugins.as_ref() {
+        let result = plugin.on_subgraph_execute(start_payload).await;
+        start_payload = result.payload;
+        match result.control_flow {
+            StartControlFlow::Proceed => {
+                // continue to next plugin
+            }
+            StartControlFlow::EndWithResponse(response) => {
+                debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
+                execution_result = Some(response);
+                break;
+            }
+            StartControlFlow::OnEnd(callback) => {
+                on_end_callbacks.push(callback);
+            }
+        }
+    }
+    (start_payload, on_end_callbacks, execution_result)
+}
+
+fn run_end_hooks<'exec>(
+    plugin_req_state: &'exec PluginRequestState<'exec>,
+    on_end_callbacks: Vec<OnSubgraphExecuteEndCallback<'exec>>,
+    execution_result: SubgraphResponse<'exec>,
+) -> SubgraphResponse<'exec> {
+    if on_end_callbacks.is_empty() {
+        return execution_result;
+    }
+    let mut end_payload = OnSubgraphExecuteEndHookPayload {
+        context: &plugin_req_state.context,
+        request_context: plugin_req_state
+            .request_context
+            .for_plugin::<hooks::OnSubgraphExecute>(),
+        execution_result,
+    };
+
+    for callback in on_end_callbacks {
+        let result = callback(end_payload);
+        end_payload = result.payload;
+        match result.control_flow {
+            EndControlFlow::Proceed => {
+                // continue to next callback
+            }
+            EndControlFlow::EndWithResponse(response) => {
+                end_payload.execution_result = response;
+            }
+        }
+    }
+
+    end_payload.execution_result
+}
+
 pub struct SubgraphExecutorMap {
     connectors: HashMap<String, ConnectorExecutor>,
+    events: HashMap<String, Arc<EventGraph>>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -312,6 +402,7 @@ impl SubgraphExecutorMap {
 
         Ok(SubgraphExecutorMap {
             connectors: Default::default(),
+            events: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -394,10 +485,51 @@ impl SubgraphExecutorMap {
         Ok(subgraph_executor_map)
     }
 
-    pub(crate) fn register_connectors(
+    #[cfg(test)]
+    pub(crate) fn event_provider(
+        &self,
+        subgraph: &str,
+        field: &str,
+    ) -> &Arc<dyn super::event_provider::EventProvider> {
+        &self.events[subgraph].fields[field].1
+    }
+
+    pub(crate) fn register_local_subgraphs(
         &mut self,
-        context: ConnectorBuildContext<'_>,
+        context: LocalSubgraphBuildContext<'_>,
     ) -> Result<(), ConnectorBuildError> {
+        let input_objects = Arc::new(connector_input_objects(context.document));
+        for (name, definitions) in &context.planner.events.graphs {
+            let mut fields = HashMap::new();
+            for (field, definition) in definitions {
+                let key = &definition.provider;
+                let provider = context.event_providers.get(key).ok_or_else(|| {
+                    ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
+                })?;
+                fields.insert(field.clone(), (definition.clone(), provider.clone()));
+            }
+            self.register_subgraph_timeout(name)?;
+            self.register_circuit_breaker(name)?;
+            self.events.insert(
+                name.clone(),
+                Arc::new(EventGraph {
+                    name: name.clone(),
+                    fields,
+                    schema: context.schema.clone(),
+                    input_objects: input_objects.clone(),
+                    telemetry_context: self.telemetry_context.clone(),
+                    buffer: self.config.subscriptions.subgraph_buffer,
+                }),
+            );
+        }
+        let Some(definitions) = context
+            .planner
+            .connectors
+            .as_deref()
+            .filter(|defs| !defs.synthetic.is_empty())
+        else {
+            return Ok(());
+        };
         let traffic = &self.config.traffic_shaping;
         let client = Arc::new(HttpClientProvider::new(
             traffic,
@@ -405,11 +537,9 @@ impl SubgraphExecutorMap {
             traffic.all.pool_idle_timeout,
             false,
         )?);
-        let input_objects = Arc::new(connector_input_objects(context.document));
         let mut cache = ConnectorBuildCache::default();
-        for (name, synthetic) in &context.definitions.synthetic {
-            let graph = context
-                .definitions
+        for (name, synthetic) in &definitions.synthetic {
+            let graph = definitions
                 .graphs
                 .get(&synthetic.origin_graph)
                 .ok_or_else(|| {
@@ -560,6 +690,9 @@ impl SubgraphExecutorMap {
             }
         }
 
+        if self.events.contains_key(subgraph_name) {
+            return Err(SubgraphExecutorError::EventInvalidOperation);
+        }
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
@@ -603,39 +736,15 @@ impl SubgraphExecutorMap {
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
 
         let mut on_end_callbacks = vec![];
-
-        let mut execution_result: Option<SubgraphResponse<'exec>> = None;
-        if let Some(plugin_req_state) = plugin_req_state.as_ref() {
-            let mut start_payload = OnSubgraphExecuteStartHookPayload {
-                router_http_request: &plugin_req_state.router_http_request,
-                context: &plugin_req_state.context,
-                request_context: plugin_req_state
-                    .request_context
-                    .for_plugin::<hooks::OnSubgraphExecute>(),
-                subgraph_name,
-                executor,
-                execution_request,
-            };
-            for plugin in plugin_req_state.plugins.as_ref() {
-                let result = plugin.on_subgraph_execute(start_payload).await;
-                start_payload = result.payload;
-                match result.control_flow {
-                    StartControlFlow::Proceed => {
-                        // continue to next plugin
-                    }
-                    StartControlFlow::EndWithResponse(response) => {
-                        debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
-                        execution_result = Some(response);
-                        break;
-                    }
-                    StartControlFlow::OnEnd(callback) => {
-                        on_end_callbacks.push(callback);
-                    }
-                }
-            }
+        let mut execution_result = None;
+        if let Some(state) = plugin_req_state {
+            let (start_payload, callbacks, response) =
+                run_start_hooks(state, subgraph_name, executor, execution_request).await;
             // Give the ownership back to variables
             execution_request = start_payload.execution_request;
             executor = start_payload.executor;
+            on_end_callbacks = callbacks;
+            execution_result = response;
         }
 
         // plugins run before opportunistic websocket routing so their decisions always win
@@ -751,7 +860,7 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                        match call_unless_excluded(&recloser, exec_fut, |err| {
                             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
                         })
                         .await
@@ -793,32 +902,9 @@ impl SubgraphExecutorMap {
             }
         };
 
-        if !on_end_callbacks.is_empty() {
-            if let Some(plugin_req_state) = plugin_req_state.as_ref() {
-                let mut end_payload = OnSubgraphExecuteEndHookPayload {
-                    context: &plugin_req_state.context,
-                    request_context: plugin_req_state
-                        .request_context
-                        .for_plugin::<hooks::OnSubgraphExecute>(),
-                    execution_result,
-                };
-
-                for callback in on_end_callbacks {
-                    let result = callback(end_payload);
-                    end_payload = result.payload;
-                    match result.control_flow {
-                        EndControlFlow::Proceed => {
-                            // continue to next callback
-                        }
-                        EndControlFlow::EndWithResponse(response) => {
-                            end_payload.execution_result = response;
-                        }
-                    }
-                }
-
-                // Give the ownership back to variables
-                execution_result = end_payload.execution_result;
-            }
+        if let Some(state) = plugin_req_state {
+            // Give the ownership back to variables
+            execution_result = run_end_hooks(state, on_end_callbacks, execution_result);
         }
 
         let error_count = execution_result
@@ -841,16 +927,35 @@ impl SubgraphExecutorMap {
 
     pub async fn subscribe<'exec>(
         &self,
-        subgraph_name: &str,
-        execution_request: SubgraphExecutionRequest<'exec>,
+        subgraph_name: &'exec str,
+        mut execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
-    ) -> Result<
-        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
-        SubgraphExecutorError,
-    > {
-        let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
-        let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
+        context: &SharedRequestContext,
+        plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
+    ) -> Result<SubgraphSubscription<'exec>, SubgraphExecutorError> {
+        let mut executor = if let Some(graph) = self.events.get(subgraph_name) {
+            EventExecutor {
+                graph: graph.clone(),
+                context: context.clone(),
+            }
+            .to_boxed_arc()
+        } else {
+            let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
+            self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?
+        };
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
+        if let Some(state) = plugin_req_state {
+            let (start_payload, callbacks, response) =
+                run_start_hooks(state, subgraph_name, executor, execution_request).await;
+            if let Some(response) = response {
+                return Ok(SubgraphSubscription::Response(run_end_hooks(
+                    state, callbacks, response,
+                )));
+            }
+            execution_request = start_payload.execution_request;
+            executor = start_payload.executor;
+        }
+
         debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
         summary::record(|s| s.record_subgraph(subgraph_name));
         let call_started_at = Instant::now();
@@ -869,32 +974,40 @@ impl SubgraphExecutorMap {
             .map(|r| r.value().clone());
 
         let result = match circuit_breaker {
-            Some(SubgraphCircuitBreaker { recloser, .. }) => {
-                let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
-                recloser
-                    .call(subscribe_fut)
-                    .map(|res| match res {
-                        Ok(stream) => {
-                            circuit_breaker_metrics.record_success(subgraph_name);
-                            Ok(stream)
-                        }
-                        Err(recloser::Error::Inner(e)) => {
-                            circuit_breaker_metrics.record_failure(subgraph_name);
-                            Err(e)
-                        }
-                        Err(recloser::Error::Rejected) => {
-                            circuit_breaker_metrics.record_short_circuit(subgraph_name);
-                            Err(SubgraphExecutorError::CircuitBreakerRejected)
-                        }
-                    })
-                    .await
+            Some(breaker) => {
+                let metrics = &self.telemetry_context.metrics.circuit_breaker;
+                let exclude = |err: &SubgraphExecutorError| {
+                    matches!(
+                        err,
+                        SubgraphExecutorError::EventNoChannels
+                            | SubgraphExecutorError::EventTooManyChannels
+                            | SubgraphExecutorError::EventMultipleLists
+                            | SubgraphExecutorError::EventInvalidOperation
+                            | SubgraphExecutorError::EventContextUnavailable(_)
+                    )
+                };
+                match breaker.call(subscribe_fut, exclude).await {
+                    Err(err) => Err(err),
+                    Ok(Ok(stream)) => {
+                        metrics.record_success(subgraph_name);
+                        Ok(stream)
+                    }
+                    Ok(Err(recloser::Error::Inner(err))) => {
+                        metrics.record_failure(subgraph_name);
+                        Err(err)
+                    }
+                    Ok(Err(recloser::Error::Rejected)) => {
+                        metrics.record_short_circuit(subgraph_name);
+                        Err(SubgraphExecutorError::CircuitBreakerRejected)
+                    }
+                }
             }
             None => subscribe_fut.await,
         };
         summary::record(|s| {
             s.record_subgraph_call_duration(subgraph_name, call_started_at.elapsed())
         });
-        result
+        result.map(SubgraphSubscription::Stream)
     }
 
     fn resolve_subgraph_timeout(
@@ -1122,7 +1235,7 @@ impl SubgraphExecutorMap {
                     subgraph_config.dedupe_enabled,
                     self.in_flight_requests.clone(),
                     self.telemetry_context.clone(),
-                    self.config.subscriptions.subgraph_buffer_capacity,
+                    self.config.subscriptions.subgraph_buffer,
                     subgraph_config.compression.request,
                     subgraph_config.compression.response.accept_encoding,
                     subgraph_config.apq_enabled,
@@ -1166,7 +1279,7 @@ impl SubgraphExecutorMap {
                 let ws_executor = WsSubgraphExecutor::new(
                     target.clone(),
                     ws_tls_config,
-                    self.config.subscriptions.subgraph_buffer_capacity,
+                    self.config.subscriptions.subgraph_buffer,
                     self.telemetry_context.clone(),
                     // every websocket subscription executor contributes to the same pool so
                     // normal execution can reuse connections initialized by subscriptions
@@ -1209,6 +1322,7 @@ impl SubgraphExecutorMap {
                     callback_config.public_url.to_string(),
                     heartbeat_interval_ms,
                     self.callback_subscriptions.clone(),
+                    self.config.subscriptions.subgraph_buffer,
                     self.telemetry_context.clone(),
                 )
                 .to_boxed_arc();
@@ -1459,7 +1573,7 @@ mod tests {
     use hive_console_sdk::circuit_breaker::CircuitBreakerBuilder;
     use recloser::AsyncRecloser;
 
-    use super::call_unless_slot_timeout;
+    use super::call_unless_excluded;
     use crate::executor::executors::error::SubgraphExecutorError;
 
     #[derive(Debug, PartialEq)]
@@ -1481,7 +1595,7 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }, |err| {
+        match call_unless_excluded(breaker, async { result }, |err| {
             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
         })
         .await

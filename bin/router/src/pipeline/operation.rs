@@ -32,7 +32,9 @@ use crate::{
         usage_reporting,
         validation::validate_operation_with_cache,
     },
-    query_planner::state::supergraph_state::OperationKind,
+    query_planner::{
+        ast::selection_set::any_field_through_fragments, state::supergraph_state::OperationKind,
+    },
     schema_state::{SchemaState, SelectedSupergraph},
     shared_state::{RouterSharedState, SharedRouterResponse},
     telemetry::{
@@ -338,8 +340,25 @@ pub(crate) async fn execute_operation<'exec>(
         )
     });
 
+    // graphql.analysis can still change the custom context after fingerprinting
+    let events = &supergraph.snapshot.planner.events.graphs;
+    let reads_event_context = request_dedupe_enabled
+        && is_subscription
+        && !events.is_empty()
+        && any_field_through_fragments(
+            &normalize_payload.operation_for_plan.selection_set,
+            &|field| {
+                events.values().any(|fields| {
+                    fields
+                        .get(&field.name)
+                        .is_some_and(|event| !event.context_keys.is_empty())
+                })
+            },
+        );
+
     // no dedupe for `@defer`, clients with different `Accept` headers want different bytes
     let fingerprint = if request_dedupe_enabled
+        && !reads_event_context
         && normalize_payload.defer_plans.is_none()
         && matches!(
             normalize_payload.operation_for_plan.operation_kind,
@@ -405,14 +424,18 @@ pub(crate) async fn execute_operation<'exec>(
             shared_state
                 .in_flight_requests
                 .claim(fp)
-                .get_or_try_init_with_guard(|guard| exec(Some(guard)))
+                .get_or_try_init_with_guard(
+                    |guard| exec(Some(guard)),
+                    SharedRouterResponse::try_join,
+                )
                 .await?
         } else {
-            shared_state
+            let (response, role) = shared_state
                 .in_flight_requests
                 .claim(fp)
                 .get_or_try_init(|| exec(None))
-                .await?
+                .await?;
+            (Arc::unwrap_or_clone(response), role)
         };
         if role == InFlightRole::Joiner {
             shared_state
@@ -421,7 +444,7 @@ pub(crate) async fn execute_operation<'exec>(
                 .request_dedupe
                 .record_joined(normalize_payload.operation_kind.as_str());
         }
-        Arc::unwrap_or_clone(shared_response)
+        shared_response
     } else {
         exec(None).await?
     };

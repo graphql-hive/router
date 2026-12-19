@@ -3105,7 +3105,7 @@ dependencies = [
 [[package]]
 name = "hive-connectors"
 version = "0.1.11"
-source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=00f2cc6bcd3c1d2d782b3285737f20671ad1970c#00f2cc6bcd3c1d2d782b3285737f20671ad1970c"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=9e59bd93ffa2b0629dc07d02cd5e36ea85ae9caa#9e59bd93ffa2b0629dc07d02cd5e36ea85ae9caa"
 dependencies = [
  "base64 0.23.1",
  "heck 0.5.0",
@@ -3262,6 +3262,7 @@ dependencies = [
  "reqwest-retry",
  "retry-policies",
  "ring",
+ "rmp-serde",
  "rustc-hash 2.1.3",
  "rustls",
  "ryu",
@@ -8559,6 +8560,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

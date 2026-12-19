@@ -45,6 +45,8 @@ mod error_handling;
 #[cfg(test)]
 mod error_masking;
 #[cfg(test)]
+mod events;
+#[cfg(test)]
 mod extensions_propagation;
 #[cfg(test)]
 mod fetch_scheduling;
@@ -108,6 +110,8 @@ mod storage;
 mod subgraph_apq;
 #[cfg(test)]
 mod subgraph_compression;
+#[cfg(test)]
+mod subscription_plugin_hooks;
 #[cfg(test)]
 mod subscriptions;
 #[cfg(test)]

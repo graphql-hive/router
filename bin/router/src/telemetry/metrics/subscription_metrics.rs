@@ -32,6 +32,7 @@ pub struct SubscriptionMetrics {
     subgraphs_started_total: Option<Counter<u64>>,
     subgraphs_ended_total: Option<Counter<u64>>,
     subgraphs_dropped_messages_total: Option<Counter<u64>>,
+    dropped_events_total: Option<Counter<u64>>,
     clients_active: Option<UpDownCounter<i64>>,
     clients_connections: Option<UpDownCounter<i64>>,
     clients_started_total: Option<Counter<u64>>,
@@ -118,6 +119,12 @@ impl SubscriptionMetrics {
             subgraphs_started_total,
             subgraphs_ended_total,
             subgraphs_dropped_messages_total,
+            dropped_events_total: meter.map(|m| {
+                m.u64_counter(names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL)
+                    .with_description("Events dropped because decoding or mapping failed.")
+                    .with_unit(units::MESSAGES)
+                    .build()
+            }),
             clients_active,
             clients_connections,
             clients_started_total,
@@ -211,12 +218,25 @@ impl SubscriptionMetrics {
         }
     }
 
+    pub(crate) fn record_event_dropped(&self, subgraph_name: &str) {
+        if let Some(counter) = &self.dropped_events_total {
+            let attrs = [KeyValue::new(
+                labels::SUBGRAPH_NAME,
+                subgraph_name.to_owned(),
+            )];
+            #[cfg(debug_assertions)]
+            debug_assert_attrs(names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL, &attrs);
+            counter.add(1, &attrs);
+        }
+    }
+
     /// Records a single subgraph message dropped because of a slow consumer.
     pub fn record_message_dropped(&self, transport: SubscriptionTransport) {
-        let attrs = [KeyValue::new(
-            labels::SUBSCRIPTION_TRANSPORT,
-            transport.as_str(),
-        )];
+        self.record_message_dropped_for(transport.as_str());
+    }
+
+    pub(crate) fn record_message_dropped_for(&self, transport: &'static str) {
+        let attrs = [KeyValue::new(labels::SUBSCRIPTION_TRANSPORT, transport)];
         #[cfg(debug_assertions)]
         debug_assert_attrs(
             names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_MESSAGES_TOTAL,
