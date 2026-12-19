@@ -131,8 +131,8 @@ mod tests {
     fn a_failure_keeps_its_retryable_close() {
         let event = SubscriptionEvent::from(SubscriptionItem::Failure(SubscriptionFailure {
             payload: Bytes::from_static(b"failure"),
+            error: GraphQLError::from_message_and_code("failure", "SUBGRAPH_REQUEST_FAILURE"),
             retryable_close: Some(RetryableClose::ServiceUnavailable),
-            error_code: Some("SUBGRAPH_REQUEST_FAILURE".into()),
         }));
         let SubscriptionEvent::Failed(failure) = event else {
             panic!("expected a failed event, got {event:?}");
@@ -143,7 +143,7 @@ mod tests {
             Some(RetryableClose::ServiceUnavailable)
         );
         assert_eq!(
-            failure.error_code.as_deref(),
+            failure.error.extensions.code.as_deref(),
             Some("SUBGRAPH_REQUEST_FAILURE")
         );
     }

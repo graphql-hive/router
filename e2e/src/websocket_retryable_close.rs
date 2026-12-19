@@ -818,7 +818,7 @@ mod websocket_retryable_close_e2e_tests {
         );
     }
 
-    // with the option off, every failure goes out byte for byte as before
+    // with the option off, every failure goes out as the operation's result
 
     #[ntex::test]
     async fn sends_the_failure_as_the_result_by_default() {
@@ -849,9 +849,8 @@ mod websocket_retryable_close_e2e_tests {
             [
                 next_with_id(1),
                 text(
-                    r#"{"type":"next","id":"1","payload":{"errors":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}}"#
-                ),
-                text(r#"{"type":"complete","id":"1"}"#)
+                    r#"{"type":"error","id":"1","payload":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}"#
+                )
             ]
         );
     }
