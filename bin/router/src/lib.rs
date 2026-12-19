@@ -873,7 +873,7 @@ pub(crate) async fn configure_app(
     };
 
     let mut event_providers = executor::executors::event_provider::EventProviders::new();
-    let plugins_arc = plugin_registry.initialize_plugins_with_providers(
+    let plugins_arc = plugin_registry.initialize_plugins(
         router_config,
         bg_tasks_manager,
         &mut event_providers,

@@ -1651,8 +1651,31 @@ mod plugin_runtime_cache_tests {
             PluginRegistry,
         };
         use futures::stream::BoxStream;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Weak,
+        };
 
         struct TestPlugin;
+
+        static TASK_STARTED: AtomicBool = AtomicBool::new(false);
+        static PROVIDER: Mutex<Weak<TestPlugin>> = Mutex::new(Weak::new());
+
+        struct ProviderTask {
+            _provider: Arc<TestPlugin>,
+        }
+
+        #[async_trait]
+        impl BackgroundTask for ProviderTask {
+            fn id(&self) -> &str {
+                "provider"
+            }
+
+            async fn run(&self, token: CancellationToken) {
+                TASK_STARTED.store(true, Ordering::SeqCst);
+                token.cancelled().await;
+            }
+        }
 
         #[async_trait]
         impl EventProvider for TestPlugin {
@@ -1678,7 +1701,14 @@ mod plugin_runtime_cache_tests {
                 let mode = payload.config()?;
                 assert_eq!(payload.event_provider_names().collect::<Vec<_>>(), ["bus"]);
                 if mode != "skip" {
-                    payload.register_event_provider("bus", Arc::new(Self))?;
+                    let provider = Arc::new(Self);
+                    if matches!(mode.as_str(), "disable" | "error") {
+                        *PROVIDER.lock().unwrap() = Arc::downgrade(&provider);
+                        payload.register_background_task(ProviderTask {
+                            _provider: provider.clone(),
+                        });
+                    }
+                    payload.register_event_provider("bus", provider)?;
                 }
                 match mode.as_str() {
                     "disable" => return payload.disable_plugin(),
@@ -1737,13 +1767,24 @@ mod plugin_runtime_cache_tests {
         }
 
         #[ntex::test]
-        async fn requires_registration_and_discards_disabled_or_failed_plugins() {
-            for mode in ["skip", "disable", "error"] {
+        async fn requires_registration_from_enabled_plugins() {
+            let error = start("skip").await.err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Plugin 'test' did not register event provider 'bus'"
+            );
+        }
+
+        #[ntex::test]
+        async fn discards_providers_and_tasks_when_plugins_disable_themselves_or_fail() {
+            for mode in ["disable", "error"] {
                 let error = start(mode).await.err().unwrap();
                 assert_eq!(
                     error.to_string(),
                     "Plugin 'test' did not register event provider 'bus'"
                 );
+                assert!(PROVIDER.lock().unwrap().upgrade().is_none());
+                assert!(!TASK_STARTED.load(Ordering::SeqCst));
             }
         }
 

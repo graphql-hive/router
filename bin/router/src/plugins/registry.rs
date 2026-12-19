@@ -4,7 +4,7 @@ use crate::background_tasks::BackgroundTasksManager;
 use crate::config::{subscriptions::EventProviderConfig, HiveRouterConfig};
 use crate::executor::executors::event_provider::EventProviders;
 use crate::executor::{
-    hooks::on_plugin_init::OnPluginInitPayload,
+    hooks::on_plugin_init::{BackgroundTaskRegistration, OnPluginInitPayload},
     plugin_trait::{RouterPlugin, RouterPluginBoxed},
 };
 use crate::telemetry::logging::targets;
@@ -14,7 +14,7 @@ type PluginFactory = Box<
     dyn Fn(
             &serde_json::Value,
             &HiveRouterConfig,
-            &mut BackgroundTasksManager,
+            &mut Vec<BackgroundTaskRegistration>,
             &mut EventProviders,
         ) -> Result<Option<RouterPluginBoxed>, PluginRegistryError>
         + Send
@@ -60,11 +60,14 @@ impl PluginRegistry {
             Box::new(
                 |plugin_config: &serde_json::Value,
                  router_config: &HiveRouterConfig,
-                 bg_tasks_manager: &mut BackgroundTasksManager,
+                 background_tasks: &mut Vec<BackgroundTaskRegistration>,
                  event_providers: &mut EventProviders| {
-                    let mut payload =
-                        OnPluginInitPayload::new(plugin_config, router_config, bg_tasks_manager);
-                    payload.event_providers = Some(event_providers);
+                    let payload = OnPluginInitPayload::new(
+                        plugin_config,
+                        router_config,
+                        background_tasks,
+                        event_providers,
+                    );
                     let plugin = P::on_plugin_init(payload).map_err(|err| {
                         PluginRegistryError::Initialization(plugin_name, err.to_string())
                     })?;
@@ -75,24 +78,25 @@ impl PluginRegistry {
         self
     }
 
-    pub fn initialize_plugins(
-        &self,
-        router_config: &HiveRouterConfig,
-        bg_tasks_manager: &mut BackgroundTasksManager,
-    ) -> Result<Option<Arc<Vec<RouterPluginBoxed>>>, PluginRegistryError> {
-        self.initialize_plugins_with_providers(
-            router_config,
-            bg_tasks_manager,
-            &mut EventProviders::new(),
-        )
-    }
-
-    pub(crate) fn initialize_plugins_with_providers(
+    pub(crate) fn initialize_plugins(
         &self,
         router_config: &HiveRouterConfig,
         bg_tasks_manager: &mut BackgroundTasksManager,
         event_providers: &mut EventProviders,
     ) -> Result<Option<Arc<Vec<RouterPluginBoxed>>>, PluginRegistryError> {
+        for (name, EventProviderConfig::Plugin { plugin }) in &router_config.event_providers {
+            if !router_config
+                .plugins
+                .get(plugin)
+                .is_some_and(|config| config.enabled)
+            {
+                return Err(PluginRegistryError::EventProviderPluginDisabled {
+                    name: name.clone(),
+                    plugin: plugin.clone(),
+                });
+            }
+        }
+
         let mut plugins_unordered = Vec::with_capacity(router_config.plugins.len());
 
         for (plugin_name, plugin_config_value) in router_config.plugins.iter() {
@@ -104,11 +108,12 @@ impl PluginRegistry {
                 .iter()
                 .find_map(|(name, factory)| (*name == plugin_name).then_some(factory))
             {
+                let mut background_tasks = Vec::new();
                 let mut staged = EventProviders::new();
                 let plugin_init_result = factory(
                     &plugin_config_value.config,
                     router_config,
-                    bg_tasks_manager,
+                    &mut background_tasks,
                     &mut staged,
                 );
                 match plugin_init_result {
@@ -127,6 +132,9 @@ impl PluginRegistry {
                         if let Some(plugin) = maybe_plugin {
                             info!(target: targets::PLUGIN_SYSTEM, plugin_name, "plugin successfully enabled");
                             event_providers.extend(staged);
+                            for register in background_tasks {
+                                register(bg_tasks_manager);
+                            }
                             plugins_unordered.push((plugin_name.as_str(), plugin));
                         } else {
                             warn!(target: targets::PLUGIN_SYSTEM, plugin_name, "plugin disabled during initialization");
@@ -140,26 +148,12 @@ impl PluginRegistry {
             }
         }
 
-        for (name, config) in &router_config.event_providers {
-            match config {
-                EventProviderConfig::Plugin { plugin } => {
-                    if !router_config
-                        .plugins
-                        .get(plugin)
-                        .is_some_and(|config| config.enabled)
-                    {
-                        return Err(PluginRegistryError::EventProviderPluginDisabled {
-                            name: name.clone(),
-                            plugin: plugin.clone(),
-                        });
-                    }
-                    if !event_providers.contains_key(name) {
-                        return Err(PluginRegistryError::EventProviderNotRegistered {
-                            name: name.clone(),
-                            plugin: plugin.clone(),
-                        });
-                    }
-                }
+        for (name, EventProviderConfig::Plugin { plugin }) in &router_config.event_providers {
+            if !event_providers.contains_key(name) {
+                return Err(PluginRegistryError::EventProviderNotRegistered {
+                    name: name.clone(),
+                    plugin: plugin.clone(),
+                });
             }
         }
 
@@ -311,7 +305,7 @@ mod tests {
             .into_iter(),
         );
         let plugins = registry
-            .initialize_plugins(&router_config, bg_tasks_manager)
+            .initialize_plugins(&router_config, bg_tasks_manager, &mut HashMap::new())
             .expect("Plugins should be initialized successfully")
             .expect("Plugins should exist");
         let uri: ntex::url::Url = "http://example.com/graphql".parse().unwrap();
@@ -386,7 +380,7 @@ mod tests {
         )]);
 
         registry
-            .initialize_plugins(&router_config, bg_tasks_manager)
+            .initialize_plugins(&router_config, bg_tasks_manager, &mut HashMap::new())
             .expect("Plugins should be initialized successfully")
             .expect("Plugins should exist");
 
