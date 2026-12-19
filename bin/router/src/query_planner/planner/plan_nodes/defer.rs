@@ -5,8 +5,8 @@ use serde::ser::{Serialize, Serializer};
 
 use super::dependencies::{plan_fetches, PlanSchedule};
 use super::{
-    DeferDependency, DeferNode, DeferPrimary, DeferredNode, FetchId, FlattenNodePath, ParallelNode,
-    PlanNode, PlanState, QueryPlan, SequenceNode,
+    DeferDependency, DeferNode, DeferPrimary, DeferredNode, FetchId, ParallelNode, PlanNode,
+    PlanState, QueryPlan, SequenceNode,
 };
 use crate::query_planner::ast::defer::{DeferDisplay, DeferId, DeferLayout, DeferPart};
 
@@ -76,7 +76,7 @@ impl<S: PlanState> Serialize for WithIds<'_, S> {
         #[serde(bound = "")]
         struct Flatten<'n, S: PlanState> {
             kind: &'static str,
-            path: &'n FlattenNodePath,
+            path: &'n S::FlattenPath,
             node: WithIds<'n, S>,
         }
         #[derive(serde::Serialize)]

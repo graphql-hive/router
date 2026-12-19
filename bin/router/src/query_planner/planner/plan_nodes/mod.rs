@@ -1,3 +1,4 @@
+use crate::executor::utils::traverse::PathTrie;
 use crate::query_planner::ast::requires::RequiresSelectionSet;
 use crate::query_planner::{
     ast::{
@@ -22,7 +23,7 @@ use crate::query_planner::{
 use serde::{Deserialize, Serialize};
 
 mod state;
-pub use state::{Executable, FetchIdList, PlanState, Planning};
+pub use state::{Executable, FetchIdList, PathList, PlanState, Planning};
 pub mod dependencies;
 use crate::query_planner::planner::error::QueryPlanError;
 use crate::query_planner::planner::query_plan::QUERY_PLAN_KIND;
@@ -57,6 +58,8 @@ pub mod planning {
     pub type FetchNode = super::FetchNode<Planning>;
     pub type BatchFetchNode = super::BatchFetchNode<Planning>;
     pub type FlattenNode = super::FlattenNode<Planning>;
+    pub type EntityBatch = super::EntityBatch<Planning>;
+    pub type EntityBatchAlias = super::EntityBatchAlias<Planning>;
     pub type SequenceNode = super::SequenceNode<Planning>;
     pub type ParallelNode = super::ParallelNode<Planning>;
     pub type SubscriptionNode = super::SubscriptionNode<Planning>;
@@ -66,7 +69,10 @@ pub mod planning {
 }
 
 mod path;
-pub use path::{FlattenNodePath, MergePaths, PathSegment, ResponsePathRef, TypeCondition};
+pub(crate) use path::SharedSteps;
+pub use path::{
+    FlattenNodePath, MergePaths, PathSegment, ResponsePathRef, TriePath, TriePaths, TypeCondition,
+};
 mod conditions;
 pub mod defer;
 mod typename;
@@ -314,8 +320,18 @@ impl FetchContext {
 /// of those objects gets the `copy` fields copied from it, instead of going to the subgraph.
 #[derive(Debug, Clone)]
 pub struct EntityReuse {
+    /// Empty in an executable plan, `trie` has them
     pub sources: Vec<FlattenNodePath>,
     pub copy: RequiresSelectionSet,
+    /// `sources` as a trie. Built once, even when fetches share this.
+    pub trie: std::sync::OnceLock<PathTrie>,
+}
+
+impl EntityReuse {
+    pub fn trie(&self) -> &PathTrie {
+        self.trie
+            .get_or_init(|| PathTrie::new(self.sources.iter().map(FlattenNodePath::as_slice)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,7 +348,7 @@ pub struct BatchFetchNode<S: PlanState = Executable> {
     pub operation: S::Operation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_scalar_paths: Option<CustomScalarPaths>,
-    pub entity_batch: EntityBatch,
+    pub entity_batch: EntityBatch<S>,
     /// The deferred part the batch is for, missing for the primary part. Every alias is for it,
     /// fetches of different parts aren't batched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,17 +544,26 @@ pub fn custom_scalar_paths_for_entities_selection(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EntityBatch {
-    pub aliases: Vec<EntityBatchAlias>,
+#[serde(bound = "")]
+pub struct EntityBatch<S: PlanState = Executable> {
+    pub aliases: Vec<EntityBatchAlias<S>>,
+}
+
+impl EntityBatch {
+    /// The merge paths of every alias as one trie, one alias after another
+    pub fn trie(&self) -> &PathTrie {
+        self.aliases[0].merge_paths.trie()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EntityBatchAlias {
+#[serde(bound = "")]
+pub struct EntityBatchAlias<S: PlanState = Executable> {
     pub alias: String,
     pub representations_variable_name: String,
     #[serde(rename = "paths")]
-    pub merge_paths: MergePaths,
+    pub merge_paths: S::MergePaths,
     pub requires: RequiresSelectionSet,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_rewrites: Option<Vec<FetchRewrite>>,
@@ -558,8 +583,15 @@ pub struct EntityBatchAlias {
 #[serde(rename_all = "camelCase")]
 #[serde(bound = "")]
 pub struct FlattenNode<S: PlanState = Executable> {
-    pub path: FlattenNodePath,
+    pub path: S::FlattenPath,
     pub node: Box<PlanNode<S>>,
+}
+
+impl FlattenNode {
+    /// `path` as a trie
+    pub fn trie(&self) -> &PathTrie {
+        self.path.trie()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1114,7 +1146,7 @@ impl<S: PlanState> PlanFmt for BatchFetchNode<S> {
                 )?,
             }
             writeln!(f, "{indent}      paths: [")?;
-            for merge_path in alias.merge_paths.iter() {
+            for merge_path in alias.merge_paths.to_paths().iter() {
                 writeln!(f, "{indent}        \"{}\"", merge_path)?;
             }
             writeln!(f, "{indent}      ]")?;
