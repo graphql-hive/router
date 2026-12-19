@@ -128,8 +128,8 @@ When a telemetry meter is configured, the router records metrics under `hive.rou
 
 - `channels.active` counts distinct channels. `listeners.active` counts each subscription once per channel. Divide listeners by channels to get average fan-out.
 - `messages.received_total` counts each message delivered to a subscription after provider fan-out, before the router buffers or decodes it.
-- `subscribe.duration` measures seconds spent setting up the subscription by `outcome` (`success` or `error`). Canceled setup counts as an error.
-- `unsubscribe.duration` measures seconds spent dropping the provider stream. It always records `outcome=success` and doesn't cover asynchronous broker cleanup.
+- `subscribe.duration` measures seconds spent setting up the subscription by `result` (`success` or `error`). Canceled setup counts as an error.
+- `unsubscribe.duration` measures seconds spent dropping the provider stream. It has no `result` label and doesn't cover asynchronous broker cleanup.
 
 ## Errors
 

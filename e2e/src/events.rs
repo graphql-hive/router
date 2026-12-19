@@ -25,7 +25,7 @@ use crate::testkit::{
     TestRouter,
 };
 
-const CONFIG: &str = r#"
+pub(crate) const CONFIG: &str = r#"
 supergraph:
   source: file
   path: ../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
@@ -56,7 +56,11 @@ async fn publish(router: &TestRouter<Started>, channel: &str, message: Bytes) ->
     }
 }
 
-async fn publish_when_ready(router: &TestRouter<Started>, channel: &str, message: Bytes) {
+pub(crate) async fn publish_when_ready(
+    router: &TestRouter<Started>,
+    channel: &str,
+    message: Bytes,
+) {
     timeout(Duration::from_secs(5), async {
         while !publish(router, channel, message.clone()).await {
             tokio::task::yield_now().await;

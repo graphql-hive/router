@@ -153,8 +153,6 @@ pub mod labels {
     pub const CONNECTOR_SOURCE_NAME: &str = "connector.source.name";
     pub const SUPERGRAPH_NAME: &str = "supergraph.name";
     pub const EVENT_PROVIDER_NAME: &str = "event_provider.name";
-    pub const OUTCOME: &str = "outcome";
-    pub const REASON: &str = "reason";
     pub const SUBSCRIPTION_TRANSPORT: &str = "subscription.transport";
     pub const SUBSCRIPTION_END_REASON: &str = "subscription.end_reason";
     pub const HTTP_REQUEST_METHOD: &str = "http.request.method";
@@ -328,11 +326,11 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
     ),
     (
         names::EVENT_PROVIDERS_SUBSCRIBE_DURATION,
-        &[labels::EVENT_PROVIDER_NAME, labels::OUTCOME],
+        &[labels::EVENT_PROVIDER_NAME, labels::RESULT],
     ),
     (
         names::EVENT_PROVIDERS_UNSUBSCRIBE_DURATION,
-        &[labels::EVENT_PROVIDER_NAME, labels::OUTCOME],
+        &[labels::EVENT_PROVIDER_NAME],
     ),
     (
         names::SUBSCRIPTIONS_SUBGRAPHS_ACTIVE,
