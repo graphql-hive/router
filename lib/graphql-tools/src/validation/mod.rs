@@ -4,6 +4,8 @@
 pub use crate::doc;
 pub mod fmt;
 mod overlap;
+#[cfg(test)]
+mod overlap_tests;
 pub mod schema;
 mod validate;
 
