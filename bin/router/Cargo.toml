@@ -160,7 +160,7 @@ moka = { workspace = true }
 ulid = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7", "fast-rng"] }
 tokio-util = { workspace = true }
-tokio-stream = { version = "0.1.18", features = ["sync"] }
+tokio-stream = "0.1.18"
 cookie = "0.18.1"
 arc-swap = { workspace = true }
 anyhow = { workspace = true }

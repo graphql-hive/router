@@ -840,7 +840,12 @@ pub(crate) async fn configure_app(
         false => None,
     };
 
-    let plugins_arc = plugin_registry.initialize_plugins(router_config, bg_tasks_manager)?;
+    let mut event_providers = executor::executors::event_provider::EventProviders::new();
+    let plugins_arc = plugin_registry.initialize_plugins_with_providers(
+        router_config,
+        bg_tasks_manager,
+        &mut event_providers,
+    )?;
 
     let active_subscriptions =
         ActiveSubscriptions::new(router_config.subscriptions.broadcast_capacity);
@@ -859,6 +864,7 @@ pub(crate) async fn configure_app(
         telemetry_context_arc.clone(),
         router_config,
         plugins_arc.clone(),
+        event_providers,
         active_subscriptions.clone(),
         storage_manager.clone(),
         persisted_documents_background_tasks,

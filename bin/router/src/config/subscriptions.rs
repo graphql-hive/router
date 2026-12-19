@@ -13,8 +13,11 @@ use crate::config::primitives::value_or_expression::ValueOrExpression;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum EventProviderConfig {
-    /// Broadcasts bytes within this router process for integration tests.
-    Memory {},
+    /// Uses a provider registered by an enabled router plugin.
+    Plugin {
+        /// The name of the plugin that registers this provider during initialization.
+        plugin: String,
+    },
 }
 
 /// Determines which event to discard when a subgraph subscription buffer is full.

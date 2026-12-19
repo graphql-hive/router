@@ -8,7 +8,7 @@ use std::{
 use crate::config::{
     demand_control::DemandControlMode,
     override_subgraph_urls::{OverrideSubgraphUrlsConfig, UrlOrExpression},
-    subscriptions::{EventProviderConfig, SubscriptionProtocol, SupergraphSubscriptionsConfig},
+    subscriptions::{SubscriptionProtocol, SupergraphSubscriptionsConfig},
     traffic_shaping::{
         DurationOrExpression, StatusCodeMatcher, SupergraphTrafficShapingConfig,
         TrafficShapingSubgraphCompressionConfig, WebSocketExecuteMode,
@@ -19,7 +19,6 @@ use crate::query_planner::planner::plan_nodes::{
     dependencies::plan_fetches, ParsedFetch, ParsedFetches, PlanNode, QueryPlan,
 };
 use crate::telemetry::logging::{summary, targets};
-use crate::telemetry::metrics::provider_metrics::ProviderMetrics;
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{
     CompileExpression, DurationOrProgram, ExecutableProgram, ExpressionCompileError, ProgramHints,
@@ -45,7 +44,7 @@ use crate::executor::{
         },
         error::{ConnectorBuildError, SubgraphExecutorError},
         event::{EventExecutor, EventGraph},
-        event_provider::{EventProvider, MemoryProvider},
+        event_provider::EventProviders,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
         },
@@ -80,6 +79,7 @@ type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LocalSubgraphBuildContext<'a> {
+    pub event_providers: &'a EventProviders,
     pub planner: &'a crate::query_planner::planner::Planner,
     pub schema: &'a Arc<SchemaMetadata>,
     pub document: &'a graphql_tools::static_graphql::schema::Document,
@@ -351,8 +351,6 @@ fn run_end_hooks<'exec>(
 pub struct SubgraphExecutorMap {
     connectors: HashMap<String, ConnectorExecutor>,
     events: HashMap<String, Arc<EventGraph>>,
-    #[cfg(feature = "testing")]
-    memory_providers: HashMap<String, MemoryProvider>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -405,8 +403,6 @@ impl SubgraphExecutorMap {
         Ok(SubgraphExecutorMap {
             connectors: Default::default(),
             events: Default::default(),
-            #[cfg(feature = "testing")]
-            memory_providers: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -494,25 +490,13 @@ impl SubgraphExecutorMap {
         context: LocalSubgraphBuildContext<'_>,
     ) -> Result<(), ConnectorBuildError> {
         let input_objects = Arc::new(connector_input_objects(context.document));
-        let mut providers: HashMap<String, Arc<dyn EventProvider>> = HashMap::new();
         for (name, definitions) in &context.planner.events.graphs {
             let mut fields = HashMap::new();
             for (field, definition) in definitions {
                 let key = &definition.provider;
-                let config = context.options.event_providers.get(key).ok_or_else(|| {
+                let provider = context.event_providers.get(key).ok_or_else(|| {
                     ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
                 })?;
-                let provider = providers.entry(key.clone()).or_insert_with(|| {
-                    let metrics = ProviderMetrics::new(self.telemetry_context.meter(), key);
-                    match config {
-                        EventProviderConfig::Memory {} => {
-                            let bus = MemoryProvider::new(metrics);
-                            #[cfg(feature = "testing")]
-                            self.memory_providers.insert(key.clone(), bus.clone());
-                            Arc::new(bus)
-                        }
-                    }
-                });
                 fields.insert(field.clone(), (definition.clone(), provider.clone()));
             }
             self.register_subgraph_timeout(name)?;
@@ -570,14 +554,6 @@ impl SubgraphExecutorMap {
             self.connectors.insert(name.clone(), connector);
         }
         Ok(())
-    }
-
-    /// Publishes a message to a memory provider. Returns false if nobody is listening.
-    #[cfg(feature = "testing")]
-    pub fn publish_event(&self, provider: &str, channel: &str, message: bytes::Bytes) -> bool {
-        self.memory_providers
-            .get(provider)
-            .is_some_and(|bus| bus.publish(channel, message))
     }
 
     pub(in crate::executor) fn is_connector(&self, service: &str) -> bool {
