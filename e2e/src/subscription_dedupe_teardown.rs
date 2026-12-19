@@ -14,7 +14,10 @@ mod subscription_dedupe_teardown_e2e_tests {
     };
     use ntex::{client::ClientResponse, http};
 
-    use crate::testkit::{some_header_map, Started, TestRouter, TestSubgraphs};
+    use crate::testkit::{
+        some_header_map, supergraph_temp_file_with_subgraphs, ClientResponseExt, Started,
+        TestRouter, TestSubgraphs,
+    };
 
     /// Never completes on its own: the first event arrives right away, the next ones every 200ms.
     const QUERY: &str = r#"
@@ -297,5 +300,67 @@ mod subscription_dedupe_teardown_e2e_tests {
             2,
             "the second subscription should have started a fresh upstream"
         );
+    }
+
+    /// Clients with different identities get their own upstreams. A schema reload ends every
+    /// deduped subscription and leaves the dedupe map empty.
+    #[ntex::test]
+    async fn dedupe_isolates_identities_and_closes_on_schema_reload() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let file = supergraph_temp_file_with_subgraphs(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql"),
+            &subgraphs.url(),
+        );
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: {}
+                    poll_interval: 100ms
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    router:
+                        dedupe:
+                            enabled: true
+                "#,
+                file.display()
+            ))
+            .build()
+            .start()
+            .await;
+
+        let mut clients = Vec::new();
+        for user in ["alice", "alice", "bob"] {
+            let mut headers = sse_headers().unwrap();
+            headers.insert(
+                ::http::header::AUTHORIZATION,
+                format!("Bearer {user}").parse().unwrap(),
+            );
+            let mut client = router
+                .send_graphql_request(QUERY, None, Some(headers))
+                .await;
+            assert!(client.status().is_success());
+            expect_next_event(&mut client, user).await;
+            clients.push(client);
+        }
+        assert_eq!(
+            subgraphs.active_subscriptions(),
+            2,
+            "alice's clients should share one upstream and bob should get his own"
+        );
+
+        std::fs::write(&file, "type Query { changed: String }").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for client in clients {
+                let body = client.string_body().await;
+                assert!(body.contains("SUBSCRIPTION_SCHEMA_RELOAD"), "{body}");
+                assert!(body.contains("event: complete"), "{body}");
+            }
+        })
+        .await
+        .expect("subscriptions did not close on schema reload");
+        assert_teardown_reaches(&router, &subgraphs, 0, "after the schema reload").await;
     }
 }
