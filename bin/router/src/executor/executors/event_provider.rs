@@ -19,18 +19,34 @@ impl EventProviderError {
 }
 
 /// A subscription prepared by the router for an event subgraph.
-#[non_exhaustive]
 pub struct EventSubscription<'a> {
+    pub(crate) channels: &'a [String],
+    pub(crate) subgraph_name: &'a str,
+}
+
+impl<'a> EventSubscription<'a> {
+    /// Creates a subscription, for example to test a provider without a router.
+    pub fn new(channels: &'a [String], subgraph_name: &'a str) -> Self {
+        Self {
+            channels,
+            subgraph_name,
+        }
+    }
+
     /// The rendered, deduplicated literal channel names, at most 100 per subscription.
-    pub channels: &'a [String],
+    pub fn channels(&self) -> &'a [String] {
+        self.channels
+    }
+
     /// The name of the subgraph that owns the subscription field.
-    pub subgraph_name: &'a str,
+    pub fn subgraph_name(&self) -> &'a str {
+        self.subgraph_name
+    }
 }
 
 /// A raw event. The router decodes the payload according to the field's `@eventStream` format.
-#[non_exhaustive]
 pub struct EventMessage {
-    pub payload: Bytes,
+    pub(crate) payload: Bytes,
 }
 
 impl EventMessage {
@@ -39,6 +55,11 @@ impl EventMessage {
         Self {
             payload: payload.into(),
         }
+    }
+
+    /// The raw payload.
+    pub fn payload(&self) -> &Bytes {
+        &self.payload
     }
 }
 

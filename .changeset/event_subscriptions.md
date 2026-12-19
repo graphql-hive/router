@@ -89,7 +89,7 @@ plugins:
 
 ## Implement a provider
 
-Implement `EventProvider` from `hive_router::executor::executors::event_provider`. The router supplies the event subgraph name and up to 100 rendered, deduplicated channels. Return raw payloads with `EventMessage::new(bytes)`. The router handles decoding and mapping.
+Implement `EventProvider` from `hive_router::executor::executors::event_provider`. The router supplies the event subgraph name and up to 100 rendered, deduplicated channels through `EventSubscription::subgraph_name()` and `EventSubscription::channels()`. Return raw payloads with `EventMessage::new(bytes)`. The router handles decoding and mapping. To test a provider without a router, build a subscription with `EventSubscription::new(&channels, "events")` and read messages with `EventMessage::payload()`.
 
 ```rust
 #[async_trait]

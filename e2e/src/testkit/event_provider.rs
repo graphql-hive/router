@@ -117,7 +117,7 @@ impl EventProvider for Bus {
         subscription: &EventSubscription<'_>,
     ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>
     {
-        let receivers = stream::select_all(subscription.channels.iter().map(|channel| {
+        let receivers = stream::select_all(subscription.channels().iter().map(|channel| {
             let sender = self
                 .senders
                 .entry(channel.clone())
@@ -127,7 +127,7 @@ impl EventProvider for Bus {
 
         let subscription = Subscription {
             bus: self.clone(),
-            channels: subscription.channels.to_vec(),
+            channels: subscription.channels().to_vec(),
             receivers,
         };
         Ok(stream::unfold(subscription, |mut subscription| async move {
