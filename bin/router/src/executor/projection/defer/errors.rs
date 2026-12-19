@@ -155,16 +155,43 @@ impl<'a> Incremental<'a> {
             .collect()
     }
 
-    /// Keep a fetch error with its block even if it has no path. A nested block
-    /// can still show up while one of its parents is pending.
+    // The path picks the object. The fetch's block breaks ties and catches
+    // errors with no path. A nested block may still be waiting for its parent.
     fn target(&self, run: &OperationRun, block: u32, error: &GraphQLError) -> Option<Target> {
-        let best = self
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.at.block == block)
-            .max_by_key(|(i, p)| (Self::matched(run, &p.at, error), std::cmp::Reverse(*i)));
-        if let Some((i, _)) = best {
+        let path = error_path(error).unwrap_or_default();
+        let primary = Self::matched_len(run, run.program.root_layout, NONE, path);
+        if block == NONE {
+            return self
+                .owner(run, error, 0, primary)
+                .map(|(i, _)| Target::Object(i));
+        }
+        let mut fallback = None;
+        let mut best = None;
+        for (i, p) in self.pending.iter().enumerate() {
+            let same = p.at.block == block;
+            if same && fallback.is_none() {
+                fallback = Some(i);
+            }
+            let Some(m) = Self::matched(run, &p.at, error) else {
+                continue;
+            };
+            if !same && m <= primary {
+                continue;
+            }
+            if best.is_none_or(|(score, _)| (m, same) > score) {
+                best = Some(((m, same), i));
+            }
+        }
+        if !self.primary_sent && primary == path.len() && primary > best.map_or(0, |((m, _), _)| m)
+        {
+            return None;
+        }
+        if let Some(((m, _), i)) = best {
+            if fallback.is_some() || m == path.len() {
+                return Some(Target::Object(i));
+            }
+        }
+        if let Some(i) = fallback {
             return Some(Target::Object(i));
         }
         let mut parent = run.program.blocks[block as usize].parent;
@@ -176,58 +203,63 @@ impl<'a> Incremental<'a> {
 
     pub(super) fn place_children(&mut self, run: &OperationRun, leftovers: &mut Vec<GraphQLError>) {
         for (block, error) in std::mem::take(&mut self.unplaced) {
-            match self.target(run, block, &error) {
-                Some(Target::Object(i)) => self.pending[i].errors.push(error),
-                Some(Target::Block(_)) => self.unplaced.push((block, error)),
-                None => leftovers.push(error),
-            }
+            self.place(run, block, error, leftovers);
         }
     }
 
-    /// Run the hook before grouping by object. Only primary errors set the HTTP status.
+    pub(super) fn place(
+        &mut self,
+        run: &OperationRun,
+        block: u32,
+        error: GraphQLError,
+        own: &mut Vec<GraphQLError>,
+    ) -> bool {
+        match self.target(run, block, &error) {
+            Some(Target::Object(i)) => self.pending[i].errors.push(error),
+            Some(Target::Block(b)) => self.unplaced.push((b, error)),
+            None => {
+                own.push(error);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Keep the hook status for each batch, but place each error by the path
+    /// the hook gives back. Only primary execution errors set the HTTP head.
     pub(super) fn route(
         &mut self,
         run: &OperationRun,
         errors: Vec<GraphQLError>,
-        hooks: Option<&mut Hooks<'_, '_>>,
+        generated: Vec<GraphQLError>,
+        mut hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<GraphQLError> {
-        let (mut own, mut held, mut owners) = (Vec::new(), Vec::new(), Vec::new());
-        for error in errors {
-            let floor = error_path(&error).map_or(0, |path| {
-                Self::matched_len(run, run.program.root_layout, NONE, path)
-            });
-            if let Some((i, _)) = self.owner(run, &error, 0, floor) {
-                owners.push(Target::Object(i));
-                held.push(error);
+        let mut own = Vec::new();
+        let mut later = StatusCode::OK;
+        let mut writer = StatusCode::OK;
+        let incoming = errors
+            .into_iter()
+            .map(|e| (NONE, e))
+            .chain(std::mem::take(&mut self.waiting));
+        for (block, mut error) in incoming {
+            let mut status = self.status;
+            if let Some(hooks) = hooks.as_mut() {
+                if self.primary_sent || self.target(run, block, &error).is_some() {
+                    status = later;
+                }
+                (error, status) = (hooks.error)(error, status);
+            }
+            if self.place(run, block, error, &mut own) && !self.primary_sent {
+                self.status = status;
             } else {
-                own.push(error);
+                later = status;
             }
         }
-        for (block, error) in std::mem::take(&mut self.waiting) {
-            if let Some(target) = self.target(run, block, &error) {
-                owners.push(target);
-                held.push(error);
-            } else {
-                own.push(error);
+        for mut error in generated {
+            if let Some(hooks) = hooks.as_mut() {
+                (error, writer) = (hooks.error)(error, writer);
             }
-        }
-        if let Some(hooks) = hooks {
-            if !held.is_empty() {
-                held = (hooks.errors)(held);
-            }
-            if !own.is_empty() {
-                own = if self.primary_sent {
-                    (hooks.errors)(own)
-                } else {
-                    (hooks.own)(own)
-                };
-            }
-        }
-        for (error, target) in held.into_iter().zip(owners) {
-            match target {
-                Target::Object(i) => self.pending[i].errors.push(error),
-                Target::Block(b) => self.unplaced.push((b, error)),
-            }
+            self.place(run, NONE, error, &mut own);
         }
         own
     }

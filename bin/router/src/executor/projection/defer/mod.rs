@@ -16,6 +16,7 @@ use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{json_string, ExecutionProgram, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
+use http::StatusCode;
 
 mod delivery;
 mod errors;
@@ -166,6 +167,7 @@ pub(crate) struct Incremental<'a> {
     datas: Vec<u8>,
     path: Vec<u8>,
     pub(crate) primary_sent: bool,
+    pub(crate) status: StatusCode,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
     pub(crate) merge: Option<&'a Merge<'a>>,
     /// Bodies with `extensions` per part, and how many of the run's are taken
@@ -219,10 +221,8 @@ pub(crate) struct Hooks<'h, 'p> {
         bool,
     ) -> Option<(Vec<GraphQLError>, Vec<u8>, Option<Patch>)>
                  + Send),
-    /// The primary part's own errors, before they're written: their status is the response's
-    pub(crate) own: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
-    /// A later part's errors, before they're written
-    pub(crate) errors: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
+    pub(crate) error:
+        &'h mut (dyn FnMut(GraphQLError, StatusCode) -> (GraphQLError, StatusCode) + Send),
 }
 
 pub(crate) type Merge<'a> = dyn Fn(&[(bytes::Bytes, u32, u32)], bool) -> Vec<u8> + Send + Sync + 'a;
@@ -240,6 +240,7 @@ impl<'a> Incremental<'a> {
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,
             primary_sent: false,
+            status: StatusCode::OK,
             pending: Vec::new(),
             next_id: 0,
             primary_errors: errors,

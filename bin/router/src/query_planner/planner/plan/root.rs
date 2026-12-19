@@ -317,7 +317,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 (NONE, k) => SelectionKind::NoneOf(k),
                 d => SelectionKind::Cond(d),
             };
-            node = self.get_or_append_child(node, kind);
+            node = self.root_guard(node, kind);
         }
         if !op.mutation {
             // another block's root fetch: what's below it in that block's fetches is read by
@@ -370,7 +370,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
                 let k = self.none_of(atoms, false);
                 for (l, c) in leaves.iter_mut() {
-                    *l = self.get_or_append_child(*l, SelectionKind::NoneOf(k));
+                    *l = self.root_guard(*l, SelectionKind::NoneOf(k));
                     *c = self.push_cond((NONE, k), *c);
                 }
                 continue;
@@ -380,10 +380,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 for j in 0..o.len() {
                     let (mut n, mut c) = (l, lc);
                     for &d in &o[..j] {
-                        n = self.get_or_append_child(n, SelectionKind::Cond(d));
+                        n = self.root_guard(n, SelectionKind::Cond(d));
                         c = self.push_cond(d, c);
                     }
-                    let n = self.get_or_append_child(n, SelectionKind::Not(o[j]));
+                    let n = self.root_guard(n, SelectionKind::Not(o[j]));
                     next.push((n, self.not_cond(o[j], c)));
                 }
             }
@@ -437,6 +437,19 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.mut_keys[i].prewalked.extend(walked);
     }
 
+    // At every level of a mutation root, only neighbours can share a guard.
+    // Going back to an earlier one would move this field ahead of its siblings.
+    fn root_guard(&mut self, parent: u32, kind: SelectionKind) -> u32 {
+        if !self.op.mutation {
+            return self.get_or_append_child(parent, kind);
+        }
+        let last = self.plan.nodes[parent as usize].last_child;
+        if last != NONE && self.plan.nodes[last as usize].kind == kind {
+            return last;
+        }
+        self.append_node(parent, kind)
+    }
+
     /// Where a copy under fragments `wraps` goes in `place`, and the conditions it's under
     fn in_place(&mut self, (_, node, dirs, conds): Place, wraps: &[Span]) -> (u32, u32) {
         let (mut node, mut conds) = (node, conds);
@@ -444,7 +457,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .into_iter()
             .chain(wraps.iter().copied())
         {
-            node = self.get_or_append_child(node, SelectionKind::Cond(d));
+            node = self.root_guard(node, SelectionKind::Cond(d));
             conds = self.push_cond(d, conds);
         }
         (node, conds)

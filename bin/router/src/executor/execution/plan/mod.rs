@@ -502,7 +502,7 @@ pub(crate) type Progress<'a, 'p> = dyn FnMut(
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
         u64,
-    ) -> bool
+    ) -> std::task::Poll<bool>
     + Send
     + 'a;
 

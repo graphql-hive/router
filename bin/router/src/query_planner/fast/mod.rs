@@ -4073,11 +4073,18 @@ type Query @join__type(graph: A) { marker: String price: Int }
         let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), initial);
         parts.record = Some(&record);
-        let passes = std::sync::Mutex::new(Vec::new());
-        let pass = |own: bool, errors: &mut [GraphQLError]| {
-            let messages = errors.iter().map(|e| e.message.clone()).collect();
-            passes.lock().unwrap().push((own, messages));
-            errors.iter_mut().for_each(&edit);
+        // Give each pass a different status so we can see which set the head.
+        let mut passes: Vec<(bool, Vec<String>)> = Vec::new();
+        let mut error = |mut e: GraphQLError, status: http::StatusCode| {
+            let i = if status == http::StatusCode::OK {
+                passes.push((false, Vec::new()));
+                passes.len() - 1
+            } else {
+                usize::from(status.as_u16() - 400)
+            };
+            passes[i].1.push(e.message.clone());
+            edit(&mut e);
+            (e, http::StatusCode::from_u16(400 + i as u16).unwrap())
         };
         let (mut out, mut payloads) = (Vec::new(), Vec::new());
         for _ in 0..100 {
@@ -4104,18 +4111,9 @@ type Query @join__type(graph: A) { marker: String price: Int }
                 end(&mut errors);
                 Some((errors, members, None))
             };
-            let mut own = |mut errors: Vec<GraphQLError>| {
-                pass(true, &mut errors);
-                errors
-            };
-            let mut later = |mut errors: Vec<GraphQLError>| {
-                pass(false, &mut errors);
-                errors
-            };
             let hooks = Hooks {
                 primary: &mut primary,
-                own: &mut own,
-                errors: &mut later,
+                error: &mut error,
             };
             if parts.step(&mut run, Some(hooks), &mut payloads) {
                 break;
@@ -4125,10 +4123,192 @@ type Query @join__type(graph: A) { marker: String price: Int }
             .into_iter()
             .map(|p| String::from_utf8(p).unwrap())
             .collect();
-        (all, passes.into_inner().unwrap())
+        if parts.status != http::StatusCode::OK {
+            passes[usize::from(parts.status.as_u16() - 400)].0 = true;
+        }
+        (all, passes)
     }
 
     const USERS_DEFER: &str = "{ users { id ... @defer { name } } }";
+
+    #[test]
+    fn mutation_fallback_guards_keep_written_order() {
+        let sdl = r#"
+          schema { query: Query mutation: Mutation }
+          enum join__Graph { A @join__graph(name:"a", url:"") }
+          type Query @join__type(graph:A) { ping: Int }
+          type Mutation @join__type(graph:A) { add(n:Int!): Int! }
+        "#;
+        for q in [
+            "mutation($a:Boolean!){... on Mutation @include(if:$a){x:add(n:1) z:add(n:100)} x:add(n:1) y:add(n:10) z:add(n:100)}",
+            "mutation($a:Boolean!,$b:Boolean!){x:add(n:1) @include(if:$a) @skip(if:$b) z:add(n:100) @include(if:$a) @skip(if:$b) x:add(n:1) y:add(n:10) z:add(n:100)}",
+        ] {
+            let texts = request_texts(sdl, q);
+            assert_eq!(texts.len(), 1);
+            let t = &texts[0];
+            let last = |key| t.rfind(key).unwrap();
+            assert!(last("x:add") < last("y:add") && last("y:add") < last("z:add"), "{t}");
+        }
+    }
+
+    #[test]
+    fn multipart_writer_errors_leave_head_status_alone() {
+        let sdl = ME_AND_NAME.replace("me: User", "color: Color me: User")
+            + "\nenum Color @join__type(graph:A) { RED BLUE }";
+        let (body, passes) = hooked_run(
+            &sdl,
+            "{ color users { id ... @defer { name } } }",
+            |body| {
+                if body.contains("_entities") {
+                    users_reply(body)
+                } else {
+                    r#"{"data":{"color":"OLD","users":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"}]}}"#
+                }
+            },
+            &[],
+            |_| {},
+        );
+        assert!(body.contains("not a valid enum value"), "{body}");
+        assert!(passes.iter().all(|(own, _)| !own), "{passes:?}");
+    }
+
+    #[test]
+    fn deferred_hook_moves_error_to_another_item() {
+        let (body, _) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[r#"["users",0,"name"]"#],
+            vec![],
+            |_| {},
+            |e| e.path = user_error(1, "name").path,
+            |_| {},
+        );
+        assert!(body.contains(r#""id":"1","data":{"name":"b"},"errors":[{"message":"boom0","path":["users",1,"name"]"#), "{body}");
+    }
+
+    #[test]
+    fn primary_hook_moves_error_into_pending_selection() {
+        let (body, _) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[],
+            vec![user_error(0, "id")],
+            |_| {},
+            |e| e.path = user_error(1, "name").path,
+            |_| {},
+        );
+        assert!(body.contains(r#""id":"1","data":{"name":"b"},"errors":[{"message":"error0","path":["users",1,"name"]"#), "{body}");
+    }
+
+    #[test]
+    fn deferred_hook_path_survives_nested_announcement() {
+        let (body, _) = hooked_run_with(
+            ME_AND_NAME,
+            "{ ... @defer { users { id ... @defer { name } } } }",
+            users_reply,
+            &[],
+            vec![user_error(0, "id")],
+            |_| {},
+            |e| e.path = user_error(1, "name").path,
+            |_| {},
+        );
+        assert!(
+            body.contains(
+                r#""data":{"name":"b"},"errors":[{"message":"error0","path":["users",1,"name"]"#
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn deferred_writer_hook_moves_enum_error_to_another_item() {
+        let sdl = ME_AND_NAME.replace("name: String", "name: Color")
+            + "\nenum Color @join__type(graph:B) { RED BLUE }";
+        let (body, _) = hooked_run_with(
+            &sdl,
+            USERS_DEFER,
+            |body| {
+                if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"name":"OLD"},{"name":"RED"}]}}"#
+                } else {
+                    users_reply(body)
+                }
+            },
+            &[],
+            vec![],
+            |_| {},
+            |e| e.path = user_error(1, "name").path,
+            |_| {},
+        );
+        assert!(body.contains(r#""data":{"name":"RED"},"errors":[{"message":"Value is not a valid enum value","path":["users",1,"name"]"#), "{body}");
+    }
+
+    fn timeout_after_head(local: bool, key: &str) -> (usize, String) {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let sdl = if local {
+            ME_AND_NAME.replace(", key: \"id\"", "").replace(
+                "name: String @join__field(graph: B)",
+                "name: String @join__field(graph: A)",
+            )
+        } else {
+            ME_AND_NAME.into()
+        };
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let program = fast
+            .program(
+                &input(&parse(USERS_DEFER), &[], true),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let make_run = || crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run = make_run();
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut out = vec![];
+        run.prepare_ready_requests(&mut out);
+        run.complete(
+            out.pop().unwrap().ticket,
+            bytes::Bytes::from_static(
+                br#"{"data":{"users":[{"__typename":"User","id":"1","name":"a"}]}}"#,
+            ),
+        );
+        let mut payloads = vec![];
+        parts.step(&mut run, None, &mut payloads);
+        let timeout = parts.fail_pending(
+            &program,
+            make_run,
+            HookError::from("timeout"),
+            &mut |mut errors| {
+                errors.last_mut().unwrap().path = user_error(0, key).path;
+                errors
+            },
+        );
+        (
+            payloads.len(),
+            String::from_utf8(timeout.unwrap_or_default()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn ready_deferred_data_waits_for_the_next_poll() {
+        let (sent, body) = timeout_after_head(true, "name");
+        assert_eq!(sent, 1);
+        assert!(
+            body.contains("timeout") && !body.contains("\"data\""),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn deferred_timeout_keeps_selected_hook_path() {
+        let (_, body) = timeout_after_head(false, "name");
+        assert!(body.contains(r#""path":["users",0,"name"]"#), "{body}");
+        let (_, body) = timeout_after_head(false, "internal");
+        assert!(body.contains(r#""path":["users",0]"#), "{body}");
+    }
 
     fn users_reply(body: &str) -> &'static str {
         if body.contains("_entities") {

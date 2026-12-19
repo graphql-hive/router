@@ -33,8 +33,7 @@ pub(crate) struct RunOptions<'a, 'g, 'p> {
     pub demand_control: Option<(&'a DemandControlExecutionContext, &'a Option<VariablesMap>)>,
     /// A subscription's event: the answer of its own request, which isn't sent
     pub event: Option<&'a SubgraphResponse<'a>>,
-    /// `@defer`: called as requests finish, with the one that just did. True stops the run,
-    /// every part is out.
+    /// `@defer`: pending hands a payload to the stream. Ready(true) ends the run.
     pub progress: Option<&'a mut Progress<'g, 'p>>,
     /// Merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
     pub dedupe: bool,
@@ -127,13 +126,16 @@ pub(crate) async fn run_query_plan<'p>(
                 // what came in before goes out with its own request, this error with this one
                 // (`@defer` sends each request's errors in its part)
                 if let Some(progress) = progress.as_deref_mut().filter(|_| last.is_some()) {
-                    stop |= progress(
-                        &mut run,
-                        last.take(),
-                        &extensions,
-                        &mut response_headers,
-                        subgraph_cost,
-                    );
+                    stop |= std::future::poll_fn(|_| {
+                        progress(
+                            &mut run,
+                            last.take(),
+                            &extensions,
+                            &mut response_headers,
+                            subgraph_cost,
+                        )
+                    })
+                    .await;
                 }
                 run.fail_with(request, &error_json(GraphQLError::from(&err), None));
                 last = Some(run.request_of(request));
@@ -180,13 +182,17 @@ pub(crate) async fn run_query_plan<'p>(
             break;
         }
         if let Some(progress) = progress.as_deref_mut() {
-            if progress(
-                &mut run,
-                last.take(),
-                &extensions,
-                &mut response_headers,
-                subgraph_cost,
-            ) {
+            if std::future::poll_fn(|_| {
+                progress(
+                    &mut run,
+                    last.take(),
+                    &extensions,
+                    &mut response_headers,
+                    subgraph_cost,
+                )
+            })
+            .await
+            {
                 break;
             }
         }
@@ -363,7 +369,7 @@ where
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
         u64,
-    ) -> bool,
+    ) -> std::task::Poll<bool>,
 {
     f
 }

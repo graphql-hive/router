@@ -63,20 +63,30 @@ pub fn handle_graphql_errors_with_plugins(
 ) -> (Vec<GraphQLError>, StatusCode) {
     let mut new_errors = Vec::with_capacity(errors.len());
     for error in errors {
-        let mut payload = OnGraphQLErrorHookPayload {
-            error,
-            status_code,
-            context,
-            request_context: request_context.for_plugin::<super::OnGraphqlError>(),
-        };
-
-        for plugin in plugins {
-            payload = plugin.on_graphql_error(payload);
-        }
-
-        new_errors.push(payload.error);
-        status_code = payload.status_code;
+        let (error, status) =
+            handle_graphql_error(plugins, context, request_context, error, status_code);
+        new_errors.push(error);
+        status_code = status;
     }
 
     (new_errors, status_code)
+}
+
+pub(crate) fn handle_graphql_error(
+    plugins: &[RouterPluginBoxed],
+    context: &PluginContext,
+    request_context: &SharedRequestContext,
+    error: GraphQLError,
+    status_code: StatusCode,
+) -> (GraphQLError, StatusCode) {
+    let mut payload = OnGraphQLErrorHookPayload {
+        error,
+        status_code,
+        context,
+        request_context: request_context.for_plugin::<super::OnGraphqlError>(),
+    };
+    for plugin in plugins {
+        payload = plugin.on_graphql_error(payload);
+    }
+    (payload.error, payload.status_code)
 }

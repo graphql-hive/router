@@ -1,6 +1,8 @@
 //! Running a program with @defer: the primary part, then the deferred ones.
 
 use super::*;
+use futures::FutureExt;
+use std::task::Poll;
 
 /// Runs the plan, each part going out once the requests it waits for are done. The primary part
 /// is the head, the rest come from the stream.
@@ -20,7 +22,7 @@ pub(crate) async fn defer_query_plan(
     let error_count = Arc::new(AtomicUsize::new(0));
     let counted = error_count.clone();
     let d_operation_span = d.operation_span.span.clone();
-    let (tx, rx) = futures::channel::mpsc::unbounded::<Result<PartsHead, PipelineError>>();
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<Result<PartsHead, PipelineError>>();
     let part = |body| PartsHead {
         body,
         status: StatusCode::OK,
@@ -79,7 +81,6 @@ pub(crate) async fn defer_query_plan(
                 }
             }
         }
-        let mut status = StatusCode::OK;
         let mut early = None;
         // Record each batch when it's collected, before plugins edit it.
         let recorder = d
@@ -127,6 +128,10 @@ pub(crate) async fn defer_query_plan(
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
+            if sent && d.deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                // The timer owns the timeout payload.
+                return Poll::Pending;
+            }
             let expose = |run: &OperationRun, headers: &mut ResponseHeaderAggregator| {
                 let dc = d.demand_control.as_deref()?;
                 let vars = &d.variable_payload.variables_map;
@@ -161,18 +166,18 @@ pub(crate) async fn defer_query_plan(
                             }
                         }
                     });
-                    let mut own = |errors| {
-                        let (errors, own_status) =
-                            crate::pipeline::execution::plugin_errors(state, None, errors);
-                        status = own_status;
-                        errors
+                    let mut error = |error, status| {
+                        crate::executor::hooks::on_graphql_error::handle_graphql_error(
+                            state.plugins.as_ref(),
+                            state.context.as_ref(),
+                            &state.request_context,
+                            error,
+                            status,
+                        )
                     };
-                    let mut later =
-                        |errors| crate::pipeline::execution::plugin_errors(state, None, errors).0;
                     let hooks = Hooks {
                         primary: &mut primary,
-                        own: &mut own,
-                        errors: &mut later,
+                        error: &mut error,
                     };
                     incremental.step(run, Some(hooks), &mut payloads)
                 }
@@ -181,7 +186,7 @@ pub(crate) async fn defer_query_plan(
             if let Some(output) = early.take() {
                 counted.store(output.error_count, std::sync::atomic::Ordering::Relaxed);
                 let _ = tx.unbounded_send(Ok(answered(output)));
-                return true;
+                return Poll::Ready(true);
             }
             // the response's head goes out with the primary part, never to be cached: the
             // parts after it aren't in it
@@ -198,12 +203,15 @@ pub(crate) async fn defer_query_plan(
                 incremental.error_count,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            for body in payloads.drain(..) {
+            if let Some(body) = payloads.pop() {
                 let mut head = part(body);
-                head.status = status;
+                head.status = incremental.status;
                 let _ = tx.unbounded_send(Ok(head));
+                if !done {
+                    return Poll::Pending;
+                }
             }
-            done
+            Poll::Ready(done)
         });
         let executed = run_query_plan(
             &d.program,
@@ -230,9 +238,15 @@ pub(crate) async fn defer_query_plan(
         );
         let executed = match d.deadline {
             Some(deadline) => {
-                let timer = futures_timer::Delay::new(
+                let mut delay = futures_timer::Delay::new(
                     deadline.saturating_duration_since(std::time::Instant::now()),
                 );
+                let timer = std::future::poll_fn(|cx| {
+                    if std::time::Instant::now() >= deadline {
+                        return Poll::Ready(());
+                    }
+                    delay.poll_unpin(cx)
+                });
                 let executed = Box::pin(executed);
                 let raced = futures::future::select(timer, executed).await;
                 // the timer goes first, when both are done the deadline wins
@@ -252,8 +266,8 @@ pub(crate) async fn defer_query_plan(
                         }
                         None => errors,
                     };
-                    // The run was cancelled. Only a queued error needs its selection
-                    // rebuilt to check the path returned by the hook.
+                    // The run was cancelled. Rebuild the selection on demand
+                    // to check the paths returned by the hook.
                     let selection = || OperationRun::new(&d.program, fast.schema(), &d.variables);
                     if let Some(body) =
                         incremental.fail_pending(&d.program, selection, error, &mut on_error)
@@ -300,11 +314,13 @@ pub(crate) async fn defer_query_plan(
     let run = run
         .instrument(tracing::Span::current())
         .instrument(operation_span);
-    let mut stream = futures::stream::select(
-        rx.map(Some),
-        futures::stream::once(run).map(|()| None).boxed(),
-    )
-    .filter_map(futures::future::ready);
+    // A progress callback that sent a part yields here. Only the next read
+    // polls the timer and the run again, even if another part is ready.
+    let mut run = Box::pin(run.fuse());
+    let mut stream = futures::stream::poll_fn(move |cx| {
+        let _ = run.poll_unpin(cx);
+        rx.poll_next_unpin(cx)
+    });
     let head = match stream.next().await {
         Some(Ok(head)) => head,
         Some(Err(err)) => return Err(err),
