@@ -108,13 +108,7 @@ fn requires_input_through_an_entity_under_a_condition() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        {
-          top {
-            __typename
-            ... on Item @include(if: $c0) { __typename id p { __typename } }
-            p { __typename id }
-          }
-        }
+        { top { __typename ... on Item @include(if: $c0) { __typename id p { __typename id } } } }
       vars
         $c0
 

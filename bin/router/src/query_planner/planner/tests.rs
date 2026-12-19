@@ -387,6 +387,34 @@ fn requires_from_a_third_subgraph() {
     );
 }
 
+const NESTED_REQUIRES: &str = r#"
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type User @join__type(graph: A, key: "id") {
+  id: ID!
+  org: Org @join__field(graph: A)
+  label: String @join__field(graph: A, requires: "org { size }")
+}
+type Org @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  size: Int @join__field(graph: B) @join__field(graph: A, external: true)
+}
+"#;
+
+/// What a conditional field's @requires needs from the parent fetch is under its condition too
+#[test]
+fn required_path_keeps_the_field_condition() {
+    let out = run(
+        NESTED_REQUIRES,
+        "query($v: Boolean!) { users { label @include(if: $v) } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        out.ops[0].2,
+        "query($v:Boolean!){users{__typename ...on User @include(if:$v){__typename id org{__typename id}}}}"
+    );
+}
+
 const PARENT_REQUIRES: &str = r#"
 type Query @join__type(graph: A) @join__type(graph: B) {
   t: T @join__field(graph: A) @join__field(graph: B)

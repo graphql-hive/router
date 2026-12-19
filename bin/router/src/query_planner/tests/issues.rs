@@ -1054,8 +1054,11 @@ fn issue_1308_conditional_rank_keeps_concrete_requires_types() -> Result<(), Box
         ... on Cage {
           listings {
             __typename
-            ... on Listing @include(if: $includeRank) { __typename id pet { __typename } }
-            pet { __typename ... on Dog { __typename id } ... on Cat { __typename id } }
+            ... on Listing @include(if: $includeRank) {
+              __typename
+              id
+              pet { __typename ... on Dog { __typename id } ... on Cat { __typename id } }
+            }
           }
         }
       vars
