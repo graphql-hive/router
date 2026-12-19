@@ -9,6 +9,13 @@ use crate::config::primitives::absolute_path::AbsolutePath;
 use crate::config::primitives::value_or_expression::ValueOrExpression;
 
 /// Selects the transport for a named subscription event provider.
+///
+/// A subgraph whose subscription fields use `@eventStream` is an event subgraph. It has no
+/// server behind it, but the router treats it as a regular, synthetic subgraph: it is planned,
+/// buffered and deduplicated (unless it reads `$context`) like any other, plugins see its
+/// subscription setup, and the `subscriptions` buffer settings and the `traffic_shaping` timeout
+/// and circuit breaker for its subgraph name apply to it. It never uses `subscriptions.callback`
+/// or `subscriptions.websocket`, because the provider is its transport.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -32,6 +39,12 @@ pub enum SubgraphBufferOverflow {
     DropOldest,
 }
 
+/// Subscription settings.
+///
+/// Event subgraphs, whose subscription fields use `@eventStream`, are synthetic subgraphs.
+/// `enabled`, `broadcast_capacity`, `subgraph_buffer_capacity` and `subgraph_buffer_overflow`
+/// apply to them like to any other subgraph. `callback` and `websocket` don't, because their
+/// event provider is the transport.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -89,9 +102,11 @@ pub struct SubscriptionsConfig {
     #[serde(default)]
     pub subgraph_buffer_overflow: SubgraphBufferOverflow,
     /// Configuration for subgraphs using the HTTP Callback protocol.
+    /// Event subgraphs ignore it, their event provider is the transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<CallbackConfig>,
     /// Configuration for subgraphs using WebSocket protocol.
+    /// Event subgraphs ignore it, their event provider is the transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket: Option<WebSocketConfig>,
 }
