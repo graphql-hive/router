@@ -68,9 +68,10 @@ impl EventMessage {
 }
 
 /// The router calls `subscribe` once per upstream event subscription with all rendered channels.
-/// With inbound deduplication, identical subscriptions that don't read `$context` share one
-/// upstream subscription, so one call can serve several clients. Providers should multiplex
-/// subscribers to the same channel onto a shared upstream subscription.
+/// When `traffic_shaping.router.dedupe.enabled` is set, identical subscriptions can share
+/// one call unless the original `@eventStream` definition reads `$context`. The router decides
+/// this before [`on_subgraph_execute`](crate::plugins::plugin_trait::RouterPlugin::on_subgraph_execute).
+/// Providers should multiplex subscribers to the same channel onto a shared upstream subscription.
 ///
 /// - Channel names can contain client arguments. Treat them literally, never as NATS
 ///   wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.
@@ -83,7 +84,8 @@ impl EventMessage {
 /// - Each router replica must receive events independently. Never share a Kafka consumer
 ///   group or JetStream durable consumer across replicas.
 /// - Plugin initialization (`on_plugin_init`) is synchronous. Connect lazily in `subscribe`
-///   or in a background task. Perform asynchronous cleanup in the plugin's `on_shutdown`.
+///   or register a background task, which starts only if the plugin initializes and stays
+///   enabled. Perform asynchronous cleanup in the plugin's `on_shutdown`.
 #[async_trait]
 pub trait EventProvider: Send + Sync {
     /// Subscribes to all channels and delivers their raw messages in a single stream.
