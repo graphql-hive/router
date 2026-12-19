@@ -62,7 +62,7 @@ impl PluginRegistry {
                  router_config: &HiveRouterConfig,
                  background_tasks: &mut Vec<BackgroundTaskRegistration>,
                  event_providers: &mut EventProviders| {
-                    let payload = OnPluginInitPayload::new(
+                    let payload = OnPluginInitPayload::staged(
                         plugin_config,
                         router_config,
                         background_tasks,
@@ -78,7 +78,24 @@ impl PluginRegistry {
         self
     }
 
-    pub(crate) fn initialize_plugins(
+    /// Initializes the enabled plugins in registration order.
+    ///
+    /// Event providers the plugins register are checked against `event_providers` and then
+    /// dropped, because only the router's own startup keeps them. Run the router through
+    /// [`crate::router_entrypoint`] or the embedded router to serve event subscriptions.
+    pub fn initialize_plugins(
+        &self,
+        router_config: &HiveRouterConfig,
+        bg_tasks_manager: &mut BackgroundTasksManager,
+    ) -> Result<Option<Arc<Vec<RouterPluginBoxed>>>, PluginRegistryError> {
+        self.initialize_plugins_with_providers(
+            router_config,
+            bg_tasks_manager,
+            &mut EventProviders::new(),
+        )
+    }
+
+    pub(crate) fn initialize_plugins_with_providers(
         &self,
         router_config: &HiveRouterConfig,
         bg_tasks_manager: &mut BackgroundTasksManager,
@@ -305,7 +322,7 @@ mod tests {
             .into_iter(),
         );
         let plugins = registry
-            .initialize_plugins(&router_config, bg_tasks_manager, &mut HashMap::new())
+            .initialize_plugins(&router_config, bg_tasks_manager)
             .expect("Plugins should be initialized successfully")
             .expect("Plugins should exist");
         let uri: ntex::url::Url = "http://example.com/graphql".parse().unwrap();
@@ -380,7 +397,7 @@ mod tests {
         )]);
 
         registry
-            .initialize_plugins(&router_config, bg_tasks_manager, &mut HashMap::new())
+            .initialize_plugins(&router_config, bg_tasks_manager)
             .expect("Plugins should be initialized successfully")
             .expect("Plugins should exist");
 
