@@ -1,6 +1,6 @@
 [package]
 name = "hive-router"
-version = "0.5.0"
+version = "0.6.1"
 edition = "2021"
 description = "GraphQL router for Federation, part of the Hive platform"
 license = "MIT"
@@ -156,7 +156,6 @@ arc-swap = { workspace = true }
 anyhow = { workspace = true }
 combine = { workspace = true }
 strum = { workspace = true }
-insta = { workspace = true }
 ipnet = { workspace = true }
 tonic = { workspace = true }
 humantime = { workspace = true }

@@ -27,63 +27,63 @@ subgraphs_budget:
         .await;
         let json = &outcome.json;
 
-        // Top-level must not be rejected with COST_ESTIMATED_TOO_EXPENSIVE.
+        // the subgraph budget must reject the fetch, not the operation
         let code = json["errors"][0]["extensions"]["code"].as_str();
-        assert_ne!(
+        assert_eq!(
             code,
-            Some("COST_ESTIMATED_TOO_EXPENSIVE"),
-            "[{}] supergraph-level rejection unexpected: {json}",
+            Some("SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE"),
+            "[{}] expected a subgraph-level rejection: {json}",
             fixture.query_file
         );
 
         assert_call_counts(&outcome, fixture.query_file, expected_calls);
     }
 
-    // (fixture, subgraph_to_throttle) — same pairs as the reference.
-    // Expected result_by_subgraph and call_counts are taken verbatim
-    // from the reference snapshots.
+    // each fixture throttles one subgraph
+    // the expected call counts include independent root fields
+    // but not entity fetches that lost their parent list
     #[ntex::test]
-    async fn basic_fragments() {
+    async fn radio_highlights() {
         run_case(
-            super::super::common::basic_fragments(),
-            "products",
-            &[("products", 0)],
+            super::super::common::radio_highlights(),
+            "radio",
+            &[("radio", 0)],
         )
         .await
     }
     #[ntex::test]
-    async fn basic_mutation() {
+    async fn archive_episode() {
         run_case(
-            super::super::common::basic_mutation(),
-            "products",
-            &[("products", 0)],
+            super::super::common::archive_episode(),
+            "radio",
+            &[("radio", 0)],
         )
         .await
     }
     #[ntex::test]
-    async fn federated_ships_required() {
+    async fn hike_effort() {
         run_case(
-            super::super::common::federated_ships_required(),
-            "users",
-            &[("users", 0), ("vehicles", 2)],
+            super::super::common::hike_effort(),
+            "terrain",
+            &[("terrain", 0), ("trips", 2)],
         )
         .await
     }
     #[ntex::test]
-    async fn federated_ships_fragment() {
+    async fn trail_maps() {
         run_case(
-            super::super::common::federated_ships_fragment(),
-            "vehicles",
-            &[("users", 1), ("vehicles", 0)],
+            super::super::common::trail_maps(),
+            "trips",
+            &[("terrain", 1), ("trips", 0)],
         )
         .await
     }
     #[ntex::test]
-    async fn custom_costs() {
+    async fn print_preview() {
         run_case(
-            super::super::common::custom_costs(),
-            "subgraphWithListSize",
-            &[("subgraphWithCost", 1), ("subgraphWithListSize", 0)],
+            super::super::common::print_preview(),
+            "gallery",
+            &[("press", 1), ("gallery", 0)],
         )
         .await
     }

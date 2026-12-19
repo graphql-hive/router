@@ -1,3 +1,4 @@
+use crate::query_planner::ast::value::Value;
 use crate::query_planner::federation_spec::{directives::FederationDirective, FederationRules};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -55,6 +56,18 @@ pub struct ListSizeDirective {
     /// `sizedFields` is a list of field coordinate steps used to access nested fields.
     pub sized_fields: Option<Vec<FieldCoordinateSteps>>,
     pub require_one_slicing_argument: bool,
+    /// What the schema says about each of `slicing_arguments`, in the same order
+    pub slicing_paths: Vec<SlicingPath>,
+}
+
+/// A slicing argument's path in the schema
+#[derive(Debug, Clone, Eq, PartialEq, Default)]
+pub struct SlicingPath {
+    /// The default of each step, the argument's then its input fields'. A request that leaves
+    /// one out gets its default.
+    pub defaults: Vec<Option<Value>>,
+    /// Whether the last step is a list, its size is how many items it has
+    pub is_list: bool,
 }
 
 impl ListSizeDirective {
@@ -161,6 +174,7 @@ impl FederationDirective for ListSizeDirective {
             slicing_arguments,
             sized_fields,
             require_one_slicing_argument,
+            slicing_paths: Vec::new(),
         }
     }
 }

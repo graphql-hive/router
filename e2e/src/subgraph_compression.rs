@@ -602,6 +602,51 @@ mod subgraph_compression_e2e_tests {
         }
     }
 
+    // an empty body has nothing to decode, so it skips decompression and fails as empty
+    // (after the subgraph http hooks), not as a decompression failure
+    #[ntex::test]
+    async fn should_not_decompress_an_empty_subgraph_response() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("accounts").then(|| ResponseLike {
+                    status: StatusCode::BAD_REQUEST,
+                    headers: {
+                        let mut h = http::HeaderMap::new();
+                        h.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+                        h
+                    },
+                    body: Some(Bytes::new()),
+                })
+            })
+            .build()
+            .start()
+            .await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+
+        let body = res.json_body().await;
+        assert_eq!(
+            body["errors"][0]["extensions"]["code"].as_str(),
+            Some("SUBGRAPH_RESPONSE_BODY_EMPTY"),
+            "got: {body:?}"
+        );
+    }
+
     // Content-Length must describe the bytes actually sent (the compressed body), not the
     // original JSON's length - a wrong length here would silently truncate or corrupt
     // every compressed subgraph request

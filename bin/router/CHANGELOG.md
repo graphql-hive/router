@@ -116,6 +116,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.6.1 (2026-12-17)
+
+### Features
+
+#### Demand control: configurable default costs and abstract type costing, and `@listSize` precedence
+
+### `default_costs`
+
+The costs used where the schema has no `@cost` can now be set. The defaults are the costs used so far:
+
+```yaml
+demand_control:
+  default_costs:
+    mutation: 10     # added once for every mutation sent to a subgraph, estimated cost only
+    scalar: 0        # every scalar returned, `String`, `Int`, `Float`, `Boolean` and `ID` included
+    enum: 0          # every enum value returned
+    input_object: 1  # every input object passed as an argument
+```
+
+They apply to both the estimated and the actual cost, except `mutation`, which only adds to the estimate. `__typename` is always free.
+
+### `@listSize` with both `slicingArguments` and `assumedSize`
+
+A slicing argument the request gives now sets the list size, and `assumedSize` is used only when it gives none. Before, `assumedSize` won even when the request asked for fewer items, like `first: 5`.
+
+A slicing argument the request leaves out, or passes as a variable it doesn't send, takes its schema default, like `items(first: Int = 10)`, and counts as given. So does a nested one, like `page.first` with `input Page { first: Int = 100 }` and `page: {}`. A list slicing argument given a single value, which GraphQL reads as a list of one, has a size of 1.
+
+`requireOneSlicingArgument` (`true` unless set) is now checked on these fields too, on lists whose items cost nothing, like `[String!]!` with the default scalar cost, and on lists inside a list of size 0: a request has to give exactly one of the slicing arguments, or it's rejected. Set `requireOneSlicingArgument: false` to let a request give none, and cost the list as `assumedSize`.
+
+### `abstract_types`
+
+How fragments on a union or interface are costed can now be chosen, for both the estimated and the actual cost:
+
+```yaml
+demand_control:
+  abstract_types: max # `sum` by default
+```
+
+- `sum` (default, the behavior so far): every fragment adds its fields, and a field selected twice counts twice.
+- `max`: an object is of one concrete type, so the selection costs as much as its costliest type. A field selected both on the interface and in a fragment, like `type` in `geoLocation { type ... on Point { type coordinates } }`, is one field of the response and counts once.
+
+With `max`,
+
+```graphql
+{
+  payload {
+    ... on StoreCreated { nameAllLocales { locale value } }
+    ... on StoreNameSet { nameAllLocales { locale value } }
+  }
+}
+```
+
+counts `nameAllLocales` once, not twice.
+
+### Union and interface type costs
+
+A field returning a union or an interface now costs as much as the costliest of its types that has a `@cost`, like `CostlyA` in `union Result = CostlyA | Other` with `type CostlyA @cost(weight: 100)`. Types without `@cost` don't count, and it's 1 when none has one. Before, it was always 1. It applies to both modes and to both the estimated and the actual cost.
+
+### Breaking changes
+
+- A request that leaves out the slicing arguments of a `@listSize` field with both `slicingArguments` and `assumedSize` used to be costed as `assumedSize`. With `requireOneSlicingArgument` `true`, which it is unless set, it's now rejected. Set `requireOneSlicingArgument: false` on fields that should keep accepting it.
+- A field returning a union or an interface whose types have a `@cost` costs more than before, see above.
+
+### Fixes
+
+- The actual cost of a fragment skipped with `@include(if:)` or `@skip(if:)` no longer counts its fields.
+
+## 0.6.0 (2026-12-16)
+
+### Breaking Changes
+
+#### Plugins see subgraph responses with an empty body
+
+When a subgraph answered with an empty body, the router failed the request before the `on_end` callbacks of `on_subgraph_http_request` ran. Plugins only saw a `SUBGRAPH_RESPONSE_BODY_EMPTY` error, without the HTTP status, so they couldn't tell an empty `400` from an empty `200` or `500`.
+
+Now the body is checked after those callbacks, the same way the content-type and JSON checks already were. `on_end` gets the status, headers and the empty body of every response the subgraph sent, and a plugin can replace the response with `end_with_response`. When no plugin does, the request still fails with `SUBGRAPH_RESPONSE_BODY_EMPTY`.
+
+If your plugin reads the body in `on_end`, it can now be empty.
+
+Other effects:
+
+- With request deduplication on, requests waiting on the same in-flight request now share its empty response. Before, each of them sent the request again, one after another.
+- An empty body with a `Content-Encoding` header is no longer decompressed, so it fails with `SUBGRAPH_RESPONSE_BODY_EMPTY` instead of `SUBGRAPH_RESPONSE_DECOMPRESSION_FAILURE`.
+- A response with an invalid content-type is now recorded on the HTTP client metrics, with `error.type=SUBREQUEST_MALFORMED_RESPONSE`. Before, it was left out.
+
+### Fixes
+
+#### Subgraph errors with a non-string `extensions.code` no longer drop the response
+
+When a subgraph error had a `code` (or `service`) in `extensions` that wasn't a string, like `"code": 3002`, the router failed to read the whole subgraph response and returned `SUBREQUEST_MALFORMED_RESPONSE`, losing the subgraph's `data` and `errors`.
+
+The GraphQL spec puts no limits on what goes in `extensions`, so the router now forwards such a value to the client as-is.
+
 ## 0.5.0 (2026-12-15)
 
 ### Breaking Changes
