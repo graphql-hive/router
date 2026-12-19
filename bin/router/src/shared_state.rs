@@ -1,3 +1,4 @@
+use crate::background_tasks::CancellationToken;
 use crate::cache_state::build_cache;
 use crate::config::traffic_shaping::{
     TrafficShapingRouterDedupeHeadersConfig, TrafficShapingRouterDedupeHeadersKeyword,
@@ -485,6 +486,9 @@ pub struct RouterSharedState {
     pub storage_manager: Arc<StorageManager>,
     /// Caps how many operations execute at once, see `pipeline::limiter`
     pub execution_limiter: Option<crate::pipeline::limiter::Limiter>,
+    /// Cancelled once the HTTP server starts to stop, see `cancel_on_server_stop`. Open WebSocket
+    /// connections then close with `1001` (going away).
+    pub server_shutdown: CancellationToken,
     laboratory_html: OnceLock<Bytes>,
 }
 
@@ -548,6 +552,7 @@ impl RouterSharedState {
             execution_limiter: crate::pipeline::limiter::Limiter::new(
                 &router_config.traffic_shaping.router.concurrency_limit,
             ),
+            server_shutdown: CancellationToken::new(),
             laboratory_html: OnceLock::new(),
         })
     }

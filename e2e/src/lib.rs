@@ -124,6 +124,8 @@ mod variables_coercion;
 mod websocket;
 #[cfg(test)]
 mod websocket_pool;
+#[cfg(test)]
+mod websocket_timers;
 
 pub use insta;
 pub use mockito;

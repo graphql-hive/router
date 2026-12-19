@@ -1,8 +1,9 @@
+use crate::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::logging::targets;
 use bytes::Bytes;
 use hyper_rustls::ConfigBuilderExt;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use futures::{stream::LocalBoxStream, StreamExt};
 use ntex::{
@@ -11,7 +12,7 @@ use ntex::{
     rt,
     ws::{self, error::WsError, WsClient as NtexWsClient, WsConnection, WsSink},
 };
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 use crate::executor::{
     executors::graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
@@ -20,9 +21,7 @@ use crate::executor::{
 use crate::executor::{
     executors::{
         graphql_transport_ws::{ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage},
-        websocket_common::{
-            handshake_timeout, heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState,
-        },
+        websocket_common::{heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState},
     },
     response::graphql_error::GraphQLError,
 };
@@ -49,6 +48,8 @@ pub enum WsInitError {
     ConnectionAckReceiverClosed,
     #[error("Connection closed before acknowledgement")]
     ConnectionClosedBeforeAck,
+    #[error("Connection acknowledgement timeout")]
+    ConnectionAckTimeout,
     #[error("Invalid message received during acknowledgement")]
     InvalidMessage,
     #[error("Wrong message received before connection acknowledgement")]
@@ -174,6 +175,7 @@ type WsStateRef = Rc<RefCell<WsState<ClientSubscription>>>;
 /// to the appropriate subscription streams as well as handling connection-level messages.
 pub struct Connected {
     connection: WsConnection<Sealed>,
+    ack_timeout: Duration,
 }
 
 pub struct Initialized {
@@ -191,8 +193,18 @@ pub struct WsClient<State> {
 impl WsClient<Connected> {
     pub fn new(connection: WsConnection<Sealed>) -> Self {
         Self {
-            state: Connected { connection },
+            state: Connected {
+                connection,
+                ack_timeout: DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
+            },
         }
+    }
+
+    /// Sets how long [`init`](Self::init) waits for the server's `connection_ack` before closing
+    /// the connection with `4504`. Defaults to [`DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT`].
+    pub fn with_ack_timeout(mut self, ack_timeout: Duration) -> Self {
+        self.state.ack_timeout = ack_timeout;
+        self
     }
 
     /// Initialize a new GraphQL over WebSocket client.
@@ -212,82 +224,23 @@ impl WsClient<Connected> {
         let sink = self.state.connection.sink();
         let mut receiver = self.state.connection.receiver();
 
-        let (acknowledged_tx, acknowledged_rx) = oneshot::channel();
-
-        let state: WsStateRef = Rc::new(RefCell::new(WsState::new(acknowledged_tx)));
+        let state: WsStateRef = Rc::new(RefCell::new(WsState::new_client()));
 
         // heartbeats
         let (heartbeat_stop_tx, heartbeat_stop_rx) = oneshot::channel();
         rt::spawn(heartbeat(state.clone(), sink.clone(), heartbeat_stop_rx));
 
-        // handshake timeout monitor will close connection if no ack received in time
-        rt::spawn(handshake_timeout(
-            state.clone(),
-            sink.clone(),
-            acknowledged_rx,
-            CloseCode::ConnectionAcknowledgementTimeout,
-        ));
-
         // send init and wait for ack or connection close
         sink.send(ClientMessage::init(payload)).await?;
-        loop {
-            match receiver.next().await {
-                Some(Ok(frame)) => {
-                    match parse_frame_to_text(frame, &state) {
-                        Ok(text) => {
-                            let server_msg = match text_to_server_message(&text) {
-                                Ok(msg) => msg,
-                                Err(msg) => {
-                                    let _ = sink.send(msg).await;
-                                    return Err(WsInitError::InvalidMessage);
-                                }
-                            };
-
-                            match server_msg {
-                                ServerMessage::ConnectionAck {} => {
-                                    state.borrow_mut().handshake_received = true;
-                                    state.borrow_mut().complete_handshake();
-                                    debug!(target: targets::WEBSOCKET_CLIENT, "Connection acknowledged");
-                                    break;
-                                }
-                                ServerMessage::Ping {} => {
-                                    let _ = sink.send(ClientMessage::pong()).await;
-                                }
-                                ServerMessage::Pong {} => {}
-                                _ => {
-                                    // any other message before ack is an error
-                                    error!(target: targets::WEBSOCKET_CLIENT,
-                                        error = ?server_msg,
-                                        "Wrong message received before ConnectionAck",
-                                    );
-
-                                    let _ = sink.send(CloseCode::Unauthorized.into()).await;
-                                    return Err(WsInitError::WrongMessageBeforeAck);
-                                }
-                            }
-                        }
-                        Err(FrameNotParsedToText::Message(msg)) => {
-                            // this is safe to send indenependently of ack, it could be a ping/pong
-                            // or a close frame due to parsing issues
-                            let _ = sink.send(msg).await;
-                        }
-                        Err(FrameNotParsedToText::Closed) => {
-                            debug!(target: targets::WEBSOCKET_CLIENT, "Connection closed before acknowledgement");
-                            return Err(WsInitError::ConnectionClosedBeforeAck);
-                        }
-                        Err(FrameNotParsedToText::None) => {}
-                    }
-                }
-                Some(Err(e)) => {
-                    error!(target: targets::WEBSOCKET_CLIENT, error = ?e, "WebSocket receiver error during init");
-                    return Err(WsInitError::ConnectionAckReceiverError);
-                }
-                None => {
-                    debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket receiver closed during init");
-                    return Err(WsInitError::ConnectionAckReceiverClosed);
-                }
-            }
-        }
+        let ack = wait_for_ack(&mut receiver, &sink, &state);
+        let Ok(acknowledged) = tokio::time::timeout(self.state.ack_timeout, ack).await else {
+            warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket connection acknowledgement timeout, closing connection");
+            let _ = sink
+                .send(CloseCode::ConnectionAcknowledgementTimeout.into())
+                .await;
+            return Err(WsInitError::ConnectionAckTimeout);
+        };
+        acknowledged?;
 
         let dispatcher_state = state.clone();
         let dispatcher_sink = sink.clone();
@@ -426,6 +379,72 @@ impl Drop for SubscriptionGuard {
             rt::spawn(async move {
                 let _ = sink.send(ClientMessage::complete(id)).await;
             });
+        }
+    }
+}
+
+/// Reads frames up to the server's `connection_ack`, answering pings on the way.
+async fn wait_for_ack(
+    receiver: &mut mpsc::Receiver<Result<ws::Frame, WsError<()>>>,
+    sink: &WsSink,
+    state: &WsStateRef,
+) -> Result<(), WsInitError> {
+    loop {
+        match receiver.next().await {
+            Some(Ok(frame)) => {
+                match parse_frame_to_text(frame, state) {
+                    Ok(text) => {
+                        let server_msg = match text_to_server_message(&text) {
+                            Ok(msg) => msg,
+                            Err(msg) => {
+                                let _ = sink.send(msg).await;
+                                return Err(WsInitError::InvalidMessage);
+                            }
+                        };
+
+                        match server_msg {
+                            ServerMessage::ConnectionAck {} => {
+                                state.borrow_mut().handshake_received = true;
+                                state.borrow_mut().complete_handshake();
+                                debug!(target: targets::WEBSOCKET_CLIENT, "Connection acknowledged");
+                                return Ok(());
+                            }
+                            ServerMessage::Ping {} => {
+                                let _ = sink.send(ClientMessage::pong()).await;
+                            }
+                            ServerMessage::Pong {} => {}
+                            _ => {
+                                // any other message before ack is an error
+                                error!(target: targets::WEBSOCKET_CLIENT,
+                                    error = ?server_msg,
+                                    "Wrong message received before ConnectionAck",
+                                );
+
+                                let _ = sink.send(CloseCode::Unauthorized.into()).await;
+                                return Err(WsInitError::WrongMessageBeforeAck);
+                            }
+                        }
+                    }
+                    Err(FrameNotParsedToText::Message(msg)) => {
+                        // this is safe to send indenependently of ack, it could be a ping/pong
+                        // or a close frame due to parsing issues
+                        let _ = sink.send(msg).await;
+                    }
+                    Err(FrameNotParsedToText::Closed) => {
+                        debug!(target: targets::WEBSOCKET_CLIENT, "Connection closed before acknowledgement");
+                        return Err(WsInitError::ConnectionClosedBeforeAck);
+                    }
+                    Err(FrameNotParsedToText::None) => {}
+                }
+            }
+            Some(Err(e)) => {
+                error!(target: targets::WEBSOCKET_CLIENT, error = ?e, "WebSocket receiver error during init");
+                return Err(WsInitError::ConnectionAckReceiverError);
+            }
+            None => {
+                debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket receiver closed during init");
+                return Err(WsInitError::ConnectionAckReceiverClosed);
+            }
         }
     }
 }

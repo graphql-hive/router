@@ -929,6 +929,10 @@ impl SubgraphExecutorMap {
                         .config
                         .traffic_shaping
                         .websocket_permessage_deflate(subgraph_name),
+                    connection_ack_timeout: self
+                        .config
+                        .traffic_shaping
+                        .websocket_connection_ack_timeout(subgraph_name),
                 });
                 let ws_executor = WsSubgraphExecutor::new(
                     target.clone(),

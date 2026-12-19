@@ -1,5 +1,8 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration, time::Instant};
 
+use crate::config::websocket::{
+    DEFAULT_CONNECTION_INIT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT,
+};
 use crate::telemetry::logging::targets;
 use ntex::{
     channel::oneshot,
@@ -49,6 +52,13 @@ impl<T> WsState<T> {
         }
     }
 
+    /// State for a client connection, which awaits the server's `connection_ack` itself, so
+    /// nothing listens for the handshake completion.
+    pub fn new_client() -> Self {
+        let (acknowledged_tx, _) = oneshot::channel();
+        Self::new(acknowledged_tx)
+    }
+
     pub fn is_acknowledged(&self) -> bool {
         self.acknowledged_tx.is_none()
     }
@@ -70,12 +80,16 @@ impl<T> WsState<T> {
     }
 }
 
-/// Heartbeat ping interval.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-/// Peer response to heartbeat timeout.
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Handshake message received timeout.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the router pings a subgraph connection. Client connections use
+/// `websocket.heartbeat.interval`, which defaults to the same value.
+pub const HEARTBEAT_INTERVAL: Duration = DEFAULT_HEARTBEAT_INTERVAL;
+/// How long a subgraph connection can stay silent before the router closes it. Client
+/// connections use `websocket.heartbeat.timeout`, which defaults to the same value.
+pub const HEARTBEAT_TIMEOUT: Duration = DEFAULT_HEARTBEAT_TIMEOUT;
+/// Handshake message received timeout. Client connections use `websocket.connection_init_timeout`
+/// and subgraph connections `traffic_shaping.*.websocket.connection_ack_timeout`, which both
+/// default to the same value.
+pub const HANDSHAKE_TIMEOUT: Duration = DEFAULT_CONNECTION_INIT_TIMEOUT;
 
 /// Ping peer every heartbeat interval.
 pub async fn heartbeat<T>(
@@ -83,36 +97,63 @@ pub async fn heartbeat<T>(
     sink: WsSink,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {
-                if Instant::now().duration_since(state.borrow().last_heartbeat) > HEARTBEAT_TIMEOUT
-                {
+    tokio::select! {
+        end = ping_until_unresponsive(&state, &sink, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT) => {
+            match end {
+                HeartbeatEnd::Unresponsive => {
                     debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket heartbeat timeout, closing connection");
-
-                    let _ = sink
-                        .send(ws::Message::Close(Some(
-                            // client is violating the WebSocket protocol by not responding
-                            // to the PING frames with PONG frames as required by the spec,
-                            // so we use the "Protocol Error" to close the connection
-                            ws::CloseCode::Protocol.into(),
-                        )))
-                        .await;
-                    return;
+                    close_unresponsive_peer(&sink).await;
                 }
-                if sink
-                    .send(ws::Message::Ping(Bytes::default()))
-                    .await
-                    .is_err()
-                {
+                HeartbeatEnd::PingFailed => {
                     warn!(target: targets::WEBSOCKET_CLIENT, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
-
-                    return;
                 }
             }
-            _ = &mut stop_rx => return,
+        }
+        _ = &mut stop_rx => {}
+    }
+}
+
+/// Why [`ping_until_unresponsive`] stopped.
+pub(crate) enum HeartbeatEnd {
+    /// The peer sent neither a ping nor a pong for longer than the timeout.
+    Unresponsive,
+    /// A ping couldn't be sent, the connection is gone.
+    PingFailed,
+}
+
+/// Pings the peer every `interval` until it has been silent for longer than `timeout`, checked
+/// at each ping, or a ping can't be sent. The caller closes the connection.
+pub(crate) async fn ping_until_unresponsive<T>(
+    state: &Rc<RefCell<WsState<T>>>,
+    sink: &WsSink,
+    interval: Duration,
+    timeout: Duration,
+) -> HeartbeatEnd {
+    loop {
+        tokio::time::sleep(interval).await;
+        if Instant::now().duration_since(state.borrow().last_heartbeat) > timeout {
+            return HeartbeatEnd::Unresponsive;
+        }
+        if sink
+            .send(ws::Message::Ping(Bytes::default()))
+            .await
+            .is_err()
+        {
+            return HeartbeatEnd::PingFailed;
         }
     }
+}
+
+/// Closes the connection with a peer that stopped answering pings.
+pub(crate) async fn close_unresponsive_peer(sink: &WsSink) {
+    let _ = sink
+        .send(ws::Message::Close(Some(
+            // the peer is violating the WebSocket protocol by not responding
+            // to the PING frames with PONG frames as required by the spec,
+            // so we use the "Protocol Error" to close the connection
+            ws::CloseCode::Protocol.into(),
+        )))
+        .await;
 }
 
 /// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided
@@ -121,10 +162,11 @@ pub async fn handshake_timeout<T>(
     state: Rc<RefCell<WsState<T>>>,
     sink: WsSink,
     mut stop_rx: oneshot::Receiver<()>,
+    timeout: Duration,
     timeout_close_code: CloseCode,
 ) {
     tokio::select! {
-        _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => {
+        _ = tokio::time::sleep(timeout) => {
             // handshake_received should always be here false, but double check
             // just to avoid any potential race conditions
             if !state.borrow().handshake_received {

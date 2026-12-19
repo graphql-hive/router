@@ -100,6 +100,18 @@ impl SupergraphTrafficShapingConfig {
             .unwrap_or(false)
     }
 
+    /// Returns how long to wait for a subgraph's `connection_ack`.
+    ///
+    /// A per-subgraph value takes precedence over the value configured in `all`.
+    pub fn websocket_connection_ack_timeout(&self, subgraph_name: &str) -> Duration {
+        self.subgraphs
+            .get(subgraph_name)
+            .and_then(|config| config.websocket.as_ref())
+            .and_then(|config| config.connection_ack_timeout)
+            .or(self.all.websocket.connection_ack_timeout)
+            .unwrap_or(DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+    }
+
     /// Returns the idle timeout used by HTTP and pooled WebSocket connections for a subgraph.
     ///
     /// A per-subgraph value takes precedence over `traffic_shaping.all.pool_idle_timeout`.
@@ -189,8 +201,14 @@ fn default_pool_idle_timeout() -> Duration {
     Duration::from_secs(50)
 }
 
+/// How long the router waits for a subgraph's `connection_ack`, unless
+/// `traffic_shaping.*.websocket.connection_ack_timeout` sets another.
+pub const DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `humantime_serde` that refuses `0s`, which would stop connection reuse or ping nonstop.
-fn deserialize_nonzero_duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+pub(super) fn deserialize_nonzero_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error>
 where
     D: de::Deserializer<'de>,
 {
@@ -452,6 +470,33 @@ pub struct TrafficShapingWebSocketConfig {
     /// omission inherits the `all` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permessage_deflate: Option<bool>,
+
+    /// How long the router waits for a WebSocket-enabled subgraph to answer its
+    /// `connection_init` with `connection_ack`.
+    ///
+    /// A subgraph that doesn't answer in time is disconnected with the `4504` close code, and the
+    /// operations waiting for the connection fail.
+    ///
+    /// This is separate from `websocket.connection_init_timeout`, which limits how long clients
+    /// of the router have to send their own `connection_init`.
+    ///
+    /// ```yaml
+    /// traffic_shaping:
+    ///   all:
+    ///     websocket:
+    ///       connection_ack_timeout: 30s
+    /// ```
+    ///
+    /// At the `all` level `connection_ack_timeout` defaults to 10 seconds. At the per-subgraph
+    /// level omission inherits the `all` value.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nonzero_duration",
+        serialize_with = "humantime_serde::serialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub connection_ack_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
@@ -2009,6 +2054,93 @@ mod tests {
 
         let compression = resolved.subgraph_compression("accounts");
         assert_eq!(compression.response.accept_encoding.header_value(), None);
+    }
+
+    #[test]
+    fn websocket_connection_ack_timeout_defaults_to_ten_seconds() {
+        let config: TrafficShapingConfig = serde_json::from_str("{}").unwrap();
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("accounts"),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn websocket_connection_ack_timeout_is_inherited_and_overridden_per_subgraph() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{
+                "all": { "websocket": { "connection_ack_timeout": "30s" } },
+                "subgraphs": {
+                    "reviews": { "websocket": { "connection_ack_timeout": "2m" } },
+                    "products": { "websocket": { "reuse_connections": false } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("accounts"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("products"),
+            Duration::from_secs(30),
+            "a subgraph overriding other websocket fields inherits the timeout"
+        );
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("reviews"),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn websocket_connection_ack_timeout_refuses_zero() {
+        let err = serde_json::from_str::<TrafficShapingConfig>(
+            r#"{ "all": { "websocket": { "connection_ack_timeout": "0s" } } }"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("must be more than 0s"), "{err}");
+    }
+
+    #[test]
+    fn websocket_connection_ack_timeout_per_subgraph_without_all() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{ "subgraphs": { "reviews": { "websocket": { "connection_ack_timeout": "2m" } } } }"#,
+        )
+        .unwrap();
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("reviews"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            resolved.websocket_connection_ack_timeout("accounts"),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn connection_ack_timeout_serializes_as_duration_string() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{ "all": { "websocket": { "connection_ack_timeout": "30s" } } }"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["all"]["websocket"]["connection_ack_timeout"], "30s");
+
+        let config: TrafficShapingConfig = serde_json::from_str("{}").unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(
+            json["all"]["websocket"]
+                .get("connection_ack_timeout")
+                .is_none(),
+            "an unset timeout is left out: {json}"
+        );
     }
 
     #[test]

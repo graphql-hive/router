@@ -1,16 +1,20 @@
 #[cfg(test)]
 mod graceful_shutdown_tests {
     use std::{
+        future::Future,
         path::Path,
         time::{Duration, Instant},
     };
+
+    use ntex::ws;
 
     use sonic_rs::{json, JsonValueTrait};
     use tokio::net::TcpStream;
 
     use crate::testkit::{
-        get_available_port, supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter,
-        TestSubgraphs,
+        get_available_port, supergraph_temp_file_with_subgraphs,
+        websocket::{RawClose, RawWebSocketClient},
+        ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
     /// Graceful shutdown (`ntex`'s `Server::stop(true)`, triggered on `SIGTERM` in
@@ -157,6 +161,300 @@ mod graceful_shutdown_tests {
         }
     }
 
+    /// Answers the router's close frame, so the connection ends now instead of at ntex's 5s
+    /// close timeout, and checks the router sent nothing after its close frame.
+    async fn answer_close(client: &mut RawWebSocketClient) {
+        client.send(ws::Message::Close(None)).await;
+        assert_eq!(
+            client.next_frame().await,
+            None,
+            "the router sent a frame after its close frame"
+        );
+    }
+
+    /// Reads up to the router's close frame and answers it.
+    async fn until_going_away(client: &mut RawWebSocketClient) -> RawClose {
+        let close = client.until_close().await;
+        answer_close(client).await;
+        close
+    }
+
+    /// Stops `router` while `client_side` runs, and fails the test when both don't finish within
+    /// `bound`.
+    async fn stop_within<T>(
+        router: &TestRouter<Started>,
+        bound: Duration,
+        client_side: impl Future<Output = T>,
+    ) -> T {
+        let (result, ()) = tokio::time::timeout(bound, async {
+            tokio::join!(client_side, router.real_serv().stop())
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the router and its websockets did not stop within {bound:?}"));
+        result
+    }
+
+    fn assert_going_away(close: &RawClose) {
+        assert_eq!(
+            (close.code, close.reason.as_deref()),
+            (Some(1001), Some("Going away")),
+            "clients should be told the router is going away, got {close:?}"
+        );
+    }
+
+    async fn start_real_router(
+        subgraphs: Option<&TestSubgraphs<Started>>,
+        config: &str,
+    ) -> TestRouter<Started> {
+        let builder = TestRouter::builder()
+            .with_real_http_server()
+            .inline_config(config);
+        let builder = match subgraphs {
+            Some(subgraphs) => builder.with_subgraphs(subgraphs),
+            None => builder,
+        };
+        builder.build().start_without_healthcheck().await
+    }
+
+    /// An open WebSocket doesn't hold the stop for the whole `shutdown_timeout`: it is closed
+    /// with `1001` (going away) right away, so its client reconnects to another instance.
+    #[ntex::test]
+    async fn sends_going_away_to_open_connections_when_the_router_stops() {
+        let router = start_real_router(
+            None,
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
+        assert!(close.texts.is_empty(), "{close:?}");
+    }
+
+    #[ntex::test]
+    async fn sends_going_away_to_a_connection_before_connection_init() {
+        let router = start_real_router(
+            None,
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
+    }
+
+    #[ntex::test]
+    async fn sends_going_away_with_the_heartbeat_off() {
+        let router = start_real_router(
+            None,
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+                heartbeat: null
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
+    }
+
+    #[ntex::test]
+    async fn sends_going_away_to_every_open_connection() {
+        let router = start_real_router(
+            None,
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut clients = Vec::new();
+        for initialized in [true, false, true, false, true] {
+            let mut client =
+                RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+            if initialized {
+                client.init().await;
+            }
+            clients.push(client);
+        }
+
+        let closes = stop_within(
+            &router,
+            Duration::from_secs(3),
+            futures::future::join_all(clients.iter_mut().map(until_going_away)),
+        )
+        .await;
+
+        for close in &closes {
+            assert_going_away(close);
+        }
+    }
+
+    /// A subscription ends when the router starts to stop, without `complete`, so clients like
+    /// `graphql-ws` resubscribe once they reconnect after the `1001`.
+    #[ntex::test]
+    async fn sends_going_away_to_a_connection_with_an_active_subscription() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = start_real_router(
+            Some(&subgraphs),
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+            subscriptions:
+                enabled: true
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+        client
+            .subscribe(
+                "1",
+                "subscription { reviewAddedLooping(intervalInMs: 50) { id } }",
+            )
+            .await;
+        let first = client.next_text().await;
+        assert!(first.contains(r#""type":"next""#), "{first}");
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
+        assert!(
+            close
+                .texts
+                .iter()
+                .all(|text| text.contains(r#""type":"next""#)),
+            "the subscription should end without complete or error: {close:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while subgraphs.active_subscriptions() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the subgraph subscription was not cleaned up");
+    }
+
+    /// Sends `{ topProducts { upc } }` as `id` and waits until it reached the products
+    /// subgraph.
+    async fn query_in_flight(
+        client: &mut RawWebSocketClient,
+        subgraphs: &TestSubgraphs<Started>,
+        id: &str,
+    ) {
+        client.subscribe(id, "{ topProducts { upc } }").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while subgraphs.get_requests_log("products").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the query never reached the products subgraph");
+    }
+
+    /// ntex's graceful stop doesn't wait for upgraded connections, so an operation in flight on
+    /// a WebSocket is cut when the router stops, as it was before. The client is still told
+    /// with `1001`, so it reconnects and retries instead of waiting on a dead socket.
+    #[ntex::test]
+    async fn sends_going_away_to_a_connection_with_a_query_in_flight() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_path_delay("/products", Duration::from_secs(1))
+            .build()
+            .start()
+            .await;
+        let router = start_real_router(
+            Some(&subgraphs),
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            websocket:
+                enabled: true
+            http:
+                shutdown_timeout: 10s
+            "#,
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+        query_in_flight(&mut client, &subgraphs, "1").await;
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
+    }
+
     /// Regression test for the class of bug fixed in #1445: `ntex-server` made graceful
     /// signal handling opt-in (default off), but `ntex::web::HttpServer` has no way to opt
     /// in, so a real `SIGTERM` silently force-drops in-flight requests and ignores
@@ -172,22 +470,6 @@ mod graceful_shutdown_tests {
     #[ntex::test]
     #[ignore = "painful to run locally, but that's the only real way to test a real shutdown through SIGTERM"]
     async fn should_gracefully_drain_in_flight_requests_on_real_sigterm() {
-        // This deliberately does NOT build the binary itself: invoking `cargo build` from
-        // inside a test spawned by `cargo nextest run` fights nextest's own build/process
-        // management (nested cargo invocations, and nextest's default 30s slow-test kill
-        // routinely fires before a cold build finishes). CI builds this binary as a
-        // separate step (see `.github/workflows/ci.yaml`); locally, build it once with:
-        //   cargo build -p hive-router --bin hive_router --features testing
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("e2e crate must be a workspace member");
-        let binary_path = workspace_root.join("target/debug/hive_router");
-        assert!(
-            binary_path.exists(),
-            "hive_router binary not found at {binary_path:?} — build it first with: \
-             cargo build -p hive-router --bin hive_router --features testing"
-        );
-
         let subgraphs = TestSubgraphs::builder()
             .with_delay(Duration::from_secs(2))
             .build()
@@ -198,35 +480,11 @@ mod graceful_shutdown_tests {
         let supergraph_temp_path =
             supergraph_temp_file_with_subgraphs(supergraph_path, &subgraphs.url());
 
-        let port = get_available_port();
-
-        let mut child = tokio::process::Command::new(&binary_path)
-            .env("SUPERGRAPH_FILE_PATH", &supergraph_temp_path)
-            .env("PORT", port.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("failed to spawn hive_router subprocess");
-        let pid = child.id().expect("spawned child must have a pid");
-
-        let client = reqwest::Client::new();
-        // /health is ok as soon as the listener is up, but the supergraph loads in the
-        // background. /readiness waits for the schema, otherwise graphql requests on slow ci
-        // runners get an instant error without ever reaching the subgraph
-        let readiness_url = format!("http://127.0.0.1:{port}/readiness");
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if let Ok(res) = client.get(&readiness_url).send().await {
-                    if res.status().is_success() {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .expect("hive_router subprocess did not become ready in time");
+        let (mut child, port) = spawn_router_binary(&[(
+            "SUPERGRAPH_FILE_PATH",
+            supergraph_temp_path.to_str().unwrap(),
+        )])
+        .await;
 
         let graphql_url = format!("http://127.0.0.1:{port}/graphql");
         // Spawned so it actually starts executing concurrently: an un-awaited reqwest
@@ -253,11 +511,7 @@ mod graceful_shutdown_tests {
         .expect("the in-flight request never reached the products subgraph");
 
         let sigterm_sent = Instant::now();
-        let kill_status = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .expect("failed to send SIGTERM to the hive_router subprocess");
-        assert!(kill_status.success(), "kill -TERM failed");
+        send_sigterm(&child);
 
         let exit_status = tokio::time::timeout(Duration::from_secs(15), child.wait())
             .await
@@ -300,5 +554,99 @@ mod graceful_shutdown_tests {
             body["data"]["topProducts"].is_array(),
             "expected a full GraphQL response, got: {body:?}"
         );
+    }
+
+    /// The test router wires the server's stop to the open WebSockets itself, so this checks the
+    /// wiring of the real binary: on `SIGTERM`, a client WebSocket is closed with `1001` (going
+    /// away) instead of being dropped.
+    ///
+    /// Ignored by default for the same reason as the test above, CI runs it.
+    #[ntex::test]
+    #[ignore = "painful to run locally, but that's the only real way to test a real shutdown through SIGTERM"]
+    async fn should_send_going_away_to_websockets_on_real_sigterm() {
+        let supergraph_path = concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql");
+        let (mut child, port) = spawn_router_binary(&[
+            ("SUPERGRAPH_FILE_PATH", supergraph_path),
+            ("WEBSOCKET_ENABLED", "true"),
+        ])
+        .await;
+
+        let addr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid socket address");
+        let mut websocket = RawWebSocketClient::connect(addr, "/graphql").await;
+        websocket.init().await;
+
+        send_sigterm(&child);
+
+        let code = tokio::time::timeout(Duration::from_secs(10), websocket.close_code())
+            .await
+            .expect("the websocket stayed open after SIGTERM");
+        assert_eq!(code, Some(1001), "expected a going away close frame");
+
+        tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .expect("hive_router subprocess did not exit after SIGTERM")
+            .expect("failed to wait on hive_router subprocess");
+    }
+
+    /// Starts the prebuilt `hive_router` binary with `envs` on a free port, and waits until it's
+    /// ready.
+    ///
+    /// This deliberately does NOT build the binary itself: invoking `cargo build` from inside a
+    /// test spawned by `cargo nextest run` fights nextest's own build/process management (nested
+    /// cargo invocations, and nextest's default 30s slow-test kill routinely fires before a cold
+    /// build finishes). CI builds this binary as a separate step (see `.github/workflows/ci.yaml`);
+    /// locally, build it once with:
+    ///   cargo build -p hive-router --bin hive_router --features testing
+    async fn spawn_router_binary(envs: &[(&str, &str)]) -> (tokio::process::Child, u16) {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("e2e crate must be a workspace member");
+        let binary_path = workspace_root.join("target/debug/hive_router");
+        assert!(
+            binary_path.exists(),
+            "hive_router binary not found at {binary_path:?}, build it first with: \
+             cargo build -p hive-router --bin hive_router --features testing"
+        );
+
+        let port = get_available_port();
+        let child = tokio::process::Command::new(&binary_path)
+            .envs(envs.iter().copied())
+            .env("PORT", port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to spawn hive_router subprocess");
+
+        let client = reqwest::Client::new();
+        // /health is ok as soon as the listener is up, but the supergraph loads in the
+        // background. /readiness waits for the schema, otherwise graphql requests on slow ci
+        // runners get an instant error without ever reaching the subgraph
+        let readiness_url = format!("http://127.0.0.1:{port}/readiness");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(res) = client.get(&readiness_url).send().await {
+                    if res.status().is_success() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("hive_router subprocess did not become ready in time");
+
+        (child, port)
+    }
+
+    fn send_sigterm(child: &tokio::process::Child) {
+        let pid = child.id().expect("spawned child must have a pid");
+        let kill_status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("failed to send SIGTERM to the hive_router subprocess");
+        assert!(kill_status.success(), "kill -TERM failed");
     }
 }

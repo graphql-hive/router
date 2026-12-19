@@ -163,6 +163,17 @@ impl BackgroundTask for CallbackServer {
     }
 }
 
+/// Cancels `token` once `server` starts to stop, so open WebSocket connections tell their clients
+/// the router is going away (`1001`) instead of being dropped without a close frame.
+pub async fn cancel_on_server_stop(server: ntex::server::Server, token: CancellationToken) {
+    use ntex::server::ServerStatus;
+    while !matches!(
+        server.status_changed().await,
+        ServerStatus::Stopping | ServerStatus::Stopped
+    ) {}
+    token.cancel();
+}
+
 /// Lets plugins enrich the current request's summary log line with a custom attribute.
 /// Setting the same key again overwrites the previous value.
 ///
@@ -793,16 +804,19 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
         .tls
         .as_ref();
 
-    let maybe_error = if let Some(tls_config) = tls_config {
+    let server = if let Some(tls_config) = tls_config {
         let rustls_config = tls::build_rustls_config(tls_config)?;
         server.bind_rustls(&addr, &rustls_config, cfg)
     } else {
         server.bind(&addr, cfg)
     }
     .map_err(|err| RouterInitError::HttpServerBindError(addr.to_string(), err))?
-    .run()
-    .await
-    .map_err(RouterInitError::HttpServerStartError);
+    .run();
+    ntex::rt::spawn(cancel_on_server_stop(
+        server.clone(),
+        shared_state_clone.server_shutdown.clone(),
+    ));
+    let maybe_error = server.await.map_err(RouterInitError::HttpServerStartError);
 
     info!(target: targets::CORE, "router stopped, clearing background tasks");
     runtime.shutdown().await;

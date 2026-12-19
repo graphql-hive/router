@@ -15,7 +15,16 @@ use crate::executor::{
 
 pub const WS_SUBPROTOCOL: &str = "graphql-transport-ws";
 
+/// The most a close frame's reason can hold: a control frame's payload is at most 125 bytes,
+/// two of which are the close code (RFC 6455, section 5.5).
+pub const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// A close frame the router sends to a GraphQL over WebSocket peer. Every close the router
+/// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
+    /// The router is shutting down (`1001`). Clients reconnect after it, to another instance.
+    GoingAway,
     SubprotocolNotAcceptable,
     ConnectionInitTimeout,
     ConnectionAcknowledgementTimeout,
@@ -28,52 +37,54 @@ pub enum CloseCode {
     InternalServerError(Option<String>),
 }
 
-impl From<CloseCode> for ws::Message {
-    fn from(msg: CloseCode) -> Self {
-        match msg {
-            CloseCode::SubprotocolNotAcceptable => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4406),
-                description: Some("Subprotocol not acceptable".into()),
-            })),
-            CloseCode::ConnectionInitTimeout => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4408),
-                description: Some("Connection initialisation timeout".into()),
-            })),
-            CloseCode::ConnectionAcknowledgementTimeout => {
-                ws::Message::Close(Some(ws::CloseReason {
-                    code: ws::CloseCode::from(4504),
-                    description: Some("Connection acknowledgement timeout".into()),
-                }))
-            }
-            CloseCode::TooManyInitialisationRequests => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4429),
-                description: Some("Too many initialisation requests".into()),
-            })),
-            CloseCode::Unauthorized => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4401),
-                description: Some("Unauthorized".into()),
-            })),
-            CloseCode::Forbidden(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4403),
-                description: Some(reason),
-            })),
-            CloseCode::BadRequest(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4400),
-                description: Some(reason.into()),
-            })),
-            CloseCode::BadResponse(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4004),
-                description: Some(reason.into()),
-            })),
-            CloseCode::SubscriberAlreadyExists(id) => ws::Message::Close(Some(ws::CloseReason {
-                code: ws::CloseCode::from(4409),
-                description: Some(format!("Subscriber for {id} already exists")),
-            })),
-            CloseCode::InternalServerError(reason) => ws::Message::Close(Some(ws::CloseReason {
-                code: ntex::ws::CloseCode::from(4500),
-                description: reason.or(Some("Internal Server Error".into())),
-            })),
+impl CloseCode {
+    /// The close code sent on the wire.
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::GoingAway => 1001,
+            Self::SubprotocolNotAcceptable => 4406,
+            Self::ConnectionInitTimeout => 4408,
+            Self::ConnectionAcknowledgementTimeout => 4504,
+            Self::TooManyInitialisationRequests => 4429,
+            Self::Unauthorized => 4401,
+            Self::Forbidden(_) => 4403,
+            Self::BadRequest(_) => 4400,
+            Self::BadResponse(_) => 4004,
+            Self::SubscriberAlreadyExists(_) => 4409,
+            Self::InternalServerError(_) => 4500,
         }
+    }
+
+    /// The close reason sent on the wire, before it is cut to [`MAX_CLOSE_REASON_BYTES`].
+    fn into_reason(self) -> String {
+        match self {
+            Self::GoingAway => "Going away".into(),
+            Self::SubprotocolNotAcceptable => "Subprotocol not acceptable".into(),
+            Self::ConnectionInitTimeout => "Connection initialisation timeout".into(),
+            Self::ConnectionAcknowledgementTimeout => "Connection acknowledgement timeout".into(),
+            Self::TooManyInitialisationRequests => "Too many initialisation requests".into(),
+            Self::Unauthorized => "Unauthorized".into(),
+            Self::Forbidden(reason) => reason,
+            Self::BadRequest(reason) => reason.into(),
+            Self::BadResponse(reason) => reason.into(),
+            Self::SubscriberAlreadyExists(id) => format!("Subscriber for {id} already exists"),
+            Self::InternalServerError(reason) => {
+                reason.unwrap_or_else(|| "Internal Server Error".into())
+            }
+        }
+    }
+}
+
+impl From<CloseCode> for ws::Message {
+    fn from(close: CloseCode) -> Self {
+        let code = close.code();
+        let mut reason = close.into_reason();
+        // a longer reason makes the close frame invalid, so cut it on a character boundary
+        reason.truncate(reason.floor_char_boundary(MAX_CLOSE_REASON_BYTES));
+        ws::Message::Close(Some(ws::CloseReason {
+            code: ws::CloseCode::from(code),
+            description: Some(reason),
+        }))
     }
 }
 
@@ -524,5 +535,57 @@ mod tests {
             SubscribePayload::try_from(request),
             Err(SubgraphExecutorError::VariablesSerializationFailure(name, _)) if name == "id"
         ));
+    }
+
+    fn close_frame(close: CloseCode) -> (u16, String) {
+        let ws::Message::Close(Some(reason)) = close.into() else {
+            panic!("expected a close frame with a reason");
+        };
+        (
+            reason.code.into(),
+            reason.description.expect("every close has a reason"),
+        )
+    }
+
+    #[test]
+    fn going_away_is_the_standard_1001_close() {
+        assert_eq!(
+            close_frame(CloseCode::GoingAway),
+            (1001, "Going away".to_string())
+        );
+    }
+
+    #[test]
+    fn close_frames_carry_their_code_and_reason() {
+        assert_eq!(
+            close_frame(CloseCode::ConnectionInitTimeout),
+            (4408, "Connection initialisation timeout".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::Forbidden("Forbidden".into())),
+            (4403, "Forbidden".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::InternalServerError(None)),
+            (4500, "Internal Server Error".to_string())
+        );
+        assert_eq!(
+            close_frame(CloseCode::SubscriberAlreadyExists("1".into())),
+            (4409, "Subscriber for 1 already exists".to_string())
+        );
+    }
+
+    #[test]
+    fn close_reasons_fit_in_a_close_frame() {
+        let (_, reason) = close_frame(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
+        assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
+
+        let exact = "x".repeat(MAX_CLOSE_REASON_BYTES);
+        let (_, reason) = close_frame(CloseCode::Forbidden(exact.clone()));
+        assert_eq!(reason, exact, "a reason that fits is kept whole");
+
+        // "é" is two bytes, so 123 bytes would split the 62nd one
+        let (_, reason) = close_frame(CloseCode::Forbidden("é".repeat(100)));
+        assert_eq!(reason, "é".repeat(61));
     }
 }
