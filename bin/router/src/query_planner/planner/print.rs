@@ -651,26 +651,99 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
 /// The leaves printed in one selection, to print each only once: where each sits in the
 /// output, by its text's hash
 #[derive(Default)]
-struct Leaves(FxMap<u64, (u32, u32)>);
+struct Leaves(FxMap<u64, (u32, u32)>, FirstField);
+
+/// The first field with a selection written in a selection, not hashed until a second one
+/// comes: (start, head, end), or none yet. `DONE` once hashed.
+#[derive(Default)]
+struct FirstField(Option<(u32, u32, u32)>);
+
+const DONE: (u32, u32, u32) = (u32::MAX, 0, 0);
+
+/// set in a `Leaves` entry's end: the client wrote that leaf
+const CLIENT: u32 = 1 << 31;
 
 impl Leaves {
     /// Whether `out[start..]` repeats a leaf printed before; remembered when it doesn't. A
     /// hash shared by two different leaves keeps the first: the second may print twice,
     /// which is still a valid selection.
-    fn repeated(&mut self, out: &str, start: usize) -> bool {
+    /// `client`: a leaf the client wrote (`has` finds only those)
+    fn repeated(&mut self, out: &str, start: usize, client: bool) -> bool {
         use std::hash::BuildHasher;
         let text = &out[start..];
         let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
         match self.0.entry(h) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let (s, e) = *e.get();
-                out[s as usize..e as usize] == *text
+                out.get(s as usize..(e & !CLIENT) as usize) == Some(text)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((start as u32, out.len() as u32));
+                let end = out.len() as u32 | if client { CLIENT } else { 0 };
+                v.insert((start as u32, end));
                 false
             }
         }
+    }
+
+    /// Whether the field written at `out[start..]` repeats one printed before, found by its
+    /// head (`out[start..head]`, name to `{`): only a repeated head hashes the whole text.
+    fn repeated_field(&mut self, out: &str, start: usize, head: usize) -> bool {
+        match self.1 .0 {
+            None => {
+                self.1 .0 = Some((start as u32, head as u32, out.len() as u32));
+                return false;
+            }
+            Some(DONE) => {}
+            Some((s, h, e)) => {
+                self.1 .0 = Some(DONE);
+                self.field_hash(out, s as usize, h as usize, e as usize);
+            }
+        }
+        self.field_hash(out, start, head, out.len())
+    }
+
+    fn field_hash(&mut self, out: &str, start: usize, head: usize, end: usize) -> bool {
+        use std::hash::BuildHasher;
+        // apart from the leaves' hashes
+        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default()
+            .hash_one(&out[start..head])
+            ^ 0x9e37_79b9_7f4a_7c15;
+        match self.0.entry(h) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let (s, e) = *e.get();
+                if out.get(s as usize..(e & !CLIENT) as usize) == Some(&out[start..end]) {
+                    return true;
+                }
+                // the same head with another selection: by the whole text then, so a later
+                // copy of this one is still found
+                let full = std::hash::BuildHasherDefault::<super::lex::Fx>::default()
+                    .hash_one(&out[start..end])
+                    ^ 0x6a09_e667_f3bc_c909;
+                match self.0.entry(full) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let (s, e) = *e.get();
+                        out.get(s as usize..(e & !CLIENT) as usize) == Some(&out[start..end])
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((start as u32, end as u32));
+                        false
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((start as u32, end as u32));
+                false
+            }
+        }
+    }
+
+    /// Whether the client leaf `text` was printed in this selection
+    fn has(&self, out: &str, text: &str) -> bool {
+        use std::hash::BuildHasher;
+        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
+        (self.0.get(&h)).is_some_and(|&(s, e)| {
+            e & CLIENT != 0 && out.get(s as usize..(e & !CLIENT) as usize) == Some(text)
+        })
     }
 }
 
@@ -690,8 +763,8 @@ struct Printer<'a, 'p> {
     ctx: Vec<u32>,
     /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
-    /// client leaves of the selection being printed: (mark, start, where its conditions
-    /// start, end), for `drop_covered`
+    /// client leaves under `@include` / `@skip` of the selections being printed, innermost
+    /// last: (mark, start, where its conditions start, end), for `drop_covered`
     leaves: Vec<(usize, usize, usize, usize)>,
     /// a @fromContext argument was printed with no value for it (see `ctx_args`)
     unlinked: bool,
@@ -790,10 +863,10 @@ impl<'a, 'p> Printer<'a, 'p> {
         let start = self.out.len();
         let mut seen = Leaves::default();
         let mut first = true;
-        let outer = std::mem::take(&mut self.leaves);
+        let mine = self.leaves.len();
         self.items(n, ty, &mut seen, &mut first);
-        self.drop_covered(start);
-        self.leaves = outer;
+        self.drop_covered(start, mine, &seen);
+        self.leaves.truncate(mine);
         if self.p.s.fold {
             self.fold(start);
         }
@@ -803,11 +876,13 @@ impl<'a, 'p> Printer<'a, 'p> {
 
     /// A client leaf under `@include` / `@skip` next to the same leaf without them: the plain
     /// one already fetches it. Leaves add no `KeyStep`s, so taking one back is safe.
-    fn drop_covered(&mut self, start: usize) {
+    fn drop_covered(&mut self, start: usize, mine: usize, seen: &Leaves) {
+        if self.leaves.len() == mine {
+            return;
+        }
         let out = &self.out;
-        let plain = |t: &str| (self.leaves.iter()).any(|&(_, s, c, e)| c >= e && out[s..e] == *t);
-        let mut cut: Vec<(usize, usize)> = (self.leaves.iter())
-            .filter(|&&(_, s, c, e)| c < e && plain(&out[s..c]))
+        let mut cut: Vec<(usize, usize)> = (self.leaves[mine..].iter())
+            .filter(|&&(_, s, c, _)| seen.has(out, &out[s..c]))
             .map(|&(m, s, _, e)| {
                 // the first item takes the space after it instead of the one before
                 if m == start && out.as_bytes().get(e) == Some(&b' ') {
@@ -818,7 +893,15 @@ impl<'a, 'p> Printer<'a, 'p> {
             })
             .collect();
         cut.sort_unstable();
-        for (a, b) in cut.into_iter().rev() {
+        // two cut items in a row share the space between them
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(cut.len());
+        for (a, b) in cut {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        for (a, b) in merged.into_iter().rev() {
             self.out.replace_range(a..b, "");
         }
     }
@@ -1015,7 +1098,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str(&self.defs[at].2);
                     self.conds(dirs);
                     // the same spread twice in one selection: once is enough
-                    if seen.repeated(&self.out, start) {
+                    if seen.repeated(&self.out, start, false) {
                         self.out.truncate(undo.0);
                         *first = undo.1;
                         continue;
@@ -1114,10 +1197,13 @@ impl<'a, 'p> Printer<'a, 'p> {
                             self.keys.push(KeyStep::Leaf(c));
                         }
                         // same leaf twice in one selection: once is enough
-                        if seen.repeated(&self.out, start) {
+                        if seen.repeated(&self.out, start, matches!(kind, SelectionKind::Field(_)))
+                        {
                             self.out.truncate(mark);
                             *first = was_first;
-                        } else if matches!(kind, SelectionKind::Field(_)) {
+                        } else if cond_at < self.out.len()
+                            && matches!(kind, SelectionKind::Field(_))
+                        {
                             self.leaves.push((mark, start, cond_at, self.out.len()));
                         }
                         continue;
@@ -1128,6 +1214,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
                     };
                     self.keys.push(KeyStep::Enter(c));
+                    let head = self.out.len();
                     self.set(c, child);
                     // a client field with nothing added inside: no need to go in (an aliased one
                     // goes in, the reader needs its alias)
@@ -1138,7 +1225,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         self.keys.push(KeyStep::Exit);
                     }
                     // the same field with the same selection twice: once is enough
-                    if seen.repeated(&self.out, start) {
+                    if seen.repeated_field(&self.out, start, head) {
                         self.out.truncate(mark);
                         *first = was_first;
                         self.keys.truncate(undo.2);
