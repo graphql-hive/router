@@ -14,6 +14,7 @@ use crate::config::primitives::value_or_expression::ValueOrExpression;
 #[non_exhaustive]
 pub enum EventProviderConfig {
     /// Uses a provider registered by an enabled router plugin.
+    #[non_exhaustive]
     Plugin {
         /// The name of the plugin that registers this provider during initialization.
         plugin: String,
