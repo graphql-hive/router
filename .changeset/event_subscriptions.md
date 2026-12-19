@@ -58,7 +58,10 @@ For `subscription { quote(instrumentId: 7) { price name } }`, each event supplie
 
 ## Configuration
 
+This local-only example requires a router binary that registers the `event_provider_http_server` plugin. Its HTTP publisher has no authentication. Keep it on loopback. The publisher enforces `limits.max_request_body_size` and returns HTTP 408 if reading the entire body exceeds `traffic_shaping.router.body_read_timeout` (zero disables the timeout).
+
 ```yaml
+http: { host: 127.0.0.1 }
 subscriptions:
   enabled: true
 websocket:
@@ -115,7 +118,8 @@ fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<
 
 See the HTTP event provider example in `plugin_examples/event_provider_http_server` for a complete plugin and a WebSocket round trip.
 
-- The router calls `subscribe` once per upstream subscription with all channels. With inbound deduplication, identical subscriptions that don't read `$context` share one call across clients. Multiplex subscribers onto shared upstream subscriptions.
+- The router calls `subscribe` once per upstream subscription with all channels. When you opt into inbound deduplication (`traffic_shaping.router.dedupe.enabled`), identical subscriptions can share one call across clients. Multiplex subscribers onto shared upstream subscriptions.
+- The router decides whether to share the original operation before `on_subgraph_execute`. Only the original `@eventStream` definition is checked for `$context` to exclude it from deduplication. If a plugin rewrites channels based on identity, partition requests by identity with `add_inbound_dedupe_partition` in `on_graphql_params` (see `plugin_examples/dedupe_partition`) or disable inbound deduplication. Otherwise clients can share the first client's channel.
 - Channel names are literal and can contain client arguments. Never treat them as NATS wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.
 - A subgraph timeout can cancel setup. Roll back partial registrations. Dropping the stream must unsubscribe even if it was never polled.
 - Delivery is best effort. Handle reconnects and recoverable failures inside the provider. A yielded `Err` ends the subscription. A stream error's message can reach clients, subject to error masking, so pass only client-safe messages to `EventProviderError::new`. Never include channel names or message contents.
