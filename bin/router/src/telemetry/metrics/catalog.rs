@@ -257,16 +257,11 @@ pub mod names {
         "hive.router.subscriptions.clients.lagged_messages_total";
     pub const SUBSCRIPTIONS_CLIENTS_SENT_MESSAGES_TOTAL: &str =
         "hive.router.subscriptions.clients.sent_messages_total";
-    pub const EVENT_PROVIDERS_CONNECTED: &str = "hive.router.event_providers.connected";
-    pub const EVENT_PROVIDERS_RECONNECTS_TOTAL: &str =
-        "hive.router.event_providers.reconnects_total";
     pub const EVENT_PROVIDERS_CHANNELS_ACTIVE: &str = "hive.router.event_providers.channels.active";
     pub const EVENT_PROVIDERS_LISTENERS_ACTIVE: &str =
         "hive.router.event_providers.listeners.active";
     pub const EVENT_PROVIDERS_MESSAGES_RECEIVED_TOTAL: &str =
         "hive.router.event_providers.messages.received_total";
-    pub const EVENT_PROVIDERS_MESSAGES_DROPPED_TOTAL: &str =
-        "hive.router.event_providers.messages.dropped_total";
     pub const EVENT_PROVIDERS_SUBSCRIBE_DURATION: &str =
         "hive.router.event_providers.subscribe.duration";
     pub const EVENT_PROVIDERS_UNSUBSCRIBE_DURATION: &str =
@@ -320,14 +315,6 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
         &[labels::SUBGRAPH_NAME, labels::WEBSOCKET_POOL_OPERATION_TYPE],
     ),
     (
-        names::EVENT_PROVIDERS_CONNECTED,
-        &[labels::EVENT_PROVIDER_NAME],
-    ),
-    (
-        names::EVENT_PROVIDERS_RECONNECTS_TOTAL,
-        &[labels::EVENT_PROVIDER_NAME],
-    ),
-    (
         names::EVENT_PROVIDERS_CHANNELS_ACTIVE,
         &[labels::EVENT_PROVIDER_NAME],
     ),
@@ -338,10 +325,6 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
     (
         names::EVENT_PROVIDERS_MESSAGES_RECEIVED_TOTAL,
         &[labels::EVENT_PROVIDER_NAME],
-    ),
-    (
-        names::EVENT_PROVIDERS_MESSAGES_DROPPED_TOTAL,
-        &[labels::EVENT_PROVIDER_NAME, labels::REASON],
     ),
     (
         names::EVENT_PROVIDERS_SUBSCRIBE_DURATION,
