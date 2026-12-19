@@ -1,0 +1,25 @@
+---
+hive-router: major
+---
+
+# The subgraph circuit breaker no longer opens on refused subscriptions
+
+This is a bug fix that changes default behaviour.
+
+For queries and mutations, the subgraph circuit breaker counts a subgraph response as a failure only when `error_status_codes` lists its status, so a `403` answer does not open the breaker. Subscriptions did not follow that rule: every subscription the subgraph refused counted as a failure. A few clients with bad credentials, refused with `401` or `403` over HTTP or with the `4401` or `4403` close code over WebSocket, could open the breaker, and every other client's subscriptions to that subgraph were then rejected with `SUBGRAPH_CIRCUIT_BREAKER_REJECTED` until it reset.
+
+Now a refused subscription counts the same way as a response: by its HTTP status, or by the status its `graphql-transport-ws` close code stands for (the protocol's codes are `4000` plus an HTTP status, so `4403` is `403` and `4503` is `503`). A subscription that fails without a status, like an unreachable subgraph or a dropped connection, still counts as before.
+
+Like a response with an unlisted status, an ignored refusal is recorded as a success. Many refusals therefore lower the failure rate the breaker sees, and can keep it closed while the other subscriptions to that subgraph fail.
+
+## What changes by default
+
+With the default `error_status_codes` (`500`, `502`, `503`, `504`), a subgraph answering a subscription with a status outside the list, like `401`, `403` or `429`, or closing it with a code that stands for one, like `4401` or `4403`, no longer counts as a breaker failure. To count refusals again, list their statuses, which also covers the close codes that stand for them:
+
+```yaml
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      error_status_codes: [401, 403, 500, 502, 503, 504]
+```

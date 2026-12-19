@@ -50,6 +50,7 @@ use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::executors::common::ConnectionFingerprint;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::headers::cache_control;
 use crate::executor::{
     execution::{
@@ -97,6 +98,7 @@ use crate::executor::{
     utils::traverse::traverse_and_callback_mut,
 };
 use crate::query_planner::state::entity_keys::KeysByType;
+use bytes::Bytes;
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
 
@@ -186,8 +188,50 @@ impl DeferExecution {
 }
 
 pub struct PlanSubscriptionOutput {
-    pub body: BoxStream<'static, Vec<u8>>,
+    /// The serialized events, and the failure that ended the subscription, if one did.
+    pub body: BoxStream<'static, SubscriptionItem>,
     pub error_count: usize,
+}
+
+/// An item of a subscription's body.
+pub enum SubscriptionItem {
+    /// An event, serialized.
+    Event(Vec<u8>),
+    /// The failure that ended the subscription. Always the last item.
+    Failure(SubscriptionFailure),
+}
+
+/// The failure that ended a subscription, serialized and masked like an event, so every
+/// transport can send it as the subscription's last event. Only a WebSocket client with
+/// `websocket.close_on_retryable_error` on gets a close instead, when `retryable_close` says so.
+#[derive(Clone, Debug)]
+pub struct SubscriptionFailure {
+    /// The failure, serialized like an event.
+    pub payload: Bytes,
+    /// How to close a WebSocket client instead, when a new connection can fix the failure.
+    pub retryable_close: Option<RetryableClose>,
+    /// The failure's error code as the client would see it, after error masking.
+    pub error_code: Option<String>,
+}
+
+impl SubscriptionFailure {
+    fn new(
+        error: &PlanExecutionError,
+        error_masking_runtime: &Option<ErrorMaskingRuntime>,
+    ) -> Self {
+        let mut error_result = FailedExecutionResult {
+            errors: vec![masked_error(error.into(), error_masking_runtime)],
+        };
+        let payload = error_result.serialize().into();
+        Self {
+            payload,
+            retryable_close: error.retryable_close(),
+            error_code: error_result
+                .errors
+                .pop()
+                .and_then(|error| error.extensions.code),
+        }
+    }
 }
 
 pub enum QueryPlanExecutionResult {
@@ -254,15 +298,23 @@ impl FailedExecutionResult {
 }
 
 #[inline]
-fn serialize_masked_failure(
+fn masked_error(
     mut error: GraphQLError,
     error_masking_runtime: &Option<ErrorMaskingRuntime>,
-) -> Vec<u8> {
+) -> GraphQLError {
     if let Some(runtime) = error_masking_runtime {
         runtime.apply(&mut error);
     }
+    error
+}
+
+#[inline]
+fn serialize_masked_failure(
+    error: GraphQLError,
+    error_masking_runtime: &Option<ErrorMaskingRuntime>,
+) -> Vec<u8> {
     FailedExecutionResult {
-        errors: vec![error],
+        errors: vec![masked_error(error, error_masking_runtime)],
     }
     .serialize()
 }
@@ -416,7 +468,13 @@ pub async fn execute_query_plan<'exec>(
                     // but that would put the burden on the caller to handle errors that are
                     // internal to the execution of the query plan (subgraph executor errors).
                     // furthermore, we want to always act on those errors the same way (stream and stop,
-                    // read below) and not allow the caller to decide and potentially decide wrong
+                    // read below) and not allow the caller to decide and potentially decide wrong.
+                    // that still holds: the body never hands out the error itself. the failure
+                    // is serialized and masked here and is always the last item, so the caller
+                    // can't keep the stream going or act on the error. `SubscriptionItem::Failure`
+                    // only lets it pick the framing of that last item: a WebSocket client with
+                    // `close_on_retryable_error` gets a close it reconnects after, instead of
+                    // the payload.
                     Err(ref err) => {
                         // not a fatal error, but stream it and stop.
                         // it's not fatal because the subgraph might recover and send more
@@ -425,7 +483,7 @@ pub async fn execute_query_plan<'exec>(
                         // we cannot guarantee that the subgraph will recover and clients might
                         // simply ignore errors wasting the router's resources
                         log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref()));
                         return;
                     }
                 };
@@ -471,11 +529,11 @@ pub async fn execute_query_plan<'exec>(
                     defer: None,
                 };
                 match execute_query_plan_with_data(response.data, opts).await {
-                    Ok(result) => yield result.body,
+                    Ok(result) => yield SubscriptionItem::Event(result.body),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref()));
                         return;
                     }
                 }

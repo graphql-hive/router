@@ -1,4 +1,5 @@
 use crate::executor::execution::plan::DeferExecution;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
@@ -481,7 +482,7 @@ pub async fn execute_planned_request<'exec>(
                         chunk = body_stream.next() => {
                             match chunk {
                                 Some(chunk) => {
-                                    if !producer_handle.send(SubscriptionEvent::Raw(bytes::Bytes::from(chunk))) {
+                                    if !producer_handle.send(SubscriptionEvent::from(chunk)) {
                                         // all receivers gone, stop draining
                                         break;
                                     }
@@ -498,12 +499,15 @@ pub async fn execute_planned_request<'exec>(
                             // retired (configured reload, or the owning plugin dropped/replaced
                             // its variant) - terminate with the same error a full reload used to
                             // broadcast, then stop draining.
-                            producer_handle.send(SubscriptionEvent::Error(vec![
-                                GraphQLError::from_message_and_code(
+                            // a new connection selects the current supergraph, so a WebSocket
+                            // client may get a close it reconnects after instead
+                            producer_handle.send(SubscriptionEvent::Error {
+                                errors: vec![GraphQLError::from_message_and_code(
                                     "subscription has been closed due to a schema reload",
                                     "SUBSCRIPTION_SCHEMA_RELOAD",
-                                )
-                            ]));
+                                )],
+                                retryable_close: Some(RetryableClose::ServiceUnavailable),
+                            });
                             break;
                         }
                     }

@@ -146,8 +146,9 @@ pub enum FrameNotParsedToText {
     /// Not parsed to text and nothing to send back to the peer. This happens
     /// when receiving a pong or other non-text frames that don't require a response.
     None,
-    /// Connection was closed (Close frame received), nothing to send back to the peer.
-    Closed,
+    /// Connection was closed (Close frame received), nothing to send back to the peer. Holds the
+    /// peer's close code, when it sent one.
+    Closed(Option<u16>),
 }
 
 /// Parse WebSocket frame to text, returning messages to send back on non-parsed-text frames.
@@ -191,11 +192,13 @@ pub fn parse_frame_to_text<T>(
             },
         )))),
         ws::Frame::Close(reason) => {
-            if let Some(close_reason) = reason {
+            if let Some(close_reason) = &reason {
                 debug!(target: targets::WEBSOCKET_CLIENT, code = ?close_reason.code, description = ?close_reason.description, "WebSocket connection closed");
             }
 
-            Err(FrameNotParsedToText::Closed)
+            Err(FrameNotParsedToText::Closed(
+                reason.map(|reason| u16::from(reason.code)),
+            ))
         }
         _ => Err(FrameNotParsedToText::None),
     }

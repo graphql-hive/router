@@ -71,8 +71,9 @@ impl WebSocketConnectionId {
 enum PoolInitError {
     #[error("WebSocket connection failed: {0}")]
     Connect(String),
+    /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket handshake failed: {0}")]
-    Handshake(String),
+    Handshake(String, Option<u16>),
 }
 
 impl PoolInitError {
@@ -81,9 +82,11 @@ impl PoolInitError {
             Self::Connect(error) => {
                 SubgraphExecutorError::WebSocketConnectFailure(endpoint.to_string(), error)
             }
-            Self::Handshake(error) => {
-                SubgraphExecutorError::WebSocketHandshakeFailure(endpoint.to_string(), error)
-            }
+            Self::Handshake(error, close_code) => SubgraphExecutorError::WebSocketHandshakeFailure(
+                endpoint.to_string(),
+                error,
+                close_code,
+            ),
         }
     }
 }
@@ -378,7 +381,7 @@ async fn initialize_connection(
     let mut client = client
         .init(init_payload)
         .await
-        .map_err(|error| PoolInitError::Handshake(error.to_string()))?;
+        .map_err(|error| PoolInitError::Handshake(error.to_string(), error.close_code()))?;
     let dispatcher_done = client.take_dispatcher_done();
     let (commands, task_commands) = mpsc::channel(init.buffer_capacity);
     let endpoint = Arc::<str>::from(id.target.endpoint.to_string());
@@ -611,7 +614,7 @@ enum ConnectionShutdown {
 impl ConnectionShutdown {
     fn command_error(&self) -> WsClientError {
         match self {
-            Self::Idle => WsClientError::ConnectionClosed,
+            Self::Idle => WsClientError::ConnectionClosed(None),
             Self::Dispatcher(error) => error.clone(),
             Self::CommandsClosed => WsClientError::MessageDispatcherClosed,
         }

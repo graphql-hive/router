@@ -6,6 +6,7 @@ use crate::executor::{
     execution::{
         error::PlanExecutionError, jwt_forward::JwtForwardingError, plan::FailedExecutionResult,
     },
+    executors::graphql_transport_ws::RetryableClose,
     headers::errors::HeaderRuleRuntimeError,
     hooks::on_graphql_error::handle_graphql_errors_with_plugins,
     operation_filter::OperationFilterError,
@@ -461,6 +462,29 @@ impl InternalPipelineError {
         }
     }
 
+    fn retryable_close(&self) -> Option<RetryableClose> {
+        match self {
+            Self::PlanExecutionError(err) => err.retryable_close(),
+            Self::CoprocessorError(err) => err.retryable_close(),
+            // a new connection selects the supergraph loaded by then
+            Self::NoSupergraphAvailable { .. } => Some(RetryableClose::ServiceUnavailable),
+            // the operation or the router's configuration: the same on a new connection
+            Self::PlannerError(_)
+            | Self::FailedToMinifyParsedOperation(_)
+            | Self::LabelEvaluationError(_)
+            | Self::JwtForwardingError(_)
+            | Self::PersistedDocumentResolution(_)
+            | Self::PersistedDocumentIdExpressionEvaluationError(_)
+            | Self::IntrospectionPermissionEvaluationError(_)
+            | Self::HeaderPropagation(_)
+            | Self::QueryPlanSerializationFailed(_)
+            | Self::RequestContextError(_)
+            | Self::OperationFilterFailed(_)
+            | Self::RouterSupergraphRuntimeError(_)
+            | Self::ResponseCompressionFailed(_) => None,
+        }
+    }
+
     fn default_status_code(&self, prefer_ok: bool) -> StatusCode {
         match self {
             Self::NoSupergraphAvailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -484,6 +508,16 @@ impl PipelineError {
             Self::Client(err) => err.graphql_error_code(),
             Self::Internal(err) => err.graphql_error_code(),
         }
+    }
+
+    /// How to close a WebSocket client instead of sending this error as the operation's result,
+    /// when a new connection can fix it. Never for a client error: the request fails the same way
+    /// on a new connection, and the router's own overload or timeout gets no reconnects added.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        let Self::Internal(err) = self else {
+            return None;
+        };
+        err.retryable_close()
     }
 
     /// The message returned to the client.
@@ -665,5 +699,61 @@ pub(crate) fn pipeline_error_response(
                 "Laboratory can not be a response mode because Laboratory requests can not execute operations"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod retryable_close_tests {
+    use super::*;
+
+    #[test]
+    fn closes_with_4503_without_a_supergraph() {
+        let error = PipelineError::Internal(InternalPipelineError::NoSupergraphAvailable {
+            response_headers: Vec::new(),
+        });
+        assert_eq!(
+            error.retryable_close(),
+            Some(RetryableClose::ServiceUnavailable)
+        );
+    }
+
+    #[test]
+    fn no_retryable_close_for_a_client_error() {
+        let error = PipelineError::Client(ClientPipelineError::SubscriptionsTransportNotSupported);
+        assert_eq!(error.retryable_close(), None);
+    }
+
+    #[test]
+    fn closes_with_4503_when_the_coprocessor_is_unavailable() {
+        for error in [
+            CoprocessorError::RequestTimeout {
+                endpoint: "http://coprocessor".into(),
+                timeout_ms: 100,
+            },
+            CoprocessorError::UnexpectedStatus(StatusCode::SERVICE_UNAVAILABLE),
+            CoprocessorError::UnexpectedStatus(StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let message = error.to_string();
+            assert_eq!(
+                PipelineError::from(error).retryable_close(),
+                Some(RetryableClose::ServiceUnavailable),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_retryable_close_when_the_coprocessor_refuses_the_router() {
+        // the coprocessor refusing the router is not about the client's credentials
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
+        ] {
+            let error = PipelineError::from(CoprocessorError::UnexpectedStatus(status));
+            assert_eq!(error.retryable_close(), None, "{status}");
+        }
+        let error = PipelineError::from(CoprocessorError::UnsupportedVersion(9));
+        assert_eq!(error.retryable_close(), None);
     }
 }
