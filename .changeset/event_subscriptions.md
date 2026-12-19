@@ -118,22 +118,22 @@ See the HTTP event provider example in `plugin_examples/event_provider_http_serv
 - The router calls `subscribe` once per upstream subscription with all channels. With inbound deduplication, identical subscriptions that don't read `$context` share one call across clients. Multiplex subscribers onto shared upstream subscriptions.
 - Channel names are literal and can contain client arguments. Never treat them as NATS wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.
 - A subgraph timeout can cancel setup. Roll back partial registrations. Dropping the stream must unsubscribe even if it was never polled.
-- Delivery is best effort. Handle reconnects and recoverable failures inside the provider. A yielded `Err` ends the subscription. Messages passed to `EventProviderError::new` are client-visible. Never include channel names or message contents.
+- Delivery is best effort. Handle reconnects and recoverable failures inside the provider. A yielded `Err` ends the subscription. A stream error's message can reach clients, subject to error masking, so pass only client-safe messages to `EventProviderError::new`. Never include channel names or message contents.
 - Every router replica must receive events independently. Never share a Kafka consumer group or JetStream durable consumer across replicas.
 - `on_plugin_init` is synchronous. Connect lazily in `subscribe` or in a background task. Perform asynchronous cleanup in `on_shutdown`.
 
 ## Provider metrics
 
-The router records metrics under `hive.router.event_providers.*` with `event_provider.name`, never channel names. Providers need no instrumentation. Metrics count upstream subscriptions, so clients sharing a deduplicated subscription count once.
+When a telemetry meter is configured, the router records metrics under `hive.router.event_providers.*` with `event_provider.name`, never channel names. Providers need no instrumentation. Metrics count upstream subscriptions, so clients sharing a deduplicated subscription count once.
 
 - `channels.active` counts distinct channels. `listeners.active` counts each subscription once per channel. Divide listeners by channels to get average fan-out.
 - `messages.received_total` counts each message delivered to a subscription after provider fan-out, before the router buffers or decodes it.
 - `subscribe.duration` measures seconds spent setting up the subscription by `outcome` (`success` or `error`). Canceled setup counts as an error.
-- `unsubscribe.duration` measures seconds spent dropping the provider stream by `outcome`. A normal drop records `success`.
+- `unsubscribe.duration` measures seconds spent dropping the provider stream. It always records `outcome=success` and doesn't cover asynchronous broker cleanup.
 
 ## Errors
 
-A supergraph whose `@eventStream` field references an undeclared provider fails to load with `Unknown event provider '<provider>' for subgraph '<subgraph>'`. On reload, the router keeps the previous runtime. A plugin-selected supergraph fails the operation with `SUPERGRAPH_RUNTIME_ERROR`.
+A supergraph whose `@eventStream` field references an undeclared provider fails to load with `Unknown event provider '<provider>' for subgraph '<subgraph>'`. On reload, the router keeps the previous runtime. For a plugin-selected supergraph, the build failure returns `SUPERGRAPH_RUNTIME_ERROR` over HTTP and closes a WebSocket with `4500`.
 
 Subscription setup failures use the router's standard error response. Errors from an established stream include the event subgraph name in `extensions.service`.
 
