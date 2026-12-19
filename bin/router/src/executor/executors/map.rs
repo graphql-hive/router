@@ -485,6 +485,15 @@ impl SubgraphExecutorMap {
         Ok(subgraph_executor_map)
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_provider(
+        &self,
+        subgraph: &str,
+        field: &str,
+    ) -> &Arc<dyn super::event_provider::EventProvider> {
+        &self.events[subgraph].fields[field].1
+    }
+
     pub(crate) fn register_local_subgraphs(
         &mut self,
         context: LocalSubgraphBuildContext<'_>,
