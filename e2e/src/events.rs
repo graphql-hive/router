@@ -1,12 +1,12 @@
 use std::{collections::HashMap, time::Duration};
 
-use bytes::Bytes;
 use futures::StreamExt;
 use hive_router::executor::executors::{
     graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
     websocket_client::WsClient,
 };
 use hive_router::executor::response::subgraph_response::SubgraphResponse;
+use hive_router::ntex::util::Bytes;
 use hive_router::plugins::{
     hooks::{
         on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
@@ -46,7 +46,7 @@ async fn publish(router: &TestRouter<Started>, channel: &str, message: Bytes) ->
     let response = router
         .serv()
         .post(format!("/event-provider/bus/{channel}"))
-        .send_body(message.to_vec())
+        .send_body(message)
         .await
         .unwrap();
     match response.status() {
@@ -479,7 +479,7 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
     publish_when_ready(&router, "quote:7", r#"{"id":7}"#.into()).await;
     timeout(Duration::from_secs(5), async {
         assert_eq!(gate.arrivals(1).await, ["main"]);
-        // keep the first entity fetch in flight while overflowing the 128-message channel
+        // keep the first entity fetch in flight while overflowing the 3-slot subscription buffer
         for _ in 0..129 {
             assert!(publish(&router, "quote:7", r#"{"id":8}"#.into()).await);
         }

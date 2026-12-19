@@ -11,7 +11,10 @@ use hive_router::{
         EventMessage, EventProvider, EventProviderError, EventSubscription,
     },
     http::{Method, StatusCode},
-    ntex::http::Response,
+    ntex::{
+        http::Response,
+        url::quoting::{unquote, Component},
+    },
     plugins::{
         hooks::{
             on_http_request::{OnHttpRequestHookFuture, OnHttpRequestHookPayload},
@@ -70,7 +73,12 @@ impl RouterPlugin for EventProviderHttpServerPlugin {
             let Some((name, channel)) = request.path()[PREFIX.len()..].split_once('/') else {
                 return payload.end_with_response(Response::new(StatusCode::NOT_FOUND));
             };
-            let Some(bus) = self.providers.get(name) else {
+            // the path is percent-encoded, decode each part once so channels stay literal
+            let (name, channel) = (
+                unquote(name, Component::Path),
+                unquote(channel, Component::Path),
+            );
+            let Some(bus) = self.providers.get(name.as_ref()) else {
                 return payload.end_with_response(Response::new(StatusCode::NOT_FOUND));
             };
 
@@ -86,7 +94,7 @@ impl RouterPlugin for EventProviderHttpServerPlugin {
             }
             let sent = bus
                 .senders
-                .get(channel)
+                .get(channel.as_ref())
                 .is_some_and(|tx| tx.send(message.into()).is_ok());
             let status = if sent {
                 StatusCode::ACCEPTED

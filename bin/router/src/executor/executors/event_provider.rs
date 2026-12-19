@@ -42,8 +42,10 @@ impl EventMessage {
     }
 }
 
-/// The router calls `subscribe` once per client subscription with all rendered channels.
-/// Providers should multiplex subscribers to the same channel onto a shared upstream subscription.
+/// The router calls `subscribe` once per upstream event subscription with all rendered channels.
+/// With inbound deduplication, identical subscriptions that don't read `$context` share one
+/// upstream subscription, so one call can serve several clients. Providers should multiplex
+/// subscribers to the same channel onto a shared upstream subscription.
 ///
 /// - Channel names can contain client arguments. Treat them literally, never as NATS
 ///   wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.

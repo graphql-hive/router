@@ -1,4 +1,7 @@
 # yaml-language-server: $schema=../../router-config.schema.json
+# the publish endpoint is unauthenticated, so only listen locally
+http:
+  host: 127.0.0.1
 supergraph:
   source: file
   path: ../../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql

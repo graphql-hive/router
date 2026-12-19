@@ -39,6 +39,8 @@ fixture's other subgraph does not need to be running.
 `POST /event-provider/{provider}/{channel}` returns `202` if a listener was
 present, not a guarantee that the client processed the event. It returns `404`
 for an unknown provider or a channel with no listeners. There is no replay.
+Percent-encode the provider and channel in the path: `quote:a%20b` publishes to
+the channel `quote:a b`. The included config only listens on `127.0.0.1`.
 If you get `404` just after subscribing, retry once the subscription is ready.
 
 ## How it works
@@ -56,7 +58,9 @@ plugins:
   [plugin.rs](src/plugin.rs), `on_plugin_init` creates one independent bus for
   each name in `payload.event_provider_names()`. The plugin keeps a handle to
   publish messages, and the router keeps the provider across supergraph reloads.
-- `subscribe` receives all rendered, deduplicated channels at once. Each literal
+- `subscribe` receives all rendered, deduplicated channels at once, once per
+  upstream subscription. With inbound deduplication, clients sending the same
+  subscription share one call. Each literal
   name identifies one Tokio broadcast channel. Each subscriber gets its own
   receiver, and `select_all` merges them into one stream. A lagging receiver
   skips lost messages and continues with the oldest of the 128 retained messages.
