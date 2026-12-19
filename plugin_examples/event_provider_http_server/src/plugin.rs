@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::{
@@ -29,10 +29,12 @@ use tokio_stream::wrappers::BroadcastStream;
 
 /// Registers one independent bus per configured provider and accepts raw messages
 /// at `POST /event-provider/{provider}/{channel}`. This example has no authentication
-/// and is intended for local use only.
+/// and is intended for local use only. The router's body size limit and whole-body
+/// read timeout apply. A timeout returns HTTP 408, and a zero timeout disables it.
 pub struct EventProviderHttpServerPlugin {
     providers: HashMap<String, Bus>,
     max_request_body_size: usize,
+    body_read_timeout: Duration,
 }
 
 impl RouterPlugin for EventProviderHttpServerPlugin {
@@ -49,13 +51,11 @@ impl RouterPlugin for EventProviderHttpServerPlugin {
             payload.register_event_provider(name, Arc::new(bus.clone()))?;
             providers.insert(name.to_owned(), bus);
         }
+        let config = payload.router_config();
         payload.initialize_plugin(Self {
             providers,
-            max_request_body_size: payload
-                .router_config()
-                .limits
-                .max_request_body_size
-                .to_bytes() as usize,
+            max_request_body_size: config.limits.max_request_body_size.to_bytes() as usize,
+            body_read_timeout: config.traffic_shaping.router.body_read_timeout,
         })
     }
 
@@ -82,24 +82,33 @@ impl RouterPlugin for EventProviderHttpServerPlugin {
                 return payload.end_with_response(Response::new(StatusCode::NOT_FOUND));
             };
 
-            let mut message = Vec::new();
-            while let Some(chunk) = body.recv().await {
-                let Ok(chunk) = chunk else {
-                    return payload.end_with_response(Response::new(StatusCode::BAD_REQUEST));
-                };
-                if message.len() + chunk.len() > self.max_request_body_size {
-                    return payload.end_with_response(Response::new(StatusCode::PAYLOAD_TOO_LARGE));
+            let read = async {
+                let mut message = Vec::new();
+                while let Some(chunk) = body.recv().await {
+                    let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+                    if message.len() + chunk.len() > self.max_request_body_size {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    message.extend_from_slice(&chunk);
                 }
-                message.extend_from_slice(&chunk);
-            }
-            let sent = bus
-                .senders
-                .get(channel.as_ref())
-                .is_some_and(|tx| tx.send(message.into()).is_ok());
-            let status = if sent {
-                StatusCode::ACCEPTED
+                Ok(Bytes::from(message))
+            };
+            let message = if self.body_read_timeout.is_zero() {
+                read.await
             } else {
-                StatusCode::NOT_FOUND
+                tokio::time::timeout(self.body_read_timeout, read)
+                    .await
+                    .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
+            };
+            let status = match message {
+                Err(status) => status,
+                Ok(message) => {
+                    if bus.publish(&channel, message) {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                }
             };
             payload.end_with_response(Response::new(status))
         })
@@ -110,6 +119,14 @@ impl RouterPlugin for EventProviderHttpServerPlugin {
 #[derive(Clone, Default)]
 struct Bus {
     senders: Arc<DashMap<String, broadcast::Sender<Bytes>>>,
+}
+
+impl Bus {
+    fn publish(&self, channel: &str, message: Bytes) -> bool {
+        self.senders
+            .get(channel)
+            .is_some_and(|tx| tx.send(message).is_ok())
+    }
 }
 
 struct Subscription {
@@ -159,5 +176,49 @@ impl EventProvider for Bus {
             }
         })
         .boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_stream_keeps_shared_channels_alive() {
+        let bus = Bus::default();
+        let channels = ["a".into(), "b".into()];
+        let first = bus
+            .subscribe(&EventSubscription::new(&channels, "events"))
+            .await
+            .unwrap();
+        let mut second = bus
+            .subscribe(&EventSubscription::new(&channels[1..], "events"))
+            .await
+            .unwrap();
+
+        drop(first);
+        assert!(!bus.senders.contains_key("a"));
+        assert!(bus.publish("b", Bytes::from_static(b"event")));
+        let message = second.next().await.unwrap().unwrap();
+        assert_eq!(message.payload(), "event");
+        drop(second);
+        assert!(bus.senders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lagged_subscribers_resume_at_the_oldest_retained_message() {
+        let bus = Bus::default();
+        let channels = ["a".into()];
+        let mut stream = bus
+            .subscribe(&EventSubscription::new(&channels, "events"))
+            .await
+            .unwrap();
+        for n in 0..131 {
+            assert!(bus.publish("a", Bytes::from(vec![n])));
+        }
+        for n in [3, 4] {
+            let message = stream.next().await.unwrap().unwrap();
+            assert_eq!(message.payload().as_ref(), &[n]);
+        }
     }
 }
