@@ -215,6 +215,27 @@ fn mutation_field_joins_the_request_before_only_when_done_there() {
     assert_eq!(split[2], "a 2 mutation{multiply}");
 }
 
+/// A guard that always passes, or a fragment with no directives, plans like the bare selection
+#[test]
+fn equivalent_forms_plan_the_same() {
+    let ops = |sdl, query| {
+        let out = run(sdl, query);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        out.ops
+    };
+    // `@include(if: true)` next to `@defer` doesn't make a deferral of its own
+    assert_eq!(
+        ops(
+            USERS,
+            "{ me { ... @defer { reviews { body } } ... @defer { reviews { body } } } }"
+        ),
+        ops(
+            USERS,
+            "{ me { ... @defer @include(if: true) { reviews { body } } ... @defer { reviews { body } } } }"
+        ),
+    );
+}
+
 #[test]
 fn skip_include_carried_into_entity_fetch() {
     let out = run(

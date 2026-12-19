@@ -580,9 +580,11 @@ fn plan_dir(lx: &Lex<'_>) -> bool {
     lx.is("include") || lx.is("skip") || lx.is("defer")
 }
 
-/// `dirs` from its first `@include` / `@skip` / `@defer` to its last one.
+/// `dirs` from its first `@include` / `@skip` / `@defer` to its last one, leaving out guards
+/// that always pass at either end (`... @defer @include(if: true)` plans as `... @defer`).
 /// If all the guards always pass and there's no defer, it's a bare selection.
 /// `push_tokens` skips router-only directives inside this span too.
+// ponytail: an always-passing guard between two kept directives stays in the span
 fn plan_dirs(src: &str, dirs: Span) -> Span {
     use super::cond::{parse_dir, Value};
     if dirs.0 == dirs.1 {
@@ -591,7 +593,6 @@ fn plan_dirs(src: &str, dirs: Span) -> Span {
     let text = &src[dirs.0 as usize..dirs.1 as usize];
     let mut lx = Lex::new(text);
     let mut kept: Option<(usize, usize)> = None;
-    let mut always = true;
     while lx.tk != Tk::Eof {
         if lx.tk != Tk::P(b'@') {
             lx.bump();
@@ -604,15 +605,13 @@ fn plan_dirs(src: &str, dirs: Span) -> Span {
         if lx.tk == Tk::P(b'(') {
             lx.skip_group();
         }
-        if plan {
-            always = always
-                && matches!(parse_dir(&text[start..lx.prev_end()]),
-                Some((include, Value::Lit(v))) if v == include);
+        let always = || {
+            matches!(parse_dir(&text[start..lx.prev_end()]),
+                Some((include, Value::Lit(v))) if v == include)
+        };
+        if plan && !always() {
             kept = Some((kept.map_or(start, |k| k.0), lx.prev_end()));
         }
-    }
-    if always {
-        return (dirs.0, dirs.0);
     }
     kept.map_or((dirs.0, dirs.0), |(a, b)| {
         (dirs.0 + a as u32, dirs.0 + b as u32)
