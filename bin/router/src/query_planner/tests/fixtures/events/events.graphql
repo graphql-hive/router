@@ -1,12 +1,12 @@
 extend schema
   @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@shareable", "@composeDirective"])
-  @link(url: "https://specs.graphql-hive.com/events/v0.1", import: ["@subscribe", "EventFormat", "JSONSelection"])
-  @composeDirective(name: "@subscribe")
+  @link(url: "https://specs.graphql-hive.com/events/v0.1", import: ["@eventStream", "EventFormat", "JSONSelection"])
+  @composeDirective(name: "@eventStream")
 
 scalar JSONSelection
 enum EventFormat { JSON MSGPACK }
 
-directive @subscribe(
+directive @eventStream(
   provider: String!
   channels: [String!]!
   format: EventFormat = JSON
@@ -15,14 +15,14 @@ directive @subscribe(
 
 type Subscription {
   quote(instrumentId: ID!): Quote
-    @subscribe(
+    @eventStream(
       provider: "bus"
       channels: ["quote:{$args.instrumentId}", "user:{$context.userId}"]
       format: MSGPACK
       selection: "$.payload { id price }"
     )
   updates(ids: [ID!]): Quote
-    @subscribe(provider: "bus", channels: ["quote:{$args.ids}"], selection: "$")
+    @eventStream(provider: "bus", channels: ["quote:{$args.ids}"], selection: "$")
 }
 
 type Quote @key(fields: "id", resolvable: false) {

@@ -24,7 +24,7 @@ use crate::query_planner::{
 
 // directive @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | ENUM_VALUE | SCALAR | INPUT_OBJECT | INPUT_FIELD_DEFINITION | ARGUMENT_DEFINITION
 pub(crate) struct StripSchemaInternals {
-    subscribe: Option<String>,
+    event_stream: Option<String>,
 }
 
 static DIRECTIVES_TO_STRIP: [&str; 19] = [
@@ -66,7 +66,7 @@ static DEFINITIONS_TO_STRIP: [&str; 11] = [
 impl StripSchemaInternals {
     pub fn strip_schema_internals(schema: &Document<'static, String>) -> Document<'static, String> {
         let mut transformer = Self {
-            subscribe: EventDefinitions::subscribe_directive_name(schema)
+            event_stream: EventDefinitions::event_stream_directive_name(schema)
                 .ok()
                 .flatten(),
         };
@@ -80,7 +80,7 @@ impl StripSchemaInternals {
                     }
                     Definition::TypeDefinition(ty) => {
                         !DEFINITIONS_TO_STRIP.contains(&ty.name())
-                            && !(transformer.subscribe.is_some()
+                            && !(transformer.event_stream.is_some()
                                 && matches!(ty.name(), "EventFormat" | "JSONSelection"))
                     }
                     Definition::TypeExtension(_) => todo!("TypeExtension not implemented"),
@@ -96,7 +96,7 @@ impl StripSchemaInternals {
     }
 
     fn keep_directive(&self, name: &str) -> bool {
-        !DIRECTIVES_TO_STRIP.contains(&name) && self.subscribe.as_deref() != Some(name)
+        !DIRECTIVES_TO_STRIP.contains(&name) && self.event_stream.as_deref() != Some(name)
     }
 }
 
@@ -131,8 +131,8 @@ mod test {
             StripSchemaInternals::strip_schema_internals(&parse_schema(sdl)).to_string()
         };
         let aliased = sdl
-            .replace("@subscribe", "@watch")
-            .replace(r#"["@watch"]"#, r#"[{name: "@subscribe", as: "@watch"}]"#);
+            .replace("@eventStream", "@watch")
+            .replace(r#"["@watch"]"#, r#"[{name: "@eventStream", as: "@watch"}]"#);
         let expected = public(&sdl);
         assert_eq!(public(&aliased), expected);
         insta::assert_snapshot!(expected, @r#"
@@ -157,7 +157,7 @@ mod test {
         }
         "#);
         let unrelated = public(&sdl.replace("/events/", "/other/"));
-        assert!(unrelated.contains("directive @subscribe"));
+        assert!(unrelated.contains("directive @eventStream"));
         assert!(unrelated.contains("enum EventFormat"));
         assert!(unrelated.contains("scalar JSONSelection"));
     }

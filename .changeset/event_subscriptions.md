@@ -14,14 +14,14 @@ extend schema
   )
   @link(
     url: "https://specs.graphql-hive.com/events/v0.1"
-    import: ["@subscribe", "EventFormat", "JSONSelection"]
+    import: ["@eventStream", "EventFormat", "JSONSelection"]
   )
-  @composeDirective(name: "@subscribe")
+  @composeDirective(name: "@eventStream")
 
 scalar JSONSelection
 enum EventFormat { JSON MSGPACK }
 
-directive @subscribe(
+directive @eventStream(
   provider: String!
   channels: [String!]!
   format: EventFormat = JSON
@@ -30,7 +30,7 @@ directive @subscribe(
 
 type Subscription {
   quote(instrumentId: ID!): Quote
-    @subscribe(
+    @eventStream(
       provider: "bus"
       channels: ["quote:{$args.instrumentId}", "user:{$context.userId}"]
       format: MSGPACK
