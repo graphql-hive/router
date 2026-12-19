@@ -42,7 +42,7 @@ pub(crate) enum EventFormat {
 }
 
 impl EventDefinitions {
-    pub(super) fn subscribe_directive_name(
+    pub(super) fn event_stream_directive_name(
         document: &SchemaDocument,
     ) -> Result<Option<String>, String> {
         let mut link = None;
@@ -62,10 +62,10 @@ impl EventDefinitions {
             }
         }
         let Some(link) = link else { return Ok(None) };
-        let [alias] = directive_imports(&link.arguments, ["@subscribe"])?;
+        let [alias] = directive_imports(&link.arguments, ["@eventStream"])?;
         let name = alias.unwrap_or_else(|| match argument(&link.arguments, "as") {
-            Some(Value::String(namespace)) => format!("{namespace}__subscribe"),
-            _ => "events__subscribe".into(),
+            Some(Value::String(namespace)) => format!("{namespace}__eventStream"),
+            _ => "events__eventStream".into(),
         });
         Ok(Some(name))
     }
@@ -76,7 +76,7 @@ impl EventDefinitions {
         connectors: Option<&ConnectorDefinitions>,
     ) -> Result<Self, String> {
         let mut events = Self::default();
-        let Some(name) = Self::subscribe_directive_name(document)? else {
+        let Some(name) = Self::event_stream_directive_name(document)? else {
             return Ok(events);
         };
         let root = document.subscription_type();
@@ -96,7 +96,7 @@ impl EventDefinitions {
                 .and_then(|root| root.fields().get(&field.name))
                 .ok_or_else(|| fail("missing subscription field"))?;
             let [owner] = definition.resolvable_in.as_ref() else {
-                return Err(fail("@subscribe needs exactly one owning subgraph"));
+                return Err(fail("@eventStream needs exactly one owning subgraph"));
             };
             let graph = &state.subgraph_names[*owner as usize];
             let graph_id = &state
@@ -402,8 +402,8 @@ mod tests {
     fn loads_imports_and_single_owner() {
         let original = read_supergraph(EVENTS);
         let aliased = original
-            .replace("@subscribe", "@x")
-            .replace(r#"["@x"]"#, r#"[{name: "@subscribe", as: "@x"}]"#)
+            .replace("@eventStream", "@x")
+            .replace(r#"["@x"]"#, r#"[{name: "@eventStream", as: "@x"}]"#)
             .replace(
                 "quote(instrumentId: ID!): Quote",
                 "quote(instrumentId: ID!): Quote @join__field(graph: EVENTS)",
@@ -431,10 +431,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_subscribe_outside_the_subscription_root() {
+    fn rejects_event_stream_outside_the_subscription_root() {
         let sdl = read_supergraph(EVENTS)
-            .replace("@subscribe", "@x")
-            .replace(r#"["@x"]"#, r#"[{name: "@subscribe", as: "@x"}]"#);
+            .replace("@eventStream", "@x")
+            .replace(r#"["@x"]"#, r#"[{name: "@eventStream", as: "@x"}]"#);
         for (target, coordinate) in [
             ("price: String", "Quote.price"),
             ("quote(id: ID!): Quote", "Query.quote"),
@@ -479,7 +479,7 @@ mod tests {
         let error = Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
             .err()
             .unwrap();
-        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.other: event subgraph 'events' requires @subscribe");
+        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.other: event subgraph 'events' requires @eventStream");
         for key in ["", ", resolvable: true"] {
             let invalid = sdl.replace(", resolvable: false", key);
             let error = Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())

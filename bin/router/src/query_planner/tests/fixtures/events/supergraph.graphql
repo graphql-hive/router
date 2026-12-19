@@ -1,11 +1,13 @@
 schema
   @link(url: "https://specs.apollo.dev/link/v1.0")
   @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
-  @link(url: "https://specs.graphql-hive.com/events/v0.1", import: ["@subscribe"])
+  @link(url: "https://specs.graphql-hive.com/events/v0.1", import: ["@eventStream"])
 {
   query: Query
   subscription: Subscription
 }
+
+directive @eventStream(provider: String!, channels: [String!]!, format: EventFormat = JSON, selection: JSONSelection!) on FIELD_DEFINITION
 
 directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
 
@@ -22,8 +24,6 @@ directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boole
 directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
 
 directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-
-directive @subscribe(provider: String!, channels: [String!]!, format: EventFormat = JSON, selection: JSONSelection!) on FIELD_DEFINITION
 
 enum EventFormat
   @join__type(graph: EVENTS)
@@ -77,6 +77,6 @@ type Quote
 type Subscription
   @join__type(graph: EVENTS)
 {
-  quote(instrumentId: ID!): Quote @subscribe(provider: "bus", channels: ["quote:{$args.instrumentId}", "user:{$context.userId}"], format: MSGPACK, selection: "$.payload { id price }")
-  updates(ids: [ID!]): Quote @subscribe(provider: "bus", channels: ["quote:{$args.ids}"], selection: "$")
+  quote(instrumentId: ID!): Quote @eventStream(provider: "bus", channels: ["quote:{$args.instrumentId}", "user:{$context.userId}"], format: MSGPACK, selection: "$.payload { id price }")
+  updates(ids: [ID!]): Quote @eventStream(provider: "bus", channels: ["quote:{$args.ids}"], selection: "$")
 }

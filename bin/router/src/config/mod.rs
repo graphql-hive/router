@@ -103,7 +103,7 @@ pub struct HiveRouterConfig {
     #[serde(default)]
     pub connectors: connectors::ConnectorsConfig,
 
-    /// Named event providers available to subscription fields declared with `@subscribe`.
+    /// Named event providers available to subscription fields declared with `@eventStream`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub event_providers: HashMap<String, subscriptions::EventProviderConfig>,
 
