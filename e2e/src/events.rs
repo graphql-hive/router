@@ -484,13 +484,18 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
     timeout(Duration::from_secs(5), async {
         assert_eq!(gate.arrivals(1).await, ["main"]);
         // keep the first entity fetch in flight while overflowing the 3-slot subscription buffer
-        for _ in 0..129 {
+        for _ in 0..10 {
             assert!(publish(&router, "quote:7", r#"{"id":8}"#.into()).await);
         }
         gate.release();
         let first = payload(stream.next().await.unwrap().unwrap());
         let second = payload(stream.next().await.unwrap().unwrap());
-        insta::assert_json_snapshot!([first, second], @r#"
+        for _ in 0..2 {
+            assert_eq!(payload(stream.next().await.unwrap().unwrap()), second);
+        }
+        assert!(publish(&router, "quote:7", r#"{"id":9}"#.into()).await);
+        let follow_up = payload(stream.next().await.unwrap().unwrap());
+        insta::assert_json_snapshot!([first, second, follow_up], @r#"
         [
           {
             "data": {
@@ -504,6 +509,14 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
             "data": {
               "updates": {
                 "id": "8",
+                "name": "Example"
+              }
+            }
+          },
+          {
+            "data": {
+              "updates": {
+                "id": "9",
                 "name": "Example"
               }
             }

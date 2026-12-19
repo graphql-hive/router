@@ -70,6 +70,32 @@ mod tests {
     }
 
     #[ntex::test]
+    async fn times_out_a_stalled_publish_body() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                "{}\ntraffic_shaping:\n  router:\n    body_read_timeout: 100ms",
+                include_str!("../router.config.yaml")
+            ))
+            .register_plugin::<crate::plugin::EventProviderHttpServerPlugin>()
+            .build()
+            .start()
+            .await;
+        let mut stream = TcpStream::connect(router.serv().addr()).await.unwrap();
+        stream.write_all(b"POST /event-provider/bus/quote:7 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{").await.unwrap();
+        let mut status = [0; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 408");
+    }
+
+    #[ntex::test]
     async fn decodes_percent_encoded_channels() {
         round_trip(
             "a b",
