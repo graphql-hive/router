@@ -623,6 +623,11 @@ async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Erro
         return Ok(Bytes::new());
     };
     let Some(second) = next_chunk(&mut body).await? else {
+        // Keep large contiguous responses in their original allocation.
+        // Small slices would retain a disproportionate connection buffer.
+        if first.len() >= 32 * 1024 {
+            return Ok(first);
+        }
         // copied out: the chunk shares the connection's whole read buffer (8 KB, up to ~400 KB
         // once big responses grew it), and holding it for the rest of the request makes hyper allocate a fresh one
         // for the next response on that connection

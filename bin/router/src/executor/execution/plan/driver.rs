@@ -80,7 +80,7 @@ pub(crate) async fn run_query_plan<'p>(
         run.answer_root(local);
     }
     let mut outgoing = Vec::new();
-    let mut inflight = FuturesUnordered::new();
+    let mut inflight = None;
     let mut response_headers = ResponseHeaderAggregator::default();
     let extensions_plan = &*shared_state.extensions_plan;
     // bodies with `extensions`, read once everything is in
@@ -92,6 +92,11 @@ pub(crate) async fn run_query_plan<'p>(
     let mut stop = false;
     loop {
         run.prepare_ready_requests_with(&mut outgoing, rejected);
+        // A single ready fetch with no other work in flight can use the
+        // caller's waker directly. Parallel fetches still race as before.
+        let serial =
+            outgoing.len() == 1 && inflight.as_ref().is_none_or(FuturesUnordered::is_empty);
+        let mut single = None;
         for PreparedRequest {
             ticket: request,
             mut body,
@@ -164,7 +169,7 @@ pub(crate) async fn run_query_plan<'p>(
                 body: Some(body),
                 unparsed_body: true,
             };
-            inflight.push(async move {
+            let fetch = async move {
                 let response = executors
                     .execute(
                         sg,
@@ -176,7 +181,14 @@ pub(crate) async fn run_query_plan<'p>(
                     .instrument(span.span.clone())
                     .await;
                 (request, sg, response, span)
-            });
+            };
+            if serial {
+                single = Some(fetch);
+            } else {
+                inflight
+                    .get_or_insert_with(FuturesUnordered::new)
+                    .push(fetch);
+            }
         }
         if stop {
             break;
@@ -203,7 +215,14 @@ pub(crate) async fn run_query_plan<'p>(
         if std::mem::take(&mut answered) {
             continue;
         }
-        let Some((request, sg, response, span)) = inflight.next().await else {
+        let completed = if let Some(fetch) = single {
+            Some(fetch.await)
+        } else if let Some(queue) = &mut inflight {
+            queue.next().await
+        } else {
+            None
+        };
+        let Some((request, sg, response, span)) = completed else {
             // not done, yet nothing in flight and nothing ready: what's left never runs
             stuck(&mut run);
             break;

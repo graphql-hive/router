@@ -19,6 +19,14 @@ impl Hash for SendRequestOpts<'_> {
 
 fn hash_headers<H: Hasher>(headers: &HeaderMap, state: &mut H) {
     headers.keys_len().hash(state);
+    if headers.len() <= 1 {
+        if let Some((name, value)) = headers.iter().next() {
+            name.hash(state);
+            1usize.hash(state);
+            value.hash(state);
+        }
+        return;
+    }
 
     let mut names: SmallVec<[&HeaderName; 16]> = headers.keys().collect();
     names.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
