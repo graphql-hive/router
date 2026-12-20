@@ -26,10 +26,15 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
 }
 
 impl<'p, 's> OperationRun<'p, 's> {
-    /// Hands back the body of request `i`.
     /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
     /// the client wants them), see `Completion`.
     pub fn complete(&mut self, ticket: Ticket, body: Bytes) -> Completion {
+        self.complete_ref(ticket, &body)
+    }
+
+    // The driver still needs the bytes for errors, cost and extensions. Only
+    // the arena needs another owner of the response.
+    pub(super) fn complete_ref(&mut self, ticket: Ticket, body: &Bytes) -> Completion {
         let program = self.program;
         let (i, group) = self.part_of(ticket);
         let r = &program.requests[i as usize];
@@ -42,9 +47,9 @@ impl<'p, 's> OperationRun<'p, 's> {
             &program.classes,
             &program.widths,
             class,
-            &body,
+            body,
         )
-        .and_then(|parsed| readable_errors(parsed, &body))
+        .and_then(|parsed| readable_errors(parsed, body))
         {
             // no data and no errors isn't a GraphQL response
             Some(parsed)

@@ -1062,9 +1062,8 @@ impl HTTPSubgraphExecutor {
                         drop(external_wait_guard);
                         let (shared_response, role) = init_result?;
 
-                        let (shared_response, leader_id) = shared_response.as_ref();
-                        let shared_response = shared_response.clone();
-                        let leader_id = *leader_id;
+                        // A request without joiners owns the response outright.
+                        let (shared_response, leader_id) = Arc::unwrap_or_clone(shared_response);
 
                         if role == InFlightRole::Leader {
                             inflight_span.record_as_leader(&leader_id);
@@ -1141,7 +1140,7 @@ impl HTTPSubgraphExecutor {
                 data: Default::default(),
                 errors: None,
                 extensions: None,
-                headers: Some(response.headers.clone()),
+                headers: Some(response.headers),
                 bytes: Some(response.body),
                 status: Some(response.status),
             })

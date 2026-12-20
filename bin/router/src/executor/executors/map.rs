@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
@@ -59,10 +60,15 @@ type ExecutorsBySubgraphMap =
     DashMap<SubgraphName, DashMap<SubgraphEndpoint, SubgraphExecutorBoxedArc>>;
 type WebSocketTargetsBySubgraphMap =
     DashMap<SubgraphName, DashMap<SubgraphEndpoint, Arc<WebSocketTarget>>>;
-// Arc, so resolving a static endpoint for every subgraph call doesn't copy the URL.
-type StaticEndpointsBySubgraphMap = DashMap<SubgraphName, Arc<str>>;
+// Built once per supergraph snapshot. Only dynamically resolved endpoints need
+// the concurrent executor cache on the request path.
+struct StaticEndpoint {
+    url: String,
+    http: SubgraphExecutorBoxedArc,
+}
+type StaticEndpointsBySubgraphMap = HashMap<SubgraphName, StaticEndpoint>;
 type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
-type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
+type TimeoutsBySubgraph = HashMap<SubgraphName, DurationOrProgram>;
 
 #[derive(Default)]
 struct GlobalSubgraphUrlOverride {
@@ -105,11 +111,10 @@ struct SubgraphCircuitBreaker {
     recloser: AsyncRecloser,
     /// HTTP status code matchers that should be counted as failures by the
     /// circuit breaker. A response counts as a failure if its status code
-    /// matches any entry. Wrapped in `Arc` so the value is cheap to clone
-    /// out of the `DashMap`.
+    /// matches any entry.
     error_status_codes: Arc<Vec<StatusCodeMatcher>>,
 }
-type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
+type CircuitBreakersBySubgraph = HashMap<SubgraphName, SubgraphCircuitBreaker>;
 
 /// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
 /// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
@@ -301,8 +306,15 @@ impl SubgraphExecutorMap {
                 None => original_endpoint_str,
             };
 
-            subgraph_executor_map.register_static_endpoint(subgraph_name, endpoint_str);
-            subgraph_executor_map.register_executor(subgraph_name, endpoint_str, false)?;
+            let http =
+                subgraph_executor_map.register_executor(subgraph_name, endpoint_str, false)?;
+            subgraph_executor_map.static_endpoints_by_subgraph.insert(
+                subgraph_name.clone(),
+                StaticEndpoint {
+                    url: endpoint_str.clone(),
+                    http,
+                },
+            );
             subgraph_executor_map.register_subgraph_timeout(subgraph_name)?;
             subgraph_executor_map.register_circuit_breaker(subgraph_name)?;
         }
@@ -366,10 +378,12 @@ impl SubgraphExecutorMap {
 
         // resolve once because both the normal http executor and any websocket pool lookup must
         // use the same destination, including request-dependent endpoint overrides
-        let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
-        let mut executor = self.get_or_create_http_executor(subgraph_name, &endpoint_str)?;
-        // keep the exact original executor so plugin replacement can be detected after hooks run
-        let http_executor = executor.clone();
+        let (endpoint_str, registered) = self.resolve_endpoint(subgraph_name, client_request)?;
+        let mut executor = match registered {
+            Some(http) => http.clone(),
+            None => self.get_or_create_http_executor(subgraph_name, &endpoint_str)?,
+        };
+        let mut original_executor = true;
 
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
 
@@ -377,6 +391,7 @@ impl SubgraphExecutorMap {
 
         let mut execution_result: Option<SubgraphResponse<'exec>> = None;
         if let Some(plugin_req_state) = plugin_req_state.as_ref() {
+            let http_executor = executor.clone();
             let mut start_payload = OnSubgraphExecuteStartHookPayload {
                 router_http_request: &plugin_req_state.router_http_request,
                 context: &plugin_req_state.context,
@@ -407,6 +422,7 @@ impl SubgraphExecutorMap {
             // Give the ownership back to variables
             execution_request = start_payload.execution_request;
             executor = start_payload.executor;
+            original_executor = Arc::ptr_eq(&executor, &http_executor);
             execution_request.write_plugin_fields_into_body();
         }
 
@@ -417,7 +433,7 @@ impl SubgraphExecutorMap {
         // consider the pool when neither happened and the original http executor is still
         // selected. ptr_eq checks that exact executor identity without requiring trait-object
         // equality
-        if execution_result.is_none() && Arc::ptr_eq(&executor, &http_executor) {
+        if execution_result.is_none() && original_executor {
             // WebSocket endpoint configuration declares capability, while traffic shaping decides
             // whether ordinary query and mutation fetches are allowed to use that capability
             if self
@@ -503,12 +519,7 @@ impl SubgraphExecutorMap {
                 let call_started_at = Instant::now();
 
                 let exec_fut = executor.execute(execution_request, timeout, plugin_req_state);
-                // Clone the circuit breaker out of the DashMap before awaiting to avoid
-                // holding the shard read-lock across an await point (potential deadlock).
-                let circuit_breaker = self
-                    .circuit_breakers_by_subgraph
-                    .get(subgraph_name)
-                    .map(|r| r.value().clone());
+                let circuit_breaker = self.circuit_breakers_by_subgraph.get(subgraph_name);
                 let result = match circuit_breaker {
                     Some(circuit_breaker) => {
                         let SubgraphCircuitBreaker {
@@ -542,7 +553,7 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut).await {
+                        match call_unless_slot_timeout(recloser, exec_fut).await {
                             Err(slot_timeout) => Err(slot_timeout),
                             Ok(Err(recloser::Error::Inner(e))) => {
                                 // The call was permitted by the breaker but the
@@ -684,7 +695,7 @@ impl SubgraphExecutorMap {
         BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
         SubgraphExecutorError,
     > {
-        let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
+        let (endpoint_str, _) = self.resolve_endpoint(subgraph_name, client_request)?;
         let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
         debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
@@ -699,10 +710,7 @@ impl SubgraphExecutorMap {
         // once the subscription is established we already know the subgraph
         // is reachable, and treating in-stream errors as failures would
         // incorrectly trigger the breaker.
-        let circuit_breaker = self
-            .circuit_breakers_by_subgraph
-            .get(subgraph_name)
-            .map(|r| r.value().clone());
+        let circuit_breaker = self.circuit_breakers_by_subgraph.get(subgraph_name);
 
         let result = match circuit_breaker {
             Some(SubgraphCircuitBreaker { recloser, .. }) => {
@@ -743,7 +751,7 @@ impl SubgraphExecutorMap {
             .map(|t| {
                 let global_timeout_duration =
                     resolve_timeout(&self.global_timeout, client_request, None)?;
-                resolve_timeout(t.value(), client_request, Some(global_timeout_duration))
+                resolve_timeout(t, client_request, Some(global_timeout_duration))
             })
             .transpose()
     }
@@ -752,7 +760,11 @@ impl SubgraphExecutorMap {
         &self,
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,
-    ) -> Result<Arc<str>, SubgraphExecutorError> {
+    ) -> Result<(Cow<'_, str>, Option<&SubgraphExecutorBoxedArc>), SubgraphExecutorError> {
+        let endpoint = self
+            .static_endpoints_by_subgraph
+            .get(subgraph_name)
+            .ok_or(SubgraphExecutorError::StaticEndpointNotFound)?;
         let expression = self
             .expression_endpoints_by_subgraph
             .get(subgraph_name)
@@ -763,12 +775,8 @@ impl SubgraphExecutorMap {
             });
 
         if let Some(expression) = expression {
-            let original_url_value = VrlValue::Bytes(
-                self.static_endpoints_by_subgraph
-                    .get(subgraph_name)
-                    .map(|endpoint| bytes::Bytes::copy_from_slice(endpoint.value().as_bytes()))
-                    .ok_or_else(|| SubgraphExecutorError::StaticEndpointNotFound)?,
-            );
+            let original_url_value =
+                VrlValue::Bytes(bytes::Bytes::copy_from_slice(endpoint.url.as_bytes()));
 
             let subgraph_value =
                 VrlValue::Object(BTreeMap::from([("name".into(), subgraph_name.into())]));
@@ -784,14 +792,11 @@ impl SubgraphExecutorMap {
             })?;
 
             match endpoint_result.as_str() {
-                Some(s) => Ok(Arc::from(s)),
+                Some(s) => Ok((Cow::Owned(s.into_owned()), None)),
                 None => Err(SubgraphExecutorError::EndpointExpressionWrongType),
             }
         } else {
-            self.static_endpoints_by_subgraph
-                .get(subgraph_name)
-                .map(|e| e.value().clone())
-                .ok_or_else(|| SubgraphExecutorError::StaticEndpointNotFound)
+            Ok((Cow::Borrowed(&endpoint.url), Some(&endpoint.http)))
         }
     }
 
@@ -853,14 +858,6 @@ impl SubgraphExecutorMap {
             .insert(subgraph_name.to_string(), program);
 
         Ok(())
-    }
-
-    /// Registers a static endpoint for the given subgraph name.
-    /// This is used for quick lookup when no expression is defined
-    /// or when resolving the expression (to have the original URL available there).
-    fn register_static_endpoint(&self, subgraph_name: &str, endpoint_str: &str) {
-        self.static_endpoints_by_subgraph
-            .insert(subgraph_name.to_string(), Arc::from(endpoint_str));
     }
 
     /// Converts a resolved HTTP endpoint into the exact WebSocket pool key endpoint.
@@ -1121,12 +1118,10 @@ impl SubgraphExecutorMap {
     /// Compiles and registers a timeout for a specific subgraph.
     /// If the subgraph has a custom timeout configuration, it will be used.
     /// Otherwise, the global timeout configuration will be used.
-    fn register_subgraph_timeout(&self, subgraph_name: &str) -> Result<(), SubgraphExecutorError> {
-        // Check if this subgraph already has a timeout registered
-        if self.timeouts_by_subgraph.contains_key(subgraph_name) {
-            return Ok(());
-        }
-
+    fn register_subgraph_timeout(
+        &mut self,
+        subgraph_name: &str,
+    ) -> Result<(), SubgraphExecutorError> {
         // Get the timeout configuration for this subgraph, or fall back to global
         let timeout_config = self
             .config
@@ -1152,15 +1147,10 @@ impl SubgraphExecutorMap {
     }
 
     /// Registers a circuit breaker for a specific subgraph.
-    /// If the subgraph already has a circuit breaker registered, it will do nothing.
-    fn register_circuit_breaker(&self, subgraph_name: &str) -> Result<(), SubgraphExecutorError> {
-        if self
-            .circuit_breakers_by_subgraph
-            .contains_key(subgraph_name)
-        {
-            return Ok(());
-        }
-
+    fn register_circuit_breaker(
+        &mut self,
+        subgraph_name: &str,
+    ) -> Result<(), SubgraphExecutorError> {
         let global_circuit_breaker_cfg = self.config.traffic_shaping.all.circuit_breaker.as_ref();
         let subgraph_circuit_breaker_cfg = self
             .config

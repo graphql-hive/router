@@ -254,7 +254,7 @@ pub(crate) async fn run_query_plan<'p>(
             with_headers += 1;
         }
         let bytes = response.bytes.unwrap_or_default();
-        let completion = run.complete(request, bytes.clone());
+        let completion = run.complete_ref(request, &bytes);
         if let (Some((dc, variables)), Completion::Done { .. }) = (demand_control, &completion) {
             subgraph_cost =
                 subgraph_cost.saturating_add(response_cost(dc, index, &bytes, variables));
