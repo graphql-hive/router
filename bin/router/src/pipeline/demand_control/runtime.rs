@@ -271,10 +271,18 @@ impl DemandControlRuntime {
             };
             let root_type = supergraph_state.expect_root_type_name(Some(&kind));
             if by_subgraph {
-                actual_by_request.insert(
-                    i as u64,
-                    compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state),
-                );
+                let mut plan =
+                    compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state);
+                if program.vars.iter().any(|v| v.none_of.is_some()) {
+                    plan.rename_variables(&|name| {
+                        let var = program
+                            .vars
+                            .iter()
+                            .position(|v| v.none_of.is_some() && *v.name == *name)?;
+                        Some(cond_name(program, var as u16, false))
+                    });
+                }
+                actual_by_request.insert(i as u64, plan);
             }
             let mut estimated_expr =
                 self.request_cost(program, request, &document, &kind, supergraph_state);
@@ -397,7 +405,9 @@ fn entity_groups(
     crate::query_planner::planner::plan_nodes::any_of(out)
 }
 
-/// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`)
+/// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`). A key the
+/// client's text doesn't have, like the planner's own `org` for a `@requires`, lives wherever its
+/// parent does, so it takes the parent's conditions. `false` when `set` has no `keys[0]` at all.
 fn path_groups<'d>(
     doc: &'d Doc<'d>,
     set: doc::Range,
@@ -405,11 +415,12 @@ fn path_groups<'d>(
     on: &mut (Vec<String>, Vec<String>),
     out: &mut Vec<ConditionGroup>,
     depth: u32,
-) {
+) -> bool {
     // validated: no fragment cycles, but stay bounded anyway
     if depth > 256 {
-        return;
+        return true;
     }
+    let mut found = false;
     for &sel in doc.set(set) {
         let mark = (on.0.len(), on.1.len());
         if !push_conds(doc, doc.sel_dirs(sel), on) {
@@ -421,25 +432,27 @@ fn path_groups<'d>(
             doc::Sel::Field(i) => {
                 let f = &doc.fields[i as usize];
                 if f.alias.unwrap_or(f.name) == keys[0] {
-                    match keys.len() {
-                        1 => out.extend(ConditionGroup::new(on.0.clone(), on.1.clone())),
-                        _ => path_groups(doc, f.set, &keys[1..], on, out, depth + 1),
+                    found = true;
+                    let rest = &keys[1..];
+                    if rest.is_empty() || !path_groups(doc, f.set, rest, on, out, depth + 1) {
+                        out.extend(ConditionGroup::new(on.0.clone(), on.1.clone()));
                     }
                 }
             }
             doc::Sel::Inline(i) => {
-                path_groups(doc, doc.inlines[i as usize].set, keys, on, out, depth + 1)
+                found |= path_groups(doc, doc.inlines[i as usize].set, keys, on, out, depth + 1)
             }
             doc::Sel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
                 if let Some(fr) = doc.frags.iter().rfind(|fr| fr.name == name) {
-                    path_groups(doc, fr.set, keys, on, out, depth + 1);
+                    found |= path_groups(doc, fr.set, keys, on, out, depth + 1);
                 }
             }
         }
         on.0.truncate(mark.0);
         on.1.truncate(mark.1);
     }
+    found
 }
 
 /// `@include`/`@skip` of a selection into `on`; `false` when a literal one leaves it out
@@ -654,6 +667,137 @@ type Node @join__type(graph: A) { id: ID next: Node }
                     .estimated_cost
             })
             .collect()
+    }
+
+    const COST_SDL: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) @join__type(graph: B) {
+  me: User @join__field(graph: A)
+  users: [User] @join__field(graph: A)
+  search(first: Int): [Post] @join__field(graph: B) @listSize(slicingArguments: ["first"])
+}
+type Mutation @join__type(graph: A) @join__type(graph: B) {
+  bump: Int @join__field(graph: B)
+  touch: User @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A)
+  org: Org @join__field(graph: A)
+  label: String @join__field(graph: A, requires: "org { size }")
+  posts: [Post] @join__field(graph: B) @listSize(assumedSize: 3)
+  score: Int @join__field(graph: B) @cost(weight: 5)
+}
+type Org @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A)
+  size: Int @join__field(graph: B) @join__field(graph: A, external: true)
+}
+type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  title: String @join__field(graph: B)
+  author: User @join__field(graph: B)
+}
+"#;
+
+    /// A field written twice is one response field, its sub-selections merged: it costs once,
+    /// however the copies are spread over fragments
+    #[test]
+    fn field_written_twice_costs_once() {
+        let estimate = |query: &str| estimates(COST_SDL, query, &["{}".to_string()])[0];
+        assert_eq!(estimate("{ users { posts { title id } } }"), 4);
+        for query in [
+            "{ users { posts { title } posts { id } } }",
+            "{ users { ...A ...B } } fragment A on User { posts { title } } fragment B on User { posts { id } }",
+            "{ users { posts { title } ... on User { posts { id } } } }",
+        ] {
+            assert_eq!(estimate(query), 4, "{query}");
+        }
+        for query in [
+            "{ me { posts { title } ... on User { posts { id } } } }",
+            "{ a: me { posts { title } } a: me { posts { id } } }",
+        ] {
+            assert_eq!(estimate(query), 5, "{query}");
+        }
+        assert_eq!(
+            estimate(
+                "{ search(first: 10) { ...P1 ...P2 } } fragment P1 on Post { author { id } } fragment P2 on Post { author { name } }"
+            ),
+            21
+        );
+        assert_eq!(
+            estimate("mutation { touch { posts { title } } touch { posts { id } } }"),
+            15
+        );
+        // copies under different conditions stay apart, each counted when it's on
+        let costs = estimates(
+            COST_SDL,
+            "query($a: Boolean!) { users { posts { title } ... @include(if: $a) { posts { id } } } }",
+            &[r#"{"a":false}"#.to_string(), r#"{"a":true}"#.to_string()],
+        );
+        assert_eq!(costs, [4, 7]);
+    }
+
+    /// When the whole operation is skipped nothing goes out, the fetch for a `@requires` field's
+    /// required data included: it costs nothing
+    #[test]
+    fn skipped_root_costs_nothing_with_requires() {
+        let costs = estimates(
+            COST_SDL,
+            "query($v: Boolean!) { users @include(if: $v) { label } }",
+            &[r#"{"v":false}"#.to_string(), r#"{"v":true}"#.to_string()],
+        );
+        assert_eq!(costs, [0, 2]);
+    }
+
+    /// A request's text can guard a fragment with the router's own variable, which the client
+    /// never sends: the actual cost reads it the way the run does, from the client's variables
+    #[test]
+    fn subgraph_actual_cost_reads_router_variables() {
+        let query = "mutation($a: Boolean!) { touch @include(if: $a) { posts { title } score } bump touch { posts { id } score } }";
+        let parsed = Parsed::new(query.to_string().into()).unwrap();
+        let fast = PlannerSchemas::new(COST_SDL).unwrap();
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer: false,
+        };
+        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let state = SupergraphState::new(&crate::sdl::parse(COST_SDL).unwrap());
+        let config: DemandControlConfig = sonic_rs::from_str(
+            r#"{"enabled":true,"actual_cost_mode":"by_subgraph","operation_cost":{"max":1000,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
+        )
+        .unwrap();
+        let runtime =
+            DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
+        let plan = runtime.compile_program(&program, parsed.doc(), None, "Mutation", &state);
+        let CompiledActualCostPlan::BySubgraph(plans) = plan.actual_cost_plan.as_ref() else {
+            panic!("expected costs by subgraph");
+        };
+        // the entities of the unconditional `touch`, on unless the conditional one ran
+        let (index, _) = program
+            .requests
+            .iter()
+            .enumerate()
+            .find(|(_, r)| body_query(&r.body_prefix).is_some_and(|(_, t)| t.contains("$__none_0")))
+            .expect("an entity request guarded by a router variable");
+        let json: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"_entities":[{"__typename":"User","posts":[{"id":"1"},{"id":"2"}],"score":1}]}"#,
+        )
+        .unwrap();
+        let variables = Some(sonic_rs::from_str(r#"{"a":false}"#).unwrap());
+        let cost = crate::executor::execution::demand_control::estimate_actual_subgraph_response_cost_with_compiled_plan(
+            &plans[&(index as u64)],
+            &crate::executor::response::value::Value::from(json.as_ref()),
+            &variables,
+            &state,
+        );
+        // the user, its 2 posts and its score
+        assert_eq!(cost, 1 + 2 + 5);
     }
 
     const MUTATION_SDL: &str = r#"

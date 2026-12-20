@@ -1,6 +1,8 @@
 use crate::executor::execution::demand_control::CompiledActualCostPlan;
 use crate::executor::execution::demand_control::DemandControlEvaluation;
-use crate::executor::execution::demand_control::{demand_control_definition_cost, doc_conditions};
+use crate::executor::execution::demand_control::{
+    demand_control_definition_cost, gather, DocFields, DocFragments,
+};
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
@@ -330,7 +332,8 @@ pub(crate) const NULL_OR_MISSING_TRUE: &str = "??";
 pub(crate) const NONE_OF: &str = "~";
 
 /// A variable of a condition group, as the run reads it
-fn condition_var_true(variables: &CoerceVariablesPayload, name: &str) -> bool {
+pub(crate) fn condition_var_true(variables: &Option<VariablesMap>, name: &str) -> bool {
+    let value = |name: &str| variables.as_ref().and_then(|v| v.get(name));
     if let Some(atoms) = name.strip_prefix(NONE_OF) {
         return !atoms.split(',').all(|atom| {
             let (sign, name) = atom.split_at(1);
@@ -338,16 +341,12 @@ fn condition_var_true(variables: &CoerceVariablesPayload, name: &str) -> bool {
         });
     }
     if let Some(name) = name.strip_prefix(NULL_OR_MISSING_TRUE) {
-        return variables
-            .variable(name)
-            .is_none_or(|v| v.is_null() || v.as_bool() == Some(true));
+        return value(name).is_none_or(|v| v.is_null() || v.as_bool() == Some(true));
     }
     if let Some(name) = name.strip_prefix(MISSING_TRUE) {
-        return variables
-            .variable(name)
-            .is_none_or(|v| v.as_bool() == Some(true));
+        return value(name).is_none_or(|v| v.as_bool() == Some(true));
     }
-    variables.variable_equals_true(name)
+    value(name).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 fn eval_cost_expr(
@@ -382,7 +381,7 @@ fn eval_cost_expr(
             }
         }
         CostExpr::AnyOf { groups, expr } => {
-            let is_true = |name: &str| condition_var_true(variable_payload, name);
+            let is_true = |name: &str| condition_var_true(&variable_payload.variables_map, name);
             if groups.iter().any(|group| group.holds(is_true)) {
                 eval_cost_expr(expr, supergraph_state, variable_payload)
             } else {
@@ -451,13 +450,12 @@ pub(crate) fn compile_cost_expr_for_doc(
     supergraph_state: &SupergraphState,
     default_list_size: usize,
 ) -> CostExpr {
-    let mut walk = CostWalk {
+    let walk = CostWalk {
         doc,
         s: supergraph_state,
         default_list_size,
-        visited: Vec::new(),
     };
-    let fields_expr = walk.set(sels, root_type_name, &Vec::new());
+    let fields_expr = walk.set(&[sels], root_type_name, &Vec::new());
     if mutation {
         CostExpr::add_nonzero(vec![CostExpr::Const(10), fields_expr])
     } else {
@@ -469,69 +467,79 @@ struct CostWalk<'d> {
     doc: &'d Doc<'d>,
     s: &'d SupergraphState<'d>,
     default_list_size: usize,
-    /// fragments being walked, so a spread of one inside itself stops
-    visited: Vec<&'d str>,
 }
 
 impl<'d> CostWalk<'d> {
-    fn set(&mut self, sels: &[DocSel], parent: &str, overrides: &SizeOverrides) -> CostExpr {
+    /// The cost of `sets` read as one selection set. Merged like the response is: a field
+    /// written twice under the same conditions (directly, in fragments, or both) is one field
+    /// with both sub-selections, so it costs once.
+    fn set(&self, sets: &[&'d [DocSel]], parent: &str, overrides: &SizeOverrides) -> CostExpr {
         let doc = self.doc;
-        let mut exprs = Vec::new();
-        for &sel in sels {
-            // a literal `if:` that leaves it out costs nothing
-            let Some((include_if, skip_if)) = doc_conditions(doc, doc.sel_dirs(sel)) else {
-                continue;
-            };
-            let expr = match sel {
-                DocSel::Field(i) => {
-                    let field = &doc.fields[i as usize];
-                    let own = overrides
-                        .iter()
-                        .find(|(path, _)| path.len() == 1 && path[0] == field.name)
-                        .map(|(_, expr)| expr.clone());
-                    let inherited: SizeOverrides = overrides
-                        .iter()
-                        .filter(|(path, _)| path.len() > 1 && path[0] == field.name)
-                        .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
-                        .collect();
-                    self.field(field, parent, own, inherited)
-                }
-                // `... on T @include(if: $a)` goes to the subgraph as it is, costed only when on
-                DocSel::Inline(i) => {
-                    let inline = &doc.inlines[i as usize];
-                    self.set(
-                        doc.set(inline.set),
-                        inline.cond.unwrap_or(parent),
-                        overrides,
-                    )
-                }
-                DocSel::Spread(i) => {
-                    let name = doc.spreads[i as usize].name;
-                    if self.visited.contains(&name) {
-                        continue;
-                    }
-                    let Some(frag) = doc.frags.iter().rfind(|f| f.name == name) else {
-                        continue;
-                    };
-                    self.visited.push(name);
-                    let expr = self.set(doc.set(frag.set), frag.cond, overrides);
-                    self.visited.pop();
-                    expr
-                }
-            };
-            exprs.push(apply_conditions(&include_if, &skip_if, expr));
+        let mut fields: DocFields = Vec::new();
+        let mut fragments: DocFragments = Vec::new();
+        let always = ConditionGroup::default();
+        for &sels in sets {
+            gather(
+                doc,
+                sels,
+                parent,
+                false,
+                &always,
+                &mut fields,
+                &mut fragments,
+                &[],
+            );
         }
+        // what costs, by the conditions it's under: one check per set of conditions
+        let mut by_when: Vec<(&ConditionGroup, Vec<CostExpr>)> = Vec::with_capacity(1);
+        let mut add = |when, expr| {
+            if matches!(expr, CostExpr::Const(0)) {
+                return;
+            }
+            match by_when.iter_mut().find(|(w, _)| *w == when) {
+                Some((_, exprs)) => exprs.push(expr),
+                None => by_when.push((when, vec![expr])),
+            }
+        };
+        // copies under different conditions are priced apart, each when it's on
+        for (_, copies) in &fields {
+            for (when, merged) in by_conditions(copies) {
+                let name = merged[0].name;
+                let own = overrides
+                    .iter()
+                    .find(|(path, _)| path.len() == 1 && path[0] == name)
+                    .map(|(_, expr)| expr.clone());
+                let inherited: SizeOverrides = overrides
+                    .iter()
+                    .filter(|(path, _)| path.len() > 1 && path[0] == name)
+                    .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
+                    .collect();
+                add(when, self.field(&merged, parent, own, inherited));
+            }
+        }
+        // `... on T @include(if: $a)` goes to the subgraph as it is, costed only when on
+        for (ty, sets) in &fragments {
+            for (when, sets) in by_conditions(sets) {
+                add(when, self.set(&sets, ty, overrides));
+            }
+        }
+        let exprs = by_when
+            .into_iter()
+            .map(|(when, exprs)| apply_conditions(when, CostExpr::add_nonzero(exprs)))
+            .collect();
         CostExpr::add_nonzero(exprs)
     }
 
+    /// `merged`: the copies of one response field, the first one's name and arguments count
     fn field(
-        &mut self,
-        field: &'d DocField<'d>,
+        &self,
+        merged: &[&'d DocField<'d>],
         parent: &str,
         override_list_size: Option<CostExpr>,
         mut child_overrides: SizeOverrides,
     ) -> CostExpr {
         let doc = self.doc;
+        let field = merged[0];
         if field.name == "__typename" {
             return CostExpr::Const(0);
         }
@@ -593,7 +601,8 @@ impl<'d> CostWalk<'d> {
         };
 
         let return_type_cost = demand_control_definition_cost(self.s, return_type_name);
-        let children_expr = self.set(doc.set(field.set), return_type_name, &child_overrides);
+        let child_sets: Vec<&[DocSel]> = merged.iter().map(|f| doc.set(f.set)).collect();
+        let children_expr = self.set(&child_sets, return_type_name, &child_overrides);
         let mut per_item = Vec::new();
         if return_type_cost > 0 {
             per_item.push(CostExpr::Const(return_type_cost));
@@ -610,7 +619,7 @@ impl<'d> CostWalk<'d> {
         CostExpr::add_nonzero(vec![CostExpr::add_nonzero(base_parts), list_cost])
     }
 
-    fn entities(&mut self, field: &'d DocField<'d>, parent: &str) -> CostExpr {
+    fn entities(&self, field: &'d DocField<'d>, parent: &str) -> CostExpr {
         let doc = self.doc;
         // `representations` is filled in by the router at run time, not in the variables, so
         // it can't be read here. The entity list mirrors the parent list that made the
@@ -627,7 +636,7 @@ impl<'d> CostWalk<'d> {
             .map(|ty| demand_control_definition_cost(self.s, ty))
             .max()
             .unwrap_or(0);
-        let children = self.set(sels, parent, &Vec::new());
+        let children = self.set(&[sels], parent, &Vec::new());
         let mut per_entity = Vec::new();
         if entity_type_cost > 0 {
             per_entity.push(CostExpr::Const(entity_type_cost));
@@ -639,21 +648,31 @@ impl<'d> CostWalk<'d> {
     }
 }
 
-fn apply_conditions(
-    include_if: &Option<String>,
-    skip_if: &Option<String>,
-    mut expr: CostExpr,
-) -> CostExpr {
-    if let Some(include_if) = include_if {
+/// `items` grouped by their conditions, in the order they're first seen
+fn by_conditions<T: Copy>(items: &[(ConditionGroup, T)]) -> Vec<(&ConditionGroup, Vec<T>)> {
+    let mut out: Vec<(&ConditionGroup, Vec<T>)> = Vec::with_capacity(1);
+    for (when, item) in items {
+        match out.iter_mut().find(|(w, _)| *w == when) {
+            Some((_, group)) => group.push(*item),
+            None => out.push((when, vec![*item])),
+        }
+    }
+    out
+}
+
+/// `expr` only when `when` holds. One `Cond` per variable, so a router variable among them
+/// can still be spelled out in the client's (`router_vars`)
+fn apply_conditions(when: &ConditionGroup, mut expr: CostExpr) -> CostExpr {
+    for variable in &when.include_if {
         expr = CostExpr::Cond {
-            variable: include_if.clone(),
+            variable: variable.clone(),
             if_true: Box::new(expr),
             if_false: Box::new(CostExpr::Const(0)),
         };
     }
-    if let Some(skip_if) = skip_if {
+    for variable in &when.skip_if {
         expr = CostExpr::Cond {
-            variable: skip_if.clone(),
+            variable: variable.clone(),
             if_true: Box::new(CostExpr::Const(0)),
             if_false: Box::new(expr),
         };

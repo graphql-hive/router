@@ -7,10 +7,13 @@ use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
 use crate::executor::plugins::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::pipeline::demand_control::formula::{is_input_object_typed, InputCost};
-use crate::query_planner::planner::doc::{
-    Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Ty, Value as DocValue,
+use crate::pipeline::demand_control::formula::{
+    condition_var_true, is_input_object_typed, InputCost,
 };
+use crate::query_planner::planner::doc::{
+    Dir as DocDir, Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue,
+};
+use crate::query_planner::planner::plan_nodes::{any_of, ConditionGroup};
 use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::sdl::Kind;
 use crate::telemetry::{
@@ -19,7 +22,6 @@ use crate::telemetry::{
 };
 use ahash::{HashMap as AHashMap, HashSet as AHashSet};
 use http::HeaderValue;
-use sonic_rs::JsonValueTrait;
 
 use crate::executor::{
     headers::{plan::HeaderAggregationStrategy, response::ResponseHeaderAggregator},
@@ -209,6 +211,50 @@ struct CompiledSelectionSetActualCostPlan {
     items: Vec<CompiledSelectionItemActualCostPlan>,
 }
 
+impl CompiledSubgraphActualCostPlan {
+    /// Spells the router's own variables in the conditions the way the client's variables give
+    /// them: the client never sends those. `rename` gives the new name of one, `None` to keep it.
+    pub(crate) fn rename_variables(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+        match &mut self.root {
+            CompiledActualCostRootPlan::SelectionSet(set) => set.rename_variables(rename),
+            CompiledActualCostRootPlan::EntityGroups(groups) => {
+                for plan in groups
+                    .iter_mut()
+                    .flat_map(|g| g.entity_plans_by_type.values_mut())
+                {
+                    plan.selections.rename_variables(rename);
+                }
+            }
+        }
+    }
+}
+
+impl CompiledSelectionSetActualCostPlan {
+    fn rename_variables(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+        for item in &mut self.items {
+            let child = match item {
+                CompiledSelectionItemActualCostPlan::Field(field) => {
+                    let names = field
+                        .when
+                        .iter_mut()
+                        .flatten()
+                        .flat_map(|g| g.include_if.iter_mut().chain(g.skip_if.iter_mut()));
+                    for name in names {
+                        if let Some(new) = rename(name) {
+                            *name = new;
+                        }
+                    }
+                    &mut field.child
+                }
+                CompiledSelectionItemActualCostPlan::InlineFragment(fragment) => {
+                    &mut fragment.child
+                }
+            };
+            child.rename_variables(rename);
+        }
+    }
+}
+
 #[derive(Debug)]
 enum CompiledSelectionItemActualCostPlan {
     Field(CompiledFieldActualCostPlan),
@@ -224,8 +270,9 @@ struct CompiledFieldActualCostPlan {
     return_type_cost: u64,
     /// How many lists wrap the type, 2 for `[[Product]]`
     list_depth: usize,
-    include_if: Option<String>,
-    skip_if: Option<String>,
+    /// When it's in the response: its `@include`/`@skip` and those of the fragments around it.
+    /// `None`: always.
+    when: Option<Vec<ConditionGroup>>,
     child: CompiledSelectionSetActualCostPlan,
 }
 
@@ -263,7 +310,7 @@ pub fn compile_actual_subgraph_cost_plan(
         return CompiledSubgraphActualCostPlan {
             root: CompiledActualCostRootPlan::SelectionSet(doc_set_plan(
                 doc,
-                &[op.set],
+                &[(ConditionGroup::default(), doc.set(op.set))],
                 root_type_name,
                 false,
                 supergraph_state,
@@ -286,7 +333,7 @@ pub fn compile_actual_subgraph_cost_plan(
                         type_cost: demand_control_definition_cost(supergraph_state, ty),
                         selections: doc_set_plan(
                             doc,
-                            &[field.set],
+                            &[(ConditionGroup::default(), doc.set(field.set))],
                             ty,
                             false,
                             supergraph_state,
@@ -425,7 +472,7 @@ fn field_plan<'v>(
     field_name: &str,
     response_key: &str,
     arguments: impl Iterator<Item = (&'v str, &'v DocValue<'v>)>,
-    (include_if, skip_if): (Option<String>, Option<String>),
+    when: Option<Vec<ConditionGroup>>,
     supergraph_state: &SupergraphState,
     child: impl FnOnce(&str) -> CompiledSelectionSetActualCostPlan,
 ) -> CompiledFieldActualCostPlan {
@@ -441,8 +488,7 @@ fn field_plan<'v>(
             input_object_arguments: Vec::new(),
             return_type_cost: 0,
             list_depth: 0,
-            include_if,
-            skip_if,
+            when,
             child: CompiledSelectionSetActualCostPlan { items: Vec::new() },
         };
     }
@@ -480,8 +526,7 @@ fn field_plan<'v>(
         input_object_arguments,
         return_type_cost: demand_control_definition_cost(supergraph_state, return_type_name),
         list_depth: field_type.list_depth(),
-        include_if,
-        skip_if,
+        when,
         child: child(return_type_name),
     }
 }
@@ -506,7 +551,7 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
         .map(|op| {
             doc_set_plan(
                 doc,
-                &[op.set],
+                &[(ConditionGroup::default(), doc.set(op.set))],
                 root_type_name,
                 true,
                 supergraph_state,
@@ -517,18 +562,15 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
     CompiledResponseShapeActualCostPlan { root }
 }
 
-/// Fields of one selection set merged by response key and conditions, with their sets
-type DocFields<'d> = Vec<(
-    &'d str,
-    (Option<String>, Option<String>),
-    Vec<&'d DocField<'d>>,
-)>;
-/// Fragments merged by type, with their sets
-type DocFragments<'d> = Vec<(&'d str, Vec<DocRange>)>;
+/// The fields of one selection set by response key and conditions, each copy with them
+pub(crate) type DocFields<'d> = Vec<(&'d str, Vec<(ConditionGroup, &'d DocField<'d>)>)>;
+/// Fragments by type, each set with its conditions
+pub(crate) type DocFragments<'d> = Vec<(&'d str, Vec<(ConditionGroup, &'d [DocSel])>)>;
 
-fn doc_set_plan(
-    doc: &Doc,
-    sets: &[DocRange],
+/// `sets`, each read under its conditions, as one selection set: what the response has
+fn doc_set_plan<'d>(
+    doc: &'d Doc<'d>,
+    sets: &[(ConditionGroup, &'d [DocSel])],
     parent: &str,
     root: bool,
     supergraph_state: &SupergraphState,
@@ -537,20 +579,34 @@ fn doc_set_plan(
 ) -> CompiledSelectionSetActualCostPlan {
     let mut fields: DocFields = Vec::new();
     let mut fragments: DocFragments = Vec::new();
-    for &set in sets {
-        gather(doc, set, parent, root, &mut fields, &mut fragments, masked);
+    for (on, set) in sets {
+        gather(
+            doc,
+            set,
+            parent,
+            root,
+            on,
+            &mut fields,
+            &mut fragments,
+            masked,
+        );
     }
     let mut items = Vec::with_capacity(fields.len() + fragments.len());
-    for (key, conditions, merged) in fields {
-        let field = merged[0];
+    for (key, copies) in fields {
+        let field = copies[0].1;
         let arguments = doc.args(field.args);
-        let child_sets: Vec<DocRange> = merged.iter().map(|f| f.set).collect();
+        // every copy has the same conditions: the field's own, so what's under it needs no more
+        let when = any_of(vec![copies[0].0.clone()]);
+        let child_sets: Vec<_> = copies
+            .into_iter()
+            .map(|(_, f)| (ConditionGroup::default(), doc.set(f.set)))
+            .collect();
         items.push(CompiledSelectionItemActualCostPlan::Field(field_plan(
             parent,
             field.name,
             key,
             arguments.iter().map(|a| (a.name, &a.value)),
-            conditions,
+            when,
             supergraph_state,
             |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state, masked),
         )));
@@ -565,17 +621,28 @@ fn doc_set_plan(
     CompiledSelectionSetActualCostPlan { items }
 }
 
-fn gather<'d>(
+/// The selections of `sels` the way the response has them: fields by response key and
+/// conditions (copies under different conditions count apart, like each copy's own), a fragment
+/// on `parent`'s own type (or on no type) merged into it, other fragments by type. Each field
+/// and fragment set keeps its conditions: `on`, its fragments' `@include`/`@skip` and its own.
+/// A literal condition that leaves a selection out drops it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather<'d>(
     doc: &'d Doc<'d>,
-    set: DocRange,
+    sels: &'d [DocSel],
     parent: &str,
     root: bool,
+    on: &ConditionGroup,
     fields: &mut DocFields<'d>,
     fragments: &mut DocFragments<'d>,
     masked: &[u32],
 ) {
-    for &sel in doc.set(set) {
-        let Some(conditions) = doc_conditions(doc, doc.sel_dirs(sel)) else {
+    for &sel in sels {
+        let Some(own) = doc_conditions(doc, doc.sel_dirs(sel)) else {
+            continue;
+        };
+        // `@include(if: $a)` inside `@skip(if: $a)` is never there
+        let Some(when) = on.and(&own) else {
             continue;
         };
         let (condition, inner) = match sel {
@@ -592,43 +659,39 @@ fn gather<'d>(
                 let key = field.alias.unwrap_or(field.name);
                 match fields
                     .iter_mut()
-                    .find(|(k, c, _)| *k == key && *c == conditions)
+                    .find(|(k, copies)| *k == key && copies[0].0 == when)
                 {
-                    Some((_, _, merged)) => merged.push(field),
-                    None => fields.push((key, conditions, vec![field])),
+                    Some((_, copies)) => copies.push((when, field)),
+                    None => fields.push((key, vec![(when, field)])),
                 }
                 continue;
             }
             DocSel::Inline(i) => {
                 let inline = &doc.inlines[i as usize];
-                (inline.cond, inline.set)
+                (inline.cond, doc.set(inline.set))
             }
             DocSel::Spread(i) => {
                 let name = doc.spreads[i as usize].name;
                 let Some(fragment) = doc.frags.iter().rfind(|f| f.name == name) else {
                     continue;
                 };
-                (Some(fragment.cond), fragment.set)
+                (Some(fragment.cond), doc.set(fragment.set))
             }
         };
-        // a fragment's own conditions aren't counted, like for the normalized operation
         match condition.filter(|c| *c != parent) {
-            None => gather(doc, inner, parent, root, fields, fragments, masked),
+            None => gather(doc, inner, parent, root, &when, fields, fragments, masked),
             Some(c) => match fragments.iter_mut().find(|(t, _)| *t == c) {
-                Some((_, sets)) => sets.push(inner),
-                None => fragments.push((c, vec![inner])),
+                Some((_, sets)) => sets.push((when, inner)),
+                None => fragments.push((c, vec![(when, inner)])),
             },
         }
     }
 }
 
-/// `(include_if, skip_if)` variables, `None` when a literal `if:` leaves the selection out
-#[allow(clippy::type_complexity)]
-pub(crate) fn doc_conditions(
-    doc: &Doc,
-    dirs: &[DocDir],
-) -> Option<(Option<String>, Option<String>)> {
-    let mut out = (None, None);
+/// The `@include`/`@skip` variables of a selection, `None` when a literal `if:` (or a variable
+/// in both) leaves it out
+pub(crate) fn doc_conditions(doc: &Doc, dirs: &[DocDir]) -> Option<ConditionGroup> {
+    let (mut include_if, mut skip_if) = (Vec::new(), Vec::new());
     for dir in dirs {
         let include = match dir.name {
             "include" => true,
@@ -640,12 +703,12 @@ pub(crate) fn doc_conditions(
         };
         match &arg.value {
             DocValue::Bool(b) if *b != include => return None,
-            DocValue::Var(v) if include => out.0 = Some(v.to_string()),
-            DocValue::Var(v) => out.1 = Some(v.to_string()),
+            DocValue::Var(v) if include => include_if.push(v.to_string()),
+            DocValue::Var(v) => skip_if.push(v.to_string()),
             _ => {}
         }
     }
-    Some(out)
+    ConditionGroup::new(include_if, skip_if)
 }
 
 fn evaluate_selection_set_actual_cost_plan(
@@ -690,12 +753,11 @@ fn evaluate_field_actual_cost_plan(
     variable_values: &Option<HashMap<String, sonic_rs::Value>>,
     supergraph: &SupergraphState,
 ) -> u64 {
-    if !is_conditionally_included_for_actual_from_flags(
-        field.include_if.as_deref(),
-        field.skip_if.as_deref(),
-        variable_values,
-    ) {
-        return 0;
+    if let Some(groups) = &field.when {
+        let is_true = |name: &str| condition_var_true(variable_values, name);
+        if !groups.iter().any(|group| group.holds(is_true)) {
+            return 0;
+        }
     }
 
     let field_base_cost = field
@@ -804,35 +866,6 @@ pub fn demand_control_definition_cost(supergraph_state: &SupergraphState, type_n
         Kind::Enum | Kind::Scalar => cost.unwrap_or(0),
         Kind::InputObject => 0,
     }
-}
-
-fn is_conditionally_included_for_actual_from_flags(
-    include_if: Option<&str>,
-    skip_if: Option<&str>,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
-) -> bool {
-    if let Some(skip_if) = skip_if {
-        if variable_equals_true(variable_values, skip_if) {
-            return false;
-        }
-    }
-
-    if let Some(include_if) = include_if {
-        return variable_equals_true(variable_values, include_if);
-    }
-
-    true
-}
-
-fn variable_equals_true(
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
-    variable_name: &str,
-) -> bool {
-    variable_values
-        .as_ref()
-        .and_then(|vars| vars.get(variable_name))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1009,6 +1042,131 @@ mod tests {
             one
         );
         assert_eq!(cost(&format!(r#"{{"_entities_x":[{book}]}}"#)), 0);
+    }
+
+    /// A field under a fragment that's off isn't in the response, so its `@cost` isn't charged,
+    /// in either way of counting
+    #[test]
+    fn fields_under_a_fragment_that_is_off_cost_nothing() {
+        let supergraph = SupergraphState::new(
+            &crate::sdl::parse(
+                r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { users: [User] nodes: [Node] me: User }
+interface Node @join__type(graph: A) { id: ID! }
+type User implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") {
+  id: ID!
+  score: Int @cost(weight: 5)
+}
+"#,
+            )
+            .unwrap(),
+        );
+        // `$a` false, `$b` true: every fragment below is off. `$c` true
+        let variables = Some(HashMap::from([
+            ("a".to_string(), sonic_rs::json!(false)),
+            ("b".to_string(), sonic_rs::json!(true)),
+            ("c".to_string(), sonic_rs::json!(true)),
+        ]));
+        let cost = |plan: &dyn Fn(&crate::query_planner::planner::doc::Doc) -> u64, text: &str| {
+            plan(&crate::query_planner::planner::doc::parse(text).unwrap())
+        };
+        let json: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"users":[{"id":"1"},{"id":"2"}],"nodes":[{"__typename":"User","id":"1"}]}"#,
+        )
+        .unwrap();
+        let data = Value::from(json.as_ref());
+        let by_response_shape = |doc: &crate::query_planner::planner::doc::Doc| {
+            let plan = compile_actual_response_shape_cost_plan_from_doc(
+                doc,
+                None,
+                "Query",
+                &supergraph,
+                &[],
+            );
+            estimate_actual_response_shape_cost_with_compiled_plan(
+                &plan,
+                &data,
+                &variables,
+                &supergraph,
+            )
+        };
+        for query in [
+            "query($a: Boolean!) { users { ... @include(if: $a) { score } id } }",
+            "query($b: Boolean!) { users { ... @skip(if: $b) { s: score score } id } }",
+            "query($a: Boolean!) { users { ...F @include(if: $a) id } } fragment F on User { score }",
+            "query($a: Boolean!) { users { ... on User @include(if: $a) { ... { score } } id } }",
+            // what's under a copy that's off isn't there, even when another copy is
+            "query($a: Boolean!) { users @include(if: $a) { id score } users { id } }",
+        ] {
+            assert_eq!(cost(&by_response_shape, query), 2, "{query}");
+        }
+        // copies under different conditions count apart, each when it's on: 2 users, their
+        // score twice (22), and the users twice too (24)
+        for (query, expected) in [
+            (
+                "query($c: Boolean!) { users { ... @include(if: $c) { score } score id } }",
+                22,
+            ),
+            (
+                "query($c: Boolean!) { users @include(if: $c) { score } users { score } }",
+                24,
+            ),
+        ] {
+            assert_eq!(cost(&by_response_shape, query), expected, "{query}");
+        }
+        let json: sonic_rs::Value = sonic_rs::from_str(r#"{"me":{"id":"1"}}"#).unwrap();
+        let me = Value::from(json.as_ref());
+        let plan = compile_actual_response_shape_cost_plan_from_doc(
+            &crate::query_planner::planner::doc::parse(
+                "query($c: Boolean!) { me @include(if: $c) { id } me { id } }",
+            )
+            .unwrap(),
+            None,
+            "Query",
+            &supergraph,
+            &[],
+        );
+        assert_eq!(
+            estimate_actual_response_shape_cost_with_compiled_plan(
+                &plan,
+                &me,
+                &variables,
+                &supergraph
+            ),
+            2
+        );
+        // a fragment on another type than its parent's
+        assert_eq!(
+            cost(
+                &by_response_shape,
+                "query($a: Boolean!) { nodes { id ... on User @include(if: $a) { score } } }"
+            ),
+            1
+        );
+
+        let json: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"_entities":[{"__typename":"User","id":"1"},{"__typename":"User","id":"2"}]}"#,
+        )
+        .unwrap();
+        let data = Value::from(json.as_ref());
+        let by_subgraph = |doc: &crate::query_planner::planner::doc::Doc| {
+            let plan = compile_actual_subgraph_cost_plan(doc, "Query", &supergraph);
+            estimate_actual_subgraph_response_cost_with_compiled_plan(
+                &plan,
+                &data,
+                &variables,
+                &supergraph,
+            )
+        };
+        assert_eq!(
+            cost(
+                &by_subgraph,
+                "query($r:[_Any!]!,$a:Boolean!){_entities(representations:$r){...on User{id ...@include(if:$a){score}}}}"
+            ),
+            2
+        );
     }
 
     /// Every `Product` in `[[Product]]` costs, and so do its own `reviews`, not every inner list
