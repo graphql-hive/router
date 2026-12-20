@@ -431,6 +431,8 @@ pub fn parse_body(
         widths,
         arena,
         body: index,
+        records: (body.len() >= 4096).then(|| Box::new([None; 32])),
+        compare_left: body.len().saturating_mul(2),
     };
     let parsed = parser.response(class);
     // a failed parse can leave items behind
@@ -467,7 +469,33 @@ fn first_special_offset(chunk: u64) -> usize {
     ((quote | backslash | control).trailing_zeros() / 8) as usize
 }
 
+#[derive(Clone, Copy)]
+struct Record {
+    class: u32,
+    depth: u32,
+    start: usize,
+    end: usize,
+    cells: (usize, usize),
+    items: (usize, usize),
+}
+
+// Objects and finished lists occupy contiguous ranges while parsing a subtree.
+// Only raw scalar spans can be shared: later entity merges mutate both vectors.
+fn duplicate_range(values: &mut Vec<Cell>, (start, end): (usize, usize), cells: u32, items: u32) {
+    let mark = values.len();
+    values.extend_from_within(start..end);
+    for cell in &mut values[mark..] {
+        match cell {
+            Cell::Object { first, .. } => *first += cells,
+            Cell::List { start, len } if *len != 0 => *start += items,
+            _ => {}
+        }
+    }
+}
+
 struct Parser<'a, 'p> {
+    records: Option<Box<[Option<Record>; 32]>>,
+    compare_left: usize,
     input: &'a [u8],
     pos: usize,
     depth: u32,
@@ -631,10 +659,55 @@ impl Parser<'_, '_> {
         }
         self.whitespace();
         match self.peek()? {
+            b'{' if self.records.is_some() => self.record(class),
             b'{' => self.object(class),
             b'[' => self.list(class),
             _ => self.leaf(),
         }
+    }
+
+    fn record(&mut self, class: u32) -> Option<Cell> {
+        let start = self.pos;
+        if self.input.len() - start < 128 {
+            return self.object(class);
+        }
+        let first = self.arena.cells.len();
+        let item = self.arena.items.len();
+        // A prefix only selects a candidate. Check the entire object and the
+        // nesting depth before reusing validation, including the depth limit.
+        let prefix = load_padded_u64_le(self.input, start)
+            ^ load_padded_u64_le(self.input, start + 8).rotate_left(17);
+        let slot = ((prefix ^ class as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
+        if let Some(r) = self.records.as_ref()?[slot] {
+            let len = r.end - r.start;
+            if r.class == class && r.depth == self.depth && len <= self.compare_left {
+                // Bound failed comparisons even for long, almost identical prefixes.
+                self.compare_left -= len;
+                if self.input[start..].starts_with(&self.input[r.start..r.end]) {
+                    let cells = (first - r.cells.0) as u32;
+                    let items = (item - r.items.0) as u32;
+                    duplicate_range(&mut self.arena.cells, r.cells, cells, items);
+                    duplicate_range(&mut self.arena.items, r.items, cells, items);
+                    self.pos += len;
+                    return Some(Cell::Object {
+                        class,
+                        first: first as u32,
+                    });
+                }
+            }
+        }
+        let result = self.object(class)?;
+        if self.pos - start >= 128 {
+            self.records.as_mut()?[slot] = Some(Record {
+                class,
+                depth: self.depth,
+                start,
+                end: self.pos,
+                cells: (first, self.arena.cells.len()),
+                items: (item, self.arena.items.len()),
+            });
+        }
+        Some(result)
     }
 
     fn object(&mut self, class: u32) -> Option<Cell> {
@@ -712,6 +785,10 @@ impl Parser<'_, '_> {
     #[cold]
     #[inline(never)]
     fn aliased(&mut self, at: usize, value: Cell) {
+        // Merging can modify a previously recorded child in place.
+        if let Some(records) = &mut self.records {
+            records.fill(None);
+        }
         match self.arena.merge(self.widths, self.arena.cells[at], value) {
             Some(v) => self.arena.cells[at] = v,
             None if self.arena.cells[at] == Cell::Missing => self.arena.cells[at] = value,
@@ -1253,6 +1330,8 @@ pub fn object_entries(input: &[u8], f: impl FnMut(&[u8], u32, u32)) -> Option<()
 fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<usize> {
     let mut arena = Arena::default();
     let mut p = Parser {
+        records: None,
+        compare_left: 0,
         input,
         pos: 0,
         depth: 0,
@@ -1284,6 +1363,8 @@ fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
 pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
     let mut arena = Arena::default();
     let mut p = Parser {
+        records: None,
+        compare_left: 0,
         input,
         pos: 0,
         depth: 0,

@@ -115,6 +115,38 @@ interface Thing @join__type(graph: A) { id: ID }
 }
 
 #[test]
+fn repeated_nested_objects_keep_late_differences() {
+    let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { groups: [Group] @join__field(graph: A) }
+type Group @join__type(graph: A) { label: String rows: [[Row]] }
+type Row @join__type(graph: A) { n: Int }
+"#;
+    let label = "word ".repeat(110);
+    let groups = [1, 1, 1, 2, 1, 1, 2, 2, 1, 1]
+        .map(|n| format!(r#"{{"label":"{label}","rows":[[],null,[{{"n":{n}}},null]]}}"#))
+        .join(",");
+    let body = format!(r#"{{"data":{{"groups":[{groups}]}}}}"#);
+    let query = "{ groups { label rows { n } } }";
+    assert_eq!(run_on(sdl, query.into(), b"{}", &body), body);
+    let invalid = body.replacen(r#""n":2"#, r#""n":2e"#, 1);
+    // The driver turns invalid completions into GraphQL errors. This test
+    // invokes the execution engine directly, so check the completion itself.
+    let s = schema::load(sdl).unwrap();
+    let o = op::parse(query, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let program = hive_router::fast_exec::build(&s, &p, &print::requests(&p));
+    let mut run = OperationRun::new(&program, &s, b"{}");
+    let mut requests = Vec::new();
+    run.prepare_ready_requests(&mut requests);
+    assert!(matches!(
+        run.complete(requests.pop().unwrap().ticket, Bytes::from(invalid)),
+        hive_router::fast_exec::Completion::Invalid
+    ));
+}
+
+#[test]
 fn a_requires_under_a_key_field_is_sent_too() {
     // key `list { id }` and @requires `list { extra }`: both go under the one `list`
     const SDL: &str = r#"
