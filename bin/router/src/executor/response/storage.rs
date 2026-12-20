@@ -63,31 +63,46 @@ const POOL_SIZE: usize = 64;
 /// The most the pool keeps on one thread, so a few huge responses don't pin their memory.
 const POOL_BUDGET: usize = 4 << 20;
 
+// Store the running total at each depth. Popping an arena restores the
+// previous total without walking the remaining arenas or their target lists.
+#[derive(Default)]
+struct ArenaPool(Vec<(Arena, usize)>);
+
+impl ArenaPool {
+    fn put(&mut self, arena: Arena) {
+        if self.0.len() < POOL_SIZE {
+            let total = self.0.last().map_or(0, |entry| entry.1) + arena.kept_bytes();
+            if total <= POOL_BUDGET {
+                self.0.push((arena, total));
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<Arena> {
+        self.0.pop().map(|(arena, _)| arena)
+    }
+}
+
 thread_local! {
-    static POOL: RefCell<Vec<Arena>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<ArenaPool> = const { RefCell::new(ArenaPool(Vec::new())) };
 }
 
 impl Arena {
     pub fn take() -> Arena {
-        POOL.with(|pool| pool.borrow_mut().pop())
+        POOL.with(|pool| pool.borrow_mut().take())
             .unwrap_or_default()
     }
 
     pub fn give_back(mut self) {
         self.clear();
-        POOL.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            let kept: usize = pool.iter().map(Arena::kept_bytes).sum();
-            if pool.len() < POOL_SIZE && kept + self.kept_bytes() <= POOL_BUDGET {
-                pool.push(self);
-            }
-        });
+        POOL.with(|pool| pool.borrow_mut().put(self));
     }
 
     fn kept_bytes(&self) -> usize {
         (self.cells.capacity() + self.items.capacity() + self.scratch.capacity())
             * size_of::<Cell>()
-            + self.guesses.capacity() * 2
+            + self.bodies.capacity() * size_of::<Bytes>()
+            + self.guesses.capacity() * size_of::<u16>()
             + self.run.estimated_retained_bytes()
     }
 
@@ -137,5 +152,28 @@ impl Arena {
         };
         let inner = self.json(span).strip_prefix(b"\"")?.strip_suffix(b"\"")?;
         (!inner.contains(&b'\\')).then_some(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_accounts_for_empty_body_slots_and_recovers_space_on_pop() {
+        let large = || Arena {
+            bodies: Vec::with_capacity(POOL_BUDGET / size_of::<Bytes>() / 2 + 1),
+            ..Arena::default()
+        };
+        let mut pool = ArenaPool::default();
+        pool.put(Arena::default());
+        pool.put(large());
+        pool.put(large());
+        let a = pool.take().unwrap();
+        assert!(a.bodies.capacity() > 0);
+        pool.put(a);
+        assert!(pool.take().unwrap().bodies.capacity() > 0);
+        assert_eq!(pool.take().unwrap().bodies.capacity(), 0);
+        assert!(pool.take().is_none());
     }
 }

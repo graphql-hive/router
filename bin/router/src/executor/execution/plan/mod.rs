@@ -318,8 +318,12 @@ impl RunBuffers {
         self.state.clear();
         self.stopped = false;
         self.waiting_on.clear();
-        for t in &mut self.targets {
-            t.clear();
+        // Keep the per-alias allocations for the next run. The pool charges
+        // their capacities against its byte budget even when they are empty.
+        for aliases in &mut self.targets {
+            for targets in aliases {
+                targets.clear();
+            }
         }
         self.errors.clear();
         self.error_count = 0;
@@ -339,8 +343,14 @@ impl RunBuffers {
     pub fn estimated_retained_bytes(&self) -> usize {
         // a map's slot is its entry plus a control byte
         let map = |cap: usize, entry: usize| cap * (entry + 1);
-        // the per-alias lists are cleared, their own lists stay: one pass over the requests
-        let targets: usize = self.targets.iter().map(Vec::capacity).sum();
+        let targets: usize = self
+            .targets
+            .iter()
+            .map(|aliases| {
+                aliases.capacity() * size_of::<Vec<(u32, u32)>>()
+                    + aliases.iter().map(Vec::capacity).sum::<usize>() * size_of::<(u32, u32)>()
+            })
+            .sum();
         let cells = self.found.capacity()
             + self.frontier.capacity()
             + self.next.capacity()
@@ -349,10 +359,39 @@ impl RunBuffers {
             + cells * size_of::<Cell>()
             + map(self.seen.capacity(), size_of::<(u64, u32)>())
             + map(self.sources.capacity(), size_of::<(u64, u64)>())
-            + (self.targets.capacity() + targets) * size_of::<Vec<(u32, u32)>>()
+            + self.targets.capacity() * size_of::<Vec<Vec<(u32, u32)>>>()
+            + targets
             + self.var_spans.capacity() * size_of::<Option<(u32, u32)>>()
-            + self.failed_requests.capacity() * 4
+            + (self.values.capacity() + self.cond_ok.capacity() + self.cond_vars.capacity())
+                * size_of::<bool>()
+            + self.state.capacity() * size_of::<RequestState>()
+            + (self.failed_requests.capacity()
+                + self.effective_blocks.capacity()
+                + self.waiting_on.capacity()
+                + self.parts_left.capacity())
+                * size_of::<u32>()
             + self.parts.capacity() * size_of::<(u32, Group)>()
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_targets_keeps_only_their_budgeted_storage() {
+        let mut buffers = RunBuffers::default();
+        buffers.targets.push(vec![Vec::new()]);
+        let before = buffers.estimated_retained_bytes();
+        buffers.targets[0][0].push((42, 3));
+        let capacity = buffers.targets[0][0].capacity();
+        buffers.clear();
+        assert!(buffers.targets[0][0].is_empty());
+        assert_eq!(buffers.targets[0][0].capacity(), capacity);
+        assert_eq!(
+            buffers.estimated_retained_bytes() - before,
+            capacity * size_of::<(u32, u32)>()
+        );
     }
 }
 
@@ -385,9 +424,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         s.parts_left.resize(n, 1);
         s.waiting_on
             .extend(program.requests.iter().map(|r| r.deps.len() as u32));
-        if s.targets.len() < n {
-            s.targets.resize_with(n, Vec::new);
-        }
+        s.targets.resize_with(n, Vec::new);
         let mut run = OperationRun {
             program,
             schema,
