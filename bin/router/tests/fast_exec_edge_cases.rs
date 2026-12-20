@@ -33,8 +33,7 @@ fn run_on(sdl: &'static str, query: String, variables: &[u8], body: &str) -> Str
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            ticket: request,
-            ..
+            ticket: request, ..
         } in out.drain(..)
         {
             run.complete(request, Bytes::from(body.to_string()));
@@ -144,6 +143,42 @@ type Row @join__type(graph: A) { n: Int }
         run.complete(requests.pop().unwrap().ticket, Bytes::from(invalid)),
         hive_router::fast_exec::Completion::Invalid
     ));
+}
+
+#[test]
+fn nested_entity_paths_keep_order_and_skip_nulls_between_runs() {
+    let sdl = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { groups: [Group] @join__field(graph: A) }
+type Group @join__type(graph: A) { rows: [[T]] }
+type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int @join__field(graph: B)
+}
+"#;
+    let query = "{ groups { rows { n } } }";
+    let (_, out) = run_sent(
+        sdl,
+        query,
+        r#"{"data":{"groups":[{"rows":[[{"__typename":"T","id":"2"},null],[]]},null,{"rows":[[{"__typename":"T","id":"1"},{"__typename":"T","id":"2"}]]}]}}"#,
+        r#"{"data":{"_entities":[{"n":2},{"n":1}]}}"#,
+    );
+    assert_eq!(
+        out,
+        r#"{"data":{"groups":[{"rows":[[{"n":2},null],[]]},null,{"rows":[[{"n":1},{"n":2}]]}]}}"#
+    );
+    let (sent, out) = run_sent(
+        sdl,
+        query,
+        r#"{"data":{"groups":[{"rows":[null,[]]}]}}"#,
+        r#"{"data":{"_entities":[]}}"#,
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(out, r#"{"data":{"groups":[{"rows":[null,[]]}]}}"#);
 }
 
 #[test]

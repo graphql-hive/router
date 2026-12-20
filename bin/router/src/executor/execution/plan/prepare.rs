@@ -224,36 +224,45 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// The objects at the end of `path`, lists flattened, into `out`.
     pub(crate) fn walk(&mut self, path: &Path, out: &mut Vec<Cell>) {
+        let Some((last, prefix)) = path.split_last() else {
+            flatten(&self.arena, self.root, out);
+            return;
+        };
+        // A missing field makes the whole path empty. Leave previously
+        // collected paths in `out` alone.
+        if path.iter().any(|s| s.field == NO_FIELD) {
+            return;
+        }
+        let Some((head, rest)) = prefix.split_first() else {
+            self.step(self.root, last.on, last.field, out);
+            return;
+        };
         let mut frontier = std::mem::take(&mut self.buffers.frontier);
         let mut next = std::mem::take(&mut self.buffers.next);
         frontier.clear();
-        frontier.push(self.root);
-        for step in path.iter() {
+        self.step(self.root, head.on, head.field, &mut frontier);
+        for step in rest {
+            if frontier.is_empty() {
+                break;
+            }
             next.clear();
             for &cell in &frontier {
                 self.step(cell, step.on, step.field, &mut next);
             }
             std::mem::swap(&mut frontier, &mut next);
-            if frontier.is_empty() {
-                break;
-            }
         }
-        if path.iter().any(|s| s.field == NO_FIELD) {
-            frontier.clear();
-        }
+        // step already flattens the result. Write the widest level directly
+        // to the destination instead of building and copying another frontier.
         for &cell in &frontier {
-            flatten(&self.arena, cell, out);
+            self.step(cell, last.on, last.field, out);
         }
         self.buffers.frontier = frontier;
         self.buffers.next = next;
     }
 
-    pub(super) fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
+    fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
         match cell {
             Cell::Object { class, first } => {
-                if field == NO_FIELD {
-                    return;
-                }
                 if on != NO_SET {
                     let tn = self.typename(first, self.program.classes[class as usize].typename);
                     let names = &self.program.type_sets[on as usize];
