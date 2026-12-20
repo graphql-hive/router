@@ -170,6 +170,46 @@ type Row @join__type(graph: A) { n: Int }
 }
 
 #[test]
+fn repeated_entities_retain_every_target() {
+    let sdl = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { rows: [Row] @join__field(graph: A) }
+type Row @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  label: String
+  score: Int @join__field(graph: B)
+}
+"#;
+    let label = "abc".repeat(90);
+    let rows = (0..32)
+        .map(|i| {
+            format!(
+                r#"{{"id":"{}","__typename":"Row","label":"{label}"}}"#,
+                i % 2
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (sent, out) = run_sent(
+        sdl,
+        "{ rows { id label score } }",
+        &format!(r#"{{"data":{{"rows":[{rows}]}}}}"#),
+        r#"{"data":{"_entities":[{"score":10},{"score":11}]}}"#,
+    );
+    assert_eq!(sent.len(), 2);
+    let data: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let rows = data["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 32);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["score"], 10 + i % 2);
+    }
+}
+
+#[test]
 fn nested_entity_paths_keep_order_and_skip_nulls_between_runs() {
     let sdl = r#"
 schema { query: Query }

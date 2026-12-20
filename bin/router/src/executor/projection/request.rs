@@ -2,8 +2,38 @@
 //! the store cell by cell, each distinct entity once.
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
-use crate::executor::response::storage::{Arena, Cell};
+use crate::executor::response::storage::{Arena, Cell, Span};
 use crate::fast_exec::program::{Alias, RepresentationField, RepresentationTemplate, NO_FIELD};
+
+#[derive(Clone, Copy)]
+enum Match {
+    Source(u64),
+    Sent(u32),
+}
+
+// Repeated parsed subtrees share immutable scalar spans. Match all inputs,
+// including the type, before bypassing representation hashing and lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Inputs([Span; 4]);
+
+impl Inputs {
+    fn read(arena: &Arena, first: u32, slots: &[u16; 4]) -> Option<Self> {
+        let get = |i: u16| match arena.cells[(first + i as u32) as usize] {
+            Cell::Raw(span) => Some(span),
+            _ => None,
+        };
+        Some(Self([
+            get(slots[0])?,
+            get(slots[1])?,
+            get(slots[2])?,
+            get(slots[3])?,
+        ]))
+    }
+
+    fn slot(self) -> usize {
+        (self.0[1].start.wrapping_mul(0x9e3779b9) >> 28) as usize
+    }
+}
 
 impl OperationRun<'_, '_> {
     /// Finds the entity targets of an alias and writes their representations into `body`,
@@ -31,10 +61,46 @@ impl OperationRun<'_, '_> {
         if let Some(reuse) = reuse {
             self.index_sources(alias, reuse);
         }
+        let mut recent = [None; 16];
+        let slots = match &*alias.reps {
+            [rep]
+                if found.len() >= 16
+                    && typename != NO_FIELD
+                    && (1..=3).contains(&rep.fields.len())
+                    && rep.fields.iter().all(|f| {
+                        f.field != NO_FIELD
+                            && f.fallbacks.is_empty()
+                            && f.fields.is_empty()
+                            && f.on.is_empty()
+                            && !f.typename
+                    }) =>
+            {
+                let mut slots = [typename; 4];
+                for (to, f) in slots[1..].iter_mut().zip(&rep.fields) {
+                    *to = f.field;
+                }
+                Some(slots)
+            }
+            _ => None,
+        };
         for &cell in &found {
             let Cell::Object { first, .. } = cell else {
                 continue;
             };
+            let inputs = slots
+                .as_ref()
+                .and_then(|s| Inputs::read(&self.arena, first, s));
+            if let Some(key) = inputs {
+                if let Some((saved, action)) = recent[key.slot()] {
+                    if key == saved {
+                        match action {
+                            Match::Source(at) => self.copy_source(reuse.unwrap(), first, at),
+                            Match::Sent(idx) => targets.push((first, idx)),
+                        }
+                        continue;
+                    }
+                }
+            }
             let name = self.typename(first, typename);
             let (r, named) = match name.map(|n| rep_by_name(&alias.reps, n)) {
                 Some(Some((r, k))) => (r, Some(k)),
@@ -60,16 +126,17 @@ impl OperationRun<'_, '_> {
             };
             if let Some(reuse) = reuse {
                 if let Some(&at) = self.buffers.sources.get(&h) {
-                    let source = &reuse.sources[(at >> 32) as usize];
-                    let from = at as u32;
-                    for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
-                        self.arena.cells[(first + to as u32) as usize] =
-                            self.arena.cells[(from + cell as u32) as usize];
+                    if let Some(key) = inputs {
+                        recent[key.slot()] = Some((key, Match::Source(at)));
                     }
+                    self.copy_source(reuse, first, at);
                     continue;
                 }
             }
             if let Some(&idx) = self.buffers.seen.get(&h) {
+                if let Some(key) = inputs {
+                    recent[key.slot()] = Some((key, Match::Sent(idx)));
+                }
                 targets.push((first, idx));
                 continue;
             }
@@ -97,11 +164,23 @@ impl OperationRun<'_, '_> {
             }
             body.push(b'}');
             self.buffers.seen.insert(h, count);
+            if let Some(key) = inputs {
+                recent[key.slot()] = Some((key, Match::Sent(count)));
+            }
             targets.push((first, count));
             count += 1;
         }
         self.buffers.found = found;
         count
+    }
+
+    #[inline]
+    fn copy_source(&mut self, reuse: &crate::fast_exec::program::Reuse, first: u32, at: u64) {
+        let source = &reuse.sources[(at >> 32) as usize];
+        for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
+            self.arena.cells[(first + to as u32) as usize] =
+                self.arena.cells[(at as u32 + cell as u32) as usize];
+        }
     }
 
     /// The value of rep field `f` in the object at `first`: its own cell, else the first of
