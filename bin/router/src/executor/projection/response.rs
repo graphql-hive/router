@@ -483,6 +483,55 @@ pub(crate) fn root_is_null(
     false
 }
 
+/// A fixed selection needs no per-item type dispatch, guard evaluation or
+/// duplicate tracking. Leave unusual values and error paths to the full writer.
+fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) -> Option<()> {
+    let mark = out.len();
+    for e in &run.program.layouts[layout as usize].entries {
+        put_window(out, &e.key, e.key_len);
+        let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
+        match cell {
+            Cell::Raw(span) if e.direct_scalar => put(out, run.arena.json(span)),
+            Cell::True if e.direct_scalar => out.extend_from_slice(b"true"),
+            Cell::False if e.direct_scalar => out.extend_from_slice(b"false"),
+            Cell::Missing | Cell::Null if e.non_null_mask & 1 == 0 => {
+                out.extend_from_slice(b"null")
+            }
+            Cell::Object { first, .. } if !e.direct_scalar && e.list_depth == 0 => {
+                fixed_object(
+                    run,
+                    run.program.children[e.child as usize].layout,
+                    first,
+                    out,
+                )?;
+            }
+            Cell::List { start, len } if e.list_depth == 1 => {
+                let child = run.program.children[e.child as usize].layout;
+                out.push(b'[');
+                for (i, &item) in run.arena.list(start, len).iter().enumerate() {
+                    if i != 0 {
+                        out.push(b',');
+                    }
+                    match item {
+                        Cell::Object { first, .. } => fixed_object(run, child, first, out)?,
+                        Cell::Null if e.non_null_mask & 2 == 0 => out.extend_from_slice(b"null"),
+                        _ => return None,
+                    }
+                }
+                out.push(b']');
+            }
+            _ => return None,
+        }
+    }
+    if mark == out.len() {
+        out.push(b'{');
+    } else {
+        out[mark] = b'{';
+    }
+    out.push(b'}');
+    Some(())
+}
+
 struct Writer<'r, 'p, 's> {
     run: &'r OperationRun<'p, 's>,
     rejected: Option<&'r Trie<'r>>,
@@ -520,6 +569,17 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             return;
         };
         let (layout, ty) = (run.program.root_layout, run.program.root_ty);
+        if patches.is_none()
+            && self.rejected.is_none()
+            && !self.cost_shape
+            && run.program.layouts[layout as usize].fixed
+        {
+            let mark = out.len();
+            if fixed_object(run, layout, first, out).is_some() {
+                return;
+            }
+            out.truncate(mark);
+        }
         let at = self.rejected.map(|_| PathIndex::root());
         // without patches the writer is built without their checks
         let written = match patches {

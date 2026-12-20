@@ -12,6 +12,8 @@ pub const KEY_WINDOW: usize = 24;
 /// One object of the client response. Shared by every concrete type that ends up with the same
 /// entries, so the writer gets the type from the child list.
 pub struct ObjectLayout {
+    /// All descendant selections have fixed keys, slots and concrete types.
+    pub fixed: bool,
     pub entries: Box<[FieldLayout]>,
     /// Slots of keys that may be written at more than one place (see
     /// `FieldLayout::duplicate_slot`)
@@ -353,6 +355,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ret), id);
         self.layouts.push(ObjectLayout {
+            fixed: false,
             entries: Box::new([]),
             duplicate_slot_count: 0,
             anchors,
@@ -741,12 +744,34 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 Some((at as u16, aliased[a].1.into()))
             })
             .collect();
-        let l = &mut self.layouts[id as usize];
-        l.aliased = aliased;
-        l.entries = placed
+        let entries: Box<[FieldLayout]> = placed
             .iter()
             .map(|&(_, x)| ents[x as usize].take().unwrap())
             .collect();
+        let fixed = entries.iter().all(|e| {
+            if e.direct_scalar {
+                return true;
+            }
+            if e.kind != EntryKind::Object
+                || e.list_depth > 1
+                || e.cell_index == NO_FIELD
+                || e.cond != 0
+                || e.type_guard != 0
+                || e.duplicate_slot != NO_DUP
+                || e.long_key.is_some()
+            {
+                return false;
+            }
+            let child = &self.children[e.child as usize];
+            child.ty != NONE
+                && s.written_types(child.ty) == [child.ty]
+                && !s.types[child.ty as usize].hidden
+                && self.layouts[child.layout as usize].fixed
+        });
+        let l = &mut self.layouts[id as usize];
+        l.fixed = fixed;
+        l.aliased = aliased;
+        l.entries = entries;
         l.duplicate_slot_count = dups;
         self.layout_bufs.push(lb);
         self.pos_types = saved_types;
