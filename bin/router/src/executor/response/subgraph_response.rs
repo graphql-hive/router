@@ -629,12 +629,7 @@ impl Parser<'_, '_> {
         self.whitespace();
         let start = self.pos;
         match self.peek()? {
-            b'"' => {
-                if self.string()? {
-                    return Some(self.unescaped_name(start));
-                }
-                Some(self.raw_cell(start))
-            }
+            b'"' => self.string_cell(),
             b'[' => self.list(NO_CLASS),
             // an object where a scalar was asked for (a custom scalar): kept as it came
             b'{' => {
@@ -768,11 +763,26 @@ impl Parser<'_, '_> {
         }
     }
 
+    #[inline(always)]
+    fn string_cell(&mut self) -> Option<Cell> {
+        let start = self.pos;
+        if self.string()? {
+            return Some(self.unescaped_name(start));
+        }
+        Some(self.raw_cell(start))
+    }
+
     /// Reads a field's value, after its key (the `index`th of the object at `first`), into
     /// its cell
     #[inline]
     fn field(&mut self, key: &Key, first: u32, index: usize) -> Option<()> {
-        let value = self.value(key.child)?;
+        // A quote unambiguously starts a scalar. Avoid recursing through
+        // value() for the common compact JSON spelling.
+        let value = if self.peek() == Some(b'"') {
+            self.string_cell()?
+        } else {
+            self.value(key.child)?
+        };
         if key.cell as usize == index {
             self.arena.cells[first as usize + index] = value;
         } else {
@@ -806,8 +816,7 @@ impl Parser<'_, '_> {
             return false;
         };
         let word = u128::from_le_bytes(bytes.try_into().expect("16 bytes"));
-        let len = key.quoted as usize + 1;
-        word & (u128::MAX >> (128 - 8 * len)) == key.key_colon
+        word & key.key_mask == key.key_colon
     }
 
     /// Whether the input at `pos` starts with the key, quoted

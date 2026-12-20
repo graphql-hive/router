@@ -114,6 +114,30 @@ interface Thing @join__type(graph: A) { id: ID }
 }
 
 #[test]
+fn compact_and_spaced_strings_have_the_same_projection() {
+    let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { s: String @join__field(graph: A) }
+"#;
+    for len in [1, 5, 12, 13, 14, 21, 22, 40] {
+        let alias = "x".repeat(len);
+        let query = format!("query($show:Boolean!) {{ {alias}:s other:s @include(if:$show) }}");
+        for value in [r#""a""#, r#""a\"b""#, r#""élève""#, "null"] {
+            let expected = format!(r#"{{"data":{{"{alias}":{value}}}}}"#);
+            for gap in ["", " \n "] {
+                let body =
+                    format!(r#"{{"data":{{"{alias}":{gap}{value},"other":"not selected"}}}}"#);
+                assert_eq!(
+                    run_on(sdl, query.clone(), br#"{"show":false}"#, &body),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn repeated_nested_objects_keep_late_differences() {
     let sdl = r#"
 schema { query: Query }

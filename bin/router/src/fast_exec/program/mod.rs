@@ -169,6 +169,8 @@ pub struct Key {
     pub prefix: u64,
     /// The quoted key and its colon, when that fits 16 bytes, 0 otherwise
     pub key_colon: u128,
+    /// Select just the key and colon from a 16-byte input window.
+    pub key_mask: u128,
     /// The class of objects under it, `NO_CLASS` for a leaf
     pub child: u32,
     /// Its cell: its own position, or for a field the planner aliased per type (`key__Type`)
@@ -186,17 +188,20 @@ impl Key {
         let n = quoted.len().min(8);
         prefix[..n].copy_from_slice(&quoted[..n]);
         let mut key_colon = 0u128;
+        let mut key_mask = 0u128;
         if quoted.len() < 16 {
             let mut kc = [0u8; 16];
             kc[..quoted.len()].copy_from_slice(&quoted);
             kc[quoted.len()] = b':';
             key_colon = u128::from_le_bytes(kc);
+            key_mask = u128::MAX >> (8 * (15 - quoted.len()));
         }
         Key {
             quoted: quoted.len() as u16,
             quoted_key: quoted.into(),
             prefix: u64::from_le_bytes(prefix),
             key_colon,
+            key_mask,
             child,
             cell: cell as u16,
         }

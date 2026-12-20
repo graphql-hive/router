@@ -613,6 +613,16 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             Vec::new()
         };
         for (n, e) in l.entries.iter().enumerate() {
+            // The plan has already checked the guards and duplicate rules.
+            // Preserve the full path for masks, patches and null propagation.
+            if !PATCHED && self.rejected.is_none() && e.direct_scalar {
+                let cell = &self.run.arena.cells[(first + e.cell_index as u32) as usize];
+                if let Cell::Raw(span) = cell {
+                    put_window(out, &e.key, e.key_len);
+                    put(out, self.run.arena.json(*span));
+                    continue;
+                }
+            }
             if e.cond != 0 && !self.run.buffers.cond_ok[e.cond as usize] {
                 continue;
             }

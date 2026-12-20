@@ -51,6 +51,8 @@ pub struct FieldLayout {
     /// Length of `,"key":`, 0 when it doesn't fit the window (then `long_key` has it). The
     /// writer writes every key with its comma and turns the first one into the `{`.
     pub key_len: u8,
+    /// An unconditional scalar with a short key and a known store slot.
+    pub direct_scalar: bool,
     pub kind: EntryKind,
     /// List depth of the field's type
     pub list_depth: u8,
@@ -716,6 +718,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     e.cond = occ[i].1;
                     e.type_guard = guard;
                     e.duplicate_slot = dup;
+                    e.direct_scalar = e.kind == EntryKind::Scalar
+                        && e.list_depth == 0
+                        && e.cell_index != NO_FIELD
+                        && e.cond == 0
+                        && guard == 0
+                        && dup == NO_DUP
+                        && e.long_key.is_none();
                     placed.push((i as u32, ents.len() as u32));
                     ents.push(Some(e));
                 }
@@ -764,6 +773,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let base = FieldLayout {
             key: window,
             key_len,
+            direct_scalar: false,
             kind: EntryKind::Typename,
             list_depth: 0,
             non_null_mask: 1,
@@ -851,6 +861,7 @@ impl FieldLayout {
         FieldLayout {
             key: self.key,
             key_len: self.key_len,
+            direct_scalar: self.direct_scalar,
             kind: self.kind,
             list_depth: self.list_depth,
             non_null_mask: self.non_null_mask,
