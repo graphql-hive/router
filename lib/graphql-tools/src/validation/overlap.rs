@@ -28,12 +28,16 @@ pub struct Overlap<'x, 'a> {
     collected: FxMap<SetKey, Rc<Collected<'a, 'x>>>,
     /// selection sets (by parent type) the quick check went through without a conflict,
     /// nested ones included: nothing left to compare in them
-    clear: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
+    cleared: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
     /// sets the quick check went through for shape only, at every depth: names are left
     shaped: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
 }
 
-type Collected<'a, 'x> = (FieldMap<'a, 'x>, Vec<&'a str>);
+struct Collected<'a, 'x> {
+    fields: FieldMap<'a, 'x>,
+    /// The fragments spread in the set, each once
+    fragment_names: Vec<&'a str>,
+}
 
 enum Reason {
     Message(String),
@@ -96,29 +100,27 @@ impl<'a, 'x> FieldMap<'a, 'x> {
     }
 }
 
-struct Cx<'v, 'x, 'a> {
-    s: &'x Schema<'x>,
-    v: &'v V<'x, 'a>,
-}
-
 impl<'x, 'a> Overlap<'x, 'a> {
     pub fn within(&mut self, v: &mut V<'x, 'a>, parent: Option<u32>, r: Range) {
         // documents with spreads always take the walk below, skip the lookups
         let quick = v.d.spreads.is_empty();
-        if quick && (self.clear.contains(&set_key(parent, r)) || self.quick(v, parent, r)) {
+        if quick && (self.cleared.contains(&set_key(parent, r)) || self.quick(v, parent, r)) {
             return;
         }
         let mut visited = Vec::new();
         let conflicts = {
-            let cx = Cx { s: v.s, v };
-            let collected = self.fields(&cx, parent, r);
-            let (map, names) = &*collected;
+            let v: &V<'x, 'a> = v;
+            let collected = self.fields(v, parent, r);
+            let Collected {
+                fields: map,
+                fragment_names: names,
+            } = &*collected;
             let mut out = Vec::new();
             // (A) within the fields of this set
             for (name, fields) in &map.list {
                 for (i, a) in fields.iter().enumerate() {
                     for b in &fields[i + 1..] {
-                        if let Some(c) = self.find_conflict(&cx, name, a, b, false, &mut visited) {
+                        if let Some(c) = self.find_conflict(v, name, a, b, false, &mut visited) {
                             out.push(c);
                         }
                     }
@@ -126,9 +128,9 @@ impl<'x, 'a> Overlap<'x, 'a> {
             }
             // (B) and (C), against each fragment spread here and between them
             for (i, f1) in names.iter().enumerate() {
-                self.fields_and_fragment(&cx, &mut out, map, f1, false, &mut visited);
+                self.fields_and_fragment(v, &mut out, map, f1, false, &mut visited);
                 for f2 in &names[i + 1..] {
-                    self.between_fragments(&cx, &mut out, f1, f2, false, &mut visited);
+                    self.between_fragments(v, &mut out, f1, f2, false, &mut visited);
                 }
             }
             out
@@ -147,18 +149,18 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn find_conflict(
         &mut self,
-        cx: &Cx<'_, 'x, 'a>,
+        v: &V<'x, 'a>,
         name: &str,
         e1: &Entry<'x>,
         e2: &Entry<'x>,
         parents_exclusive: bool,
         visited: &mut Vec<&'a str>,
     ) -> Option<Conflict> {
-        let d = cx.v.d;
+        let d = v.d;
         let (f1, f2) = (&d.fields[e1.field as usize], &d.fields[e2.field as usize]);
         let mut exclusive = parents_exclusive;
         if !parents_exclusive {
-            if let (Some(p1), Some(p2)) = (cx.s.ty(e1.parent()), cx.s.ty(e2.parent())) {
+            if let (Some(p1), Some(p2)) = (v.s.ty(e1.parent()), v.s.ty(e2.parent())) {
                 exclusive = p1.name != p2.name
                     && p1.kind == super::schema::Kind::Object
                     && p2.kind == super::schema::Kind::Object;
@@ -191,7 +193,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
         let t1 = e1.def.map(|x| &x.ty);
         let t2 = e2.def.map(|x| &x.ty);
         if let (Some(t1), Some(t2)) = (t1, t2) {
-            if type_conflict(cx.s, t1, t2) {
+            if type_conflict(v.s, t1, t2) {
                 return Some(simple(format!(
                     "they return conflicting types \"{t1}\" and \"{t2}\""
                 )));
@@ -200,9 +202,9 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if f1.set.0 == f1.set.1 || f2.set.0 == f2.set.1 {
             return None;
         }
-        let p1 = t1.and_then(|t| cx.s.type_id(t.inner()));
-        let p2 = t2.and_then(|t| cx.s.type_id(t.inner()));
-        let sub = self.between_sub_sets(cx, exclusive, p1, f1.set, p2, f2.set, visited);
+        let p1 = t1.and_then(|t| v.s.type_id(t.inner()));
+        let p2 = t2.and_then(|t| v.s.type_id(t.inner()));
+        let sub = self.between_sub_sets(v, exclusive, p1, f1.set, p2, f2.set, visited);
         if sub.is_empty() {
             return None;
         }
@@ -223,7 +225,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn between_sub_sets(
         &mut self,
-        cx: &Cx<'_, 'x, 'a>,
+        v: &V<'x, 'a>,
         exclusive: bool,
         p1: Option<u32>,
         r1: Range,
@@ -232,22 +234,21 @@ impl<'x, 'a> Overlap<'x, 'a> {
         visited: &mut Vec<&'a str>,
     ) -> Vec<Conflict> {
         let mut out = Vec::new();
-        let c1 = self.fields(cx, p1, r1);
-        let c2 = self.fields(cx, p2, r2);
-        let ((m1, n1), (m2, n2)) = (&*c1, &*c2);
+        let c1 = self.fields(v, p1, r1);
+        let c2 = self.fields(v, p2, r2);
         // (H)
-        self.between(cx, &mut out, exclusive, m1, m2, visited);
+        self.between(v, &mut out, exclusive, &c1.fields, &c2.fields, visited);
         // (I)
-        for f in n2 {
-            self.fields_and_fragment(cx, &mut out, m1, f, exclusive, visited);
+        for f in &c2.fragment_names {
+            self.fields_and_fragment(v, &mut out, &c1.fields, f, exclusive, visited);
         }
-        for f in n1 {
-            self.fields_and_fragment(cx, &mut out, m2, f, exclusive, visited);
+        for f in &c1.fragment_names {
+            self.fields_and_fragment(v, &mut out, &c2.fields, f, exclusive, visited);
         }
         // (J)
-        for a in n1 {
-            for b in n2 {
-                self.between_fragments(cx, &mut out, a, b, exclusive, visited);
+        for a in &c1.fragment_names {
+            for b in &c2.fragment_names {
+                self.between_fragments(v, &mut out, a, b, exclusive, visited);
             }
         }
         out
@@ -255,36 +256,35 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn fields_and_fragment(
         &mut self,
-        cx: &Cx<'_, 'x, 'a>,
+        v: &V<'x, 'a>,
         out: &mut Vec<Conflict>,
         map: &FieldMap<'a, 'x>,
         name: &'a str,
         exclusive: bool,
         visited: &mut Vec<&'a str>,
     ) {
-        let Some(&fi) = cx.v.frags.get(name) else {
+        let Some(&fi) = v.frags.get(name) else {
             return;
         };
-        let c2 = self.fragment_fields(cx, fi);
-        let (m2, n2) = &*c2;
-        if n2.contains(&name) {
+        let c2 = self.fragment_fields(v, fi);
+        if c2.fragment_names.contains(&name) {
             return;
         }
-        self.between(cx, out, exclusive, map, m2, visited);
-        for &f in n2 {
+        self.between(v, out, exclusive, map, &c2.fields, visited);
+        for &f in &c2.fragment_names {
             // skip a visited one only: stopping there missed `x` in
             // `{ x: id ...A } fragment A { ...B ...C } fragment C { ...B ...D } fragment D { x: name }`
             if visited.contains(&f) {
                 continue;
             }
             visited.push(f);
-            self.fields_and_fragment(cx, out, map, f, exclusive, visited);
+            self.fields_and_fragment(v, out, map, f, exclusive, visited);
         }
     }
 
     fn between_fragments(
         &mut self,
-        cx: &Cx<'_, 'x, 'a>,
+        v: &V<'x, 'a>,
         out: &mut Vec<Conflict>,
         a: &'a str,
         b: &'a str,
@@ -301,39 +301,38 @@ impl<'x, 'a> Overlap<'x, 'a> {
         }
         self.compared.insert((a, b), exclusive);
         self.compared.insert((b, a), exclusive);
-        let (Some(&fa), Some(&fb)) = (cx.v.frags.get(a), cx.v.frags.get(b)) else {
+        let (Some(&fa), Some(&fb)) = (v.frags.get(a), v.frags.get(b)) else {
             return;
         };
-        let c1 = self.fragment_fields(cx, fa);
-        let c2 = self.fragment_fields(cx, fb);
-        let ((m1, n1), (m2, n2)) = (&*c1, &*c2);
+        let c1 = self.fragment_fields(v, fa);
+        let c2 = self.fragment_fields(v, fb);
         // (F)
-        self.between(cx, out, exclusive, m1, m2, visited);
+        self.between(v, out, exclusive, &c1.fields, &c2.fields, visited);
         // (G)
-        for &f in n2 {
-            self.between_fragments(cx, out, a, f, exclusive, visited);
+        for &f in &c2.fragment_names {
+            self.between_fragments(v, out, a, f, exclusive, visited);
         }
-        for &f in n1 {
-            self.between_fragments(cx, out, f, b, exclusive, visited);
+        for &f in &c1.fragment_names {
+            self.between_fragments(v, out, f, b, exclusive, visited);
         }
     }
 
     fn between(
         &mut self,
-        cx: &Cx<'_, 'x, 'a>,
+        v: &V<'x, 'a>,
         out: &mut Vec<Conflict>,
         exclusive: bool,
-        m1: &FieldMap<'a, 'x>,
-        m2: &FieldMap<'a, 'x>,
+        fields1: &FieldMap<'a, 'x>,
+        fields2: &FieldMap<'a, 'x>,
         visited: &mut Vec<&'a str>,
     ) {
-        for (name, fields1) in &m1.list {
-            let Some(fields2) = m2.get(name) else {
+        for (name, named1) in &fields1.list {
+            let Some(named2) = fields2.get(name) else {
                 continue;
             };
-            for e1 in fields1 {
-                for e2 in fields2 {
-                    if let Some(c) = self.find_conflict(cx, name, e1, e2, exclusive, visited) {
+            for e1 in named1 {
+                for e2 in named2 {
+                    if let Some(c) = self.find_conflict(v, name, e1, e2, exclusive, visited) {
                         out.push(c);
                     }
                 }
@@ -360,13 +359,12 @@ impl<'x, 'a> Overlap<'x, 'a> {
             return false;
         }
         let mut q = Quick {
-            s: v.s,
             v,
-            seen: Vec::new(),
+            cleared: Vec::new(),
             shaped: Vec::new(),
         };
         let mut list = Vec::new();
-        if !q.gather(parent, r, true, &mut list) {
+        if !q.gather(parent, r, Check::ShapeAndNames, &mut list) {
             return false;
         }
         let ok = if self.shaped.contains(&set_key(parent, r)) {
@@ -379,43 +377,43 @@ impl<'x, 'a> Overlap<'x, 'a> {
         }
         #[cfg(test)]
         QUICK_CLEARED.with(|x| x.set(x.get() + 1));
-        self.clear.extend(q.seen);
+        self.cleared.extend(q.cleared);
         self.shaped.extend(q.shaped);
         true
     }
 
-    fn fragment_fields(&mut self, cx: &Cx<'_, 'x, 'a>, fi: u32) -> Rc<Collected<'a, 'x>> {
-        let f = &cx.v.d.frags[fi as usize];
-        self.fields(cx, cx.s.type_id(f.cond), f.set)
+    fn fragment_fields(&mut self, v: &V<'x, 'a>, fi: u32) -> Rc<Collected<'a, 'x>> {
+        let f = &v.d.frags[fi as usize];
+        self.fields(v, v.s.type_id(f.cond), f.set)
     }
 
-    fn fields(
-        &mut self,
-        cx: &Cx<'_, 'x, 'a>,
-        parent: Option<u32>,
-        r: Range,
-    ) -> Rc<Collected<'a, 'x>> {
+    fn fields(&mut self, v: &V<'x, 'a>, parent: Option<u32>, r: Range) -> Rc<Collected<'a, 'x>> {
         self.collected
             .entry(set_key(parent, r))
             .or_insert_with(|| {
                 let mut map = FieldMap::default();
                 let mut names = Vec::new();
-                cx.collect(parent, r, &mut map, &mut names);
-                Rc::new((map, names))
+                v.collect_by_response_name(parent, r, &mut map, &mut names);
+                Rc::new(Collected {
+                    fields: map,
+                    fragment_names: names,
+                })
             })
             .clone()
     }
 }
 
-impl<'x, 'a> Cx<'_, 'x, 'a> {
-    fn collect(
+impl<'x, 'a> V<'x, 'a> {
+    /// The fields of a set by response name, inline fragments written out, and the fragments
+    /// it spreads
+    fn collect_by_response_name(
         &self,
         parent: Option<u32>,
         r: Range,
         map: &mut FieldMap<'a, 'x>,
         names: &mut Vec<&'a str>,
     ) {
-        let d = self.v.d;
+        let d = self.d;
         let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
         for &sel in d.set(r) {
             match sel {
@@ -439,7 +437,7 @@ impl<'x, 'a> Cx<'_, 'x, 'a> {
                     let fr = &d.inlines[ii as usize];
                     // an unknown condition falls back to the parent type
                     let t = fr.cond.and_then(|c| self.s.type_id(c)).or(parent);
-                    self.collect(t, fr.set, map, names);
+                    self.collect_by_response_name(t, fr.set, map, names);
                 }
             }
         }
@@ -474,32 +472,40 @@ fn reason(r: &Reason) -> String {
     }
 }
 
+/// What the quick check looks at in a set
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// The response shape and the field names and arguments: nothing is left to compare after
+    ShapeAndNames,
+    /// The response shape only, the names are checked per object type later
+    ShapeOnly,
+}
+
 struct Quick<'v, 'x, 'a> {
-    s: &'x Schema<'x>,
     v: &'v V<'x, 'a>,
     /// sets checked for shape and names both, by parent type: nothing left in them
-    seen: Vec<SetKey>,
+    cleared: Vec<SetKey>,
     /// sets checked for shape only
     shaped: Vec<SetKey>,
 }
 
 impl<'x, 'a> Quick<'_, 'x, 'a> {
-    /// The set's fields, inline fragments written out, each with the type it's on. `mark`:
-    /// the set gets checked for names too, not only for shape.
+    /// The set's fields, inline fragments written out, each with the type it's on. `check` says
+    /// what the caller is about to check the set for.
     fn gather(
         &mut self,
         parent: Option<u32>,
         r: Range,
-        mark: bool,
+        check: Check,
         out: &mut Vec<Entry<'x>>,
     ) -> bool {
         let d = self.v.d;
-        if mark {
-            self.seen.push(set_key(parent, r));
+        if check == Check::ShapeAndNames {
+            self.cleared.push(set_key(parent, r));
         } else {
             self.shaped.push(set_key(parent, r));
         }
-        let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
+        let pt: Option<&'x TypeDef<'x>> = self.v.s.ty(parent);
         for &sel in d.set(r) {
             match sel {
                 Sel::Field(fi) => {
@@ -509,8 +515,8 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
                 Sel::Inline(ii) => {
                     let fr = &d.inlines[ii as usize];
                     // like `collect`: an unknown condition falls back to the parent type
-                    let t = fr.cond.and_then(|c| self.s.type_id(c)).or(parent);
-                    if !self.gather(t, fr.set, mark, out) {
+                    let t = fr.cond.and_then(|c| self.v.s.type_id(c)).or(parent);
+                    if !self.gather(t, fr.set, check, out) {
                         return false;
                     }
                 }
@@ -522,15 +528,15 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
     }
 
     /// The sub-selections of `fields`, together
-    fn subs(&mut self, fields: &[Entry<'x>], mark: bool) -> Option<Vec<Entry<'x>>> {
+    fn subs(&mut self, fields: &[Entry<'x>], check: Check) -> Option<Vec<Entry<'x>>> {
         let mut out = Vec::new();
         for e in fields {
             let set = self.v.d.fields[e.field as usize].set;
             if set.0 == set.1 {
                 continue;
             }
-            let p = e.def.and_then(|x| self.s.type_id(x.ty.inner()));
-            if !self.gather(p, set, mark, &mut out) {
+            let p = e.def.and_then(|x| self.v.s.type_id(x.ty.inner()));
+            if !self.gather(p, set, check, &mut out) {
                 return None;
             }
         }
@@ -562,12 +568,13 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         let Some(first) = defs.next() else {
             return true;
         };
-        defs.all(|d| !type_conflict(self.s, &first.ty, &d.ty))
+        defs.all(|d| !type_conflict(self.v.s, &first.ty, &d.ty))
     }
 
     /// The object type a field is on. One on an abstract (or unknown) type meets every field.
     fn obj(&self, e: &Entry) -> Option<u32> {
-        self.s
+        self.v
+            .s
             .ty(e.parent())
             .filter(|t| t.kind == Kind::Object)
             .and(e.parent())
@@ -575,14 +582,11 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
 
     /// The object types fields with one name are on, when there's more than one: fields on
     /// different ones never meet
-    fn parts(&self, g: &[Entry<'x>]) -> Vec<u32> {
+    fn object_types_if_several(&self, g: &[Entry<'x>]) -> Option<Vec<u32>> {
         let mut parts: Vec<u32> = g.iter().filter_map(|e| self.obj(e)).collect();
         parts.sort_unstable();
         parts.dedup();
-        if parts.len() < 2 {
-            parts.clear();
-        }
-        parts
+        (parts.len() >= 2).then_some(parts)
     }
 
     /// Fields on more than one object type, the ones in between too: their names are checked,
@@ -615,7 +619,7 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
             if !loose && !self.same(&part) {
                 return false;
             }
-            let Some(sub) = self.subs(&part, true) else {
+            let Some(sub) = self.subs(&part, Check::ShapeAndNames) else {
                 return false;
             };
             if !self.common(sub) {
@@ -631,28 +635,30 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
             if !q.same_shape(g) {
                 return false;
             }
-            let parts = q.parts(g);
-            if parts.is_empty() {
-                return q.same(g) && q.subs(g, true).is_some_and(|sub| q.both(sub));
-            }
-            q.subs(g, false).is_some_and(|sub| q.shape(sub)) && q.split(g, &parts)
+            let Some(parts) = q.object_types_if_several(g) else {
+                return q.same(g)
+                    && q.subs(g, Check::ShapeAndNames)
+                        .is_some_and(|sub| q.both(sub));
+            };
+            q.subs(g, Check::ShapeOnly).is_some_and(|sub| q.shape(sub)) && q.split(g, &parts)
         })
     }
 
     /// Shape only, at every depth
     fn shape(&mut self, list: Vec<Entry<'x>>) -> bool {
         self.repeated(list, |q, g| {
-            q.same_shape(g) && q.subs(g, false).is_some_and(|sub| q.shape(sub))
+            q.same_shape(g) && q.subs(g, Check::ShapeOnly).is_some_and(|sub| q.shape(sub))
         })
     }
 
     /// Names only, for fields that can meet, at every depth
     fn common(&mut self, list: Vec<Entry<'x>>) -> bool {
         self.repeated(list, |q, g| {
-            let parts = q.parts(g);
-            if parts.is_empty() {
-                return q.same(g) && q.subs(g, true).is_some_and(|sub| q.common(sub));
-            }
+            let Some(parts) = q.object_types_if_several(g) else {
+                return q.same(g)
+                    && q.subs(g, Check::ShapeAndNames)
+                        .is_some_and(|sub| q.common(sub));
+            };
             q.split(g, &parts)
         })
     }

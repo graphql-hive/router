@@ -674,7 +674,7 @@ impl<'a> P<'a> {
         Ok(raw)
     }
 
-    fn value(&mut self, konst: bool) -> Result<Value<'a>, String> {
+    fn value(&mut self, const_only: bool) -> Result<Value<'a>, String> {
         match self.lx.tk {
             Tk::Name => {
                 let v = match self.lx.text() {
@@ -693,7 +693,7 @@ impl<'a> P<'a> {
                 Ok(v)
             }
             Tk::Str => Ok(Value::Str(self.string()?)),
-            Tk::P(b'$') if !konst => {
+            Tk::P(b'$') if !const_only => {
                 self.lx.bump();
                 Ok(Value::Var(self.lx.name()?))
             }
@@ -704,7 +704,7 @@ impl<'a> P<'a> {
                     if self.lx.tk == Tk::Eof {
                         return Err(self.lx.err("expected ']'"));
                     }
-                    items.push(self.value(konst)?);
+                    items.push(self.value(const_only)?);
                 }
                 self.close(b']')?;
                 Ok(Value::List(items))
@@ -715,7 +715,7 @@ impl<'a> P<'a> {
                 while self.lx.tk != Tk::P(b'}') {
                     let name = self.lx.name()?;
                     self.lx.expect(b':')?;
-                    fields.push((name, self.value(konst)?));
+                    fields.push((name, self.value(const_only)?));
                 }
                 self.close(b'}')?;
                 Ok(Value::Object(fields))

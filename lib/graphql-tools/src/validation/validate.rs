@@ -282,8 +282,16 @@ enum ArgParent<'x> {
     Directive(&'x str),
 }
 
-/// (variable, type expected there, whether the spot has a default, the OneOf input around it)
-type Usage<'x> = (&'x str, &'x Ty<'x>, bool, Option<&'x str>);
+/// A variable used as an argument or inside an input value
+#[derive(Clone, Copy)]
+struct VarUsage<'x> {
+    name: &'x str,
+    /// The type the position expects
+    expected: &'x Ty<'x>,
+    position_has_default: bool,
+    /// The OneOf input object the position is a field of
+    one_of_parent: Option<&'x str>,
+}
 
 #[derive(Clone, Copy, Default)]
 struct OutputType<'x> {
@@ -303,6 +311,13 @@ struct InputPosition<'x> {
 enum Visited {
     Counted(usize),
     Visiting,
+}
+
+/// What the directive and alias limits count
+#[derive(Clone, Copy)]
+enum Counted {
+    Directives,
+    Aliases,
 }
 
 #[derive(Clone, Copy)]
@@ -356,7 +371,7 @@ pub(crate) struct V<'x, 'a> {
     // KnownArgumentNames
     known_args: Option<(ArgParent<'x>, &'x [InputValue<'x>])>,
     // VariablesInAllowedPosition
-    var_usages: Scopes<'a, Vec<Usage<'x>>>,
+    var_usages: Scopes<'a, Vec<VarUsage<'x>>>,
     var_defs_by_scope: Scopes<'a, Vec<u32>>,
     // DeferDirectiveOnRootField, DeferInSubscriptionRule, DeferDirectiveLabel
     defer_checked: HashSet<&'a str>,
@@ -631,7 +646,7 @@ impl<'x, 'a> V<'x, 'a> {
                 n,
                 "MAX_DIRECTIVES_EXCEEDED",
                 "Directives limit exceeded.",
-                false,
+                Counted::Directives,
             );
         }
         if self.opts.defer {
@@ -640,7 +655,12 @@ impl<'x, 'a> V<'x, 'a> {
             }
         }
         if let Some(n) = self.opts.max_aliases {
-            self.max_count(n, "MAX_ALIASES_EXCEEDED", "Aliases limit exceeded.", true);
+            self.max_count(
+                n,
+                "MAX_ALIASES_EXCEEDED",
+                "Aliases limit exceeded.",
+                Counted::Aliases,
+            );
         }
     }
 
@@ -1115,18 +1135,20 @@ impl<'x, 'a> V<'x, 'a> {
 
     // VariablesInAllowedPosition
     fn enter_variable(&mut self, name: &'x str) {
-        let (Some(scope), Some(t)) = (self.scope, self.cur_in_lit()) else {
+        let (Some(scope), Some(expected)) = (self.scope, self.cur_in_lit()) else {
             return;
         };
-        let has_default = self.input_positions.last().is_some_and(|p| p.has_default);
-        let one_of = self
-            .s
-            .ty(self.parent_input().and_then(|p| p.type_id))
-            .filter(|t| t.one_of)
-            .map(|t| t.name);
-        self.var_usages
-            .entry(scope)
-            .push((name, t, has_default, one_of));
+        let usage = VarUsage {
+            name,
+            expected,
+            position_has_default: self.input_positions.last().is_some_and(|p| p.has_default),
+            one_of_parent: self
+                .s
+                .ty(self.parent_input().and_then(|p| p.type_id))
+                .filter(|t| t.one_of)
+                .map(|t| t.name),
+        };
+        self.var_usages.entry(scope).push(usage);
     }
 
     // ---- rules with more to them ----
@@ -1468,7 +1490,13 @@ impl<'x, 'a> V<'x, 'a> {
             return;
         }
         let d = self.d;
-        for &(name, loc, has_default, one_of) in self.var_usages.get(from).into_iter().flatten() {
+        for usage in self.var_usages.get(from).into_iter().flatten() {
+            let VarUsage {
+                name,
+                expected,
+                position_has_default,
+                one_of_parent,
+            } = *usage;
             let Some(var) = by_name.get(name).map(|&i| &d.vars[i as usize]) else {
                 continue;
             };
@@ -1478,19 +1506,19 @@ impl<'x, 'a> V<'x, 'a> {
                 t if non_null_default => Ty::NonNull(Box::new(t.clone())),
                 t => t.clone(),
             };
-            let effective = match (has_default, loc) {
+            let effective = match (position_has_default, expected) {
                 (true, Ty::NonNull(inner)) => &**inner,
-                _ => loc,
+                _ => expected,
             };
             if !self.s.is_subtype(&var_ty, effective) {
                 errs.push((
                     format!(
-                        "Variable \"${name}\" of type \"{var_ty}\" used in position expecting type \"{loc}\"."
+                        "Variable \"${name}\" of type \"{var_ty}\" used in position expecting type \"{expected}\"."
                     ),
                     var.pos,
                 ));
             }
-            if let Some(one_of) = one_of {
+            if let Some(one_of) = one_of_parent {
                 if !var.ty.is_non_null() {
                     errs.push((
                         format!(
@@ -1722,12 +1750,12 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     // MaxDirectivesRule and MaxAliasesRule count the same way
-    fn max_count(&mut self, n: usize, code: &'static str, msg: &str, aliases: bool) {
+    fn max_count(&mut self, n: usize, code: &'static str, msg: &str, counted: Counted) {
         let mut visited = FxMap::default();
         let d = self.d;
         for &def in &d.defs {
             let Def::Op(i) = def else { continue };
-            if self.count(n, aliases, &mut visited, Node::Op(i)).is_err() {
+            if self.count(n, counted, &mut visited, Node::Op(i)).is_err() {
                 self.err(code, msg.into(), vec![]);
             }
         }
@@ -1736,24 +1764,23 @@ impl<'x, 'a> V<'x, 'a> {
     fn count(
         &self,
         n: usize,
-        aliases: bool,
+        counted: Counted,
         visited: &mut FxMap<&'a str, Visited>,
         node: Node,
     ) -> Result<usize, ()> {
         let d = self.d;
         let check = |c: usize| if c > n { Err(()) } else { Ok(c) };
-        let own = if aliases {
-            match node {
-                Node::Sel(Sel::Field(f)) => d.fields[f as usize].alias.is_some() as usize,
-                _ => 0,
+        let own = match (counted, node) {
+            (Counted::Directives, _) => self.node_dirs(node),
+            (Counted::Aliases, Node::Sel(Sel::Field(f))) => {
+                d.fields[f as usize].alias.is_some() as usize
             }
-        } else {
-            self.node_dirs(node)
+            (Counted::Aliases, _) => 0,
         };
         let mut total = check(own)?;
         if let Some(r) = self.node_set(node) {
             for &child in d.set(r) {
-                let c = self.count(n, aliases, visited, Node::Sel(child))?;
+                let c = self.count(n, counted, visited, Node::Sel(child))?;
                 total = check(total + c)?;
             }
         }
@@ -1768,7 +1795,7 @@ impl<'x, 'a> V<'x, 'a> {
         }
         visited.insert(name, Visited::Visiting);
         if let Some(&fi) = self.frags.get(name) {
-            let c = self.count(n, aliases, visited, Node::Frag(fi))?;
+            let c = self.count(n, counted, visited, Node::Frag(fi))?;
             visited.insert(name, Visited::Counted(c));
             total = check(total + c)?;
         }
