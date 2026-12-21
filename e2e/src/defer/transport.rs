@@ -1,6 +1,7 @@
 //! How the parts go out: `multipart/mixed` in the v0.2 or the legacy format, SSE, WebSocket,
 //! which `Accept` gets which, and when `@defer` is refused.
 
+use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use insta::assert_snapshot;
 use serde_json::Value;
 
@@ -605,7 +606,7 @@ async fn websocket_sends_one_message_per_part() {
     let setup = start_full("supergraph.graphql", None, "websocket:\n  enabled: true\n").await;
     let wsconn = setup.router.ws().await;
     let mut client = WsClient::new(wsconn)
-        .init(None)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .expect("Failed to init WsClient");
 
@@ -650,7 +651,7 @@ async fn websocket_deferred_operation_can_be_cancelled() {
     )
     .await;
     let mut client = WsClient::new(router.ws().await)
-        .init(None)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .expect("Failed to init WsClient");
 

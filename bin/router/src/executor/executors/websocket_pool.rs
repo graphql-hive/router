@@ -48,6 +48,8 @@ pub struct WebSocketTarget {
     /// Offers the `permessage-deflate` extension (RFC 7692) when the connection is created.
     /// It's part of the key, so connections with and without the extension are never shared.
     pub permessage_deflate: bool,
+    /// How long the router waits for the subgraph's `connection_ack`.
+    pub connection_ack_timeout: Duration,
 }
 
 /// Identifies one reusable, initialized subgraph WebSocket connection.
@@ -373,10 +375,9 @@ async fn initialize_connection(
     )
     .await
     .map_err(|error| PoolInitError::Connect(error.to_string()))?;
-    let client = WsClient::new(wsconn);
     let init_payload = (!init.headers.is_empty()).then(|| init.headers.into());
-    let mut client = client
-        .init(init_payload)
+    let mut client = WsClient::new(wsconn)
+        .init(init_payload, id.target.connection_ack_timeout)
         .await
         .map_err(|error| PoolInitError::Handshake(error.to_string()))?;
     let dispatcher_done = client.take_dispatcher_done();

@@ -19,11 +19,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn, Instrument};
 
+use crate::config::websocket::{WebSocketHeartbeatConfig, WebSocketHeartbeatTimeoutAction};
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
-    handshake_timeout, heartbeat, parse_frame_to_text, FrameNotParsedToText, WsState,
+    close_unresponsive_peer, handshake_timeout, parse_frame_to_text, ping_until_unresponsive,
+    FrameNotParsedToText, HeartbeatEnd, WsState,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest};
@@ -203,11 +205,22 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
             }
 
-            rt::spawn(heartbeat(self.state.clone(), sink.clone(), heartbeat_rx));
+            // boxed: a spawned future takes its space twice, and this one stays as long as the
+            // connection
+            rt::spawn(Box::pin(watch_connection(
+                self.state.clone(),
+                sink.clone(),
+                heartbeat_rx,
+                self.shared_state.clone(),
+            )));
             rt::spawn(handshake_timeout(
                 self.state.clone(),
                 sink,
                 acknowledged_rx,
+                self.shared_state
+                    .router_config
+                    .websocket
+                    .connection_init_timeout,
                 CloseCode::ConnectionInitTimeout,
             ));
         }
@@ -257,6 +270,77 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         self.state.borrow_mut().subscriptions.clear();
         // drop conn_guard here to decrement the connection counter
         self.conn_guard.borrow_mut().take();
+    }
+}
+
+/// Pings the client unless `websocket.heartbeat` is off, and closes the connection with `1001`
+/// (going away) once the router starts to stop. One task per connection does both, so shutdown
+/// adds no task per connection.
+///
+/// The router sends `1001` without waiting for operations in flight. The sink drops later
+/// results, so active subscriptions end without `complete`. The HTTP middleware keeps the
+/// worker alive for the close handshake, bounded by the graceful shutdown timeout.
+///
+/// Waiting for the router to stop borrows the token from the shared state. Polling it takes the
+/// token's mutex, which happens when the connection opens and closes and at each heartbeat
+/// ping. Each `subscribe` also checks the token to ignore new operations during shutdown.
+async fn watch_connection(
+    state: WsStateRef,
+    sink: ws::WsSink,
+    mut stop_rx: oneshot::Receiver<()>,
+    shared_state: Arc<RouterSharedState>,
+) {
+    let heartbeat = shared_state.router_config.websocket.heartbeat.as_ref();
+    // Every idle connection holds this task. The futures go straight into the `select!`, one
+    // kept in a variable first takes its space twice, and the closing sends come after it, so
+    // they don't add to what waiting takes.
+    let end = tokio::select! {
+        end = heartbeat_end(&state, &sink, heartbeat) => Some(end),
+        _ = shared_state.server_shutdown.cancelled() => None,
+        _ = &mut stop_rx => return,
+    };
+    // whichever ended first closes the connection, so it's closed once
+    tokio::select! {
+        _ = close_connection(&sink, end) => {}
+        _ = &mut stop_rx => {}
+    }
+}
+
+/// Why the heartbeat stopped, and what to do then. Never without a heartbeat.
+async fn heartbeat_end(
+    state: &WsStateRef,
+    sink: &ws::WsSink,
+    heartbeat: Option<&WebSocketHeartbeatConfig>,
+) -> (HeartbeatEnd, WebSocketHeartbeatTimeoutAction) {
+    let Some(heartbeat) = heartbeat else {
+        return std::future::pending().await;
+    };
+    let end = ping_until_unresponsive(state, sink, heartbeat.interval, heartbeat.timeout).await;
+    (end, heartbeat.on_timeout)
+}
+
+/// Closes the connection after its heartbeat stopped, or with `None` because the router stops
+async fn close_connection(
+    sink: &ws::WsSink,
+    end: Option<(HeartbeatEnd, WebSocketHeartbeatTimeoutAction)>,
+) {
+    use WebSocketHeartbeatTimeoutAction::{Close, Terminate};
+    match end {
+        None => {
+            debug!(target: targets::WEBSOCKET_SERVER, "router is stopping, closing websocket connection");
+            let _ = sink.send(CloseCode::GoingAway.into()).await;
+        }
+        Some((HeartbeatEnd::PingFailed, _)) => {
+            warn!(target: targets::WEBSOCKET_SERVER, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
+        }
+        Some((HeartbeatEnd::Unresponsive, Close)) => {
+            debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, closing connection");
+            close_unresponsive_peer(sink).await;
+        }
+        Some((HeartbeatEnd::Unresponsive, Terminate)) => {
+            debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, terminating connection");
+            sink.io().terminate();
+        }
     }
 }
 
@@ -357,6 +441,10 @@ async fn handle_text_frame(
             None
         }
         ClientMessage::Subscribe { id, payload } => {
+            if shared_state.server_shutdown.is_cancelled() {
+                return None;
+            }
+
             if let Some(msg) = state.borrow().check_acknowledged() {
                 return Some(msg);
             }

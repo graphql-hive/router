@@ -989,6 +989,7 @@ async fn usage_reporting_includes_persisted_document_hash() {
 #[ntex::test]
 async fn usage_reporting_includes_persisted_document_hash_over_websocket() {
     use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
@@ -1044,7 +1045,7 @@ async fn usage_reporting_includes_persisted_document_hash_over_websocket() {
         .await;
 
     let mut ws_client = WsClient::new(router.ws().await)
-        .init(None)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .expect("failed to init the WebSocket client");
     let extensions = [(

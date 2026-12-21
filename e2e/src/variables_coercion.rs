@@ -5,6 +5,7 @@ mod variables_coercion_e2e_tests {
     use std::sync::Mutex;
 
     use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
@@ -341,7 +342,7 @@ mod variables_coercion_e2e_tests {
         let (subgraphs, router) = start("websocket:\n  enabled: true\n").await;
 
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("failed to init WsClient");
         let mut stream = client
@@ -376,7 +377,7 @@ mod variables_coercion_e2e_tests {
             start("websocket:\n  enabled: true\nsubscriptions:\n  enabled: true\n").await;
 
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("failed to init WsClient");
         let mut variables = std::collections::HashMap::new();

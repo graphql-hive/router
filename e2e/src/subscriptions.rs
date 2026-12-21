@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod subscriptions_e2e_tests {
 
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use insta::assert_snapshot;
     use ntex::http;
     use reqwest::StatusCode;
@@ -1763,7 +1764,7 @@ mod subscriptions_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut ws_client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let ws_payload = SubscribePayload {
@@ -1858,7 +1859,7 @@ mod subscriptions_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut ws_client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let ws_payload = SubscribePayload {
