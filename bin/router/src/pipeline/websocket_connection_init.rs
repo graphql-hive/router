@@ -102,15 +102,13 @@ impl ConnectionInitHooks {
             connection_ack_payload: None,
         };
 
-        let mut end_callbacks = Vec::new();
+        // also when the hooks were cancelled: the plugins that returned get their end callbacks
         let outcome = tokio::select! {
             biased;
-            result = run_hooks(&self.plugins, payload, &mut end_callbacks) => HooksOutcome::Done(result),
+            result = run_hooks(&self.plugins, payload, &self.end_callbacks) => HooksOutcome::Done(result),
             _ = tokio::time::sleep_until(self.deadline) => HooksOutcome::TimedOut,
             _ = client_gone(sink) => HooksOutcome::Disconnected,
         };
-        // also when the hooks were cancelled: the plugins that returned get their end callbacks
-        *self.end_callbacks.borrow_mut() = end_callbacks;
 
         // another frame may have closed the connection while a hook was running
         if self.close.borrow().is_some() {
@@ -224,14 +222,14 @@ async fn client_gone(sink: &ws::WsSink) {
 async fn run_hooks<'exec>(
     plugins: &'exec [RouterPluginBoxed],
     mut payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
-    end_callbacks: &mut Vec<EndCallback>,
+    end_callbacks: &RefCell<Vec<EndCallback>>,
 ) -> Result<OnWebSocketConnectionInitStartHookPayload<'exec>, CloseCode> {
     for plugin in plugins {
         let result = plugin.on_websocket_connection_init(payload).await;
         payload = result.payload;
         match result.control_flow {
             StartControlFlow::Proceed => {}
-            StartControlFlow::OnEnd(callback) => end_callbacks.push(callback),
+            StartControlFlow::OnEnd(callback) => end_callbacks.borrow_mut().push(callback),
             StartControlFlow::EndWithResponse(close) => return Err(close),
         }
     }
@@ -270,6 +268,7 @@ mod tests {
         /// Sets the `connection_ack` payload.
         Ack,
         Close(CloseCode),
+        Pending,
     }
 
     struct Plugin {
@@ -354,6 +353,7 @@ mod tests {
                     payload.proceed()
                 }
                 Step::Close(close) => payload.end_with_response(close.clone()),
+                Step::Pending => std::future::pending().await,
             }
         }
     }
@@ -404,7 +404,7 @@ mod tests {
     async fn run(
         plugins: &[RouterPluginBoxed],
         context: &PluginContext,
-        end_callbacks: &mut Vec<EndCallback>,
+        end_callbacks: &RefCell<Vec<EndCallback>>,
     ) -> Result<(Option<ConnectionInitPayload>, Option<sonic_rs::Object>), CloseCode> {
         let req = TestRequest::with_uri("/graphql").to_http_request();
         let router_http_request = RouterHttpRequest::from(&req);
@@ -435,7 +435,7 @@ mod tests {
         ]);
         let context = PluginContext::default();
 
-        let (init, ack) = run(&fixture.plugins, &context, &mut Vec::new())
+        let (init, ack) = run(&fixture.plugins, &context, &RefCell::default())
             .await
             .expect("no plugin closes the connection");
 
@@ -451,7 +451,7 @@ mod tests {
 
     #[ntex::test]
     async fn without_plugins_that_implement_the_hook_nothing_changes() {
-        let (init, ack) = run(&[], &PluginContext::default(), &mut Vec::new())
+        let (init, ack) = run(&[], &PluginContext::default(), &RefCell::default())
             .await
             .expect("no plugin closes the connection");
 
@@ -468,22 +468,42 @@ mod tests {
             ("second", Step::Close(forbidden.clone())),
             ("third", Step::Proceed),
         ]);
-        let mut end_callbacks = Vec::new();
+        let end_callbacks = RefCell::default();
 
-        let close = run(
-            &fixture.plugins,
-            &PluginContext::default(),
-            &mut end_callbacks,
-        )
-        .await
-        .expect_err("a plugin closes the connection");
+        let close = run(&fixture.plugins, &PluginContext::default(), &end_callbacks)
+            .await
+            .expect_err("a plugin closes the connection");
 
         assert_eq!(close, forbidden);
         assert_eq!(fixture.log(), ["hook first", "hook second"]);
         assert_eq!(
-            end_callbacks.len(),
+            end_callbacks.borrow().len(),
             1,
             "the callback of a plugin before the close is kept"
+        );
+    }
+
+    #[ntex::test]
+    async fn dropping_a_pending_hook_keeps_earlier_end_callbacks() {
+        use futures::FutureExt;
+
+        let (hooks, log) = Fixture::new(vec![
+            ("first", Step::OnEnd(None)),
+            ("second", Step::Pending),
+        ])
+        .hooks();
+
+        assert!(run(&hooks.plugins, &hooks.context, &hooks.end_callbacks)
+            .now_or_never()
+            .is_none());
+        hooks.run_end_callbacks(&SharedRequestContext::default(), false);
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            [
+                "hook first",
+                "hook second",
+                "end first acknowledged=false close=None"
+            ]
         );
     }
 
@@ -494,16 +514,10 @@ mod tests {
             ("second", Step::OnEnd(Some(CloseCode::Unauthorized))),
             ("third", Step::OnEnd(None)),
         ]);
-        let mut end_callbacks = Vec::new();
-        run(
-            &fixture.plugins,
-            &PluginContext::default(),
-            &mut end_callbacks,
-        )
-        .await
-        .expect("no plugin closes the connection");
         let (hooks, log) = fixture.hooks();
-        *hooks.end_callbacks.borrow_mut() = end_callbacks;
+        run(&hooks.plugins, &hooks.context, &hooks.end_callbacks)
+            .await
+            .expect("no plugin closes the connection");
 
         hooks.record_received(&ws::Frame::Close(Some(ws::CloseReason {
             code: ws::CloseCode::Normal,
