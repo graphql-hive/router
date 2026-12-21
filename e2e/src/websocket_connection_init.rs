@@ -891,6 +891,34 @@ traffic_shaping:
     }
 
     #[ntex::test]
+    async fn heartbeat_timeout_while_the_hook_runs_prevents_acknowledgement() {
+        let router = router(
+            None,
+            "supergraph.graphql",
+            &["test_end_recorder", "test_pending"],
+            "    heartbeat:\n        interval: 100ms\n        timeout: 500ms\n        on_timeout: close",
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = connect(&router).await;
+            client
+                .send_init(Some(r#"{"id":"heartbeat","waitFor":"heartbeat close"}"#))
+                .await;
+            wait_for("pending heartbeat").await;
+            let close = client.until_close().await;
+            assert_eq!(close.code, 1002);
+            assert!(close.texts.is_empty(), "{close:?}");
+            record("heartbeat close".into());
+            wait_for("dropped heartbeat").await;
+            client.send(ws::Message::Close(None)).await;
+        })
+        .await
+        .expect("the heartbeat did not end the connection in time");
+        wait_for(r#"end heartbeat acknowledged=false close=Some((1002, ""))"#).await;
+    }
+
+    #[ntex::test]
     async fn a_second_connection_init_while_the_hooks_run_closes_with_4429() {
         let router = router(
             None,

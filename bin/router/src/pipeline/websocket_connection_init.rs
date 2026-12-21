@@ -113,7 +113,7 @@ impl ConnectionInitHooks {
         };
 
         // another frame may have closed the connection while a hook was running
-        if self.close_seen.get() {
+        if self.close_seen.get() || !sink.io().is_active() {
             return None;
         }
 
@@ -124,12 +124,12 @@ impl ConnectionInitHooks {
             }),
             HooksOutcome::Done(Err(close)) => {
                 debug!(target: targets::WEBSOCKET_SERVER, code = close.code(), "websocket connection closed by a plugin before acknowledgement");
-                self.send_close(sink, close).await;
+                self.send_close(sink, close.into()).await;
                 None
             }
             HooksOutcome::TimedOut => {
                 warn!(target: targets::WEBSOCKET_SERVER, "websocket connection_init hooks did not finish before the connection init timeout, closing connection");
-                self.send_close(sink, CloseCode::ConnectionAcknowledgementTimeout)
+                self.send_close(sink, CloseCode::ConnectionAcknowledgementTimeout.into())
                     .await;
                 None
             }
@@ -140,8 +140,7 @@ impl ConnectionInitHooks {
         }
     }
 
-    pub(super) async fn send_close(&self, sink: &ws::WsSink, close: CloseCode) {
-        let message = ws::Message::from(close);
+    pub(super) async fn send_close(&self, sink: &ws::WsSink, message: ws::Message) {
         let frame = match &message {
             ws::Message::Close(Some(reason)) => Some(CloseFrame::from_close_reason(reason)),
             _ => None,

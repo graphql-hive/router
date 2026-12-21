@@ -25,7 +25,7 @@ use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
-    close_unresponsive_peer, parse_frame_to_text, ping_until_unresponsive, wait_for_handshake,
+    parse_frame_to_text, ping_until_unresponsive, unresponsive_peer_close, wait_for_handshake,
     FrameNotParsedToText, HeartbeatEnd, WsState,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
@@ -347,43 +347,38 @@ async fn watch_connection(
         };
         let end =
             ping_until_unresponsive(&state, &sink, heartbeat.interval, heartbeat.timeout).await;
-        close_after_heartbeat(&sink, end, heartbeat.on_timeout).await;
+        (end, heartbeat.on_timeout)
     };
-    let going_away = async {
-        shared_state.server_shutdown.cancelled().await;
-        debug!(target: targets::WEBSOCKET_SERVER, "router is stopping, closing websocket connection");
-        if let Some(hooks) = &init_hooks {
-            hooks.send_close(&sink, CloseCode::GoingAway).await;
-        } else {
-            let _ = sink.send(CloseCode::GoingAway.into()).await;
-        }
-    };
-    // whichever ends first closes the connection, so it's closed once
-    tokio::select! {
-        _ = heartbeat => {}
-        _ = going_away => {}
-        _ = &mut stop_rx => {}
-    }
-}
 
-async fn close_after_heartbeat(
-    sink: &ws::WsSink,
-    end: HeartbeatEnd,
-    on_timeout: WebSocketHeartbeatTimeoutAction,
-) {
-    if let HeartbeatEnd::PingFailed = end {
-        warn!(target: targets::WEBSOCKET_SERVER, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
-        return;
-    }
-    match on_timeout {
-        WebSocketHeartbeatTimeoutAction::Close => {
-            debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, closing connection");
-            close_unresponsive_peer(sink).await;
+    // whichever ends first closes the connection, so it's closed once
+    let close = tokio::select! {
+        (end, on_timeout) = heartbeat => {
+            if let HeartbeatEnd::PingFailed = end {
+                warn!(target: targets::WEBSOCKET_SERVER, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
+                return;
+            }
+            match on_timeout {
+                WebSocketHeartbeatTimeoutAction::Close => {
+                    debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, closing connection");
+                    unresponsive_peer_close()
+                }
+                WebSocketHeartbeatTimeoutAction::Terminate => {
+                    debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, terminating connection");
+                    sink.io().terminate();
+                    return;
+                }
+            }
         }
-        WebSocketHeartbeatTimeoutAction::Terminate => {
-            debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, terminating connection");
-            sink.io().terminate();
+        _ = shared_state.server_shutdown.cancelled() => {
+            debug!(target: targets::WEBSOCKET_SERVER, "router is stopping, closing websocket connection");
+            CloseCode::GoingAway.into()
         }
+        _ = &mut stop_rx => return,
+    };
+    if let Some(hooks) = &init_hooks {
+        hooks.send_close(&sink, close).await;
+    } else {
+        let _ = sink.send(close).await;
     }
 }
 

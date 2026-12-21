@@ -102,7 +102,7 @@ pub async fn heartbeat<T>(
             match end {
                 HeartbeatEnd::Unresponsive => {
                     debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket heartbeat timeout, closing connection");
-                    close_unresponsive_peer(&sink).await;
+                    let _ = sink.send(unresponsive_peer_close()).await;
                 }
                 HeartbeatEnd::PingFailed => {
                     warn!(target: targets::WEBSOCKET_CLIENT, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
@@ -144,16 +144,14 @@ pub(crate) async fn ping_until_unresponsive<T>(
     }
 }
 
-/// Closes the connection with a peer that stopped answering pings.
-pub(crate) async fn close_unresponsive_peer(sink: &WsSink) {
-    let _ = sink
-        .send(ws::Message::Close(Some(
-            // the peer is violating the WebSocket protocol by not responding
-            // to the PING frames with PONG frames as required by the spec,
-            // so we use the "Protocol Error" to close the connection
-            ws::CloseCode::Protocol.into(),
-        )))
-        .await;
+/// The close frame for a peer that stopped answering pings.
+pub(crate) fn unresponsive_peer_close() -> ws::Message {
+    ws::Message::Close(Some(
+        // the peer is violating the WebSocket protocol by not responding
+        // to the PING frames with PONG frames as required by the spec,
+        // so we use the "Protocol Error" to close the connection
+        ws::CloseCode::Protocol.into(),
+    ))
 }
 
 /// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided

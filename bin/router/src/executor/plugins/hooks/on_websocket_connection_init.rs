@@ -141,8 +141,9 @@ pub struct OnWebSocketConnectionInitEndHookPayload {
     pub request_context: RequestContextApi,
     /// Whether the router acknowledged the connection with `connection_ack`.
     pub acknowledged: bool,
-    /// The first close frame with a code sent or received by the router's frame handler.
-    /// This is `None` for heartbeat timeouts and disconnects without a recorded close.
+    /// The first close frame with a code the router recorded, sent or received. This includes
+    /// `1001` on shutdown and `1002` when `websocket.heartbeat.on_timeout` is `close`.
+    /// Terminating the connection without a close frame leaves this `None`.
     pub close: Option<CloseFrame>,
 }
 
