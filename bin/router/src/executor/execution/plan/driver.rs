@@ -19,6 +19,28 @@ pub(crate) fn stuck(run: &mut OperationRun) {
     run.error(&error_json(error, None));
 }
 
+/// Hands the run to `@defer`'s `progress`: what came in since the last call, `last` the request
+/// answered last (taken on the first poll). True ends the run.
+async fn report<'p>(
+    progress: &mut Progress<'_, 'p>,
+    run: &mut OperationRun<'p, 'p>,
+    last: &mut Option<u32>,
+    extensions: &[(Bytes, u32, u32)],
+    response_headers: &mut ResponseHeaderAggregator,
+    subgraph_cost: u64,
+) -> bool {
+    std::future::poll_fn(|_| {
+        progress(
+            &mut *run,
+            last.take(),
+            extensions,
+            &mut *response_headers,
+            subgraph_cost,
+        )
+    })
+    .await
+}
+
 /// What a run of `run_query_plan` does besides sending the requests, by caller: none of it
 /// is needed, so callers name only what they use
 #[derive(Default)]
@@ -80,6 +102,7 @@ pub(crate) async fn run_query_plan<'p>(
         run.answer_root(local);
     }
     let mut outgoing = Vec::new();
+    // the fetches racing each other, made on the first round with more than one
     let mut inflight = None;
     let mut response_headers = ResponseHeaderAggregator::default();
     let extensions_plan = &*shared_state.extensions_plan;
@@ -87,22 +110,25 @@ pub(crate) async fn run_query_plan<'p>(
     let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
     let mut with_headers = 0usize;
     let mut subgraph_cost = 0u64;
+    // a request was answered without a fetch (the event, a failed header rule): what depends
+    // on it may be ready, so look again before waiting on a fetch
     let mut answered = false;
+    // the request answered last, for `progress`
     let mut last = None;
     let mut stop = false;
     loop {
         run.prepare_ready_requests_with(&mut outgoing, rejected);
-        // A single ready fetch with no other work in flight can use the
-        // caller's waker directly. Parallel fetches still race as before.
-        let serial =
-            outgoing.len() == 1 && inflight.as_ref().is_none_or(FuturesUnordered::is_empty);
+        // A lone fetch with nothing else in flight is awaited directly, on the caller's waker,
+        // rather than through `inflight`
+        let lone = outgoing.len() == 1 && inflight.as_ref().is_none_or(FuturesUnordered::is_empty);
         let mut single = None;
         for PreparedRequest {
             ticket: request,
             mut body,
         } in outgoing.drain(..)
         {
-            if program.is_subscription(run.request_of(request)) {
+            let index = run.request_of(request);
+            if program.is_subscription(index) {
                 if let Some(event) = event.take() {
                     answer_with_event(&mut run, request, event);
                     answered = true;
@@ -112,13 +138,11 @@ pub(crate) async fn run_query_plan<'p>(
             if let Some(members) = request_extensions {
                 with_extensions(&mut body, members);
             }
-            let sg = &*program.requests[run.request_of(request) as usize].sg_name;
+            let plan = &program.requests[index as usize];
+            let sg = &*plan.sg_name;
+            let affected = plan.affected_path.as_deref();
             let span = subgraph_span(sg, &body);
-            let is_query = !program.sends_mutation(run.request_of(request));
             let mut headers = HeaderMap::new();
-            let affected = program.requests[run.request_of(request) as usize]
-                .affected_path
-                .as_deref();
             let modified =
                 modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
                     .with_plan_context(LazyPlanContext {
@@ -131,19 +155,18 @@ pub(crate) async fn run_query_plan<'p>(
                 // what came in before goes out with its own request, this error with this one
                 // (`@defer` sends each request's errors in its part)
                 if let Some(progress) = progress.as_deref_mut().filter(|_| last.is_some()) {
-                    stop |= std::future::poll_fn(|_| {
-                        progress(
-                            &mut run,
-                            last.take(),
-                            &extensions,
-                            &mut response_headers,
-                            subgraph_cost,
-                        )
-                    })
+                    stop |= report(
+                        progress,
+                        &mut run,
+                        &mut last,
+                        &extensions,
+                        &mut response_headers,
+                        subgraph_cost,
+                    )
                     .await;
                 }
                 run.fail_with(request, &error_json(GraphQLError::from(&err), None));
-                last = Some(run.request_of(request));
+                last = Some(index);
                 answered = true;
                 continue;
             }
@@ -158,14 +181,11 @@ pub(crate) async fn run_query_plan<'p>(
                 extensions: None,
                 // only a plugin's hook reads the answer before the run does
                 custom_scalar_paths: plugin_req_state.and_then(|_| {
-                    program.scalar_paths(
-                        run.request_of(request),
-                        &supergraph.snapshot.schemas().supergraph_state,
-                    )
+                    program.scalar_paths(index, &supergraph.snapshot.schemas().supergraph_state)
                 }),
                 connection_fingerprint,
                 query_hash: None,
-                is_query,
+                is_query: !program.sends_mutation(index),
                 body: Some(body),
                 unparsed_body: true,
             };
@@ -182,7 +202,7 @@ pub(crate) async fn run_query_plan<'p>(
                     .await;
                 (request, sg, response, span)
             };
-            if serial {
+            if lone {
                 single = Some(fetch);
             } else {
                 inflight
@@ -194,15 +214,14 @@ pub(crate) async fn run_query_plan<'p>(
             break;
         }
         if let Some(progress) = progress.as_deref_mut() {
-            if std::future::poll_fn(|_| {
-                progress(
-                    &mut run,
-                    last.take(),
-                    &extensions,
-                    &mut response_headers,
-                    subgraph_cost,
-                )
-            })
+            if report(
+                progress,
+                &mut run,
+                &mut last,
+                &extensions,
+                &mut response_headers,
+                subgraph_cost,
+            )
             .await
             {
                 break;
@@ -211,16 +230,13 @@ pub(crate) async fn run_query_plan<'p>(
         if run.is_done() {
             break;
         }
-        // the event answered its request here, what depends on it is ready now
         if std::mem::take(&mut answered) {
             continue;
         }
-        let completed = if let Some(fetch) = single {
-            Some(fetch.await)
-        } else if let Some(queue) = &mut inflight {
-            queue.next().await
-        } else {
-            None
+        let completed = match (single, &mut inflight) {
+            (Some(fetch), _) => Some(fetch.await),
+            (None, Some(queue)) => queue.next().await,
+            (None, None) => None,
         };
         let Some((request, sg, response, span)) = completed else {
             // not done, yet nothing in flight and nothing ready: what's left never runs
@@ -228,9 +244,10 @@ pub(crate) async fn run_query_plan<'p>(
             break;
         };
         // `request` is a ticket: a request sent in parts has one per part
-        let index = run.request_of(request) as usize;
-        last = Some(index as u32);
-        let affected = program.requests[index].affected_path.as_deref();
+        let index = run.request_of(request);
+        last = Some(index);
+        let plan = &program.requests[index as usize];
+        let affected = plan.affected_path.as_deref();
         let context = || LazyPlanContext {
             subgraph_name: || Some(sg.to_string()),
             affected_path: || affected.map(str::to_string),
@@ -264,54 +281,14 @@ pub(crate) async fn run_query_plan<'p>(
                 continue;
             }
         };
-        if let Some(headers) = &response.headers {
-            apply_headers(headers, &mut run);
-        }
         // only a response with headers could have sent `cache-control`: a plugin's answer
         // without any doesn't take `public` away from the subgraphs that sent it
-        if response.headers.is_some() {
+        if let Some(headers) = &response.headers {
+            apply_headers(headers, &mut run);
             with_headers += 1;
         }
         let bytes = response.bytes.unwrap_or_default();
-        let completion = run.complete_ref(request, &bytes);
-        if let (Some((dc, variables)), Completion::Done { .. }) = (demand_control, &completion) {
-            subgraph_cost =
-                subgraph_cost.saturating_add(response_cost(dc, index, &bytes, variables));
-        }
-        if let Completion::Done {
-            extensions: Some((a, b)),
-            ..
-        } = completion
-        {
-            if extensions_plan.propagate.is_some() {
-                extensions.push((bytes.clone(), a, b));
-            }
-        }
-        match completion {
-            Completion::Done { errors: None, .. } => {}
-            Completion::Done {
-                errors: Some((a, b)),
-                ..
-            } => {
-                let entity = matches!(
-                    program.requests[index].kind,
-                    crate::fast_exec::program::RequestKind::Entities(_)
-                );
-                subgraph_errors(
-                    &mut run,
-                    &span,
-                    &bytes[a as usize..b as usize],
-                    sg,
-                    index as u32,
-                    affected,
-                    entity.then_some(request),
-                    progress.is_none(),
-                    matches!(
-                        program.requests[index].kind,
-                        crate::fast_exec::program::RequestKind::Query(_)
-                    ),
-                );
-            }
+        match run.complete_ref(request, &bytes) {
             Completion::Invalid => {
                 // the usual reader names what's wrong with the body
                 let err = SubgraphResponse::deserialize_from_bytes(bytes, None)
@@ -326,9 +303,42 @@ pub(crate) async fn run_query_plan<'p>(
                 // the usual pipeline stops at the body, the status isn't reported too
                 continue;
             }
+            // the run has the error already; like an invalid body, nothing more to report
+            Completion::TooLarge => continue,
+            Completion::Done {
+                errors,
+                extensions: found_extensions,
+            } => {
+                if let Some((dc, variables)) = demand_control {
+                    subgraph_cost = subgraph_cost.saturating_add(response_cost(
+                        dc,
+                        index as usize,
+                        &bytes,
+                        variables,
+                    ));
+                }
+                if let Some((a, b)) =
+                    found_extensions.filter(|_| extensions_plan.propagate.is_some())
+                {
+                    extensions.push((bytes.clone(), a, b));
+                }
+                if let Some((a, b)) = errors {
+                    subgraph_errors(
+                        &mut run,
+                        &span,
+                        &bytes[a as usize..b as usize],
+                        sg,
+                        index,
+                        affected,
+                        matches!(plan.kind, RequestKind::Entities(_)).then_some(request),
+                        progress.is_none(),
+                        matches!(plan.kind, RequestKind::Query(_)),
+                    );
+                }
+            }
         }
         if let Some(status) = response.status.filter(|s| !s.is_success()) {
-            run.request_failed(index as u32);
+            run.request_failed(index);
             let mut error = GraphQLError::create_from_status_code(&status, sg);
             if let Some(path) = affected {
                 error = error.add_affected_path(path);
@@ -425,8 +435,6 @@ where
     }
 }
 
-/// Request `index` is a subscription's own: the router subscribes with it, each event is its
-/// answer
 /// A subgraph request that failed (sending it, its body, its headers), for the operators: it's
 /// in the response too
 pub(super) fn log_failure(err: &crate::executor::execution::error::PlanExecutionError) {

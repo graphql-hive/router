@@ -3,6 +3,7 @@
 //! the next request. (From the indexed pipeline, plugin bits left out.)
 
 use std::cell::RefCell;
+use std::ops::Range;
 
 use bytes::Bytes;
 
@@ -54,6 +55,8 @@ pub struct Arena {
     pub guesses: Vec<u16>,
     /// The run's own buffers, pooled along
     pub run: crate::executor::execution::plan::RunBuffers,
+    /// Something didn't fit the `u32` offsets: a failure was the size, not a bad body
+    pub full: bool,
 }
 
 pub const NO_GUESS: u16 = u16::MAX;
@@ -63,39 +66,42 @@ const POOL_SIZE: usize = 64;
 /// The most the pool keeps on one thread, so a few huge responses don't pin their memory.
 const POOL_BUDGET: usize = 4 << 20;
 
-// Store the running total at each depth. Popping an arena restores the
-// previous total without walking the remaining arenas or their target lists.
-#[derive(Default)]
-struct ArenaPool(Vec<(Arena, usize)>);
-
-impl ArenaPool {
-    fn put(&mut self, arena: Arena) {
-        if self.0.len() < POOL_SIZE {
-            let total = self.0.last().map_or(0, |entry| entry.1) + arena.kept_bytes();
-            if total <= POOL_BUDGET {
-                self.0.push((arena, total));
-            }
-        }
-    }
-
-    fn take(&mut self) -> Option<Arena> {
-        self.0.pop().map(|(arena, _)| arena)
-    }
+thread_local! {
+    // Each entry includes the cumulative retained bytes up to that point.
+    static POOL: RefCell<Vec<(Arena, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-thread_local! {
-    static POOL: RefCell<ArenaPool> = const { RefCell::new(ArenaPool(Vec::new())) };
+/// Appends a copy of `range`, its references moved by `cells` and `items`.
+fn relocate(values: &mut Vec<Cell>, range: Range<usize>, cells: u32, items: u32) {
+    let mark = values.len();
+    values.extend_from_within(range);
+    for cell in &mut values[mark..] {
+        match cell {
+            Cell::Object { first, .. } => *first += cells,
+            Cell::List { start, len } if *len != 0 => *start += items,
+            _ => {}
+        }
+    }
 }
 
 impl Arena {
     pub fn take() -> Arena {
-        POOL.with(|pool| pool.borrow_mut().take())
+        POOL.with_borrow_mut(Vec::pop)
+            .map(|(arena, _)| arena)
             .unwrap_or_default()
     }
 
     pub fn give_back(mut self) {
         self.clear();
-        POOL.with(|pool| pool.borrow_mut().put(self));
+        POOL.with_borrow_mut(|pool| {
+            if pool.len() == POOL_SIZE {
+                return;
+            }
+            let total = pool.last().map_or(0, |entry| entry.1) + self.kept_bytes();
+            if total <= POOL_BUDGET {
+                pool.push((self, total));
+            }
+        });
     }
 
     fn kept_bytes(&self) -> usize {
@@ -113,6 +119,19 @@ impl Arena {
         self.scratch.clear();
         self.guesses.clear();
         self.run.clear();
+        self.full = false;
+    }
+
+    /// `start` as a compact offset, when `start + len` fits one too; otherwise `None`, and the
+    /// arena is `full`. Every growth of the arena goes through this: cells point at each other
+    /// by `u32`.
+    #[inline]
+    fn offset(&mut self, start: usize, len: usize) -> Option<u32> {
+        let fits = start
+            .checked_add(len)
+            .is_some_and(|end| end <= u32::MAX as usize);
+        self.full |= !fits;
+        fits.then_some(start as u32)
     }
 
     #[inline]
@@ -120,12 +139,54 @@ impl Arena {
         &self.bodies[span.body as usize][span.start as usize..(span.start + span.len) as usize]
     }
 
+    /// Keeps `body` for the request: its index, `None` when it or its spans don't fit `u32`
+    #[inline]
+    pub fn add_body(&mut self, body: Bytes) -> Option<u32> {
+        // spans in it are offsets too
+        self.offset(0, body.len())?;
+        let index = self.offset(self.bodies.len(), 1)?;
+        self.bodies.push(body);
+        Some(index)
+    }
+
     /// A new block of `width` missing cells
     #[inline]
-    pub fn object(&mut self, width: usize) -> u32 {
-        let first = self.cells.len();
-        self.cells.resize(first + width, Cell::Missing);
-        first as u32
+    pub fn object(&mut self, width: usize) -> Option<u32> {
+        let first = self.offset(self.cells.len(), width)?;
+        self.cells.resize(first as usize + width, Cell::Missing);
+        Some(first)
+    }
+
+    /// A new run of `len` missing items
+    #[inline]
+    pub fn item_run(&mut self, len: usize) -> Option<u32> {
+        let start = self.offset(self.items.len(), len)?;
+        self.items.resize(start as usize + len, Cell::Missing);
+        Some(start)
+    }
+
+    /// The list of the scratch items from `mark` on, moved to `items`
+    #[inline]
+    pub fn finish_list(&mut self, mark: usize) -> Option<Cell> {
+        let len = self.scratch.len() - mark;
+        let start = self.offset(self.items.len(), len)?;
+        self.items.extend_from_slice(&self.scratch[mark..]);
+        self.scratch.truncate(mark);
+        Some(Cell::List {
+            start,
+            len: len as u32,
+        })
+    }
+
+    /// Appends a copy of a parsed subtree, its blocks in `cells` and `items`, and gives where
+    /// its first block went. Only for blocks that point nowhere outside the two ranges.
+    pub fn duplicate(&mut self, cells: Range<usize>, items: Range<usize>) -> Option<u32> {
+        let first = self.offset(self.cells.len(), cells.len())?;
+        let item = self.offset(self.items.len(), items.len())?;
+        let (moved_cells, moved_items) = (first - cells.start as u32, item - items.start as u32);
+        relocate(&mut self.cells, cells, moved_cells, moved_items);
+        relocate(&mut self.items, items, moved_cells, moved_items);
+        Some(first)
     }
 
     #[inline]
@@ -160,20 +221,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_offsets_include_the_end_of_each_block() {
+        let max = u32::MAX as usize;
+        let mut arena = Arena::default();
+        assert_eq!(arena.offset(max - 1, 1), Some(u32::MAX - 1));
+        assert!(!arena.full);
+        assert_eq!(arena.offset(max, 1), None);
+        assert_eq!(arena.offset(usize::MAX, 1), None);
+        assert!(arena.full);
+        arena.clear();
+        assert!(!arena.full);
+    }
+
+    #[test]
+    fn duplicates_move_references_inside_the_copy() {
+        let mut arena = Arena::default();
+        // before the subtree, so its offsets don't start at 0
+        arena.cells.push(Cell::True);
+        arena.items.push(Cell::Null);
+        let first = arena.object(2).unwrap();
+        let child = arena.object(1).unwrap();
+        let item = arena.item_run(1).unwrap();
+        let object = Cell::Object {
+            class: 1,
+            first: child,
+        };
+        arena.items[item as usize] = object;
+        arena.cells[first as usize] = object;
+        arena.cells[first as usize + 1] = Cell::List {
+            start: item,
+            len: 1,
+        };
+        arena.cells[child as usize] = Cell::List { start: 0, len: 0 };
+        assert_eq!(arena.duplicate(1..4, 1..2), Some(4));
+        let moved = Cell::Object { class: 1, first: 6 };
+        assert_eq!(
+            arena.cells[4..],
+            [
+                moved,
+                Cell::List { start: 2, len: 1 },
+                Cell::List { start: 0, len: 0 }
+            ]
+        );
+        assert_eq!(arena.items[2..], [moved]);
+    }
+
+    #[test]
     fn pool_accounts_for_empty_body_slots_and_recovers_space_on_pop() {
         let large = || Arena {
             bodies: Vec::with_capacity(POOL_BUDGET / size_of::<Bytes>() / 2 + 1),
             ..Arena::default()
         };
-        let mut pool = ArenaPool::default();
-        pool.put(Arena::default());
-        pool.put(large());
-        pool.put(large());
-        let a = pool.take().unwrap();
-        assert!(a.bodies.capacity() > 0);
-        pool.put(a);
-        assert!(pool.take().unwrap().bodies.capacity() > 0);
-        assert_eq!(pool.take().unwrap().bodies.capacity(), 0);
-        assert!(pool.take().is_none());
+        POOL.with_borrow_mut(Vec::clear);
+        large().give_back();
+        large().give_back();
+        Arena::take().give_back();
+        assert!(Arena::take().bodies.capacity() > 0);
+        assert_eq!(Arena::take().bodies.capacity(), 0);
     }
 }

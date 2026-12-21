@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The run's error when the response outgrows the arena's `u32` offsets
+const TOO_LARGE: &[u8] =
+    br#"{"message":"The response is too large","extensions":{"code":"INTERNAL_SERVER_ERROR"}}"#;
+
 #[inline]
 pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
     match cell {
@@ -27,7 +31,7 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
 
 impl<'p, 's> OperationRun<'p, 's> {
     /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
-    /// the client wants them), see `Completion`.
+    /// the client wants them), see `Completion`; only `TooLarge` adds its own.
     pub fn complete(&mut self, ticket: Ticket, body: Bytes) -> Completion {
         self.complete_ref(ticket, &body)
     }
@@ -42,38 +46,37 @@ impl<'p, 's> OperationRun<'p, 's> {
             Some(ctx) if group.has_copies() => ctx.class,
             _ => r.class,
         };
-        let done = match parse_body(
+        self.arena.full = false;
+        let parsed = parse_body(
             &mut self.arena,
             &program.classes,
             &program.widths,
             class,
             body,
         )
-        .and_then(|parsed| readable_errors(parsed, body))
-        {
-            // no data and no errors isn't a GraphQL response
-            Some(parsed)
-                if parsed.errors_range.is_none()
-                    && matches!(parsed.data, Cell::Missing | Cell::Null) =>
-            {
-                Completion::Invalid
-            }
-            Some(parsed) => {
-                // no data at all: the subgraph's errors say why, the nulls it leaves are theirs
+        .and_then(|parsed| readable_errors(parsed, body));
+        let done = parsed
+            .and_then(|parsed| {
                 if matches!(parsed.data, Cell::Missing | Cell::Null) {
+                    // Without data, the subgraph must supply errors explaining the nulls.
+                    parsed.errors_range?;
                     self.request_failed(i);
+                } else {
+                    self.merge(i, group, parsed.data)?;
                 }
-                self.merge(i, group, parsed.data);
-                Completion::Done {
+                Some(Completion::Done {
                     errors: parsed.errors_range,
                     extensions: parsed.extensions_range,
+                })
+            })
+            .unwrap_or_else(|| {
+                self.request_failed(i);
+                if !self.arena.full {
+                    return Completion::Invalid;
                 }
-            }
-            None => Completion::Invalid,
-        };
-        if matches!(done, Completion::Invalid) {
-            self.request_failed(i);
-        }
+                self.error(TOO_LARGE);
+                Completion::TooLarge
+            });
         self.finish_part(i);
         done
     }
@@ -93,6 +96,10 @@ impl<'p, 's> OperationRun<'p, 's> {
             .map(|p| p.data)
             .filter(|d| matches!(d, Cell::Object { .. }))
         else {
+            // too large to keep: its fields are left null, not without an error
+            if self.arena.full {
+                self.error(TOO_LARGE);
+            }
             return;
         };
         self.root = match self.root {
@@ -130,20 +137,23 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.buffers.failed = true;
     }
 
-    pub(super) fn merge(&mut self, i: u32, group: Group, data: Cell) {
+    /// Merges `data` of request `i` where it goes. `None` when a copy doesn't fit the arena:
+    /// then nothing is written, as merges wait for every copy.
+    fn merge(&mut self, i: u32, group: Group, data: Cell) -> Option<()> {
         let program = self.program;
+        let widths = &program.widths[..];
         let r = &program.requests[i as usize];
         let Cell::Object {
             first: data_first, ..
         } = data
         else {
-            return;
+            return Some(());
         };
         match &r.kind {
             RequestKind::Root => {
                 if self.root == Cell::Missing {
                     self.root = data;
-                } else if let Some(v) = self.arena.merge(&program.widths, self.root, data) {
+                } else if let Some(v) = self.arena.merge(widths, self.root, data) {
                     self.root = v;
                 }
             }
@@ -151,18 +161,25 @@ impl<'p, 's> OperationRun<'p, 's> {
                 let mut found = std::mem::take(&mut self.buffers.found);
                 found.clear();
                 self.walk(path, &mut found);
-                // one answer for a few places: each one after the first gets its own nested
-                // objects when a `@fromContext` request may write under them (see `Entities`)
-                let has_ctx = found.len() > 1 && program.requests.iter().any(|r| r.ctx.is_some());
-                for (n, &cell) in found.iter().enumerate() {
-                    let data = if has_ctx && n > 0 {
-                        self.arena.deep_copy(&program.widths, data)
-                    } else {
-                        data
-                    };
-                    let _ = self.arena.merge(&program.widths, cell, data);
-                }
                 self.buffers.found = found;
+                let (arena, found) = (&mut self.arena, &mut self.buffers.found);
+                // one answer for a few places: each one after the first gets its own nested
+                // objects when a `@fromContext` request may write under them (see `Entities`),
+                // copied after the places
+                let places = found.len();
+                if program.has_ctx {
+                    for _ in 1..places {
+                        found.push(arena.deep_copy(widths, data)?);
+                    }
+                }
+                let (targets, copies) = found.split_at(places);
+                // without copies every place gets `data` itself
+                let sources = std::iter::once(data)
+                    .chain(copies.iter().copied())
+                    .chain(std::iter::repeat(data));
+                for (&target, source) in targets.iter().zip(sources) {
+                    let _ = arena.merge(widths, target, source);
+                }
             }
             RequestKind::Entities(aliases) => {
                 // with @fromContext values the targets are per wave and alias, see
@@ -173,6 +190,18 @@ impl<'p, 's> OperationRun<'p, 's> {
                     Some(_) => (group.first_wave(), 1),
                     None => (0, 1),
                 };
+                let RunBuffers {
+                    targets,
+                    merged,
+                    staged,
+                    ..
+                } = &mut self.buffers;
+                let alias_targets = &targets[i as usize];
+                let arena = &mut self.arena;
+                // only an alias that copies can fail midway: then the merges wait in `staged`
+                // until every copy is made
+                let stage = aliases.iter().any(|a| a.copy_shared);
+                staged.clear();
                 for k in 0..copies * n {
                     let (a, alias) = (k % n, &aliases[k % n]);
                     let at = if r.ctx.is_some() {
@@ -180,7 +209,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                     } else {
                         a
                     };
-                    let Some(targets) = self.buffers.targets[i as usize].get(at) else {
+                    let Some(targets) = alias_targets.get(at) else {
                         continue;
                     };
                     let field = if copies > 1 {
@@ -188,39 +217,48 @@ impl<'p, 's> OperationRun<'p, 's> {
                     } else {
                         alias.field as u32
                     };
-                    let list = self.arena.cells[(data_first + field) as usize];
-                    let Cell::List { start, len } = list else {
+                    let Cell::List { start, len } = arena.cells[(data_first + field) as usize]
+                    else {
                         continue;
                     };
-                    let width = program.widths[alias.class as usize];
+                    let width = widths[alias.class as usize];
                     // an item that goes to a few objects (same key) gets its nested objects
                     // copied for all but the first, when later writes under them differ per
                     // place (see `Alias::copy_shared`)
-                    let mut seen = if alias.copy_shared {
-                        vec![false; len as usize]
-                    } else {
-                        Vec::new()
-                    };
+                    merged.clear();
+                    if alias.copy_shared {
+                        merged.resize(len as usize, false);
+                    }
                     for &(target, idx) in targets {
                         if idx >= len {
                             continue;
                         }
-                        let mut item = self.arena.items[(start + idx) as usize];
-                        if let Some(seen) = seen.get_mut(idx as usize) {
-                            if std::mem::replace(seen, true) {
-                                item = self.arena.deep_copy(&program.widths, item);
-                            }
+                        let mut item = arena.items[(start + idx) as usize];
+                        if merged
+                            .get_mut(idx as usize)
+                            .is_some_and(|merged| std::mem::replace(merged, true))
+                        {
+                            item = arena.deep_copy(widths, item)?;
                         }
-                        if let Cell::Object { first, class } = item {
-                            if class == alias.class && first != target {
-                                self.arena
-                                    .merge_object(&program.widths, width, target, first);
-                            }
+                        let Cell::Object { first, class } = item else {
+                            continue;
+                        };
+                        if class != alias.class || first == target {
+                            continue;
+                        }
+                        if stage {
+                            staged.push((width, target, first));
+                        } else {
+                            arena.merge_object(widths, width, target, first);
                         }
                     }
                 }
+                for &(width, target, first) in staged.iter() {
+                    arena.merge_object(widths, width, target, first);
+                }
             }
         }
+        Some(())
     }
 
     pub(super) fn add_error(&mut self, i: u32, message: &str) {
@@ -253,13 +291,18 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// No root data: the root fields are written as missing (null, or nothing when skipped)
     pub(crate) fn ensure_root(&mut self) {
-        if !matches!(self.root, Cell::Object { .. }) {
-            let class = self.program.root_class;
-            let first = self
-                .arena
-                .object(self.program.widths[class as usize] as usize);
-            self.root = Cell::Object { class, first };
+        if self.root != Cell::Missing {
+            return;
         }
+        let class = self.program.root_class;
+        let width = self.program.widths[class as usize] as usize;
+        let Some(first) = self.arena.object(width) else {
+            // `data` is written as null; once, however often this is called
+            self.root = Cell::Null;
+            self.error(TOO_LARGE);
+            return;
+        };
+        self.root = Cell::Object { class, first };
     }
 
     /// `finish_with`, with the fields `rejected` marks written as null. Also gives the errors

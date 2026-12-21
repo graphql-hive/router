@@ -24,6 +24,7 @@ use crate::executor::execution::demand_control::{
     estimate_actual_subgraph_response_cost_with_compiled_plan, CompiledActualCostPlan,
     DemandControlExecutionContext,
 };
+use crate::executor::execution::entity_reuse::SourceObject;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::executors::common::{
@@ -249,6 +250,8 @@ pub enum Completion {
     },
     /// Not JSON, or neither data nor errors: nothing merged
     Invalid,
+    /// Too large for the response's `u32` offsets: nothing merged, and the run has its error
+    TooLarge,
 }
 
 pub struct OperationRun<'p, 's> {
@@ -295,8 +298,8 @@ pub struct RunBuffers {
     /// are theirs, they get no error of their own
     pub(crate) failed_requests: Vec<u32>,
     pub(crate) seen: FxMap<u64, u32>,
-    /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
-    pub(crate) sources: FxMap<u64, u64>,
+    /// Entity reuse: source objects by representation fingerprint
+    pub(crate) sources: FxMap<u64, SourceObject>,
     pub(crate) reuse_found: Vec<Cell>,
     /// Requests sent in parts (one per group of @fromContext values): (request, group) of
     /// each ticket past the requests, see `request_of`
@@ -306,6 +309,10 @@ pub struct RunBuffers {
     pub(crate) found: Vec<Cell>,
     frontier: Vec<Cell>,
     next: Vec<Cell>,
+    /// Merging an alias's entities: per entity, whether it went to a place already
+    merged: Vec<bool>,
+    /// Entity merges waiting for every copy: (width, target block, source block)
+    staged: Vec<(u16, u32, u32)>,
 }
 
 impl RunBuffers {
@@ -320,10 +327,8 @@ impl RunBuffers {
         self.waiting_on.clear();
         // Keep the per-alias allocations for the next run. The pool charges
         // their capacities against its byte budget even when they are empty.
-        for aliases in &mut self.targets {
-            for targets in aliases {
-                targets.clear();
-            }
+        for targets in self.targets.iter_mut().flatten() {
+            targets.clear();
         }
         self.errors.clear();
         self.error_count = 0;
@@ -338,39 +343,40 @@ impl RunBuffers {
         self.found.clear();
         self.frontier.clear();
         self.next.clear();
+        self.merged.clear();
+        self.staged.clear();
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
+        fn vec<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
         // a map's slot is its entry plus a control byte
-        let map = |cap: usize, entry: usize| cap * (entry + 1);
-        let targets: usize = self
-            .targets
-            .iter()
-            .map(|aliases| {
-                aliases.capacity() * size_of::<Vec<(u32, u32)>>()
-                    + aliases.iter().map(Vec::capacity).sum::<usize>() * size_of::<(u32, u32)>()
-            })
-            .sum();
-        let cells = self.found.capacity()
-            + self.frontier.capacity()
-            + self.next.capacity()
-            + self.reuse_found.capacity();
-        self.errors.capacity()
-            + cells * size_of::<Cell>()
-            + map(self.seen.capacity(), size_of::<(u64, u32)>())
-            + map(self.sources.capacity(), size_of::<(u64, u64)>())
-            + self.targets.capacity() * size_of::<Vec<Vec<(u32, u32)>>>()
-            + targets
-            + self.var_spans.capacity() * size_of::<Option<(u32, u32)>>()
-            + (self.values.capacity() + self.cond_ok.capacity() + self.cond_vars.capacity())
-                * size_of::<bool>()
-            + self.state.capacity() * size_of::<RequestState>()
-            + (self.failed_requests.capacity()
-                + self.effective_blocks.capacity()
-                + self.waiting_on.capacity()
-                + self.parts_left.capacity())
-                * size_of::<u32>()
-            + self.parts.capacity() * size_of::<(u32, Group)>()
+        fn map<K, V, S>(m: &HashMap<K, V, S>) -> usize {
+            m.capacity() * (size_of::<(K, V)>() + 1)
+        }
+        vec(&self.targets)
+            + self.targets.iter().map(vec).sum::<usize>()
+            + self.targets.iter().flatten().map(vec).sum::<usize>()
+            + vec(&self.var_spans)
+            + vec(&self.values)
+            + vec(&self.cond_ok)
+            + vec(&self.cond_vars)
+            + vec(&self.effective_blocks)
+            + vec(&self.state)
+            + vec(&self.waiting_on)
+            + vec(&self.errors)
+            + vec(&self.failed_requests)
+            + map(&self.seen)
+            + map(&self.sources)
+            + vec(&self.reuse_found)
+            + vec(&self.parts)
+            + vec(&self.parts_left)
+            + vec(&self.found)
+            + vec(&self.frontier)
+            + vec(&self.next)
+            + vec(&self.merged)
+            + vec(&self.staged)
     }
 }
 

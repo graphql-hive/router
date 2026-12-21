@@ -1,22 +1,62 @@
 //! Entity representations: what goes into an entity request's `representations`, read from
 //! the store cell by cell, each distinct entity once.
 
+use crate::executor::execution::entity_reuse::SourceObject;
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::response::storage::{Arena, Cell, Span};
-use crate::fast_exec::program::{Alias, RepresentationField, RepresentationTemplate, NO_FIELD};
+use crate::fast_exec::program::{
+    Alias, RepresentationField, RepresentationTemplate, Reuse, NO_FIELD,
+};
 
+/// How to fill an entity target.
 #[derive(Clone, Copy)]
-enum Match {
-    Source(u64),
-    Sent(u32),
+enum Action<'a> {
+    /// Copied from an object the response already has
+    Copy(&'a Reuse, SourceObject),
+    /// Sent as the representation at this index
+    Send(u32),
 }
 
-// Repeated parsed subtrees share immutable scalar spans. Match all inputs,
-// including the type, before bypassing representation hashing and lookup.
+/// The cells of an entity that decide its representation: `__typename` and up to three scalar
+/// key fields (repeating `__typename` when there are fewer). Repeated parsed subtrees share
+/// immutable scalar spans, so equal inputs skip hashing and lookup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Inputs([Span; 4]);
 
+const _: () = assert!(Inputs::CACHE_SIZE.is_power_of_two());
+
 impl Inputs {
+    /// Recent inputs kept, by `slot`. A power of two.
+    const CACHE_SIZE: usize = 16;
+    /// Fewer targets than this aren't worth reading the inputs of
+    const MIN_TARGETS: usize = 16;
+
+    /// The cells to compare for the alias's entities, `None` when its reps aren't that simple
+    fn slots(reps: &[RepresentationTemplate], typename: u16, targets: usize) -> Option<[u16; 4]> {
+        if targets < Self::MIN_TARGETS || typename == NO_FIELD {
+            return None;
+        }
+        let [rep] = reps else {
+            return None;
+        };
+        if !(1..=3).contains(&rep.fields.len()) {
+            return None;
+        }
+        let mut slots = [typename; 4];
+        for (slot, f) in slots[1..].iter_mut().zip(&rep.fields) {
+            let scalar = f.field != NO_FIELD
+                && f.fallbacks.is_empty()
+                && f.fields.is_empty()
+                && f.on.is_empty()
+                && !f.typename;
+            if !scalar {
+                return None;
+            }
+            *slot = f.field;
+        }
+        Some(slots)
+    }
+
     fn read(arena: &Arena, first: u32, slots: &[u16; 4]) -> Option<Self> {
         let get = |i: u16| match arena.cells[(first + i as u32) as usize] {
             Cell::Raw(span) => Some(span),
@@ -31,7 +71,8 @@ impl Inputs {
     }
 
     fn slot(self) -> usize {
-        (self.0[1].start.wrapping_mul(0x9e3779b9) >> 28) as usize
+        let hash = self.0[1].start.wrapping_mul(0x9e3779b9);
+        (hash >> (u32::BITS - Self::CACHE_SIZE.ilog2())) as usize
     }
 }
 
@@ -54,133 +95,135 @@ impl OperationRun<'_, '_> {
                 self.walk(path, &mut found);
             }
         }
-        let mut count = 0u32;
         let typename = self.program.classes[alias.class as usize].typename;
         // never once something failed: what's in the response may be missing or partial
         let reuse = alias.reuse.as_deref().filter(|_| !self.buffers.failed);
         if let Some(reuse) = reuse {
             self.index_sources(alias, reuse);
         }
-        let mut recent = [None; 16];
-        let slots = match &*alias.reps {
-            [rep]
-                if found.len() >= 16
-                    && typename != NO_FIELD
-                    && (1..=3).contains(&rep.fields.len())
-                    && rep.fields.iter().all(|f| {
-                        f.field != NO_FIELD
-                            && f.fallbacks.is_empty()
-                            && f.fields.is_empty()
-                            && f.on.is_empty()
-                            && !f.typename
-                    }) =>
-            {
-                let mut slots = [typename; 4];
-                for (to, f) in slots[1..].iter_mut().zip(&rep.fields) {
-                    *to = f.field;
-                }
-                Some(slots)
-            }
-            _ => None,
-        };
+        let slots = Inputs::slots(&alias.reps, typename, found.len());
+        let mut recent = [None; Inputs::CACHE_SIZE];
         for &cell in &found {
             let Cell::Object { first, .. } = cell else {
                 continue;
             };
-            let inputs = slots
-                .as_ref()
-                .and_then(|s| Inputs::read(&self.arena, first, s));
-            if let Some(key) = inputs {
-                if let Some((saved, action)) = recent[key.slot()] {
-                    if key == saved {
-                        match action {
-                            Match::Source(at) => self.copy_source(reuse.unwrap(), first, at),
-                            Match::Sent(idx) => targets.push((first, idx)),
-                        }
+            let key = slots
+                .and_then(|s| Inputs::read(&self.arena, first, &s))
+                .map(|inputs| (inputs, inputs.slot()));
+            let hit = key.and_then(|(inputs, slot)| match recent[slot] {
+                Some((saved, action)) if saved == inputs => Some(action),
+                _ => None,
+            });
+            let action = match hit {
+                Some(action) => action,
+                None => {
+                    let Some(action) = self.target_action(alias, reuse, typename, first, body)
+                    else {
                         continue;
+                    };
+                    if let Some((inputs, slot)) = key {
+                        recent[slot] = Some((inputs, action));
                     }
+                    action
                 }
-            }
-            let name = self.typename(first, typename);
-            let (r, named) = match name.map(|n| rep_by_name(&alias.reps, n)) {
-                Some(Some((r, k))) => (r, Some(k)),
-                None if alias.reps.len() == 1 => (0, None),
-                _ => continue,
             };
-            let rep = &alias.reps[r];
-            if !self.conditions_met(&rep.when) {
-                continue; // everything its type is asked here is switched off
+            match action {
+                Action::Copy(reuse, from) => self.copy_from_source(reuse, first, from),
+                Action::Send(index) => targets.push((first, index)),
             }
-            // a duplicate is found by a hash of its cells, before writing anything
-            let seed = match (named, typename) {
-                (Some(k), _) => named_seed(r, k),
-                (None, NO_FIELD) => mix_cell(&self.arena, r as u64, Cell::Missing),
-                (None, t) => mix_cell(
-                    &self.arena,
-                    r as u64,
-                    self.arena.cells[(first + t as u32) as usize],
-                ),
-            };
-            let Some(h) = self.fingerprint(&rep.fields, first, seed) else {
-                continue;
-            };
-            if let Some(reuse) = reuse {
-                if let Some(&at) = self.buffers.sources.get(&h) {
-                    if let Some(key) = inputs {
-                        recent[key.slot()] = Some((key, Match::Source(at)));
-                    }
-                    self.copy_source(reuse, first, at);
-                    continue;
-                }
-            }
-            if let Some(&idx) = self.buffers.seen.get(&h) {
-                if let Some(key) = inputs {
-                    recent[key.slot()] = Some((key, Match::Sent(idx)));
-                }
-                targets.push((first, idx));
-                continue;
-            }
-            let start = body.len();
-            if count > 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(b"{\"__typename\":");
-            if !rep.send_as.is_empty() {
-                body.extend_from_slice(&rep.send_as);
-            } else if typename != NO_FIELD
-                && self.arena.cells[(first + typename as u32) as usize] != Cell::Missing
-            {
-                let tn = self.arena.cells[(first + typename as u32) as usize];
-                write_cell_raw(&self.arena, tn, body);
-            } else if rep.types.len() == 1 {
-                crate::fast_exec::program::json_string(body, self.schema.type_name(rep.types[0]));
-            } else {
-                body.truncate(start);
-                continue;
-            }
-            if !self.write_fields(&rep.fields, first, body, true) {
-                body.truncate(start);
-                continue;
-            }
-            body.push(b'}');
-            self.buffers.seen.insert(h, count);
-            if let Some(key) = inputs {
-                recent[key.slot()] = Some((key, Match::Sent(count)));
-            }
-            targets.push((first, count));
-            count += 1;
         }
         self.buffers.found = found;
-        count
+        self.buffers.seen.len() as u32
     }
 
+    /// What the target at `first` comes to: copied from a reuse source, a representation
+    /// already sent, or a new one written into `body`. `None` when it
+    /// can't be sent (its rep is off, or it can't be named or misses a key field).
     #[inline]
-    fn copy_source(&mut self, reuse: &crate::fast_exec::program::Reuse, first: u32, at: u64) {
-        let source = &reuse.sources[(at >> 32) as usize];
-        for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
-            self.arena.cells[(first + to as u32) as usize] =
-                self.arena.cells[(at as u32 + cell as u32) as usize];
+    fn target_action<'a>(
+        &mut self,
+        alias: &Alias,
+        reuse: Option<&'a Reuse>,
+        typename: u16,
+        first: u32,
+        body: &mut Vec<u8>,
+    ) -> Option<Action<'a>> {
+        let (r, named) = match self.typename(first, typename) {
+            Some(name) => {
+                let (r, k) = rep_by_name(&alias.reps, name)?;
+                (r, Some(k))
+            }
+            None if alias.reps.len() == 1 => (0, None),
+            None => return None,
+        };
+        let rep = &alias.reps[r];
+        if !self.conditions_met(&rep.when) {
+            return None; // everything its type is asked here is switched off
         }
+        // a duplicate is found by a hash of its cells, before writing anything
+        let seed = match (named, typename) {
+            (Some(k), _) => named_seed(r, k),
+            (None, NO_FIELD) => mix_cell(&self.arena, r as u64, Cell::Missing),
+            (None, t) => mix_cell(
+                &self.arena,
+                r as u64,
+                self.arena.cells[(first + t as u32) as usize],
+            ),
+        };
+        let h = self.fingerprint(&rep.fields, first, seed)?;
+        if let Some(reuse) = reuse {
+            if let Some(&from) = self.buffers.sources.get(&h) {
+                return Some(Action::Copy(reuse, from));
+            }
+        }
+        if let Some(&index) = self.buffers.seen.get(&h) {
+            return Some(Action::Send(index));
+        }
+        let index = self.buffers.seen.len() as u32;
+        if !self.write_representation(rep, typename, first, index > 0, body) {
+            return None;
+        }
+        self.buffers.seen.insert(h, index);
+        Some(Action::Send(index))
+    }
+
+    /// Writes `{"__typename":…,<fields>}` for the entity at `first`, after a comma when
+    /// `comma`. Writes nothing and returns `false` when it can't name the type or a key field
+    /// is missing.
+    fn write_representation(
+        &self,
+        rep: &RepresentationTemplate,
+        typename: u16,
+        first: u32,
+        comma: bool,
+        body: &mut Vec<u8>,
+    ) -> bool {
+        let start = body.len();
+        if comma {
+            body.push(b',');
+        }
+        body.extend_from_slice(b"{\"__typename\":");
+        let own = (typename != NO_FIELD)
+            .then(|| self.arena.cells[(first + typename as u32) as usize])
+            .filter(|&cell| cell != Cell::Missing);
+        let named = if !rep.send_as.is_empty() {
+            body.extend_from_slice(&rep.send_as);
+            true
+        } else if let Some(cell) = own {
+            write_cell_raw(&self.arena, cell, body);
+            true
+        } else if let [ty] = *rep.types {
+            crate::fast_exec::program::json_string(body, self.schema.type_name(ty));
+            true
+        } else {
+            false
+        };
+        if !named || !self.write_fields(&rep.fields, first, body, true) {
+            body.truncate(start);
+            return false;
+        }
+        body.push(b'}');
+        true
     }
 
     /// The value of rep field `f` in the object at `first`: its own cell, else the first of

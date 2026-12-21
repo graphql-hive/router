@@ -49,30 +49,70 @@ impl Arena {
     }
 
     /// `cell` with nested blocks of its own: for a value merged into two objects that get
-    /// different values under it later (a `@fromContext` value from each one's ancestors)
+    /// different values under it later (a `@fromContext` value from each one's ancestors).
+    /// `None` when it doesn't fit the arena: it only appends, so what's stored is unchanged.
     #[cold]
-    pub fn deep_copy(&mut self, widths: &[u16], cell: Cell) -> Cell {
-        match cell {
+    pub fn deep_copy(&mut self, widths: &[u16], cell: Cell) -> Option<Cell> {
+        Some(match cell {
             Cell::Object { class, first } => {
                 let width = widths[class as usize] as u32;
-                let copy = self.object(width as usize);
+                let copy = self.object(width as usize)?;
                 for i in 0..width {
-                    let c = self.deep_copy(widths, self.cells[(first + i) as usize]);
+                    let c = self.deep_copy(widths, self.cells[(first + i) as usize])?;
                     self.cells[(copy + i) as usize] = c;
                 }
                 Cell::Object { class, first: copy }
             }
             Cell::List { start, len } => {
-                let copy = self.items.len() as u32;
-                self.items
-                    .resize(self.items.len() + len as usize, Cell::Missing);
+                let copy = self.item_run(len as usize)?;
                 for i in 0..len {
-                    let c = self.deep_copy(widths, self.items[(start + i) as usize]);
+                    let c = self.deep_copy(widths, self.items[(start + i) as usize])?;
                     self.items[(copy + i) as usize] = c;
                 }
                 Cell::List { start: copy, len }
             }
             other => other,
-        }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_copies_own_their_nested_blocks() {
+        let widths = [1, 1];
+        let mut arena = Arena::default();
+        let inner = arena.object(1).unwrap();
+        arena.cells[inner as usize] = Cell::True;
+        let list = arena.item_run(1).unwrap();
+        arena.items[list as usize] = Cell::Object {
+            class: 1,
+            first: inner,
+        };
+        let outer = arena.object(1).unwrap();
+        arena.cells[outer as usize] = Cell::List {
+            start: list,
+            len: 1,
+        };
+        let source = Cell::Object {
+            class: 0,
+            first: outer,
+        };
+        let Some(Cell::Object { first, .. }) = arena.deep_copy(&widths, source) else {
+            panic!("no copy");
+        };
+        let Cell::List { start, len: 1 } = arena.cells[first as usize] else {
+            panic!("no list");
+        };
+        assert_ne!(start, list);
+        let Cell::Object { first: copied, .. } = arena.items[start as usize] else {
+            panic!("no item");
+        };
+        assert_ne!(copied, inner);
+        // a write under the copy leaves the source alone
+        arena.cells[copied as usize] = Cell::False;
+        assert_eq!(arena.cells[inner as usize], Cell::True);
     }
 }

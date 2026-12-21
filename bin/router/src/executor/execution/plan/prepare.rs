@@ -234,49 +234,48 @@ impl<'p, 's> OperationRun<'p, 's> {
             return;
         }
         let Some((head, rest)) = prefix.split_first() else {
-            self.step(self.root, last.on, last.field, out);
+            self.step(self.root, *last, out);
             return;
         };
         let mut frontier = std::mem::take(&mut self.buffers.frontier);
         let mut next = std::mem::take(&mut self.buffers.next);
         frontier.clear();
-        self.step(self.root, head.on, head.field, &mut frontier);
+        self.step(self.root, *head, &mut frontier);
         for step in rest {
             if frontier.is_empty() {
                 break;
             }
             next.clear();
             for &cell in &frontier {
-                self.step(cell, step.on, step.field, &mut next);
+                self.step(cell, *step, &mut next);
             }
             std::mem::swap(&mut frontier, &mut next);
         }
         // step already flattens the result. Write the widest level directly
         // to the destination instead of building and copying another frontier.
         for &cell in &frontier {
-            self.step(cell, last.on, last.field, out);
+            self.step(cell, *last, out);
         }
         self.buffers.frontier = frontier;
         self.buffers.next = next;
     }
 
-    fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
+    fn step(&self, cell: Cell, step: Step, out: &mut Vec<Cell>) {
         match cell {
             Cell::Object { class, first } => {
-                if on != NO_SET {
+                if step.on != NO_SET {
                     let tn = self.typename(first, self.program.classes[class as usize].typename);
-                    let names = &self.program.type_sets[on as usize];
+                    let names = &self.program.type_sets[step.on as usize];
                     if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
                         return;
                     }
                 }
-                let v = self.arena.cells[(first + field as u32) as usize];
+                let v = self.arena.cells[(first + step.field as u32) as usize];
                 flatten(&self.arena, v, out);
             }
             Cell::List { start, len } => {
-                for i in 0..len {
-                    let item = self.arena.items[(start + i) as usize];
-                    self.step(item, on, field, out);
+                for &item in self.arena.list(start, len) {
+                    self.step(item, step, out);
                 }
             }
             _ => {}

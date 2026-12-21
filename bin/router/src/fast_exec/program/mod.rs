@@ -41,8 +41,11 @@ pub struct ExecutionProgram {
     pub widths: Vec<u16>,
     pub root_class: u32,
     pub requests: Vec<RequestTemplate>,
+    /// Some request has @fromContext values: a root query's answer merged at a few places gets
+    /// its own nested objects at each (as `Alias::copy_shared` does for entities)
+    pub has_ctx: bool,
     pub layouts: Vec<ObjectLayout>,
-    /// For an object field: the layout per concrete type of its value
+    /// For an object field (`EntryKind::Object`): the layout per concrete type of its value
     pub children: Vec<Children>,
     pub root_layout: u32,
     pub root_ty: TypeId,
@@ -50,7 +53,7 @@ pub struct ExecutionProgram {
     pub vars: Vec<Var>,
     /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
     pub conds: Vec<Box<[(u16, bool)]>>,
-    /// Enum values, by `FieldLayout::child` of an enum leaf
+    /// Enum values, by the id of an enum leaf's `EntryKind::Enum`
     pub enums: Vec<Box<[Box<[u8]>]>>,
     pub mutation: bool,
     pub subscription: bool,
@@ -179,7 +182,7 @@ pub struct Key {
 }
 
 impl Key {
-    fn new(name: &str, child: u32, cell: usize) -> Key {
+    pub(crate) fn new(name: &str, child: u32, cell: usize) -> Key {
         let mut quoted = Vec::with_capacity(name.len() + 2);
         quoted.push(b'"');
         quoted.extend_from_slice(name.as_bytes());
@@ -610,6 +613,7 @@ fn build_inner(
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
         classes,
         root_class,
+        has_ctx: reqs.iter().any(|r| r.ctx.is_some()),
         requests: reqs,
         layouts: b.layouts,
         children: b.children,

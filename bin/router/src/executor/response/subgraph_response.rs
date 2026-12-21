@@ -372,6 +372,7 @@ impl<'a> SubgraphResponse<'a> {
 
 use crate::executor::response::storage::{Arena, Cell, Span, NO_GUESS};
 use crate::fast_exec::program::{Key, StoreClass, NO_CLASS};
+use std::ops::Range;
 
 /// A body deeper than this is rejected
 const MAX_DEPTH: u32 = 250;
@@ -420,8 +421,7 @@ pub fn parse_body(
     class: u32,
     body: &Bytes,
 ) -> Option<ParsedSubgraphBody> {
-    let index = arena.bodies.len() as u32;
-    arena.bodies.push(body.clone());
+    let index = arena.add_body(body.clone())?;
     let scratch_len = arena.scratch.len();
     let mut parser = Parser {
         input: body,
@@ -431,7 +431,7 @@ pub fn parse_body(
         widths,
         arena,
         body: index,
-        records: (body.len() >= 4096).then(|| Box::new([None; 32])),
+        records: (body.len() >= 4096).then(|| Box::new([const { None }; 32])),
         compare_left: body.len().saturating_mul(2),
     };
     let parsed = parser.response(class);
@@ -469,32 +469,18 @@ fn first_special_offset(chunk: u64) -> usize {
     ((quote | backslash | control).trailing_zeros() / 8) as usize
 }
 
-#[derive(Clone, Copy)]
-struct Record {
+/// A parsed object, to copy when the same JSON comes again. Its blocks are contiguous and
+/// point only at each other; they're copied, not shared, as later merges write into them.
+struct Record<'a> {
     class: u32,
     depth: u32,
-    start: usize,
-    end: usize,
-    cells: (usize, usize),
-    items: (usize, usize),
-}
-
-// Objects and finished lists occupy contiguous ranges while parsing a subtree.
-// Only raw scalar spans can be shared: later entity merges mutate both vectors.
-fn duplicate_range(values: &mut Vec<Cell>, (start, end): (usize, usize), cells: u32, items: u32) {
-    let mark = values.len();
-    values.extend_from_within(start..end);
-    for cell in &mut values[mark..] {
-        match cell {
-            Cell::Object { first, .. } => *first += cells,
-            Cell::List { start, len } if *len != 0 => *start += items,
-            _ => {}
-        }
-    }
+    json: &'a [u8],
+    cells: Range<usize>,
+    items: Range<usize>,
 }
 
 struct Parser<'a, 'p> {
-    records: Option<Box<[Option<Record>; 32]>>,
+    records: Option<Box<[Option<Record<'a>>; 32]>>,
     compare_left: usize,
     input: &'a [u8],
     pos: usize,
@@ -673,22 +659,15 @@ impl Parser<'_, '_> {
         let prefix = load_padded_u64_le(self.input, start)
             ^ load_padded_u64_le(self.input, start + 8).rotate_left(17);
         let slot = ((prefix ^ class as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
-        if let Some(r) = self.records.as_ref()?[slot] {
-            let len = r.end - r.start;
-            if r.class == class && r.depth == self.depth && len <= self.compare_left {
-                // Bound failed comparisons even for long, almost identical prefixes.
-                self.compare_left -= len;
-                if self.input[start..].starts_with(&self.input[r.start..r.end]) {
-                    let cells = (first - r.cells.0) as u32;
-                    let items = (item - r.items.0) as u32;
-                    duplicate_range(&mut self.arena.cells, r.cells, cells, items);
-                    duplicate_range(&mut self.arena.items, r.items, cells, items);
-                    self.pos += len;
-                    return Some(Cell::Object {
-                        class,
-                        first: first as u32,
-                    });
-                }
+        if let Some(r) = self.records.as_ref()?[slot].as_ref().filter(|r| {
+            r.class == class && r.depth == self.depth && r.json.len() <= self.compare_left
+        }) {
+            // failed comparisons are charged too
+            self.compare_left -= r.json.len();
+            if self.input[start..].starts_with(r.json) {
+                let first = self.arena.duplicate(r.cells.clone(), r.items.clone())?;
+                self.pos += r.json.len();
+                return Some(Cell::Object { class, first });
             }
         }
         let result = self.object(class)?;
@@ -696,10 +675,9 @@ impl Parser<'_, '_> {
             self.records.as_mut()?[slot] = Some(Record {
                 class,
                 depth: self.depth,
-                start,
-                end: self.pos,
-                cells: (first, self.arena.cells.len()),
-                items: (item, self.arena.items.len()),
+                json: &self.input[start..self.pos],
+                cells: first..self.arena.cells.len(),
+                items: item..self.arena.items.len(),
             });
         }
         Some(result)
@@ -709,7 +687,7 @@ impl Parser<'_, '_> {
         self.pos += 1;
         let classes = self.classes;
         let c = &classes[class as usize];
-        let first = self.arena.object(c.keys.len());
+        let first = self.arena.object(c.keys.len())?;
         let result = Cell::Object { class, first };
         if self.consume_if_closed(b'}') {
             return Some(result);
@@ -767,7 +745,7 @@ impl Parser<'_, '_> {
     fn string_cell(&mut self) -> Option<Cell> {
         let start = self.pos;
         if self.string()? {
-            return Some(self.unescaped_name(start));
+            return self.unescaped_name(start);
         }
         Some(self.raw_cell(start))
     }
@@ -797,7 +775,7 @@ impl Parser<'_, '_> {
     fn aliased(&mut self, at: usize, value: Cell) {
         // Merging can modify a previously recorded child in place.
         if let Some(records) = &mut self.records {
-            records.fill(None);
+            records.fill_with(|| None);
         }
         match self.arena.merge(self.widths, self.arena.cells[at], value) {
             Some(v) => self.arena.cells[at] = v,
@@ -848,12 +826,7 @@ impl Parser<'_, '_> {
             }
         }
         self.depth -= 1;
-        let start = self.arena.items.len() as u32;
-        let len = (self.arena.scratch.len() - mark) as u32;
-        let arena = &mut *self.arena;
-        arena.items.extend_from_slice(&arena.scratch[mark..]);
-        arena.scratch.truncate(mark);
-        Some(Cell::List { start, len })
+        self.arena.finish_list(mark)
     }
 
     /// Checks a value without keeping it.
@@ -919,10 +892,10 @@ impl Parser<'_, '_> {
     /// everywhere. Others stay as written.
     #[cold]
     #[inline(never)]
-    fn unescaped_name(&mut self, start: usize) -> Cell {
+    fn unescaped_name(&mut self, start: usize) -> Option<Cell> {
         let raw = self.raw_cell(start);
         let Ok(text) = sonic_rs::from_slice::<String>(&self.input[start..self.pos]) else {
-            return raw;
+            return Some(raw);
         };
         let mut chars = text.bytes();
         let name = chars
@@ -930,17 +903,16 @@ impl Parser<'_, '_> {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_');
         if !name {
-            return raw;
+            return Some(raw);
         }
-        let body = self.arena.bodies.len() as u32;
-        self.arena
-            .bodies
-            .push(Bytes::from(format!("\"{text}\"").into_bytes()));
-        Cell::Raw(Span {
+        let body = self
+            .arena
+            .add_body(Bytes::from(format!("\"{text}\"").into_bytes()))?;
+        Some(Cell::Raw(Span {
             body,
             start: 0,
             len: text.len() as u32 + 2,
-        })
+        }))
     }
 
     /// Finds the end of the string at `pos` and moves past its closing quote. Returns where
@@ -1337,6 +1309,7 @@ pub fn object_entries(input: &[u8], f: impl FnMut(&[u8], u32, u32)) -> Option<()
 
 /// `object_entries`, giving where the object ends (just past its closing brace)
 fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<usize> {
+    u32::try_from(input.len()).ok()?;
     let mut arena = Arena::default();
     let mut p = Parser {
         records: None,
@@ -1401,6 +1374,61 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
+
+    /// A cached object is copied with its references moved, and an alias merge drops the cache
+    #[test]
+    fn cached_objects_are_copied_and_alias_merges_drop_them() {
+        use super::{parse_body, Arena, Cell, Key, StoreClass, NO_CLASS, NO_GUESS};
+        use crate::fast_exec::program::NO_FIELD;
+        let class = |keys: Vec<Key>, guesses: u32| StoreClass {
+            keys: keys.into(),
+            typename: NO_FIELD,
+            guesses,
+        };
+        // `child__A` is `child` aliased per type: it shares its cell
+        let classes = [
+            class(vec![Key::new("items", 1, 0)], 0),
+            class(vec![Key::new("child", 2, 0), Key::new("child__A", 2, 0)], 2),
+            class(
+                vec![
+                    Key::new("s", NO_CLASS, 0),
+                    Key::new("n", NO_CLASS, 1),
+                    Key::new("m", NO_CLASS, 2),
+                ],
+                5,
+            ),
+        ];
+        let widths = [1, 2, 3];
+        let child = format!(r#"{{"s":"{}","n":1}}"#, "x".repeat(150));
+        let aliased = format!(r#"{{"child":{child},"child__A":{{"m":2}}}}"#);
+        let plain = format!(r#"{{"child":{child}}}"#);
+        let body = format!(r#"{{"data":{{"items":[{aliased},{plain},{plain}]}}}}"#);
+        let body = bytes::Bytes::from(format!("{body:<4096}"));
+        let mut arena = Arena::default();
+        arena.guesses = vec![NO_GUESS; 9];
+        let parsed = parse_body(&mut arena, &classes, &widths, 0, &body).unwrap();
+        let Cell::Object { first: root, .. } = parsed.data else {
+            panic!("no data");
+        };
+        let Cell::List { start, len: 3 } = arena.cells[root as usize] else {
+            panic!("no items");
+        };
+        let child_of = |n: u32| {
+            let Cell::Object { first, .. } = arena.items[(start + n) as usize] else {
+                panic!("no item");
+            };
+            let Cell::Object { first, .. } = arena.cells[first as usize] else {
+                panic!("no child");
+            };
+            &arena.cells[first as usize..first as usize + 3]
+        };
+        assert_ne!(child_of(0)[2], Cell::Missing);
+        // the child recorded before the alias merge isn't reused with its `m`
+        assert_eq!(child_of(1)[2], Cell::Missing);
+        // the same spans in a block of its own: the copy, not a second parse
+        assert_eq!(child_of(2), child_of(1));
+        assert!(!std::ptr::eq(child_of(2), child_of(1)));
+    }
 
     /// `chunk16` and `scan` against a byte by byte loop, at every offset of mixed inputs
     #[test]
