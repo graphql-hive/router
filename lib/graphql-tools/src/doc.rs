@@ -395,7 +395,7 @@ impl<'a> P<'a> {
 
     fn close(&mut self, c: u8) -> Result<(), String> {
         self.lx.expect(c)?;
-        self.depth = self.depth.saturating_sub(1);
+        self.depth -= 1;
         Ok(())
     }
 
@@ -403,7 +403,8 @@ impl<'a> P<'a> {
         if self.lx.tk == Tk::P(b'{') {
             let pos = self.at();
             let set = self.selection_set()?;
-            return self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
+            self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
+            return Ok(());
         }
         let kind = match self.lx.text() {
             _ if self.lx.tk != Tk::Name => return Err(self.lx.err("expected a definition")),
@@ -423,7 +424,8 @@ impl<'a> P<'a> {
         let vars = self.var_defs()?;
         let dirs = self.directives()?;
         let set = self.selection_set()?;
-        self.push_op(kind, pos, name, vars, dirs, set)
+        self.push_op(kind, pos, name, vars, dirs, set);
+        Ok(())
     }
 
     fn push_op(
@@ -434,7 +436,7 @@ impl<'a> P<'a> {
         vars: Range,
         dirs: Range,
         set: Range,
-    ) -> Result<(), String> {
+    ) {
         self.doc.defs.push(Def::Op(self.doc.ops.len() as u32));
         self.doc.ops.push(Op {
             kind,
@@ -444,7 +446,6 @@ impl<'a> P<'a> {
             dirs,
             set,
         });
-        Ok(())
     }
 
     fn fragment(&mut self) -> Result<(), String> {

@@ -255,35 +255,7 @@ impl<'a> Lex<'a> {
 
     /// Skips a balanced (...) / [...] / {...} group starting at the current token.
     pub fn skip_group(&mut self) {
-        let mut depth = 0i32;
-        loop {
-            match self.tk {
-                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
-                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
-                Tk::Eof => return,
-                _ => {}
-            }
-            self.bump();
-            if depth <= 0 {
-                return;
-            }
-        }
-    }
-
-    /// Skips `@name(args)` directives, returns the byte span they covered.
-    pub fn skip_directives(&mut self) -> (u32, u32) {
-        let start = self.start;
-        let mut end = start;
-        while self.tk == Tk::P(b'@') {
-            self.bump();
-            self.bump();
-            if self.tk == Tk::P(b'(') {
-                self.skip_group_end(&mut end);
-            } else {
-                end = self.prev_end();
-            }
-        }
-        (start as u32, end as u32)
+        self.group_span();
     }
 
     fn skip_group_end(&mut self, end: &mut usize) {

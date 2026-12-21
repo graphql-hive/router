@@ -64,17 +64,6 @@ pub fn validate(schema: &Schema, doc: &Doc, opts: &Options) -> Vec<Error> {
         .iter()
         .flat_map(|e| e.locs.iter().copied())
         .collect();
-    if offs.is_empty() {
-        return v
-            .errors
-            .into_iter()
-            .map(|e| Error {
-                message: e.msg,
-                locations: Vec::new(),
-                code: e.code,
-            })
-            .collect();
-    }
     let pos = positions(doc.src, &offs);
     let mut at = 0;
     v.errors
@@ -1683,10 +1672,7 @@ impl<'x, 'a> V<'x, 'a> {
         let d = self.d;
         for &def in &d.defs {
             let Def::Op(i) = def else { continue };
-            if self
-                .count_depth(cfg, &mut visited, Node::Op(i), None)
-                .is_err()
-            {
+            if self.count_depth(cfg, &mut visited, Node::Op(i), 0).is_err() {
                 self.err(
                     "MAX_DEPTH_EXCEEDED",
                     "Query depth limit exceeded.".into(),
@@ -1701,7 +1687,7 @@ impl<'x, 'a> V<'x, 'a> {
         cfg: &MaxDepth,
         visited: &mut FxMap<&'a str, Visited>,
         node: Node,
-        parent_depth: Option<usize>,
+        mut parent_depth: usize,
     ) -> Result<usize, ()> {
         let d = self.d;
         let check = |n: usize| if n > cfg.n { Err(()) } else { Ok(n) };
@@ -1712,7 +1698,6 @@ impl<'x, 'a> V<'x, 'a> {
                 }
             }
         }
-        let mut parent_depth = parent_depth.unwrap_or(0);
         let mut depth = check(parent_depth)?;
         if let Some(r) = self.node_set(node) {
             for &child in d.set(r) {
@@ -1721,8 +1706,7 @@ impl<'x, 'a> V<'x, 'a> {
                 } else {
                     1
                 };
-                let c =
-                    self.count_depth(cfg, visited, Node::Sel(child), Some(parent_depth + inc))?;
+                let c = self.count_depth(cfg, visited, Node::Sel(child), parent_depth + inc)?;
                 depth = depth.max(c);
             }
         }
@@ -1740,7 +1724,7 @@ impl<'x, 'a> V<'x, 'a> {
         }
         visited.insert(name, Visited::Visiting);
         if let Some(&fi) = self.frags.get(name) {
-            let fd = self.count_depth(cfg, visited, Node::Frag(fi), Some(0))?;
+            let fd = self.count_depth(cfg, visited, Node::Frag(fi), 0)?;
             visited.insert(name, Visited::Counted(fd));
             depth = depth.max(check(parent_depth + fd)?);
         }
@@ -1776,10 +1760,7 @@ impl<'x, 'a> V<'x, 'a> {
         } else {
             self.node_dirs(node)
         };
-        let mut total = 0;
-        if !aliases || own > 0 {
-            total = check(own)?;
-        }
+        let mut total = check(own)?;
         if let Some(r) = self.node_set(node) {
             for &child in d.set(r) {
                 let c = self.count(n, aliases, visited, Node::Sel(child))?;
