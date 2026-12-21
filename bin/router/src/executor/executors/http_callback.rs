@@ -44,10 +44,10 @@ pub struct CallbackSubscription {
 }
 
 impl CallbackSubscription {
-    pub(crate) fn complete(self, errors: Option<Vec<GraphQLError>>) {
+    pub(crate) fn complete(self, failure: Option<CallbackFailure>) {
         let sender = self.sender;
         if let Err(mpsc::error::TrySendError::Full(message)) =
-            sender.try_send(CallbackMessage::Complete { errors })
+            sender.try_send(CallbackMessage::Complete(failure))
         {
             // the subgraph can wait for this callback before answering the subscription post,
             // and the router only starts draining the buffer after that answer
@@ -65,7 +65,18 @@ impl CallbackSubscription {
 #[derive(Debug)]
 pub enum CallbackMessage {
     Next { payload: Bytes },
-    Complete { errors: Option<Vec<GraphQLError>> },
+    Complete(Option<CallbackFailure>),
+}
+
+/// Why an HTTP callback subscription ended unsuccessfully.
+#[derive(Debug, thiserror::Error)]
+pub enum CallbackFailure {
+    /// The subgraph sent GraphQL errors with its completion.
+    #[error("The subgraph completed the subscription with errors")]
+    Operation(Vec<GraphQLError>),
+    /// The router stopped receiving heartbeats from the subgraph.
+    #[error("Subgraph gone due to heartbeat timeout")]
+    HeartbeatTimeout,
 }
 
 pub type CallbackSubscriptionsMap = Arc<DashMap<String, CallbackSubscription>>;
@@ -317,19 +328,14 @@ impl SubgraphExecutor for HttpCallbackSubgraphExecutor {
                             }
                         }
                     }
-                    CallbackMessage::Complete { errors } => {
+                    CallbackMessage::Complete(failure) => {
                         trace!(
                             target: targets::HTTP_CALLBACK,
                             subscription_id,
                             "received complete"
                         );
-                        if let Some(errors) = errors {
-                            if !errors.is_empty() {
-                                yield Ok(SubgraphResponse {
-                                    errors: Some(errors),
-                                    ..Default::default()
-                                });
-                            }
+                        if let Some(failure) = failure {
+                            yield Err(failure.into());
                         }
                         break;
                     }

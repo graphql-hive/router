@@ -8,6 +8,7 @@ use strum::IntoStaticStr;
 use crate::executor::{
     executors::{
         graphql_transport_ws::{status_from_close_code, RetryableClose},
+        http_callback::CallbackFailure,
         multipart_subscribe, sse,
         websocket_client::WsClientError,
     },
@@ -119,6 +120,10 @@ pub enum SubgraphExecutorError {
     #[error("Subgraph stream responded with a not-OK status code '{0}'")]
     #[strum(serialize = "SUBGRAPH_STREAM_STATUS_CODE_NOT_OK")]
     StreamStatusCodeNotOk(StatusCode),
+    /// A failed completion or a lost heartbeat after the callback subscription started.
+    #[error(transparent)]
+    #[strum(serialize = "SUBGRAPH_HTTP_CALLBACK_FAILURE")]
+    HttpCallbackFailure(#[from] CallbackFailure),
     #[error("Subgraph HTTP callback responded with a not-OK status code '{0}'")]
     #[strum(serialize = "SUBGRAPH_HTTP_CALLBACK_STATUS_CODE_NOT_OK")]
     HttpCallbackStatusCodeNotOk(StatusCode),
@@ -162,6 +167,7 @@ impl SubgraphExecutorError {
             }
             // the subgraph, or the connection to it, failed or went away
             Self::RequestFailure(_)
+            | Self::HttpCallbackFailure(CallbackFailure::HeartbeatTimeout)
             | Self::ResponseFailure(_)
             | Self::RequestTimeout(_)
             | Self::RequestSlotTimeout
@@ -214,6 +220,7 @@ impl SubgraphExecutorError {
                 | WsClientError::SubscriptionIdExhausted,
             )
             | Self::MultipartBoundaryParseFailure(_)
+            | Self::HttpCallbackFailure(CallbackFailure::Operation(_))
             | Self::HttpCallbackNoSingle
             | Self::HttpCallbackNotConfigured
             | Self::CostEstimatedTooExpensive => None,

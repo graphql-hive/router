@@ -63,8 +63,8 @@ use crate::executor::{
     },
     execution_context::ExecutionContext,
     executors::{
-        common::SubgraphExecutionRequest, error::SubgraphExecutorError, map::SubgraphExecutorMap,
-        websocket_client::WsClientError,
+        common::SubgraphExecutionRequest, error::SubgraphExecutorError,
+        http_callback::CallbackFailure, map::SubgraphExecutorMap, websocket_client::WsClientError,
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
@@ -446,26 +446,7 @@ pub async fn execute_query_plan<'exec>(
         let body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
                 let mut initial_errors = opts.initial_errors.clone();
-                if let Err(SubgraphExecutorError::WebSocketClientFailure(
-                    WsClientError::Operation(errors),
-                )) = stream_result {
-                    // like errors in a next payload, these already carry their own extensions
-                    initial_errors.extend(errors);
-                    record_errors(&opts.span, None, &initial_errors, initial_errors.len());
-                    let (mut errors, _) = errors_for_client(
-                        None, error_masking_runtime.as_ref().as_ref(), initial_errors,
-                    );
-                    trim_error_paths(&mut errors, &opts.projection_plan);
-                    yield SubscriptionItem::Failure(SubscriptionFailure {
-                        errors,
-                        retryable_close: None,
-                    });
-                    return;
-                }
-                let response = match stream_result.with_plan_context(LazyPlanContext {
-                                subgraph_name: || Some(subgraph_name.to_string()),
-                                affected_path: || None,
-                            }) {
+                let response = match stream_result {
                     Ok(response) => response,
                     // NOTE: I thought about going one way up and having the
                     // PlanSubscriptionOutput.body be a `Result<Vec<u8>, SubgraphExecutorError>`
@@ -479,15 +460,39 @@ pub async fn execute_query_plan<'exec>(
                     // only lets it pick the framing of that last item: a WebSocket client gets
                     // an `error` message, or with `close_on_retryable_error` a close it
                     // reconnects after, instead of the payload.
-                    Err(ref err) => {
-                        // not a fatal error, but stream it and stop.
-                        // it's not fatal because the subgraph might recover and send more
-                        // events if the subgraph error is a network error. but we fail and stop
-                        // just to be on the safe side and avoid infinite error streaming because
-                        // we cannot guarantee that the subgraph will recover and clients might
-                        // simply ignore errors wasting the router's resources
-                        log_plan_execution_error(err);
-                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref()));
+                    Err(err) => {
+                        let retryable_close = err.retryable_close();
+                        match err {
+                            // like errors in a next payload, these already carry their own extensions
+                            SubgraphExecutorError::WebSocketClientFailure(WsClientError::Operation(errors))
+                            | SubgraphExecutorError::HttpCallbackFailure(CallbackFailure::Operation(errors)) => {
+                                initial_errors.extend(errors);
+                            }
+                            SubgraphExecutorError::HttpCallbackFailure(CallbackFailure::HeartbeatTimeout) => {
+                                initial_errors.push(GraphQLError::from_message_and_code(err.to_string(), "SUBGRAPH_GONE"));
+                            }
+                            err => {
+                                // not a fatal error, but stream it and stop.
+                                // it's not fatal because the subgraph might recover and send more
+                                // events if the subgraph error is a network error. but we fail and stop
+                                // just to be on the safe side and avoid infinite error streaming because
+                                // we cannot guarantee that the subgraph will recover and clients might
+                                // simply ignore errors wasting the router's resources
+                                let err = PlanExecutionError::new(err.into(), LazyPlanContext {
+                                    subgraph_name: || Some(subgraph_name.to_string()),
+                                    affected_path: || None,
+                                });
+                                log_plan_execution_error(&err);
+                                yield SubscriptionItem::Failure(SubscriptionFailure::new(&err, error_masking_runtime.as_ref()));
+                                return;
+                            }
+                        }
+                        record_errors(&opts.span, None, &initial_errors, initial_errors.len());
+                        let (mut errors, _) = errors_for_client(
+                            None, error_masking_runtime.as_ref().as_ref(), initial_errors,
+                        );
+                        trim_error_paths(&mut errors, &opts.projection_plan);
+                        yield SubscriptionItem::Failure(SubscriptionFailure { errors, retryable_close });
                         return;
                     }
                 };

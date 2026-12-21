@@ -1,6 +1,6 @@
 use crate::executor::executors::http_callback::{
-    CallbackMessage, CallbackSubscription, CallbackSubscriptionsMap, CALLBACK_PROTOCOL_VERSION,
-    SUBSCRIPTION_PROTOCOL_HEADER,
+    CallbackFailure, CallbackMessage, CallbackSubscription, CallbackSubscriptionsMap,
+    CALLBACK_PROTOCOL_VERSION, SUBSCRIPTION_PROTOCOL_HEADER,
 };
 use crate::executor::executors::subscription_buffer::{try_send_or_drop, SendOutcome};
 use crate::executor::response::graphql_error::GraphQLError;
@@ -207,7 +207,11 @@ fn handle_complete(
     trace!(target: targets::SUBSCRIPTIONS, subscription_id = %subscription_id, "Received complete message");
     drop(subscription);
     if let Some((_, subscription)) = callback_subscriptions.remove(subscription_id) {
-        subscription.complete(errors);
+        subscription.complete(
+            errors
+                .filter(|errors| !errors.is_empty())
+                .map(CallbackFailure::Operation),
+        );
     }
 }
 
@@ -312,7 +316,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             terminal,
-            Some(CallbackMessage::Complete { errors: Some(errors) }) if errors[0].message == "failed"
+            Some(CallbackMessage::Complete(Some(CallbackFailure::Operation(errors)))) if errors[0].message == "failed"
         ));
     }
 }
