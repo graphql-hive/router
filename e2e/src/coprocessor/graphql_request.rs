@@ -941,10 +941,11 @@ mod websocket {
 
         let mut client = RawWebSocketClient::connect(&router).await;
         client.subscribe("1", "{ topProducts { name } }").await;
-        let code = client.close_code().await;
+        let closed = client.until_close().await;
+        assert!(closed.texts.is_empty(), "{closed:?}");
 
         stage_mock.assert_async().await;
-        code
+        closed.code
     }
 
     #[ntex::test]

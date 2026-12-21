@@ -234,10 +234,4 @@ impl RawWebSocketClient {
         .await
         .expect("the router did not close the connection in time")
     }
-
-    /// Reads frames until the router closes the connection. Returns the close code, or `None`
-    /// when the connection ended without a close frame.
-    pub async fn close_code(&mut self) -> Option<u16> {
-        self.until_close().await.code
-    }
 }
