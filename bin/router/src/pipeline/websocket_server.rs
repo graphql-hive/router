@@ -279,7 +279,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
 ///
 /// Waiting for the router to stop borrows the token from the shared state. Polling it takes the
 /// token's mutex, which happens when the connection opens and closes and at each heartbeat
-/// ping, never per message.
+/// ping. Each `subscribe` also checks the token to ignore new operations during shutdown.
 async fn watch_connection(
     state: WsStateRef,
     sink: ws::WsSink,
@@ -425,6 +425,10 @@ async fn handle_text_frame(
             None
         }
         ClientMessage::Subscribe { id, payload } => {
+            if shared_state.server_shutdown.is_cancelled() {
+                return None;
+            }
+
             if let Some(msg) = state.borrow().check_acknowledged() {
                 return Some(msg);
             }

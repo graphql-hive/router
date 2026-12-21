@@ -418,6 +418,7 @@ mod graceful_shutdown_tests {
     }
 
     /// Graceful shutdown waits for the WebSocket close handshake, not for in-flight operations.
+    /// The router must ignore new operations while waiting for the client's close frame.
     #[ntex::test]
     async fn sends_going_away_to_a_connection_with_a_query_in_flight() {
         let subgraphs = TestSubgraphs::builder()
@@ -447,6 +448,7 @@ mod graceful_shutdown_tests {
             let close = client.until_close().await;
             assert_going_away(&close);
             assert!(close.texts.is_empty(), "{close:?}");
+            client.subscribe("2", "{ topProducts { name } }").await;
             assert_eq!(
                 client.next_frame_within(Duration::from_millis(250)).await,
                 None,
@@ -455,6 +457,8 @@ mod graceful_shutdown_tests {
             answer_close(&mut client).await;
         })
         .await;
+
+        assert_eq!(subgraphs.get_requests_log("products").unwrap().len(), 1);
     }
 
     /// Regression test for the class of bug fixed in #1445: `ntex-server` made graceful
