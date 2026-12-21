@@ -389,7 +389,7 @@ fn validate_locations(
 mod tests {
     use super::*;
     use crate::query_planner::{
-        connectors::mapping::Variables,
+        connectors::mapping::{TemplateExt, Variables},
         planner::Planner,
         tests::testkit::{build_query_plan_with_defaults, init_logger, read_supergraph},
         utils::parsing::{parse_operation, parse_schema},

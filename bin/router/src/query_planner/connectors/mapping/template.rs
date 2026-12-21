@@ -27,6 +27,18 @@ pub(crate) struct RenderError {
     pub reason: &'static str,
 }
 
+// shortcut: limit each subscription to 100 channels, make configurable when providers need different limits
+const MAX_CHANNELS: usize = 100;
+
+/// A channel template exceeded a subscription fan-out limit.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ChannelError {
+    /// More than one expression evaluated to a list in a single template.
+    MultipleLists,
+    /// The subscription rendered more than 100 distinct channels.
+    TooMany,
+}
+
 pub(crate) trait TemplateExt {
     /// Renders the template using only the supplied variables. Null and missing values become
     /// empty strings. The caller must validate the assembled URL or header before using it.

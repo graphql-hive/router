@@ -34,6 +34,13 @@ pub(crate) trait SelectionExt {
         problems: &mut usize,
     ) -> Result<Option<Json<'v>>, &'static str>;
 
+    /// Events may omit object fields, but other mapping failures invalidate the message.
+    fn apply_event<'a>(
+        &self,
+        input: &'a Value,
+        variables: &Variables<'_>,
+    ) -> Option<std::borrow::Cow<'a, Value>>;
+
     /// Returns a mapping that skips unneeded output fields where safe. An empty set
     /// requests the whole value. The result may still contain extra fields, including
     /// `__typename`, so callers must still project it onto the requested fields.

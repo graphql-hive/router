@@ -69,7 +69,9 @@ impl SelectionExt for Selection {
             *problems += 1;
             return Err("Connector mapping evaluation limit exceeded");
         }
-        Ok(value)
+        let mut problems = 0;
+        let value = evaluate(self, input, variables, &mut problems, true).ok()??;
+        (problems == 0).then_some(Cow::Owned(value))
     }
 
     fn prune(&self, fields: &FieldSet) -> Self {

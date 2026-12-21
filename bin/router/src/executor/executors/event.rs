@@ -17,7 +17,7 @@ use crate::{
         response::subgraph_response::SubgraphResponse,
     },
     query_planner::{
-        connectors::mapping::{ChannelError, Variables},
+        connectors::mapping::{ChannelError, SelectionExt, TemplateExt, Variables},
         events::{EventField, EventFormat},
         state::supergraph_state::OperationKind,
     },

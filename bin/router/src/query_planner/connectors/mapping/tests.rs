@@ -206,6 +206,33 @@ fn nested_copies_of_a_deep_local_are_bounded() {
 }
 
 #[test]
+fn identity_event_selection_borrows_the_input() {
+    let selection = Selection::parse("$", V0_4).unwrap();
+    let input = json!({"data": [1, 2]});
+    assert!(
+        matches!(selection.apply_event(&input, &Variables::default()),
+        Some(std::borrow::Cow::Borrowed(value)) if std::ptr::eq(value, &input))
+    );
+}
+
+#[test]
+fn events_preserve_nullable_objects_and_list_items() {
+    let selection = Selection::parse("id instrument { id } instruments { id }", V0_4).unwrap();
+    for input in [
+        json!({"id": 1, "instrument": null}),
+        json!({"id": 1}),
+        json!({"id": 1, "instruments": [null, {"id": 2}]}),
+    ] {
+        assert_eq!(
+            selection
+                .apply_event(&input, &Variables::default())
+                .as_deref(),
+            Some(&input)
+        );
+    }
+}
+
+#[test]
 fn selection_values() {
     let nested = json!({"items": [{"name": "a"}], "name": "outer"});
     for (version, text, input, output, problems) in [
