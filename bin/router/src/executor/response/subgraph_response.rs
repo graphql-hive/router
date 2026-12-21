@@ -451,8 +451,7 @@ pub fn parse_body(
         widths,
         arena,
         body: index,
-        records: (body.len() >= 4096).then(|| Box::new([const { None }; 32])),
-        compare_left: body.len().saturating_mul(2),
+        records: RecordCache::for_body(body),
     };
     let parsed = parser.response(class);
     // a failed parse can leave items behind
@@ -499,9 +498,58 @@ struct Record<'a> {
     items: Range<usize>,
 }
 
+/// The objects of a body parsed so far that are worth copying when the same JSON comes again,
+/// one per slot. A large body often repeats the same objects (the same entity in many places).
+const RECORD_SLOTS: usize = 32;
+
+struct RecordCache<'a> {
+    slots: Box<[Option<Record<'a>>; RECORD_SLOTS]>,
+    /// How many bytes comparisons may still read. Every comparison is charged, failed ones
+    /// too, so a body whose objects only look alike costs at most twice its length to compare.
+    compare_budget: usize,
+}
+
+impl<'a> RecordCache<'a> {
+    /// A smaller body isn't worth the cache
+    const MIN_BODY: usize = 4096;
+    /// A smaller object is parsed again, its copy wouldn't be cheaper
+    const MIN_OBJECT: usize = 128;
+
+    fn for_body(body: &[u8]) -> Option<Self> {
+        (body.len() >= Self::MIN_BODY).then(|| RecordCache {
+            slots: Box::new([const { None }; RECORD_SLOTS]),
+            compare_budget: body.len().saturating_mul(2),
+        })
+    }
+
+    /// The slot of an object of `class` whose JSON starts with `prefix`
+    #[inline(always)]
+    fn slot(prefix: u64, class: u32) -> usize {
+        let hash = (prefix ^ class as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        (hash >> (64 - RECORD_SLOTS.ilog2())) as usize
+    }
+
+    /// The record in `slot` for an object of `class` at `depth`, when the budget still allows
+    /// comparing it. The comparison is charged here.
+    #[inline(always)]
+    fn candidate(&mut self, slot: usize, class: u32, depth: u32) -> Option<&Record<'a>> {
+        let budget = self.compare_budget;
+        let r = self.slots[slot]
+            .as_ref()
+            .filter(|r| r.class == class && r.depth == depth && r.json.len() <= budget)?;
+        self.compare_budget -= r.json.len();
+        Some(r)
+    }
+
+    /// Forgets every record: their cells changed
+    fn clear(&mut self) {
+        self.slots.fill_with(|| None);
+    }
+}
+
 struct Parser<'a, 'p> {
-    records: Option<Box<[Option<Record<'a>>; 32]>>,
-    compare_left: usize,
+    /// `None` for a body too small for it
+    records: Option<RecordCache<'a>>,
     input: &'a [u8],
     pos: usize,
     depth: u32,
@@ -512,7 +560,21 @@ struct Parser<'a, 'p> {
     body: u32,
 }
 
-impl Parser<'_, '_> {
+impl<'a, 'p> Parser<'a, 'p> {
+    /// A parser that only checks and skips values, it reads nothing into `arena`
+    fn validator(input: &'a [u8], arena: &'p mut Arena) -> Self {
+        Parser {
+            records: None,
+            input,
+            pos: 0,
+            depth: 0,
+            classes: &[],
+            widths: &[],
+            arena,
+            body: 0,
+        }
+    }
+
     fn response(&mut self, class: u32) -> Parse<ParsedSubgraphBody> {
         let mut parsed = ParsedSubgraphBody {
             data: Cell::Missing,
@@ -520,7 +582,6 @@ impl Parser<'_, '_> {
             extensions_range: None,
             body_id: self.body,
         };
-        let mut saw_data = false;
         self.whitespace();
         if self.peek() != Some(b'{') {
             return Err(Malformed);
@@ -540,8 +601,8 @@ impl Parser<'_, '_> {
                     key
                 };
                 match key {
-                    b"data" if !saw_data => {
-                        saw_data = true;
+                    // `value` never gives `Missing`
+                    b"data" if parsed.data == Cell::Missing => {
                         parsed.data = self.value(class)?;
                     }
                     b"errors" if parsed.errors_range.is_none() => {
@@ -671,9 +732,10 @@ impl Parser<'_, '_> {
         }
     }
 
+    /// An object of `class` read through the record cache, which the parser has
     fn record(&mut self, class: u32) -> Parse<Cell> {
         let start = self.pos;
-        if self.input.len() - start < 128 {
+        if self.input.len() - start < RecordCache::MIN_OBJECT {
             return self.object(class);
         }
         let first = self.arena.cells.len();
@@ -682,15 +744,12 @@ impl Parser<'_, '_> {
         // nesting depth before reusing validation, including the depth limit.
         let prefix = load_padded_u64_le(self.input, start)
             ^ load_padded_u64_le(self.input, start + 8).rotate_left(17);
-        let slot = ((prefix ^ class as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
-        let Some(records) = self.records.as_ref() else {
-            return self.object(class);
-        };
-        if let Some(r) = records[slot].as_ref().filter(|r| {
-            r.class == class && r.depth == self.depth && r.json.len() <= self.compare_left
-        }) {
-            // failed comparisons are charged too
-            self.compare_left -= r.json.len();
+        let slot = RecordCache::slot(prefix, class);
+        let cache = self
+            .records
+            .as_mut()
+            .expect("record() is only called with a cache");
+        if let Some(r) = cache.candidate(slot, class, self.depth) {
             if self.input[start..].starts_with(r.json) {
                 let first = self.arena.duplicate(r.cells.clone(), r.items.clone())?;
                 self.pos += r.json.len();
@@ -698,16 +757,18 @@ impl Parser<'_, '_> {
             }
         }
         let result = self.object(class)?;
-        if self.pos - start >= 128 {
-            if let Some(records) = self.records.as_mut() {
-                records[slot] = Some(Record {
-                    class,
-                    depth: self.depth,
-                    json: &self.input[start..self.pos],
-                    cells: first..self.arena.cells.len(),
-                    items: item..self.arena.items.len(),
-                });
-            }
+        if self.pos - start >= RecordCache::MIN_OBJECT {
+            let cache = self
+                .records
+                .as_mut()
+                .expect("record() is only called with a cache");
+            cache.slots[slot] = Some(Record {
+                class,
+                depth: self.depth,
+                json: &self.input[start..self.pos],
+                cells: first..self.arena.cells.len(),
+                items: item..self.arena.items.len(),
+            });
         }
         Ok(result)
     }
@@ -803,8 +864,8 @@ impl Parser<'_, '_> {
     #[inline(never)]
     fn aliased(&mut self, at: usize, value: Cell) {
         // Merging can modify a previously recorded child in place.
-        if let Some(records) = &mut self.records {
-            records.fill_with(|| None);
+        if let Some(cache) = &mut self.records {
+            cache.clear();
         }
         match self.arena.merge(self.widths, self.arena.cells[at], value) {
             Some(v) => self.arena.cells[at] = v,
@@ -948,7 +1009,7 @@ impl Parser<'_, '_> {
     /// the closing quote is, and whether there are escapes. Checks control characters and
     /// UTF-8: two 8 byte steps for short
     /// strings, then memchr and a check pass the compiler vectorizes. (A single 8 byte SWAR
-    /// pass for every length was 7–12% slower on the bench op and ct.)
+    /// pass for every length was 7–12% slower in the router's benchmarks.)
     fn scan_string_end(&mut self) -> Option<(usize, bool)> {
         let start = self.pos + 1;
         let mut end = start;
@@ -1015,7 +1076,7 @@ impl Parser<'_, '_> {
             }
             _ => return None,
         }
-        let integer_digits = self.pos - start;
+        let integer_len = self.pos - start;
         let mut exponent = false;
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -1034,7 +1095,7 @@ impl Parser<'_, '_> {
             exponent = true;
         }
         // only an exponent or a very long integer part can go past f64::MAX
-        if exponent || integer_digits > 300 {
+        if exponent || integer_len > 300 {
             // SAFETY: only ASCII digits, signs, a dot and an exponent
             let text = unsafe { std::str::from_utf8_unchecked(&self.input[start..self.pos]) };
             let float: f64 = text.parse().ok()?;
@@ -1167,7 +1228,7 @@ fn scan(input: &[u8], mut pos: usize, high: &mut u8) -> Option<usize> {
 /// The first quote, backslash or control byte at or after `pos`, in one pass. ORs the bytes
 /// it looked at into `high`, for the non-ASCII check; that can take in a few bytes past the
 /// one it found, which only means the UTF-8 check runs when it didn't have to.
-/// (`memchr2` and a separate check pass read every byte twice: 4% slower on ct.)
+/// (`memchr2` and a separate check pass read every byte twice, which was 4% slower.)
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn scan(input: &[u8], mut pos: usize, high: &mut u8) -> Option<usize> {
@@ -1276,21 +1337,6 @@ fn hex4(hex: &[u8]) -> Option<u16> {
         .and_then(|h| u16::from_str_radix(h, 16).ok())
 }
 
-/// Whether a response body has errors: a top-level `errors` list that isn't empty. A body
-/// without `"errors"` anywhere takes one memmem pass.
-pub fn has_errors(body: &[u8]) -> bool {
-    if memchr::memmem::find(body, b"\"errors\"").is_none() {
-        return false;
-    }
-    let mut found = false;
-    object_entries(body, |key, start, end| {
-        let value = &body[start as usize..end as usize];
-        let empty = value.iter().filter(|b| !b.is_ascii_whitespace()).eq(b"[]");
-        found |= key == b"errors" && value.first() == Some(&b'[') && !empty;
-    });
-    found
-}
-
 /// Whether a body read later has errors, `None` when the run would fail it: not one JSON
 /// object, a top-level key twice, `errors` that isn't a list of errors, or neither `data` nor
 /// `errors`. Keys are read as the run reads them, escapes and all; `data` itself isn't read.
@@ -1340,17 +1386,7 @@ pub fn object_entries(input: &[u8], f: impl FnMut(&[u8], u32, u32)) -> Option<()
 fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<usize> {
     u32::try_from(input.len()).ok()?;
     let mut arena = Arena::default();
-    let mut p = Parser {
-        records: None,
-        compare_left: 0,
-        input,
-        pos: 0,
-        depth: 0,
-        classes: &[],
-        widths: &[],
-        arena: &mut arena,
-        body: 0,
-    };
+    let mut p = Parser::validator(input, &mut arena);
     p.whitespace();
     p.expect(b'{')?;
     if p.consume_if_closed(b'}') {
@@ -1373,17 +1409,7 @@ fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
 /// Calls `f(item)` for each item of the JSON array `input`.
 pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
     let mut arena = Arena::default();
-    let mut p = Parser {
-        records: None,
-        compare_left: 0,
-        input,
-        pos: 0,
-        depth: 0,
-        classes: &[],
-        widths: &[],
-        arena: &mut arena,
-        body: 0,
-    };
+    let mut p = Parser::validator(input, &mut arena);
     p.whitespace();
     p.expect(b'[')?;
     if p.consume_if_closed(b']') {
@@ -1509,8 +1535,8 @@ mod tests {
     }
 
     #[test]
-    fn has_errors_looks_at_top_level_errors() {
-        let has = |s: &str| super::has_errors(s.as_bytes());
+    fn body_has_errors_looks_at_top_level_errors() {
+        let has = |s: &str| super::body_has_errors(s.as_bytes()) == Some(true);
         assert!(has(r#"{"data":null,"errors":[{"message":"x"}]}"#));
         assert!(!has(r#"{"data":{"a":1}}"#));
         assert!(!has(r#"{"data":{"a":1},"errors":[ ]}"#));
