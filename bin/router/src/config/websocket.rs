@@ -50,18 +50,23 @@ pub struct WebSocketConfig {
     /// - `4503` when a subgraph connection drops, can't be established or the subgraph can't be
     ///   reached, when a supergraph reload ends a subscription or no usable supergraph is loaded,
     ///   or when a subgraph, plugin or coprocessor answers `408`, `429` or a `5xx` status.
-    /// - `4403` when a subgraph answers `401` or `403`, or a plugin or coprocessor ends the
-    ///   operation with one, so the client can reconnect with new credentials. `graphql-ws`
-    ///   gives up after `4401`, but retries `4403`.
+    /// - `4403` when a subgraph answers `401` or `403`, including when it refuses the WebSocket
+    ///   upgrade with one, or a plugin or coprocessor ends the operation with one, so the client
+    ///   can reconnect with new credentials. `graphql-ws` gives up after `4401`, but retries
+    ///   `4403`.
     ///
     /// A subgraph's own close code is read as the status it stands for (`4403` is `403`), except
     /// `4401`, which means the router broke the protocol and gives `4503`. Failures a new
-    /// connection runs into again, like a `400`, are still sent as the result. The close reason
-    /// names the failure's error code.
+    /// connection runs into again, like a `400` or an `error` message from the subgraph, are
+    /// still sent as the result. The close reason names the failure's error code.
     ///
     /// Closing ends every operation on the connection, queries and mutations included, and
-    /// clients resubscribe all of them. A `429` closes too: clients then reconnect into the rate
-    /// limit, though `graphql-ws` waits longer before every retry.
+    /// clients resubscribe all of them. A mutation still running when the connection closes may
+    /// run again if the client retries it.
+    ///
+    /// `graphql-ws` resets its retry count on every acknowledged connection, so a failure that
+    /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
+    /// returned, makes clients reconnect every few seconds for as long as it lasts.
     ///
     /// By default, failures are sent as the operation's result and the connection stays open.
     #[serde(default)]
