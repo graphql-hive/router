@@ -49,9 +49,9 @@ impl ConnectionInitLog {
                 .await
                 .expect("failed to start the WebSocket subgraph");
         });
-        let addr = handle
-            .listening()
+        let addr = tokio::time::timeout(std::time::Duration::from_secs(5), handle.listening())
             .await
+            .expect("the WebSocket subgraph should start within 5s")
             .expect("failed to get the WebSocket subgraph address");
         Self {
             addr,
