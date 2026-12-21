@@ -74,8 +74,18 @@ impl<'a> Incremental<'a> {
     /// Part `part`'s `extensions` member, with its comma
     pub(super) fn write_extensions(&mut self, part: Part, out: &mut Vec<u8>) {
         let bodies = std::mem::take(&mut self.extensions[part.slot()]);
+        self.write_merged_extensions(&bodies, part, out);
+    }
+
+    /// `,"extensions":…` of `bodies` (the subgraphs' `extensions`) merged, for `part`
+    fn write_merged_extensions(
+        &self,
+        bodies: &[(bytes::Bytes, u32, u32)],
+        part: Part,
+        out: &mut Vec<u8>,
+    ) {
         let Some(merge) = self.merge else { return };
-        let merged = merge(&bodies, part == Part::Primary);
+        let merged = merge(bodies, part == Part::Primary);
         if !merged.is_empty() {
             out.extend_from_slice(b",\"extensions\":");
             out.extend_from_slice(&merged);
@@ -391,8 +401,7 @@ impl<'a> Incremental<'a> {
         }
         if !bodies.is_empty() {
             let part = Part::Deferred(delivered[0].0.at.block);
-            self.extensions[part.slot()] = bodies;
-            self.write_extensions(part, &mut body);
+            self.write_merged_extensions(&bodies, part, &mut body);
         }
         write_has_next(&mut body, has_next);
         body.push(b'}');
@@ -497,8 +506,7 @@ impl<'a> Incremental<'a> {
         }
         if !bodies.is_empty() {
             let part = Part::Deferred(pending[0].at.block);
-            self.extensions[part.slot()] = bodies;
-            self.write_extensions(part, &mut body);
+            self.write_merged_extensions(&bodies, part, &mut body);
         }
         write_has_next(&mut body, false);
         body.push(b'}');
