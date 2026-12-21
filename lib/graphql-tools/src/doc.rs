@@ -207,8 +207,10 @@ impl<'a> Doc<'a> {
         }
         match crate::unquote(raw) {
             std::borrow::Cow::Borrowed(text) => text,
-            // a token from another document: never the case for values read off this one
-            std::borrow::Cow::Owned(_) => "",
+            std::borrow::Cow::Owned(_) => {
+                debug_assert!(false, "a string value from another document: {raw}");
+                ""
+            }
         }
     }
 
@@ -282,18 +284,28 @@ impl std::fmt::Debug for Parsed {
     }
 }
 
-// graphql-tools stops at 50 brackets open at once
-const MAX_DEPTH: u32 = 50;
+// graphql-tools stops at 50 brackets open at once. A schema counts only the brackets of types
+// and values, the ones that nest: type bodies and argument lists never do.
+pub(crate) const MAX_DEPTH: u32 = 50;
 // the router's own printed requests inline fragments, so they nest deeper than the client's
 // text did (validation lets that reach 256 with fragments counted); still stack-safe
 const MAX_PRINTED_DEPTH: u32 = 512;
 
-struct P<'a> {
+struct Parser<'a> {
     lx: Lex<'a>,
+    values: ValueReader,
     doc: Doc<'a>,
     stack: Vec<Sel>,
+}
+
+/// The grammar operations and schemas share: values, type references and strings, and the
+/// limit on brackets open at once
+pub(crate) struct ValueReader {
     depth: u32,
     max_depth: u32,
+    /// Strings with escapes or in block quotes, decoded once, by the offset their token starts
+    /// at in the text
+    pub decoded: Vec<(u32, Box<str>)>,
 }
 
 /// Why a text doesn't parse, and where: the token it stopped at, line and column from 1,
@@ -347,17 +359,17 @@ pub fn parse_with_limit(src: &str, max_tokens: u32) -> Result<Doc<'_>, ParseErro
 }
 
 fn parse_inner(src: &str, max_tokens: u32, max_depth: u32) -> Result<Doc<'_>, ParseError> {
-    let mut p = P {
+    let mut p = Parser {
         lx: Lex::with_limit(src, max_tokens),
+        values: ValueReader::new(max_depth),
         doc: Doc {
             src,
             ..Doc::default()
         },
         stack: Vec::new(),
-        depth: 0,
-        max_depth,
     };
     let done = p.document();
+    p.doc.decoded = p.values.decoded;
     // past the limit the rest reads as the end of the text, so it may even look complete
     if p.lx.over_limit {
         let message = "token limit exceeded".to_string();
@@ -369,7 +381,7 @@ fn parse_inner(src: &str, max_tokens: u32, max_depth: u32) -> Result<Doc<'_>, Pa
     }
 }
 
-impl<'a> P<'a> {
+impl<'a> Parser<'a> {
     fn document(&mut self) -> Result<(), String> {
         if self.lx.tk == Tk::Eof {
             return Err(self.lx.err("expected an operation or a fragment"));
@@ -385,18 +397,11 @@ impl<'a> P<'a> {
     }
 
     fn open(&mut self, c: u8) -> Result<(), String> {
-        self.lx.expect(c)?;
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err("recursion limit exceeded".into());
-        }
-        Ok(())
+        self.values.open(&mut self.lx, c)
     }
 
     fn close(&mut self, c: u8) -> Result<(), String> {
-        self.lx.expect(c)?;
-        self.depth -= 1;
-        Ok(())
+        self.values.close(&mut self.lx, c)
     }
 
     fn definition(&mut self) -> Result<(), String> {
@@ -480,16 +485,16 @@ impl<'a> P<'a> {
             let pos = self.at();
             // a description means nothing to validation
             if self.lx.tk == Tk::Str {
-                self.string()?;
+                self.values.description(&mut self.lx)?;
             }
             let dollar = self.at();
             self.lx.expect(b'$')?;
             let name = self.lx.name()?;
             self.lx.expect(b':')?;
-            let ty = self.ty()?;
+            let ty = self.values.ty(&mut self.lx)?;
             let default = if self.lx.tk == Tk::P(b'=') {
                 self.lx.bump();
-                Some(self.value(true)?)
+                Some(self.values.value(&mut self.lx, true)?)
             } else {
                 None
             };
@@ -506,22 +511,6 @@ impl<'a> P<'a> {
         }
         self.close(b')')?;
         Ok((start, self.doc.vars.len() as u32))
-    }
-
-    fn ty(&mut self) -> Result<Ty<'a>, String> {
-        let t = if self.lx.tk == Tk::P(b'[') {
-            self.open(b'[')?;
-            let t = self.ty()?;
-            self.close(b']')?;
-            Ty::List(Box::new(t))
-        } else {
-            Ty::Named(self.lx.name()?)
-        };
-        if self.lx.tk != Tk::P(b'!') {
-            return Ok(t);
-        }
-        self.lx.bump();
-        Ok(Ty::NonNull(Box::new(t)))
     }
 
     fn directives(&mut self) -> Result<Range, String> {
@@ -557,7 +546,7 @@ impl<'a> P<'a> {
         loop {
             let name = self.lx.name()?;
             self.lx.expect(b':')?;
-            let value = self.value(false)?;
+            let value = self.values.value(&mut self.lx, false)?;
             self.doc.args.push(Arg { name, value });
             if self.lx.tk == Tk::P(b')') {
                 break;
@@ -657,70 +646,120 @@ impl<'a> P<'a> {
         });
         Ok(())
     }
+}
 
-    fn string(&mut self) -> Result<&'a str, String> {
-        let raw = &self.lx.src[self.lx.start..self.lx.end];
-        if !raw.starts_with("\"\"\"") {
-            check_string(raw).map_err(|e| self.lx.err(&e))?;
-        } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
-            return Err(self.lx.err("unterminated block string"));
+impl ValueReader {
+    pub fn new(max_depth: u32) -> Self {
+        ValueReader {
+            depth: 0,
+            max_depth,
+            decoded: Vec::new(),
         }
-        if let std::borrow::Cow::Owned(text) = crate::unquote(raw) {
-            self.doc
-                .decoded
-                .push((self.lx.start as u32, text.into_boxed_str()));
+    }
+
+    #[inline]
+    pub fn open(&mut self, lx: &mut Lex<'_>, c: u8) -> Result<(), String> {
+        lx.expect(c)?;
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err("recursion limit exceeded".into());
         }
-        self.lx.bump();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn close(&mut self, lx: &mut Lex<'_>, c: u8) -> Result<(), String> {
+        lx.expect(c)?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// A string nothing reads back, checked like any other
+    #[inline]
+    pub fn description<'a>(&mut self, lx: &mut Lex<'a>) -> Result<&'a str, String> {
+        let raw = &lx.src[lx.start..lx.end];
+        crate::check_string(raw).map_err(|e| lx.err(e))?;
+        lx.bump();
         Ok(raw)
     }
 
-    fn value(&mut self, const_only: bool) -> Result<Value<'a>, String> {
-        match self.lx.tk {
+    /// A string value: its raw token, and its text in `decoded` when that isn't a slice of it
+    #[inline]
+    fn string<'a>(&mut self, lx: &mut Lex<'a>) -> Result<&'a str, String> {
+        let raw = &lx.src[lx.start..lx.end];
+        let text = crate::decode(raw).map_err(|e| lx.err(e))?;
+        if let std::borrow::Cow::Owned(text) = text {
+            self.decoded.push((lx.start as u32, text.into_boxed_str()));
+        }
+        lx.bump();
+        Ok(raw)
+    }
+
+    #[inline]
+    pub fn ty<'a>(&mut self, lx: &mut Lex<'a>) -> Result<Ty<'a>, String> {
+        let t = if lx.tk == Tk::P(b'[') {
+            self.open(lx, b'[')?;
+            let t = self.ty(lx)?;
+            self.close(lx, b']')?;
+            Ty::List(Box::new(t))
+        } else {
+            Ty::Named(lx.name()?)
+        };
+        if lx.tk != Tk::P(b'!') {
+            return Ok(t);
+        }
+        lx.bump();
+        Ok(Ty::NonNull(Box::new(t)))
+    }
+
+    /// A value, without variables when `const_only`
+    #[inline]
+    pub fn value<'a>(&mut self, lx: &mut Lex<'a>, const_only: bool) -> Result<Value<'a>, String> {
+        match lx.tk {
             Tk::Name => {
-                let v = match self.lx.text() {
+                let v = match lx.text() {
                     "true" => Value::Bool(true),
                     "false" => Value::Bool(false),
                     "null" => Value::Null,
                     t => Value::Enum(t),
                 };
-                self.lx.bump();
+                lx.bump();
                 Ok(v)
             }
             Tk::Num => {
-                let t = self.lx.text();
-                let v = number(t).ok_or_else(|| self.lx.err("bad number"))?;
-                self.lx.bump();
+                let v = number(lx.text()).ok_or_else(|| lx.err("bad number"))?;
+                lx.bump();
                 Ok(v)
             }
-            Tk::Str => Ok(Value::Str(self.string()?)),
+            Tk::Str => Ok(Value::Str(self.string(lx)?)),
             Tk::P(b'$') if !const_only => {
-                self.lx.bump();
-                Ok(Value::Var(self.lx.name()?))
+                lx.bump();
+                Ok(Value::Var(lx.name()?))
             }
             Tk::P(b'[') => {
-                self.open(b'[')?;
+                self.open(lx, b'[')?;
                 let mut items = Vec::new();
-                while self.lx.tk != Tk::P(b']') {
-                    if self.lx.tk == Tk::Eof {
-                        return Err(self.lx.err("expected ']'"));
+                while lx.tk != Tk::P(b']') {
+                    if lx.tk == Tk::Eof {
+                        return Err(lx.err("expected ']'"));
                     }
-                    items.push(self.value(const_only)?);
+                    items.push(self.value(lx, const_only)?);
                 }
-                self.close(b']')?;
+                self.close(lx, b']')?;
                 Ok(Value::List(items))
             }
             Tk::P(b'{') => {
-                self.open(b'{')?;
+                self.open(lx, b'{')?;
                 let mut fields = Vec::new();
-                while self.lx.tk != Tk::P(b'}') {
-                    let name = self.lx.name()?;
-                    self.lx.expect(b':')?;
-                    fields.push((name, self.value(const_only)?));
+                while lx.tk != Tk::P(b'}') {
+                    let name = lx.name()?;
+                    lx.expect(b':')?;
+                    fields.push((name, self.value(lx, const_only)?));
                 }
-                self.close(b'}')?;
+                self.close(lx, b'}')?;
                 Ok(Value::Object(fields))
             }
-            _ => Err(self.lx.err("expected a value")),
+            _ => Err(lx.err("expected a value")),
         }
     }
 }
@@ -768,35 +807,6 @@ fn check_float(v: &str, exp: Option<usize>, real: Option<usize>) -> bool {
         (None, Some(r)) => check_int(&v[..r]) && check_dec(&v[r + 1..]),
         (None, None) => false,
     }
-}
-
-// The escapes graphql-tools refuses, checked without building the string.
-pub(crate) fn check_string(raw: &str) -> Result<(), String> {
-    if raw.len() < 2 || !raw.ends_with('"') || raw.contains('\n') {
-        return Err("unterminated string value".into());
-    }
-    let mut chars = raw[1..raw.len() - 1].chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            continue;
-        }
-        match chars.next() {
-            Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {}
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                let ok = hex.chars().count() == 4
-                    && u32::from_str_radix(&hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .is_some();
-                if !ok {
-                    return Err("bad unicode escape".into());
-                }
-            }
-            _ => return Err("bad escaped char".into()),
-        }
-    }
-    Ok(())
 }
 
 /// Operations and fragments, two spaces of indentation, a blank line between definitions.

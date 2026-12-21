@@ -1,35 +1,35 @@
 //! SDL into a [`Document`], same acceptance as graphql-tools for what supergraphs use
 
 use super::*;
-use crate::doc::{check_string, number};
+use crate::doc::{ValueReader, MAX_DEPTH};
 use crate::lex::{Lex, Tk};
 
 pub fn parse(src: &str) -> Result<Document<'_>, String> {
-    let mut p = P {
+    let mut p = Parser {
         lx: Lex::new(src),
-        decoded: Vec::new(),
+        values: ValueReader::new(MAX_DEPTH),
     };
     let mut defs = Vec::new();
     while p.lx.tk != Tk::Eof {
         defs.push(p.def()?);
     }
     // pushed in text order, so sorted by address already
+    let base = src.as_ptr() as usize;
+    let decoded = p.values.decoded.into_iter();
     Ok(Document {
         defs,
-        decoded: p.decoded,
+        decoded: decoded
+            .map(|(at, text)| (base + at as usize, text))
+            .collect(),
     })
 }
 
-struct P<'a> {
+struct Parser<'a> {
     lx: Lex<'a>,
-    decoded: Vec<(usize, Box<str>)>,
+    values: ValueReader,
 }
 
-impl<'a> P<'a> {
-    fn raw(&self) -> &'a str {
-        &self.lx.src[self.lx.start..self.lx.end]
-    }
-
+impl<'a> Parser<'a> {
     fn eat(&mut self, c: u8) -> bool {
         if self.lx.tk != Tk::P(c) {
             return false;
@@ -50,18 +50,7 @@ impl<'a> P<'a> {
         if self.lx.tk != Tk::Str {
             return Ok(None);
         }
-        Ok(Some(self.string()?))
-    }
-
-    fn string(&mut self) -> Result<&'a str, String> {
-        let raw = self.raw();
-        if !raw.starts_with("\"\"\"") {
-            check_string(raw).map_err(|e| self.lx.err(&e))?;
-        } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
-            return Err(self.lx.err("unterminated block string"));
-        }
-        self.lx.bump();
-        Ok(raw)
+        Ok(Some(self.values.description(&mut self.lx)?))
     }
 
     fn def(&mut self) -> Result<Def<'a>, String> {
@@ -179,7 +168,7 @@ impl<'a> P<'a> {
         let name = self.lx.name()?;
         let args = self.args()?;
         self.lx.expect(b':')?;
-        let ty = self.ty()?;
+        let ty = self.values.ty(&mut self.lx)?;
         let dirs = self.dirs()?;
         Ok(Field {
             desc,
@@ -205,9 +194,9 @@ impl<'a> P<'a> {
         let desc = self.desc()?;
         let name = self.lx.name()?;
         self.lx.expect(b':')?;
-        let ty = self.ty()?;
+        let ty = self.values.ty(&mut self.lx)?;
         let default = if self.eat(b'=') {
-            Some(self.value()?)
+            Some(self.values.value(&mut self.lx, true)?)
         } else {
             None
         };
@@ -221,20 +210,6 @@ impl<'a> P<'a> {
         })
     }
 
-    fn ty(&mut self) -> Result<Ty<'a>, String> {
-        let t = if self.eat(b'[') {
-            let t = self.ty()?;
-            self.lx.expect(b']')?;
-            Ty::List(Box::new(t))
-        } else {
-            Ty::Named(self.lx.name()?)
-        };
-        if !self.eat(b'!') {
-            return Ok(t);
-        }
-        Ok(Ty::NonNull(Box::new(t)))
-    }
-
     fn dirs(&mut self) -> Result<Vec<Dir<'a>>, String> {
         let mut dirs = Vec::new();
         while self.eat(b'@') {
@@ -244,61 +219,12 @@ impl<'a> P<'a> {
                 while !self.eat(b')') {
                     let arg = self.lx.name()?;
                     self.lx.expect(b':')?;
-                    args.push((arg, self.value()?));
+                    args.push((arg, self.values.value(&mut self.lx, true)?));
                 }
             }
             dirs.push(Dir { name, args });
         }
         Ok(dirs)
-    }
-
-    fn value(&mut self) -> Result<Value<'a>, String> {
-        match self.lx.tk {
-            Tk::Name => {
-                let v = match self.lx.text() {
-                    "true" => Value::Bool(true),
-                    "false" => Value::Bool(false),
-                    "null" => Value::Null,
-                    t => Value::Enum(t),
-                };
-                self.lx.bump();
-                Ok(v)
-            }
-            Tk::Num => {
-                let v = number(self.lx.text()).ok_or_else(|| self.lx.err("bad number"))?;
-                self.lx.bump();
-                Ok(v)
-            }
-            Tk::Str => {
-                let raw = self.string()?;
-                if let std::borrow::Cow::Owned(text) = super::unquote(raw) {
-                    self.decoded.push((raw.as_ptr() as usize, text.into()));
-                }
-                Ok(Value::Str(raw))
-            }
-            Tk::P(b'[') => {
-                self.lx.bump();
-                let mut items = Vec::new();
-                while !self.eat(b']') {
-                    if self.lx.tk == Tk::Eof {
-                        return Err(self.lx.err("expected ']'"));
-                    }
-                    items.push(self.value()?);
-                }
-                Ok(Value::List(items))
-            }
-            Tk::P(b'{') => {
-                self.lx.bump();
-                let mut fields = Vec::new();
-                while !self.eat(b'}') {
-                    let name = self.lx.name()?;
-                    self.lx.expect(b':')?;
-                    fields.push((name, self.value()?));
-                }
-                Ok(Value::Object(fields))
-            }
-            _ => Err(self.lx.err("expected a value")),
-        }
     }
 }
 
@@ -308,5 +234,34 @@ mod tests {
     fn unterminated_block_string_is_an_error() {
         assert!(super::parse("type Query{x(a:String=\"\"\"").is_err());
         assert!(super::parse("type Query @a(b: \"\"\"ab").is_err());
+    }
+
+    /// Brackets nest at most 50 deep, in default values and types alike, so a deep one is an
+    /// error and not a stack overflow
+    #[test]
+    fn deep_nesting_is_an_error() {
+        let deep = |depth: usize| {
+            format!(
+                "type Query {{ f(a: {}Int{} = {}1{}): Int }}",
+                "[".repeat(depth),
+                "]".repeat(depth),
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert!(super::parse(&deep(40)).is_ok());
+        assert!(super::parse(&deep(100_000)).is_err());
+        let value = format!(
+            "type Query {{ f(a: Int = {}1{}): Int }}",
+            "{a: ".repeat(100_000),
+            "}".repeat(100_000)
+        );
+        assert!(super::parse(&value).is_err());
+        let ty = format!(
+            "type Query {{ f: {}Int{} }}",
+            "[".repeat(100_000),
+            "]".repeat(100_000)
+        );
+        assert!(super::parse(&ty).is_err());
     }
 }

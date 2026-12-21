@@ -11,7 +11,8 @@ pub use parse::parse;
 pub struct Document<'a> {
     pub defs: Vec<Def<'a>>,
     /// String values (not descriptions) with escapes or in block quotes, decoded once, by the
-    /// address their token starts at. The rest are slices of the text.
+    /// address their token starts at. The rest are slices of the text. An address and not an
+    /// offset, since a consumer schema puts together definitions from several texts.
     pub decoded: Vec<(usize, Box<str>)>,
 }
 
@@ -122,8 +123,10 @@ impl<'a> Document<'a> {
         }
         match unquote(raw) {
             std::borrow::Cow::Borrowed(text) => text,
-            // a token from another document: never the case for values read off this one
-            std::borrow::Cow::Owned(_) => "",
+            std::borrow::Cow::Owned(_) => {
+                debug_assert!(false, "a string value from another document: {raw}");
+                ""
+            }
         }
     }
 
