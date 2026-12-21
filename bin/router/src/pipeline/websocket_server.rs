@@ -726,7 +726,7 @@ async fn handle_text_frame(
                                                   return;
                                               }
                                               let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
-                                              break;
+                                              return;
                                           }
                                           Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                               // NOTE: not warn to avoid log spam when receiver starts

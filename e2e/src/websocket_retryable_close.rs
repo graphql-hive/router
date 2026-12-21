@@ -88,9 +88,13 @@ mod websocket_retryable_close_e2e_tests {
             let ends = match &frame {
                 RawFrame::Ping | RawFrame::Pong => continue,
                 RawFrame::Close { .. } => true,
-                RawFrame::Text(text) => {
-                    text.contains(r#""type":"complete""#) || text.contains(r#""type":"error""#)
+                RawFrame::Text(text) if text.contains(r#""type":"error""#) => {
+                    // a trailing complete would arrive before the pong
+                    client.send_text(r#"{"type":"ping"}"#).await;
+                    assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
+                    true
                 }
+                RawFrame::Text(text) => text.contains(r#""type":"complete""#),
             };
             frames.push(frame);
             if ends {
