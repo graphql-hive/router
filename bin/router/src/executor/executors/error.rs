@@ -217,44 +217,7 @@ impl SubgraphExecutorError {
             }
             Self::WebSocketConnectFailure(_, _, status) => *status,
             Self::InternalServerError(response) => response.status,
-            Self::EndpointParseFailure(..)
-            | Self::WebSocketEndpointBuildFailure(..)
-            | Self::EndpointExpressionBuild(..)
-            | Self::EndpointExpressionResolutionFailure(_)
-            | Self::EndpointExpressionWrongType
-            | Self::StaticEndpointNotFound
-            | Self::RequestBuildFailure(_)
-            | Self::RequestFailure(_)
-            | Self::ResponseFailure(_)
-            | Self::VariablesSerializationFailure(..)
-            | Self::RequestTimeoutExpressionBuild(..)
-            | Self::TimeoutExpressionResolution(_)
-            | Self::RequestTimeout(_)
-            | Self::RequestSlotTimeout
-            | Self::ResponseBodyReadFailure(..)
-            | Self::EmptyResponseBody(..)
-            | Self::ResponseDeserializationFailure(..)
-            | Self::MalformedResponse(_)
-            | Self::InvalidContentType(..)
-            | Self::ResponseDecompressionFailure(..)
-            | Self::TlsCertificatesError(_)
-            | Self::CircuitBreakerCreationError(..)
-            | Self::CircuitBreakerRejected
-            | Self::UnsupportedContentTypeError(_)
-            | Self::WebSocketStreamClosedEmpty(_)
-            | Self::WebSocketArbiterChannelClosed
-            | Self::WebSocketClientFailure(
-                WsClientError::MessageDispatcherClosed
-                | WsClientError::FailedToDeserializePayload
-                | WsClientError::SendFailed(_)
-                | WsClientError::SubscriptionIdExhausted,
-            )
-            | Self::MultipartBoundaryParseFailure(_)
-            | Self::MultipartStreamError(_)
-            | Self::SseStreamError(_)
-            | Self::HttpCallbackNoSingle
-            | Self::HttpCallbackNotConfigured
-            | Self::CostEstimatedTooExpensive => None,
+            _ => None,
         }
     }
 

@@ -514,10 +514,10 @@ impl PipelineError {
     /// when a new connection can fix it. Never for a client error: the request fails the same way
     /// on a new connection, and the router's own overload or timeout gets no reconnects added.
     pub fn retryable_close(&self) -> Option<RetryableClose> {
-        let Self::Internal(err) = self else {
-            return None;
-        };
-        err.retryable_close()
+        match self {
+            Self::Client(_) => None,
+            Self::Internal(err) => err.retryable_close(),
+        }
     }
 
     /// The message returned to the client.
