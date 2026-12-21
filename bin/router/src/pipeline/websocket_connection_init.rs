@@ -1,6 +1,6 @@
 //! The plugins' `on_websocket_connection_init` hooks of a GraphQL over WebSocket connection.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +56,8 @@ pub(crate) struct ConnectionInitHooks {
     deadline: Instant,
     /// Registered by the hooks, run in reverse order once the connection is closed.
     end_callbacks: RefCell<Vec<EndCallback>>,
-    /// The first close frame sent or received, for the end callbacks.
+    close_seen: Cell<bool>,
+    /// The first close frame sent or received with a code, for the end callbacks.
     close: RefCell<Option<CloseFrame>>,
 }
 
@@ -78,6 +79,7 @@ impl ConnectionInitHooks {
             context,
             deadline,
             end_callbacks: RefCell::default(),
+            close_seen: Cell::new(false),
             close: RefCell::default(),
         }
     }
@@ -111,7 +113,7 @@ impl ConnectionInitHooks {
         };
 
         // another frame may have closed the connection while a hook was running
-        if self.close.borrow().is_some() {
+        if self.close_seen.get() {
             return None;
         }
 
@@ -150,27 +152,22 @@ impl ConnectionInitHooks {
         }
     }
 
-    /// Records a frame the router received, when it's the first close of the connection.
+    /// Records a close frame received from the client.
     pub(crate) fn record_received(&self, frame: &ws::Frame) {
-        if let ws::Frame::Close(Some(reason)) = frame {
-            self.record_close_reason(reason);
+        if let ws::Frame::Close(reason) = frame {
+            self.record(reason.as_ref().map(CloseFrame::from_close_reason));
         }
     }
 
-    /// Records a message the router sends, when it's the first close of the connection.
+    /// Records a close frame sent by the router.
     pub(crate) fn record_sent(&self, message: Option<&ws::Message>) {
-        if let Some(ws::Message::Close(Some(reason))) = message {
-            self.record_close_reason(reason);
-        }
-    }
-
-    fn record_close_reason(&self, reason: &ws::CloseReason) {
-        if self.close.borrow().is_none() {
-            self.record(Some(CloseFrame::from_close_reason(reason)));
+        if let Some(ws::Message::Close(reason)) = message {
+            self.record(reason.as_ref().map(CloseFrame::from_close_reason));
         }
     }
 
     fn record(&self, frame: Option<CloseFrame>) {
+        self.close_seen.set(true);
         let mut close = self.close.borrow_mut();
         if close.is_none() {
             *close = frame;
@@ -554,7 +551,10 @@ mod tests {
         hooks.record_received(&ws::Frame::Text("{}".into()));
         hooks.record_sent(Some(&ws::Message::Text("{}".into())));
         hooks.record_sent(None);
+        assert!(!hooks.close_seen.get());
+
         hooks.record_received(&ws::Frame::Close(None));
+        assert!(hooks.close_seen.get());
         assert_eq!(*hooks.close.borrow(), None);
 
         hooks.record_sent(Some(&CloseCode::Forbidden("no".into()).into()));

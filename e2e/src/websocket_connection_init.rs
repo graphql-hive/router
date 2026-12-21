@@ -811,6 +811,28 @@ traffic_shaping:
     }
 
     #[ntex::test]
+    async fn an_empty_close_while_the_hooks_run_prevents_acknowledgement() {
+        let router = router(
+            None,
+            "supergraph.graphql",
+            &["test_end_recorder", "test_pending"],
+            "",
+        )
+        .await;
+
+        let mut client = connect(&router).await;
+        client
+            .send_init(Some(r#"{"id":"empty-close","delayMs":1000}"#))
+            .await;
+        wait_for("pending empty-close").await;
+        client.send(ws::Message::Close(None)).await;
+
+        wait_for("dropped empty-close").await;
+        drop(client);
+        wait_for("end empty-close acknowledged=false close=None").await;
+    }
+
+    #[ntex::test]
     async fn a_second_connection_init_while_the_hooks_run_closes_with_4429() {
         let router = router(
             None,
