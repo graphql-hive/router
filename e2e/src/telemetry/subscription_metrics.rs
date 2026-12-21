@@ -209,22 +209,35 @@ mod subscription_metrics_e2e_tests {
             .start()
             .await;
 
-        for accept in ["text/event-stream", "multipart/mixed;subscriptionSpec=1.0"] {
-            let response = router
-                .send_graphql_request(
-                    "subscription { reviewAdded { id } }",
-                    None,
-                    some_header_map! { http::header::ACCEPT => accept },
-                )
-                .await;
-            let body = response.string_body().await;
-            assert!(body.contains(r#"{"errors":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}"#), "{body}");
-        }
+        let transports = ["http_sse", "http_multipart"]
+            .map(|transport| (labels::SUBSCRIPTION_TRANSPORT, transport));
+        let metrics = tokio::time::timeout(Duration::from_secs(10), async {
+            for accept in ["text/event-stream", "multipart/mixed;subscriptionSpec=1.0"] {
+                let response = router
+                    .send_graphql_request(
+                        "subscription { reviewAdded { id } }",
+                        None,
+                        some_header_map! { http::header::ACCEPT => accept },
+                    )
+                    .await;
+                let body = response.string_body().await;
+                assert!(body.contains(r#"{"errors":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}"#), "{body}");
+            }
 
-        wait_for_metrics_export().await;
-        let metrics = collector.metrics_view().await;
-        for transport in ["http_sse", "http_multipart"] {
-            let attr = (labels::SUBSCRIPTION_TRANSPORT, transport);
+            loop {
+                let metrics = collector.metrics_view().await;
+                if transports.iter().all(|&attr| metrics.latest_counter(
+                    CLIENTS_ENDED_TOTAL,
+                    &[attr, (labels::SUBSCRIPTION_END_REASON, "error")],
+                ) >= 1.0) {
+                    return metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("both HTTP subscriptions should end and export their error counters");
+        for attr in transports {
             assert_eq!(
                 metrics.latest_counter(CLIENTS_SENT_MESSAGES_TOTAL, &[attr]),
                 1.0
