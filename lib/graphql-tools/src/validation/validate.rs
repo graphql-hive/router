@@ -804,6 +804,9 @@ impl<'x, 'a> V<'x, 'a> {
     fn enter_directive(&mut self, di: u32) {
         let s = self.s;
         let dir = &self.d.dirs[di as usize];
+        // An unknown directive leaves `known_args` alone, so on a field its arguments are
+        // checked against the field's: `{ f(a: 1) @nope(b: 2) }` reports an unknown argument
+        // "b" on the field. graphql-tools does the same, so the errors match.
         if let Some(def) = s.directive_by_name(dir.name) {
             self.known_args = Some((ArgParent::Directive(def.name), &def.args));
         }
@@ -1918,9 +1921,9 @@ fn defer_of(d: &Doc, r: Range) -> Option<(u32, bool)> {
     Some((dir.pos, conditional))
 }
 
-// graphql-tools' get_recursive_fragment_spreads: spreads right in the set, and the ones right
-// in each child's set, no deeper
-/// Every spread in a selection set, at any depth, without going into the fragments they spread
+/// Every spread in a selection set, at any depth, without going into the fragments they spread.
+/// The set's own spreads come first in document order, then the nested sets' depth first, the
+/// last nested set first. That order decides the order of the NoFragmentsCycle errors.
 fn nested_spreads(d: &Doc, r: Range) -> Vec<u32> {
     let mut out = Vec::new();
     let mut sets = vec![r];

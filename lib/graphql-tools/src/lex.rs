@@ -1,4 +1,4 @@
-// Tiny GraphQL lexer shared by the SDL and operation parsers, plus a fast hasher.
+// Tiny GraphQL lexer shared by the SDL and operation parsers, plus an FxHash-style hasher.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -90,7 +90,7 @@ pub struct Lex<'a> {
     prev: usize,
     /// Tokens it may still read (`limits.max_tokens`)
     left: u32,
-    /// It stopped at the token limit: what's left reads as the end of the text
+    /// It stopped at the token limit. Every token after that reads as the end of the text.
     pub over_limit: bool,
 }
 

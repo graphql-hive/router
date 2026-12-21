@@ -248,7 +248,7 @@ impl<'a> Doc<'a> {
 /// A parsed document that owns its text, so it can travel from the parse stage to validation and
 /// the planner, which then don't parse the text again
 pub struct Parsed {
-    // before `src`: dropped first
+    // Declared before `src`, so it's dropped first: it borrows from `src`.
     doc: Doc<'static>,
     src: std::sync::Arc<str>,
 }

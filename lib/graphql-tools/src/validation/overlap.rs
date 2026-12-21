@@ -1,6 +1,5 @@
 // OverlappingFieldsCanBeMerged, step for step what graphql-tools does (it follows graphql-js),
-// so the conflicts and their order come out the same. One of its quirks stays: a nested conflict
-// keeps only the first side's sub-field positions.
+// so the conflicts and their order come out the same, quirks included (see `find_conflict`).
 
 use super::doc::{Range, Sel, Ty};
 use super::fmt::same_value;
@@ -29,7 +28,8 @@ pub struct Overlap<'x, 'a> {
     /// selection sets (by parent type) the quick check went through without a conflict,
     /// nested ones included: nothing left to compare in them
     cleared: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
-    /// sets the quick check went through for shape only, at every depth: names are left
+    /// Sets the quick check went through for their response shape only, nested ones included.
+    /// Their field names and arguments are still to be checked.
     shaped: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
 }
 
@@ -116,7 +116,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
                 fragment_names: names,
             } = &*collected;
             let mut out = Vec::new();
-            // (A) within the fields of this set
+            // conflicts among the fields of the set itself
             for (name, fields) in &map.list {
                 for (i, a) in fields.iter().enumerate() {
                     for b in &fields[i + 1..] {
@@ -126,7 +126,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
                     }
                 }
             }
-            // (B) and (C), against each fragment spread here and between them
+            // then between those fields and each fragment spread here, and between every two
+            // of those fragments
             for (i, f1) in names.iter().enumerate() {
                 self.fields_and_fragment(v, &mut out, map, f1, false, &mut visited);
                 for f2 in &names[i + 1..] {
@@ -209,6 +210,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         }
         let mut left = vec![f1.pos];
         let mut right = vec![f2.pos];
+        // graphql-tools' quirk, kept for the same locations: both sides list the sub-field
+        // positions of the first side only
         for c in &sub {
             left.extend(&c.left);
             right.extend(&c.left);
@@ -235,16 +238,16 @@ impl<'x, 'a> Overlap<'x, 'a> {
         let mut out = Vec::new();
         let c1 = self.fields(v, p1, r1);
         let c2 = self.fields(v, p2, r2);
-        // (H)
+        // the two sets' own fields against each other
         self.between(v, &mut out, exclusive, &c1.fields, &c2.fields, visited);
-        // (I)
+        // each side's fields against the fragments the other side spreads
         for f in &c2.fragment_names {
             self.fields_and_fragment(v, &mut out, &c1.fields, f, exclusive, visited);
         }
         for f in &c1.fragment_names {
             self.fields_and_fragment(v, &mut out, &c2.fields, f, exclusive, visited);
         }
-        // (J)
+        // every fragment one side spreads against every one the other side spreads
         for a in &c1.fragment_names {
             for b in &c2.fragment_names {
                 self.between_fragments(v, &mut out, a, b, exclusive, visited);
@@ -269,6 +272,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if c2.fragment_names.contains(&name) {
             return;
         }
+        // the fields against the fragment's own fields, then against the fragments it spreads
         self.between(v, out, exclusive, map, &c2.fields, visited);
         for &f in &c2.fragment_names {
             // skip a visited one only: stopping there missed `x` in
@@ -305,9 +309,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         };
         let c1 = self.fragment_fields(v, fa);
         let c2 = self.fragment_fields(v, fb);
-        // (F)
+        // the two fragments' own fields, then each one against the fragments the other spreads
         self.between(v, out, exclusive, &c1.fields, &c2.fields, visited);
-        // (G)
         for &f in &c2.fragment_names {
             self.between_fragments(v, out, a, f, exclusive, visited);
         }
@@ -588,8 +591,11 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         (parts.len() >= 2).then_some(parts)
     }
 
-    /// Fields on more than one object type, the ones in between too: their names are checked,
-    /// and the sub-selections of each object type's (shape is checked apart)
+    /// Checks the fields of one response name that sit on several object types. A field on an
+    /// abstract or unknown type meets all of them, so with one of those around every field has
+    /// to be the same field with the same arguments. Fields on the same object type are compared
+    /// with each other, and their sub-selections are checked together. The caller checks the
+    /// response shape.
     fn split(&mut self, g: &[Entry<'x>], parts: &[u32]) -> bool {
         let loose = g.iter().any(|e| self.obj(e).is_none());
         if loose {

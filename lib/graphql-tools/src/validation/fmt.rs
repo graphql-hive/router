@@ -218,6 +218,8 @@ fn quoted(s: &str, out: &mut String) {
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str(r"\\"),
                 '\u{0020}'..='\u{FFFF}' => out.push(c),
+                // The code point goes out in decimal, not hex. graphql-tools prints it that way,
+                // and error messages have to match.
                 _ => {
                     let _ = write!(out, "\\u{:04}", c as u32);
                 }
