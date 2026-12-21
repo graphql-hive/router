@@ -41,7 +41,7 @@ pub(crate) async fn defer_query_plan(
         let plugin_state = d.plugins.as_ref().map(|p| p.state.borrow());
         let mut errors = d.errors;
         let mut started = None;
-        let mut dedupe = !d.inputs.program.mutation;
+        let mut dedupe = !d.inputs.program.kind.is_mutation();
         if let (Some(p), Some(state)) = (d.plugins.as_ref(), plugin_state.as_ref()) {
             let start = crate::pipeline::execution::start_payload(
                 state,

@@ -18,7 +18,7 @@ use crate::query_planner::planner::plan::{typed_alias, FragRef, Plan, SelectionK
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
-use crate::query_planner::state::supergraph_state::SupergraphState;
+use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
 
 mod classes;
 mod conditions;
@@ -56,8 +56,8 @@ pub struct ExecutionProgram {
     pub conds: Vec<Box<[Atom]>>,
     /// Enum values, by the id of an enum leaf's `EntryKind::Enum`
     pub enums: Vec<Box<[Box<[u8]>]>>,
-    pub mutation: bool,
-    pub subscription: bool,
+    pub kind: OperationKind,
+    /// The root type's name, for `RequestKind::Root` requests
     pub root_type: Box<str>,
     /// Type names a step keeps (an abstract type's objects, or one object type)
     pub type_sets: Vec<Box<[Box<[u8]>]>>,
@@ -443,12 +443,13 @@ impl ExecutionProgram {
     /// Request `index` sends the operation's mutation fields: APQ doesn't retry it with the
     /// full text. Its entity calls and root queries merged at a path are queries.
     pub fn sends_mutation(&self, index: u32) -> bool {
-        self.mutation && matches!(self.requests[index as usize].kind, RequestKind::Root)
+        self.kind.is_mutation() && matches!(self.requests[index as usize].kind, RequestKind::Root)
     }
 
     /// Request `index` is the subscription itself, the others fetch for its events
     pub fn is_subscription(&self, index: u32) -> bool {
-        self.subscription && matches!(self.requests[index as usize].kind, RequestKind::Root)
+        self.kind == OperationKind::Subscription
+            && matches!(self.requests[index as usize].kind, RequestKind::Root)
     }
 }
 
@@ -736,8 +737,13 @@ fn build_inner(
         vars: b.vars,
         conds: b.conds,
         enums: b.enums,
-        mutation: p.op.mutation,
-        subscription: p.op.subscription,
+        kind: if p.op.mutation {
+            OperationKind::Mutation
+        } else if p.op.subscription {
+            OperationKind::Subscription
+        } else {
+            OperationKind::Query
+        },
         root_type: s.type_name(root_type).into(),
         type_sets: std::mem::take(&mut b.type_sets),
         guards: std::mem::take(&mut b.guards),

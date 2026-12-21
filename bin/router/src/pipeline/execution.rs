@@ -500,7 +500,7 @@ async fn run_single(
                 .map(|dc| (dc, &planned.variable_payload.variables_map)),
             dedupe: started
                 .as_ref()
-                .map_or(!planned.program.mutation, |(start, _)| {
+                .map_or(!planned.program.kind.is_mutation(), |(start, _)| {
                     start.dedupe_subgraph_requests
                 }),
             errors_before: match &started {
@@ -965,7 +965,7 @@ fn finish_with_plugins<'exec>(
     errors.extend(run_errors(&executed.run));
     record(&errors);
     merge_members(&mut extensions, &executed.extensions);
-    let mutation = executed.run.program.mutation;
+    let mutation = executed.run.program.kind.is_mutation();
     executed.finalize_headers(!errors.is_empty());
     let mut response_headers = std::mem::take(&mut executed.response_headers);
     let mut patches = None;

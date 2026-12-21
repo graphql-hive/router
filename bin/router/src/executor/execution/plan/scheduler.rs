@@ -50,7 +50,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 continue;
             }
             // a mutation stops at the field that made `data` null: the rest never run
-            let next_field = self.program.mutation
+            let next_field = self.program.kind.is_mutation()
                 && !self.program.requests[i].root_cells.is_empty()
                 && !self.program.requests[i].deps.is_empty();
             if next_field && !self.buffers.stopped {
@@ -107,7 +107,8 @@ impl<'p, 's> OperationRun<'p, 's> {
         // a null with no error is a subgraph breaking its schema, not a failed field: the
         // fields after it still run. `failed`, not `errors`: `@defer` takes the errors as it
         // sends them, before the next mutation field is ready
-        if !self.program.mutation || !(self.buffers.failed || self.buffers.errors_before) {
+        if !self.program.kind.is_mutation() || !(self.buffers.failed || self.buffers.errors_before)
+        {
             return false;
         }
         let done = |cell: u16| {

@@ -484,7 +484,7 @@ impl Executed<'_, '_> {
     pub(crate) fn finalize_headers(&mut self, errors: bool) {
         cache_control::finalize(
             &mut self.response_headers,
-            self.run.program.mutation || errors,
+            self.run.program.kind.is_mutation() || errors,
             self.with_headers,
         );
         self.finalized = true;
@@ -499,7 +499,7 @@ impl Executed<'_, '_> {
         response_header_sink: &ResponseHeaderSink,
         record: impl FnOnce(&[GraphQLError]),
     ) -> PlanExecutionOutput {
-        let mutation = self.run.program.mutation;
+        let mutation = self.run.program.kind.is_mutation();
         let (body, error_count, nulls) =
             self.run.finish_masked(&self.extensions, rejected, patches);
         if !nulls.is_empty() {

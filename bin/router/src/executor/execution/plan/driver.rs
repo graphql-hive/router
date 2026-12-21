@@ -91,7 +91,7 @@ pub(crate) async fn run_query_plan<'p>(
         rejected,
     } = options;
     // a plugin can turn dedupe off, never on for a mutation: two of them are two side effects
-    let dedupe = dedupe && !program.mutation;
+    let dedupe = dedupe && !program.kind.is_mutation();
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     // errors are masked after the telemetry recorded them, and after the plugins' hooks saw
