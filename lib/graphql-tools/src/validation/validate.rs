@@ -327,11 +327,14 @@ pub(crate) struct V<'x, 'a> {
     overlap: Overlap<'x, 'a>,
     // NoFragmentsCycle
     cycle_visited: HashSet<&'a str>,
-    // NoUnusedVariables and NoUndefinedVariables gather the same things
-    var_scope: Option<Scope<'a>>,
+    /// The operation or fragment the walk is in
+    scope: Option<Scope<'a>>,
+    /// Fragment spreads in each operation and fragment, in document order and with repeats.
+    /// The variable rules follow them to find what a scope reaches.
+    spreads: Scopes<'a, Vec<&'a str>>,
+    // NoUnusedVariables and NoUndefinedVariables
     defined: Table<Option<&'a str>, Vec<&'a str>>,
     used: Scopes<'a, Vec<&'a str>>,
-    var_spreads: Scopes<'a, Vec<&'a str>>,
     // UniqueVariableNames
     var_names: Names<'a, u32>,
     // KnownDirectives
@@ -339,10 +342,8 @@ pub(crate) struct V<'x, 'a> {
     // KnownArgumentNames
     known_args: Option<(ArgParent<'x>, &'x [InputValue<'x>])>,
     // VariablesInAllowedPosition
-    viap_scope: Option<Scope<'a>>,
-    viap_spreads: Scopes<'a, Vec<&'a str>>,
-    viap_usages: Scopes<'a, Vec<Usage<'x>>>,
-    viap_defs: Scopes<'a, Vec<u32>>,
+    var_usages: Scopes<'a, Vec<Usage<'x>>>,
+    var_defs_by_scope: Scopes<'a, Vec<u32>>,
     // DeferDirectiveOnRootField, DeferInSubscriptionRule, DeferDirectiveLabel
     defer_checked: HashSet<&'a str>,
     defer_walked: HashSet<(&'a str, bool)>,
@@ -375,17 +376,15 @@ impl<'x, 'a> V<'x, 'a> {
             frag_spreads: FxMap::default(),
             overlap: Overlap::default(),
             cycle_visited: HashSet::new(),
-            var_scope: None,
+            scope: None,
+            spreads: Scopes::default(),
             defined: Table::default(),
             used: Scopes::default(),
-            var_spreads: Scopes::default(),
             var_names: Names::default(),
             location: None,
             known_args: None,
-            viap_scope: None,
-            viap_spreads: Scopes::default(),
-            viap_usages: Scopes::default(),
-            viap_defs: Scopes::default(),
+            var_usages: Scopes::default(),
+            var_defs_by_scope: Scopes::default(),
             defer_checked: HashSet::new(),
             defer_walked: HashSet::new(),
             defer_labels: FxMap::default(),
@@ -638,8 +637,7 @@ impl<'x, 'a> V<'x, 'a> {
             }
         }
         self.no_unused_fragments();
-        self.no_unused_variables();
-        self.no_undefined_variables();
+        self.unused_and_undefined_variables();
         self.variables_in_allowed_position();
     }
 
@@ -663,7 +661,7 @@ impl<'x, 'a> V<'x, 'a> {
                 }
             }
         }
-        self.var_scope = Some(Scope::Op(op.name));
+        self.scope = Some(Scope::Op(op.name));
         self.defined.entry(op.name).clear();
         self.var_names.clear();
         self.location = Some(match op.kind {
@@ -671,7 +669,6 @@ impl<'x, 'a> V<'x, 'a> {
             OpKind::Subscription => Loc::Subscription,
             _ => Loc::Query,
         });
-        self.viap_scope = Some(Scope::Op(op.name));
         self.unique_directives(op.dirs);
         if self.opts.defer {
             self.defer_on_root(i);
@@ -705,9 +702,8 @@ impl<'x, 'a> V<'x, 'a> {
         self.cur_frag = Some(f.name);
         self.cur_frag_spreads.clear();
         self.no_fragments_cycle(i);
-        self.var_scope = Some(Scope::Frag(f.name));
+        self.scope = Some(Scope::Frag(f.name));
         self.location = Some(Loc::FragmentDefinition);
-        self.viap_scope = Some(Scope::Frag(f.name));
         self.unique_directives(f.dirs);
     }
 
@@ -747,15 +743,15 @@ impl<'x, 'a> V<'x, 'a> {
             None => {
                 self.var_names.insert(var.name, var.pos);
                 // the operation's own, once each (a second one is the error above)
-                if let Some(Scope::Op(name)) = self.var_scope {
+                if let Some(Scope::Op(name)) = self.scope {
                     if let Some(vars) = self.defined.get_mut(name) {
                         vars.push(var.name);
                     }
                 }
             }
         }
-        if let Some(scope) = self.viap_scope {
-            self.viap_defs.entry(scope).push(vi);
+        if let Some(scope) = self.scope {
+            self.var_defs_by_scope.entry(scope).push(vi);
         }
     }
 
@@ -805,7 +801,7 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     fn enter_argument(&mut self, name: &'a str, value: &Value<'a>) {
-        if let Some(scope) = self.var_scope {
+        if let Some(scope) = self.scope {
             let used = self.used.entry(scope);
             vars_in(value, used);
         }
@@ -917,14 +913,11 @@ impl<'x, 'a> V<'x, 'a> {
                 }
             }
         }
-        if let Some(scope) = self.var_scope {
-            self.var_spreads.entry(scope).push(sp.name);
+        if let Some(scope) = self.scope {
+            // repeats are fine, the walks skip a fragment they have seen
+            self.spreads.entry(scope).push(sp.name);
         }
         self.location = Some(Loc::FragmentSpread);
-        if let Some(scope) = self.viap_scope {
-            // repeats are fine, the walk skips a fragment it has seen
-            self.viap_spreads.entry(scope).push(sp.name);
-        }
         self.unique_directives(sp.dirs);
     }
 
@@ -1097,7 +1090,7 @@ impl<'x, 'a> V<'x, 'a> {
 
     // VariablesInAllowedPosition
     fn enter_variable(&mut self, name: &'x str) {
-        let (Some(scope), Some(t)) = (self.viap_scope, self.cur_in_lit()) else {
+        let (Some(scope), Some(t)) = (self.scope, self.cur_in_lit()) else {
             return;
         };
         let has_default = *self.in_default.last().unwrap_or(&false);
@@ -1108,7 +1101,7 @@ impl<'x, 'a> V<'x, 'a> {
             .and_then(|i| self.s.ty(self.in_type[i]))
             .filter(|t| t.one_of)
             .map(|t| t.name);
-        self.viap_usages
+        self.var_usages
             .entry(scope)
             .push((name, t, has_default, one_of));
     }
@@ -1389,53 +1382,48 @@ impl<'x, 'a> V<'x, 'a> {
                 seen.insert(v, ());
             }
         }
-        if let Some(spreads) = self.var_spreads.get(from) {
+        if let Some(spreads) = self.spreads.get(from) {
             for s in spreads {
                 self.reach_vars(Scope::Frag(s), visited, seen);
             }
         }
     }
 
-    fn no_unused_variables(&mut self) {
-        let mut errs = Vec::new();
+    /// NoUnusedVariables and NoUndefinedVariables, from one walk per operation over what it
+    /// reaches. Every unused variable is reported before the first undefined one.
+    fn unused_and_undefined_variables(&mut self) {
+        let mut unused = Vec::new();
+        let mut undefined = Vec::new();
         for (op, defined) in self.defined.iter() {
             let mut used = Names::default();
             self.reach_vars(Scope::Op(op), &mut Scopes::default(), &mut used);
             for v in defined.iter().filter(|v| used.get(*v).is_none()) {
-                errs.push(match op {
+                unused.push(match op {
                     Some(op) => format!("Variable \"${v}\" is never used in operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is never used."),
                 });
             }
-        }
-        for msg in errs {
-            self.err("NoUnusedVariables", msg, vec![]);
-        }
-    }
-
-    fn no_undefined_variables(&mut self) {
-        let mut errs = Vec::new();
-        for (op, defined) in self.defined.iter() {
-            let mut used = Names::default();
-            self.reach_vars(Scope::Op(op), &mut Scopes::default(), &mut used);
             let mut names = Names::default();
             if defined.len() > SCAN {
                 for &v in defined {
                     names.insert(v, ());
                 }
             }
-            let undefined = |v: &&str| match names.is_empty() {
+            let is_undefined = |v: &&str| match names.is_empty() {
                 true => !defined.contains(v),
                 false => names.get(*v).is_none(),
             };
-            for v in used.keys.iter().filter(|v| undefined(v)) {
-                errs.push(match op {
+            for v in used.keys.iter().filter(|v| is_undefined(v)) {
+                undefined.push(match op {
                     Some(op) => format!("Variable \"${v}\" is not defined by operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is not defined."),
                 });
             }
         }
-        for msg in errs {
+        for msg in unused {
+            self.err("NoUnusedVariables", msg, vec![]);
+        }
+        for msg in undefined {
             self.err("NoUndefinedVariables", msg, vec![]);
         }
     }
@@ -1443,7 +1431,7 @@ impl<'x, 'a> V<'x, 'a> {
     fn variables_in_allowed_position(&mut self) {
         let mut errs = Vec::new();
         let d = self.d;
-        for (k, defs) in self.viap_defs.iter() {
+        for (k, defs) in self.var_defs_by_scope.iter() {
             // by name, the first of a name
             // by name when there are many, the first of a name
             let mut by_name = Names::default();
@@ -1471,7 +1459,7 @@ impl<'x, 'a> V<'x, 'a> {
             return;
         }
         let d = self.d;
-        for &(name, loc, has_default, one_of) in self.viap_usages.get(from).into_iter().flatten() {
+        for &(name, loc, has_default, one_of) in self.var_usages.get(from).into_iter().flatten() {
             let var = match by_name.is_empty() {
                 true => defs
                     .iter()
@@ -1512,7 +1500,7 @@ impl<'x, 'a> V<'x, 'a> {
                 }
             }
         }
-        if let Some(spreads) = self.viap_spreads.get(from) {
+        if let Some(spreads) = self.spreads.get(from) {
             for s in spreads {
                 self.incorrect_usages(Scope::Frag(s), defs, by_name, visited, errs);
             }
