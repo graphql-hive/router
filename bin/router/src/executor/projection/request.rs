@@ -190,7 +190,7 @@ impl OperationRun<'_, '_> {
     /// Writes `{"__typename":…,<fields>}` for the entity at `first`, after a comma when
     /// `comma`. Writes nothing and returns `false` when it can't name the type or a key field
     /// is missing.
-    fn write_representation(
+    pub(crate) fn write_representation(
         &self,
         rep: &RepresentationTemplate,
         typename: u16,

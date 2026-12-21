@@ -1,6 +1,7 @@
 //! Running a subscription: the first request's events, each answered as its own run.
 
 use super::*;
+use crate::executor::execution::client_request_details::OwnedClientRequest;
 
 /// A subscription event as the answer of request `ticket`. Its errors go to the client as the
 /// subgraph sent them.
@@ -107,16 +108,9 @@ where
         .await
         .with_plan_context(context())?;
 
-    // the client request's parts, owned by the stream
+    // the stream outlives the caller's borrow of the request
+    let owned_request = OwnedClientRequest::capture(client_request);
     let stream_sg = sg.clone();
-    let method = client_request.method.clone();
-    let url = client_request.url.clone();
-    let client_headers = client_request.headers.clone();
-    let name = client_request.operation.name.map(str::to_string);
-    let query = client_request.operation.query.to_string();
-    let kind = client_request.operation.kind;
-    let jwt = client_request.jwt.clone();
-    let path_params = client_request.path_params.into_owned();
 
     let body = Box::pin(async_stream::stream! {
         let masking = sub.supergraph.runtime.error_masking.as_ref().as_ref();
@@ -185,23 +179,12 @@ where
                         }
                         _ => 0,
                     };
-                    dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
+                    dc.report_telemetry(actual, owned_request.operation_name(), &sub.operation_span);
                 }
                 yield body;
                 continue;
             }
-            let client_request = ClientRequestDetails {
-                method: &method,
-                url: &url,
-                headers: client_headers.clone(),
-                operation: OperationDetails {
-                    name: name.as_deref(),
-                    query: &query,
-                    kind,
-                },
-                jwt: jwt.clone(),
-                path_params: path_params.clone(),
-            };
+            let client_request = owned_request.view();
             let executed = run_query_plan(
                 &sub.program,
                 fast,
@@ -231,7 +214,7 @@ where
                         executed.run.buffers.effective_blocks.fill(NONE);
                         let vars = &sub.variable_payload.variables_map;
                         let actual = executed.actual_cost(dc, vars, trie.as_ref());
-                        dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
+                        dc.report_telemetry(actual, owned_request.operation_name(), &sub.operation_span);
                     }
                     // the run's errors are recorded as found, then masked
                     let span = &sub.operation_span;

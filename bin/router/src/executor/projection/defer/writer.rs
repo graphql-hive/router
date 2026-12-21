@@ -452,7 +452,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 None => {}
             }
         }
-        // ponytail: only a missing or null value, not a bad enum
+        // Invalid enum values are handled separately from absent or null fields.
         matches!(entry_cell(self.run, e, first), Cell::Missing | Cell::Null)
     }
 

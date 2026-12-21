@@ -2,9 +2,7 @@
 
 use super::*;
 
-/// The objects in `cell`, lists flattened, into `out`
-#[inline]
-/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`): the
+/// `@defer(if: $d) with `"d": null` defers, like a missing `if` (its default is `true`): the
 /// `@defer` variables sent as null. Only the conditions `@defer(if:)` makes read them as true:
 /// `@include(if: $d)` and `@skip(if: $d)` still read null as not true.
 #[cold]
@@ -27,7 +25,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// condition it works out. `None` when the client didn't send it.
     pub(super) fn var_value(&self, v: u16) -> Option<&'p [u8]> {
         if self.program.vars[v as usize].none_of.is_some() {
-            return Some(if self.buffers.values[v as usize] {
+            return Some(if self.buffers.var_flags[v as usize] {
                 b"true"
             } else {
                 b"false"
@@ -49,16 +47,17 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
         let variables = self.variables;
         let s = &mut self.buffers;
-        s.values.extend(
-            self.program
-                .vars
-                .iter()
-                .zip(&s.var_spans)
-                .map(|(v, span)| match span {
-                    Some((a, b)) => &variables[*a as usize..*b as usize] == b"true",
-                    None => v.default_bool.unwrap_or(false),
-                }),
-        );
+        s.var_flags
+            .extend(
+                self.program
+                    .vars
+                    .iter()
+                    .zip(&s.var_spans)
+                    .map(|(v, span)| match span {
+                        Some((a, b)) => &variables[*a as usize..*b as usize] == b"true",
+                        None => v.default_bool.unwrap_or(false),
+                    }),
+            );
         let nulls = if self.program.blocks.is_empty() {
             Vec::new()
         } else {
@@ -68,18 +67,20 @@ impl<'p, 's> OperationRun<'p, 's> {
         for (i, v) in self.program.vars.iter().enumerate() {
             if let Some(atoms) = &v.none_of {
                 let holds = |&(a, want): &(u16, bool)| {
-                    s.values
+                    s.var_flags
                         .get(a as usize)
                         .is_some_and(|&x| (x || v.defer_none && nulls.contains(&a)) == want)
                 };
-                s.values[i] = !atoms.iter().all(holds);
+                s.var_flags[i] = !atoms.iter().all(holds);
             }
         }
         if !self.program.blocks.is_empty() {
             return self.resolve_defer_blocks();
         }
         for (i, atoms) in self.program.conds.iter().enumerate() {
-            s.cond_ok[i] = atoms.iter().all(|&(v, want)| s.values[v as usize] == want);
+            s.cond_ok[i] = atoms
+                .iter()
+                .all(|&(v, want)| s.var_flags[v as usize] == want);
         }
     }
 
@@ -115,7 +116,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 if v >= DEFER_ATOM {
                     primary &= s.effective_blocks[(v - DEFER_ATOM) as usize] == NONE;
                 } else {
-                    vars &= s.values[v as usize] == want;
+                    vars &= s.var_flags[v as usize] == want;
                 }
             }
             s.cond_vars[i] = vars;

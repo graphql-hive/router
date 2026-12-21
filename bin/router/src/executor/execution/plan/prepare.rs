@@ -47,15 +47,18 @@ impl<'p, 's> OperationRun<'p, 's> {
         let hint = r.last_body_size.load(std::sync::atomic::Ordering::Relaxed) as usize;
         let mut body = Vec::with_capacity(hint.max(r.body_prefix.len()) + 64);
         body.extend_from_slice(&r.body_prefix);
-        let mut comma = false;
+        // the variables object starts after `body_prefix`: entries are comma-separated
+        let variables_start = body.len();
+        let separate = |body: &mut Vec<u8>| {
+            if body.len() > variables_start {
+                body.push(b',');
+            }
+        };
         for &v in r.vars.iter() {
             let Some(value) = self.var_value(v) else {
                 continue;
             };
-            if comma {
-                body.push(b',');
-            }
-            comma = true;
+            separate(&mut body);
             body.extend_from_slice(&program.vars[v as usize].json_key);
             body.extend_from_slice(value);
         }
@@ -71,10 +74,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 t.clear();
                 // every alias gets its variable, `[]` when it's off or has nothing: the text
                 // declares them all non-null
-                if comma {
-                    body.push(b',');
-                }
-                comma = true;
+                separate(&mut body);
                 body.extend_from_slice(&alias.var_key);
                 body.push(b'[');
                 if self.conditions_met(&alias.when) {
@@ -93,7 +93,7 @@ impl<'p, 's> OperationRun<'p, 's> {
             }
         }
         // no variables: no `"variables":{}` either
-        if !comma {
+        if body.len() == variables_start {
             body.truncate(body.len() - b",\"variables\":{".len());
             body.push(b'}');
         } else {
@@ -115,7 +115,8 @@ impl<'p, 's> OperationRun<'p, 's> {
         index: u32,
     ) -> Option<Vec<Vec<PathSeg<'p>>>> {
         let (request, group) = self.part_of(ticket);
-        let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
+        let r = &self.program.requests[request as usize];
+        let RequestKind::Entities(aliases) = &r.kind else {
             return None;
         };
         // copies of the aliases end in `_<k>`, the wave after the part's first
@@ -130,10 +131,11 @@ impl<'p, 's> OperationRun<'p, 's> {
             _ if alias == "_entities" => 0,
             _ => return None,
         };
-        let at = if aliases[0].ctx.is_empty() {
-            a
-        } else {
+        // sent in parts: the targets are per wave and alias, see `prepare_parts`
+        let at = if r.ctx.is_some() {
             wave * aliases.len() + a
+        } else {
+            a
         };
         let targets = self.buffers.targets.get(request as usize)?.get(at)?;
         let alias_paths = &aliases.get(a)?.paths;

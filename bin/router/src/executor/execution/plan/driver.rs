@@ -274,9 +274,7 @@ pub(crate) async fn run_query_plan<'p>(
                     apply_headers(headers, &mut run);
                 }
                 log_failure(&err);
-                let error = GraphQLError::from(&err);
-                span.record_error_count(1);
-                span.record_errors(|| vec![(&error).into()]);
+                let error = record_span_error(&span, &err);
                 run.fail_with(request, &error_json(error, None));
                 continue;
             }
@@ -296,9 +294,7 @@ pub(crate) async fn run_query_plan<'p>(
                     .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
                 let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
                 log_failure(&err);
-                let error = GraphQLError::from(&err);
-                span.record_error_count(1);
-                span.record_errors(|| vec![(&error).into()]);
+                let error = record_span_error(&span, &err);
                 run.error(&error_json(error, None));
                 // the usual pipeline stops at the body, the status isn't reported too
                 continue;
@@ -419,6 +415,17 @@ where
     )>,
 {
     f
+}
+
+/// The subgraph request's failure on its span; the error for the response
+fn record_span_error(
+    span: &GraphQLSubgraphOperationSpan,
+    err: &crate::executor::execution::error::PlanExecutionError,
+) -> GraphQLError {
+    let error = GraphQLError::from(err);
+    span.record_error_count(1);
+    span.record_errors(|| vec![(&error).into()]);
+    error
 }
 
 /// What a race of the deadline and the run gave: the run's result, `None` when the deadline

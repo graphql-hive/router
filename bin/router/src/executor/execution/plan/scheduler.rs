@@ -66,61 +66,38 @@ impl<'p, 's> OperationRun<'p, 's> {
                     self.buffers.stopped = true;
                 }
             }
-            if !self.buffers.stopped && self.in_parts(i) {
-                if self.prepare_parts(i as u32, out) {
-                    self.buffers.state[i] = RequestState::Sent;
-                    i += 1;
-                } else {
-                    self.finish_request(i as u32);
-                    i = 0;
-                }
-                continue;
-            }
-            let body = if self.buffers.stopped {
-                None
+            let sent = if self.buffers.stopped {
+                false
+            } else if self.in_parts(i) {
+                self.prepare_parts(i as u32, out)
+            } else if let Some(body) = self.prepare(i as u32) {
+                out.push(PreparedRequest {
+                    ticket: Ticket(i as u32),
+                    body,
+                });
+                true
             } else {
-                self.prepare(i as u32)
+                false
             };
-            match body {
-                Some(body) => {
-                    self.buffers.state[i] = RequestState::Sent;
-                    out.push(PreparedRequest {
-                        ticket: Ticket(i as u32),
-                        body,
-                    });
-                    i += 1;
-                }
-                None => {
-                    // finishing it can make an earlier one ready: look again from the start
-                    self.finish_request(i as u32);
-                    i = 0;
-                }
+            if sent {
+                self.buffers.state[i] = RequestState::Sent;
+                i += 1;
+            } else {
+                // finishing it can make an earlier one ready: look again from the start
+                self.finish_request(i as u32);
+                i = 0;
             }
         }
     }
 
-    /// Whether a request that doesn't wait on `i` (even through others) isn't finished yet.
-    /// ponytail: a fixpoint over the requests per mutation field, fine for mutation sizes
-    pub(super) fn others_pending(&self, i: usize) -> bool {
-        let requests = &self.program.requests;
-        let mut after = vec![false; requests.len()];
-        after[i] = true;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (j, r) in requests.iter().enumerate() {
-                if !after[j] && r.deps.iter().any(|&d| after[d as usize]) {
-                    after[j] = true;
-                    changed = true;
-                }
-            }
-        }
-        (0..requests.len()).any(|j| {
-            !after[j]
-                && matches!(
-                    self.buffers.state[j],
-                    RequestState::Waiting | RequestState::Sent
-                )
+    /// Before dispatching a mutation field, wait for all independent work to finish.
+    /// In the request DAG, every unfinished branch starts at a ready or in-flight
+    /// request. Descendants of this waiting field cannot be ready yet.
+    fn others_pending(&self, field: usize) -> bool {
+        self.buffers.state.iter().enumerate().any(|(index, state)| {
+            index != field
+                && self.buffers.waiting_on[index] == 0
+                && matches!(state, RequestState::Waiting | RequestState::Sent)
         })
     }
 

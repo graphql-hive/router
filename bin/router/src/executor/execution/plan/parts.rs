@@ -67,10 +67,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// Whether request `i` has @fromContext values: sent in parts, see `prepare_parts`
     #[inline]
     pub(super) fn in_parts(&self, i: usize) -> bool {
-        match &self.program.requests[i].kind {
-            RequestKind::Entities(aliases) => !aliases[0].ctx.is_empty(),
-            _ => false,
-        }
+        self.program.requests[i].ctx.is_some()
     }
 
     /// Sends request `i`, an entity request with @fromContext values (see `CtxReq`): each
@@ -173,11 +170,12 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
         self.buffers.targets[i as usize] = targets;
         self.buffers.parts_left[i as usize] = sends.len() as u32;
-        let n = program.requests.len() as u32;
-        for (group, body) in sends {
+        // part tickets follow the request tickets, see `part_of`
+        let first_ticket = program.requests.len() as u32 + self.buffers.parts.len() as u32;
+        for (k, (group, body)) in sends.into_iter().enumerate() {
             self.buffers.parts.push((i, group));
             out.push(PreparedRequest {
-                ticket: Ticket(n + self.buffers.parts.len() as u32 - 1),
+                ticket: Ticket(first_ticket + k as u32),
                 body,
             });
         }
@@ -270,10 +268,9 @@ impl<'p, 's> OperationRun<'p, 's> {
         by_type.iter().position(|(t, _, _)| &**t == n).unwrap_or(0) as u32
     }
 
-    /// `collect`'s work for one entity of a request sent in parts: writes its representation
-    /// into `reps` unless the same one is there. Its index there, `None` when it can't be sent.
-    /// ponytail: the same as `collect`'s loop body (without entity reuse), apart so that one
-    /// stays as it is
+    /// `target_action` for one entity of a request sent in parts (no entity reuse): writes its
+    /// representation into `reps` unless the same one is there. Its index there, `None` when it
+    /// can't be sent. Kept apart from `collect` so that one stays on its fast path.
     pub(super) fn part_rep(
         &mut self,
         alias: &Alias,
@@ -283,19 +280,16 @@ impl<'p, 's> OperationRun<'p, 's> {
         count: u32,
         seen: &mut FxMap<u64, u32>,
     ) -> Option<u32> {
-        let name = self.typename(first, typename);
-        let r = match name {
-            Some(n) => alias
-                .reps
-                .iter()
-                .position(|r| r.names.iter().any(|t| &**t == n)),
-            None if alias.reps.len() == 1 => Some(0),
-            None => None,
-        }?;
+        let r = match self.typename(first, typename) {
+            Some(n) => rep_by_name(&alias.reps, n)?.0,
+            None if alias.reps.len() == 1 => 0,
+            None => return None,
+        };
         let rep = &alias.reps[r];
         if !self.conditions_met(&rep.when) {
             return None;
         }
+        // unlike `collect`, seeded with the type's cell whatever its name's position
         let tn = match typename {
             NO_FIELD => Cell::Missing,
             t => self.arena.cells[(first + t as u32) as usize],
@@ -304,26 +298,9 @@ impl<'p, 's> OperationRun<'p, 's> {
         if let Some(&idx) = seen.get(&h) {
             return Some(idx);
         }
-        let start = reps.len();
-        if count > 0 {
-            reps.push(b',');
-        }
-        reps.extend_from_slice(b"{\"__typename\":");
-        if !rep.send_as.is_empty() {
-            reps.extend_from_slice(&rep.send_as);
-        } else if tn != Cell::Missing {
-            write_cell_raw(&self.arena, tn, reps);
-        } else if rep.types.len() == 1 {
-            crate::fast_exec::program::json_string(reps, self.schema.type_name(rep.types[0]));
-        } else {
-            reps.truncate(start);
+        if !self.write_representation(rep, typename, first, count > 0, reps) {
             return None;
         }
-        if !self.write_fields(&rep.fields, first, reps, true) {
-            reps.truncate(start);
-            return None;
-        }
-        reps.push(b'}');
         seen.insert(h, count);
         Some(count)
     }
@@ -387,7 +364,7 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// Writes the value at `steps` from `cell` (lists element by element). `false` when it
     /// doesn't lead anywhere (missing field, another type).
-    /// ponytail: an object value is written as null; the selections seen end at leaves
+    /// Context selections must end at leaves. An object at the end becomes null.
     pub(super) fn ctx_value(&self, cell: Cell, steps: &[Step], out: &mut Vec<u8>) -> bool {
         match cell {
             Cell::Missing => false,

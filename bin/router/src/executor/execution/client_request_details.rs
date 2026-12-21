@@ -43,11 +43,58 @@ impl<'exec> PathParams<'exec> {
     pub fn into_owned(&self) -> PathParams<'static> {
         PathParams(
             self.0
-                .clone()
-                .into_iter()
-                .map(|(key, value)| (Cow::Owned(key.into_owned()), Cow::Owned(value.into_owned())))
+                .iter()
+                .map(|(key, value)| (Cow::Owned(key.to_string()), Cow::Owned(value.to_string())))
                 .collect(),
         )
+    }
+}
+
+/// A client request that outlives the borrow it was read from, for streams and spawned runs.
+/// The headers and the JWT are shared, the rest is copied once; `view` is the borrowed form
+/// the executors take.
+pub(crate) struct OwnedClientRequest {
+    method: Method,
+    url: Url,
+    headers: Arc<NtexHeaderMap>,
+    operation_name: Option<String>,
+    query: String,
+    kind: &'static str,
+    jwt: Arc<JwtRequestDetails>,
+    path_params: PathParams<'static>,
+}
+
+impl OwnedClientRequest {
+    pub fn capture(request: &ClientRequestDetails<'_>) -> Self {
+        Self {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            headers: request.headers.clone(),
+            operation_name: request.operation.name.map(str::to_string),
+            query: request.operation.query.to_string(),
+            kind: request.operation.kind,
+            jwt: request.jwt.clone(),
+            path_params: request.path_params.into_owned(),
+        }
+    }
+
+    pub fn operation_name(&self) -> Option<&str> {
+        self.operation_name.as_deref()
+    }
+
+    pub fn view(&self) -> ClientRequestDetails<'_> {
+        ClientRequestDetails {
+            method: &self.method,
+            url: &self.url,
+            headers: self.headers.clone(),
+            operation: OperationDetails {
+                name: self.operation_name.as_deref(),
+                query: &self.query,
+                kind: self.kind,
+            },
+            jwt: self.jwt.clone(),
+            path_params: self.path_params.clone(),
+        }
     }
 }
 

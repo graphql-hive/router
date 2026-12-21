@@ -1,6 +1,7 @@
 //! Running a program with @defer: the primary part, then the deferred ones.
 
 use super::*;
+use crate::executor::execution::client_request_details::OwnedClientRequest;
 use futures::FutureExt;
 use std::task::Poll;
 
@@ -10,15 +11,8 @@ pub(crate) async fn defer_query_plan(
     d: DeferRun,
     client_request: &ClientRequestDetails<'_>,
 ) -> Result<PlanPartsOutput, PipelineError> {
-    // the client request's parts, owned by the stream
-    let method = client_request.method.clone();
-    let url = client_request.url.clone();
-    let client_headers = client_request.headers.clone();
-    let name = client_request.operation.name.map(str::to_string);
-    let query = client_request.operation.query.to_string();
-    let kind = client_request.operation.kind;
-    let jwt = client_request.jwt.clone();
-    let path_params = client_request.path_params.into_owned();
+    // the stream outlives the caller's borrow of the request
+    let owned_request = OwnedClientRequest::capture(client_request);
     let error_count = Arc::new(AtomicUsize::new(0));
     let counted = error_count.clone();
     let d_operation_span = d.operation_span.span.clone();
@@ -34,18 +28,8 @@ pub(crate) async fn defer_query_plan(
         plugin_response: true,
     };
     let run = async move {
-        let client_request = ClientRequestDetails {
-            method: &method,
-            url: &url,
-            headers: client_headers,
-            operation: OperationDetails {
-                name: name.as_deref(),
-                query: &query,
-                kind,
-            },
-            jwt,
-            path_params,
-        };
+        let client_request = owned_request.view();
+        let operation_name = owned_request.operation_name();
         let fast = &d.supergraph.snapshot.schemas().fast_planner;
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
@@ -155,7 +139,11 @@ pub(crate) async fn defer_query_plan(
                     // end hooks once, before the primary part. `on_graphql_error` runs for
                     // every part, only the primary part's status counts, the head goes with it
                     let mut primary = one_run_hook(|run, errors, members, has_next| {
-                        let (callbacks, extensions) = started.take().unwrap_or_default();
+                        // set when the start hooks ran, which they did for any `plugin_state`; the
+                        // primary part is delivered once
+                        let (callbacks, extensions) = started
+                            .take()
+                            .expect("start hooks ran before the primary part");
                         let dc_cost = expose(run, headers);
                         cache_control::forbid(headers);
                         let ended = crate::pipeline::execution::run_deferred_end_hooks(
@@ -291,7 +279,7 @@ pub(crate) async fn defer_query_plan(
                     if let Some(dc) = d.demand_control.as_deref() {
                         dc.report_telemetry(
                             cost_so_far.load(std::sync::atomic::Ordering::Relaxed),
-                            name.as_deref(),
+                            operation_name,
                             &d.operation_span,
                         );
                     }
@@ -315,7 +303,7 @@ pub(crate) async fn defer_query_plan(
             let buffers = &mut executed.run.buffers;
             buffers.cond_ok.copy_from_slice(&buffers.cond_vars);
             let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, rejected);
-            dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
+            dc.report_telemetry(actual, operation_name, &d.operation_span);
         }
     };
     // the execute span stays open until the last part's fetches are done

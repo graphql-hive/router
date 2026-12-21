@@ -18,7 +18,7 @@ use serde::Serialize;
 use sonic_rs::JsonValueTrait;
 use tracing::{error, Instrument};
 
-use crate::executor::execution::client_request_details::{ClientRequestDetails, OperationDetails};
+use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::{
     estimate_actual_response_shape_cost_with_compiled_plan,
     estimate_actual_subgraph_response_cost_with_compiled_plan, CompiledActualCostPlan,
@@ -40,7 +40,7 @@ use crate::executor::headers::response::{
 };
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
-use crate::executor::projection::request::mix_cell;
+use crate::executor::projection::request::{mix_cell, rep_by_name};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
 use crate::executor::response::storage::{Arena, Cell};
@@ -50,7 +50,7 @@ use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
 use crate::fast_exec::program::{
     Alias, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit, DEFER_ATOM,
-    GROUP_WAVES, NO_CLASS, NO_FIELD, NO_SET,
+    GROUP_WAVES, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::PlannerSchemas;
@@ -271,7 +271,9 @@ pub struct OperationRun<'p, 's> {
 pub struct RunBuffers {
     /// Where each variable's value is in the client's variables
     var_spans: Vec<Option<(u32, u32)>>,
-    values: Vec<bool>,
+    /// Per variable, whether it holds (the client's boolean, its default, or the router's own
+    /// condition)
+    var_flags: Vec<bool>,
     pub(crate) cond_ok: Vec<bool>,
     /// `@defer` only: per condition, whether its variables hold (blocks left out)
     pub(crate) cond_vars: Vec<bool>,
@@ -315,68 +317,56 @@ pub struct RunBuffers {
     staged: Vec<(u16, u32, u32)>,
 }
 
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+/// A map's slot is its entry plus a control byte
+fn map_bytes<K, V, S>(m: &HashMap<K, V, S>) -> usize {
+    m.capacity() * (size_of::<(K, V)>() + 1)
+}
+
+// Keep reset and retention accounting in sync for flat collections.
+macro_rules! pooled_collections {
+    (vectors: [$($vector:ident),*], maps: [$($map:ident),*]) => {
+        fn clear_collections(&mut self) {
+            $(self.$vector.clear();)*
+            $(self.$map.clear();)*
+        }
+
+        fn collection_bytes(&self) -> usize {
+            0 $(+ vec_bytes(&self.$vector))* $(+ map_bytes(&self.$map))*
+        }
+    };
+}
+
 impl RunBuffers {
+    pooled_collections! {
+        vectors: [
+            var_spans, var_flags, cond_ok, cond_vars, effective_blocks, state, waiting_on,
+            errors, failed_requests, reuse_found, parts, parts_left, found, frontier, next,
+            merged, staged
+        ], maps: [seen, sources]
+    }
+
     pub fn clear(&mut self) {
-        self.var_spans.clear();
-        self.values.clear();
-        self.cond_ok.clear();
-        self.cond_vars.clear();
-        self.effective_blocks.clear();
-        self.state.clear();
+        self.clear_collections();
         self.stopped = false;
-        self.waiting_on.clear();
+        self.error_count = 0;
+        self.failed = false;
+        self.errors_before = false;
         // Keep the per-alias allocations for the next run. The pool charges
         // their capacities against its byte budget even when they are empty.
         for targets in self.targets.iter_mut().flatten() {
             targets.clear();
         }
-        self.errors.clear();
-        self.error_count = 0;
-        self.failed = false;
-        self.errors_before = false;
-        self.failed_requests.clear();
-        self.seen.clear();
-        self.sources.clear();
-        self.reuse_found.clear();
-        self.parts.clear();
-        self.parts_left.clear();
-        self.found.clear();
-        self.frontier.clear();
-        self.next.clear();
-        self.merged.clear();
-        self.staged.clear();
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
-        fn vec<T>(v: &Vec<T>) -> usize {
-            v.capacity() * size_of::<T>()
-        }
-        // a map's slot is its entry plus a control byte
-        fn map<K, V, S>(m: &HashMap<K, V, S>) -> usize {
-            m.capacity() * (size_of::<(K, V)>() + 1)
-        }
-        vec(&self.targets)
-            + self.targets.iter().map(vec).sum::<usize>()
-            + self.targets.iter().flatten().map(vec).sum::<usize>()
-            + vec(&self.var_spans)
-            + vec(&self.values)
-            + vec(&self.cond_ok)
-            + vec(&self.cond_vars)
-            + vec(&self.effective_blocks)
-            + vec(&self.state)
-            + vec(&self.waiting_on)
-            + vec(&self.errors)
-            + vec(&self.failed_requests)
-            + map(&self.seen)
-            + map(&self.sources)
-            + vec(&self.reuse_found)
-            + vec(&self.parts)
-            + vec(&self.parts_left)
-            + vec(&self.found)
-            + vec(&self.frontier)
-            + vec(&self.next)
-            + vec(&self.merged)
-            + vec(&self.staged)
+        let targets = vec_bytes(&self.targets)
+            + self.targets.iter().map(vec_bytes).sum::<usize>()
+            + self.targets.iter().flatten().map(vec_bytes).sum::<usize>();
+        targets + self.collection_bytes()
     }
 }
 
@@ -444,9 +434,6 @@ impl<'p, 's> OperationRun<'p, 's> {
         run
     }
 }
-
-#[allow(dead_code)]
-const _: u32 = NO_CLASS;
 
 // ---- the transport around a run -------------------------------------------------------------
 
