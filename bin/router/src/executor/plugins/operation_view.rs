@@ -72,17 +72,7 @@ impl<'a> OperationView<'a> {
         variables: Option<&'a VariablesMap>,
         without_introspection: bool,
     ) -> Option<Self> {
-        let mut operations = doc.ops.iter();
-        let op = match operation_name {
-            Some(wanted) => operations.find(|op| op.name == Some(wanted))?,
-            None => {
-                let only = operations.next()?;
-                if operations.next().is_some() {
-                    return None;
-                }
-                only
-            }
-        };
+        let op = doc.operation(operation_name)?;
         let view = Self {
             source: Some(op),
             ctx: Ctx {

@@ -212,6 +212,16 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// The operation `name` picks (the first one called that), or without a name the only one
+    /// there is: `None` when there are none or several
+    pub fn operation(&self, name: Option<&str>) -> Option<&Op<'a>> {
+        match (name, self.ops.as_slice()) {
+            (Some(name), ops) => ops.iter().find(|op| op.name == Some(name)),
+            (None, [op]) => Some(op),
+            (None, _) => None,
+        }
+    }
+
     pub fn set(&self, r: Range) -> &[Sel] {
         &self.sels[r.0 as usize..r.1 as usize]
     }
@@ -911,6 +921,22 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    /// Without a name only a lone operation is picked; a name picks the first one called that
+    #[test]
+    fn picks_operations_strictly() {
+        fn name<'t>(text: &'t str, wanted: Option<&str>) -> Option<Option<&'t str>> {
+            parse(text).unwrap().operation(wanted).map(|op| op.name)
+        }
+        assert_eq!(name("{ a }", None), Some(None));
+        assert_eq!(name("fragment F on Q { a }", None), None);
+        assert_eq!(name("query A { a } query B { b }", None), None);
+        assert_eq!(
+            name("query A { a } query B { b }", Some("B")),
+            Some(Some("B"))
+        );
+        assert_eq!(name("query A { a }", Some("C")), None);
     }
 
     /// Columns count like the validation errors' locations: a tab is 8, a BOM and `\r` none

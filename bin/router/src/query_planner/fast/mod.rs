@@ -114,6 +114,18 @@ impl<'s> PlannerSchemas<'s> {
         ))
     }
 
+    /// The schema with labels `on`: the one with all of them off, or a variant kept in `held`
+    fn schema_in<'h>(
+        &'h self,
+        on: u64,
+        held: &'h mut Option<std::sync::Arc<schema::Schema<'s>>>,
+    ) -> Option<&'h schema::Schema<'s>> {
+        if on == 0 {
+            return Some(&self.schema);
+        }
+        Some(&**held.insert(self.schema_for_mask(on)?))
+    }
+
     pub fn schema(&self) -> &schema::Schema<'s> {
         &self.schema
     }
@@ -121,15 +133,10 @@ impl<'s> PlannerSchemas<'s> {
     /// The plan for `query` as text (see `crate::query_planner::planner::display`), with override labels `on` (see
     /// `active_label_mask`). For people and snapshots: dev-cli and the planner tests.
     pub fn render(&self, query: &str, on: u64) -> Result<String, String> {
-        let held;
-        let s = if on == 0 {
-            &self.schema
-        } else {
-            held = self
-                .schema_for_mask(on)
-                .ok_or("can't load the supergraph for these override labels")?;
-            &*held
-        };
+        let mut held = None;
+        let s = self
+            .schema_in(on, &mut held)
+            .ok_or("can't load the supergraph for these override labels")?;
         let op = op::parse(query, s)?;
         let p = plan::plan(s, &op);
         Ok(crate::query_planner::planner::display::render(
@@ -152,72 +159,34 @@ impl<'s> PlannerSchemas<'s> {
         max_aliases: impl Fn(&str) -> usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
-        let held;
-        let s = if input.labels == 0 {
-            &self.schema
-        } else {
-            held = self
-                .schema_for_mask(input.labels)
-                .ok_or(ProgramError::Unplannable(
-                    "the supergraph can't load with these override labels".into(),
-                ))?;
-            &*held
-        };
-        let doc = input.parsed.doc();
-        let rejected = input.rejected;
-        let reuse = input.reuse;
-        let defer = input.defer;
-        let mut op = op::from_doc(doc, s, input.name).map_err(ProgramError::Invalid)?;
-        if !rejected.is_empty() {
-            op::mask_written(&mut op, doc, rejected);
-        }
-        let p = plan::plan_by(s, &op, reuse, defer, deadline);
-        // nothing can fetch what the operation asks for there
-        if let Some(spot) = p.spots.first() {
-            if spot.kind == plan::IssueKind::TimedOut {
-                return Err(ProgramError::Unplannable(spot.kind.as_str().into()));
-            }
-            let t = if spot.ty == schema::NONE {
-                "?"
-            } else {
-                s.type_name(spot.ty)
-            };
-            let f = if spot.field == schema::NONE {
-                ""
-            } else {
-                s.names.name(spot.field)
-            };
-            return Err(ProgramError::Unplannable(
-                format!("{} at {t}.{f}", spot.kind.as_str()).into(),
-            ));
-        }
-        let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
-        // the subgraph would get a variable nobody declared or sent
-        if requests.iter().any(|r| r.unlinked_ctx) {
-            return Err(ProgramError::Unplannable(
-                "a @fromContext argument with no context value".into(),
-            ));
-        }
-        let opts = crate::fast_exec::program::CompileOptions {
-            entity_reuse: reuse,
-            defer,
-            describe_reuse: false,
-        };
-        let mut program = crate::fast_exec::build_for(s, &p, &requests, opts);
-        if let Some(what) = program.too_large() {
-            return Err(ProgramError::TooLarge(what));
-        }
-        let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
-            .filter(|(_, &out)| out)
-            .map(|(f, _)| f.name_span.0)
-            .collect();
-        masked.sort_unstable();
-        program.masked = masked.into();
-        if let Some((name, config)) = forwarded {
-            name_requests(&mut program, name, config);
-        }
-        cap_waves(&mut program, &max_aliases);
-        Ok(std::sync::Arc::new(program))
+        self.with_requests(
+            input,
+            &max_aliases,
+            deadline,
+            ProgramError::at,
+            |s, p, requests| {
+                let opts = crate::fast_exec::program::CompileOptions {
+                    entity_reuse: input.reuse,
+                    defer: input.defer,
+                    describe_reuse: false,
+                };
+                let mut program = crate::fast_exec::build_for(s, p, requests, opts);
+                if let Some(what) = program.too_large() {
+                    return Err(ProgramError::TooLarge(what));
+                }
+                let mut masked: Vec<u32> = (p.op.fields.iter().zip(&p.op.masked))
+                    .filter(|(_, &out)| out)
+                    .map(|(f, _)| f.name_span.0)
+                    .collect();
+                masked.sort_unstable();
+                program.masked = masked.into();
+                if let Some((name, config)) = forwarded {
+                    name_requests(&mut program, name, config);
+                }
+                cap_waves(&mut program, &max_aliases);
+                Ok(std::sync::Arc::new(program))
+            },
+        )
     }
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.
@@ -259,7 +228,7 @@ impl<'s> PlannerSchemas<'s> {
         input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
     ) -> Result<display::FetchPlan, String> {
-        self.with_requests(input, max_aliases, |_, p, reqs| {
+        self.with_requests(input, max_aliases, None, unfetchable, |_, p, reqs| {
             if !input.defer {
                 return Ok(display::fetch_plan(p, reqs, None));
             }
@@ -335,46 +304,51 @@ impl<'s> PlannerSchemas<'s> {
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
     ) -> Result<R, String> {
         let flat_defer = !input.defer;
-        self.with_requests(input, max_aliases, |s, p, requests| {
+        self.with_requests(input, max_aliases, None, unfetchable, |s, p, requests| {
             let plan = plan_nodes(s, p, requests, flat_defer, supergraph)?;
             Ok(then(s, p, requests, plan))
         })
     }
 
-    /// The planner's plan and requests for `input`, handed to `then`
-    fn with_requests<R>(
+    /// The planner's plan and requests for `input`, handed to `then`. Planning gives up at
+    /// `deadline`; `unplannable` says why for a plan with something nothing can fetch.
+    fn with_requests<R, E: From<op::OpError> + From<&'static str>>(
         &self,
         input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
-        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let no = |why: &str| Err(why.to_string());
-        let held;
-        let s = if input.labels == 0 {
-            &self.schema
-        } else {
-            held = self
-                .schema_for_mask(input.labels)
-                .ok_or("the supergraph can't load with these override labels")?;
-            &*held
-        };
+        deadline: Option<std::time::Instant>,
+        unplannable: impl FnOnce(&schema::Schema, &plan::PlanningIssue) -> E,
+        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut held = None;
+        let s = self
+            .schema_in(input.labels, &mut held)
+            .ok_or("the supergraph can't load with these override labels")?;
         let doc = input.parsed.doc();
         let mut op = op::from_doc(doc, s, input.name)?;
         if !input.rejected.is_empty() {
             op::mask_written(&mut op, doc, input.rejected);
         }
-        let p = plan::plan_by(s, &op, input.reuse, input.defer, None);
-        if !p.spots.is_empty() {
-            return no("nothing can fetch some of the fields");
+        let p = plan::plan_by(s, &op, input.reuse, input.defer, deadline);
+        // nothing can fetch what the operation asks for there
+        if let Some(spot) = p.spots.first() {
+            return Err(unplannable(s, spot));
         }
         // the planner reads context values only in entity fetches
         debug_assert!(p.fetches.iter().all(|x| x.ctx.is_empty() || x.is_entity()));
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
+        // the subgraph would get a variable nobody declared or sent
         if requests.iter().any(|r| r.unlinked_ctx) {
-            return no("a @fromContext argument with no context value");
+            return Err("a @fromContext argument with no context value".into());
         }
         then(s, &p, &requests)
     }
+}
+
+/// Why the plan shown to clients and the node addon has no plan for an operation the
+/// planner can't fully fetch
+fn unfetchable(_: &schema::Schema, _: &plan::PlanningIssue) -> String {
+    "nothing can fetch some of the fields".into()
 }
 
 const UNREADABLE: &str = "the router can't read its own subgraph operation back";
@@ -2808,6 +2782,8 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
             fast.with_requests(
                 &input(&parse(query), &[], true),
                 &|_| usize::MAX,
+                None,
+                super::unfetchable,
                 |_, p, _| Ok(super::exposed::defer_layout(p).display),
             )
             .unwrap()
@@ -3973,6 +3949,8 @@ type Query @join__type(graph: A) { marker: String price: Int }
             .with_requests(
                 &input(&parse(query), &rejected, false),
                 &|_| usize::MAX,
+                None,
+                super::unfetchable,
                 |_, _, reqs| Ok(reqs.iter().map(|r| r.text.clone()).collect::<Vec<_>>()),
             )
             .unwrap();
@@ -6474,4 +6452,36 @@ pub enum ProgramError {
     Unplannable(std::borrow::Cow<'static, str>),
     /// The operation doesn't fit the program's u16 ids: what's too large
     TooLarge(&'static str),
+}
+
+impl ProgramError {
+    /// What the planner ran into at `spot`, and where
+    fn at(s: &schema::Schema, spot: &plan::PlanningIssue) -> Self {
+        if spot.kind == plan::IssueKind::TimedOut {
+            return ProgramError::Unplannable(spot.kind.as_str().into());
+        }
+        let t = if spot.ty == schema::NONE {
+            "?"
+        } else {
+            s.type_name(spot.ty)
+        };
+        let f = if spot.field == schema::NONE {
+            ""
+        } else {
+            s.names.name(spot.field)
+        };
+        ProgramError::Unplannable(format!("{} at {t}.{f}", spot.kind.as_str()).into())
+    }
+}
+
+impl From<op::OpError> for ProgramError {
+    fn from(e: op::OpError) -> Self {
+        ProgramError::Invalid(e)
+    }
+}
+
+impl From<&'static str> for ProgramError {
+    fn from(why: &'static str) -> Self {
+        ProgramError::Unplannable(why.into())
+    }
 }

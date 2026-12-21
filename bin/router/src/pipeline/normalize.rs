@@ -282,25 +282,18 @@ fn summarize(
     })
 }
 
-/// The operation `name` picks, or the only one there is
+/// The operation `name` picks, or the only one there is (`Doc::operation`)
 fn select_operation<'d>(
     doc: &'d Doc<'d>,
     name: Option<&str>,
 ) -> Result<&'d Op<'d>, NormalizationError> {
-    if let Some(wanted) = name {
-        return doc
-            .ops
-            .iter()
-            .find(|op| op.name == Some(wanted))
-            .ok_or_else(|| NormalizationError::SpecifiedOperationNotFound {
-                operation_name: wanted.to_string(),
-            });
-    }
-    match doc.ops.as_slice() {
-        [op] => Ok(op),
-        [] => Err(NormalizationError::OperationNotFound),
-        _ => Err(NormalizationError::MultipleMatchingOperationsFound),
-    }
+    doc.operation(name).ok_or_else(|| match name {
+        Some(wanted) => NormalizationError::SpecifiedOperationNotFound {
+            operation_name: wanted.to_string(),
+        },
+        None if doc.ops.is_empty() => NormalizationError::OperationNotFound,
+        None => NormalizationError::MultipleMatchingOperationsFound,
+    })
 }
 
 #[derive(Default)]
