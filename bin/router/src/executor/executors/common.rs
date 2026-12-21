@@ -289,47 +289,95 @@ fn name_body(body: &mut Vec<u8>, name: &str) {
     *body = named;
 }
 
-/// Where the body's top-level `extensions` object is, `start..end`: a key named `extensions`
+/// Where the body's top-level `extensions` value is, `start..end`: a key named `extensions`
 /// inside the variables or a forwarded claim isn't it
-pub(crate) fn extensions_span(body: &[u8]) -> Option<(usize, usize)> {
+fn extensions_span(body: &[u8]) -> Option<(usize, usize)> {
     let ext = sonic_rs::get(body, &["extensions"]).ok()?;
     let raw = ext.as_raw_str();
     let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-    (start < body.len() && raw.starts_with('{')).then_some((start, start + raw.len()))
+    (start < body.len()).then_some((start, start + raw.len()))
 }
 
-/// `extensions` added to a JSON object body: merged into the top-level `extensions` it has
-/// (only that object is parsed and written again), else appended before its last brace
+/// `extensions` added to a JSON object body, replacing ones there under the same names
 pub(crate) fn add_extensions(body: &mut Vec<u8>, extensions: &SubgraphRequestExtensions) {
-    if body.last() != Some(&b'}') {
+    if extensions.is_empty() {
         return;
     }
-    let existing = extensions_span(body).and_then(|(start, end)| {
-        let has = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..end]).ok()?;
-        Some((start, end, has))
-    });
-    let (start, end, mut members) = match existing {
-        Some(found) => found,
-        None => (body.len() - 1, body.len() - 1, HashMap::new()),
-    };
-    for (key, value) in extensions {
-        members.insert(key.clone(), value.clone());
-    }
-    let Ok(object) = sonic_rs::to_vec(&members) else {
+    let Ok(object) = sonic_rs::to_vec(extensions) else {
         return;
     };
-    if start != end {
+    let keys = extensions.keys().map(String::as_str);
+    insert_extensions(body, keys, &[&object[1..object.len() - 1]]);
+}
+
+/// `members` (`"key":value,…`, its pieces in order) put into a JSON object body: first in its
+/// top-level `extensions`, else in a new `extensions` last. Members there under one of `keys`
+/// go first, so the new ones win; only then is that object parsed and written again, the rest
+/// of the body stays as written.
+pub(crate) fn insert_extensions<'k>(
+    body: &mut Vec<u8>,
+    keys: impl IntoIterator<Item = &'k str>,
+    members: &[&[u8]],
+) {
+    let Some(close) = body.iter().rposition(|b| !b.is_ascii_whitespace()) else {
+        return;
+    };
+    if body[close] != b'}' {
+        return;
+    }
+    let Some((start, end)) = extensions_span(body) else {
+        // a member before it, unless the body is `{}`
+        let empty = body[..close].iter().rposition(|b| !b.is_ascii_whitespace());
+        let open: &[u8] = match empty.map(|i| body[i]) {
+            Some(b'{') => b"\"extensions\":{",
+            _ => b",\"extensions\":{",
+        };
+        insert_at(body, close, open, members, b"}");
+        return;
+    };
+    if body[start] != b'{' {
+        body.splice(start..end, *b"{}");
+        insert_at(body, start + 1, b"", members, b"");
+        return;
+    }
+    let mut keys = keys.into_iter();
+    let mut end = end;
+    if let Some(first) = keys.find(|key| sonic_rs::get(&body[start..end], &[*key]).is_ok()) {
+        let Ok(mut kept) = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..end])
+        else {
+            return;
+        };
+        kept.remove(first);
+        for key in keys {
+            kept.remove(key);
+        }
+        let Ok(object) = sonic_rs::to_vec(&kept) else {
+            return;
+        };
+        let written = start + object.len();
         body.splice(start..end, object);
-        return;
+        end = written;
     }
-    // no `extensions` yet: a new member, after the others if there are any
-    let mut tail = Vec::with_capacity(object.len() + 16);
-    if body.len() > 2 {
-        tail.push(b',');
+    let comma: &[u8] = if body[start + 1..end - 1].iter().all(u8::is_ascii_whitespace) {
+        b""
+    } else {
+        b","
+    };
+    insert_at(body, start + 1, b"", members, comma);
+}
+
+/// `pre`, `parts` and `post` written into `body` at `at`, what's after it moved once
+fn insert_at(body: &mut Vec<u8>, at: usize, pre: &[u8], parts: &[&[u8]], post: &[u8]) {
+    let len = pre.len() + post.len() + parts.iter().map(|p| p.len()).sum::<usize>();
+    let old = body.len();
+    body.resize(old + len, 0);
+    body.copy_within(at..old, at + len);
+    let mut i = at;
+    let pieces = std::iter::once(pre).chain(parts.iter().copied());
+    for piece in pieces.chain(std::iter::once(post)) {
+        body[i..i + piece.len()].copy_from_slice(piece);
+        i += piece.len();
     }
-    tail.extend_from_slice(b"\"extensions\":");
-    tail.extend_from_slice(&object);
-    body.splice(start..start, tail);
 }
 
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
@@ -436,6 +484,43 @@ mod plugin_fields_tests {
         assert_eq!(value["extensions"]["t"].as_str(), Some("x"), "{merged}");
         assert!(merged.starts_with(r#"{"query":"{a}","variables":{},"extensions":{"#));
         assert_eq!(extended("{}", "t", "x"), r#"{"extensions":{"t":"x"}}"#);
+    }
+
+    #[test]
+    fn extensions_go_into_bodies_with_whitespace() {
+        assert_eq!(
+            extended(r#"{"extensions":null}"#, "t", "x"),
+            r#"{"extensions":{"t":"x"}}"#
+        );
+        assert_eq!(extended("{ }", "t", "x"), r#"{ "extensions":{"t":"x"}}"#);
+        assert_eq!(
+            extended("{\"query\":\"{a}\"} \n", "t", "x"),
+            "{\"query\":\"{a}\",\"extensions\":{\"t\":\"x\"}} \n"
+        );
+        assert_eq!(
+            extended(r#"{"query":"{a}","extensions":{ }}"#, "t", "x"),
+            r#"{"query":"{a}","extensions":{"t":"x" }}"#
+        );
+        assert_eq!(
+            extended(r#"{"query":"{a}","extensions": { "c" : 1.50 } }"#, "t", "x"),
+            r#"{"query":"{a}","extensions": {"t":"x", "c" : 1.50 } }"#
+        );
+        // not an object: left as it is
+        assert_eq!(extended("[]", "t", "x"), "[]");
+    }
+
+    // a member under the same name is replaced, the others are kept
+    #[test]
+    fn an_extension_with_the_same_name_is_replaced() {
+        let merged = extended(
+            r#"{"query":"{a}","extensions":{"t":"old","c":"C"}}"#,
+            "t",
+            "x",
+        );
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value["extensions"]["t"], "x", "{merged}");
+        assert_eq!(value["extensions"]["c"], "C", "{merged}");
+        assert_eq!(merged.matches("\"t\"").count(), 1, "{merged}");
     }
 
     #[test]

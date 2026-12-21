@@ -60,12 +60,30 @@ type ExecutorsBySubgraphMap =
     DashMap<SubgraphName, DashMap<SubgraphEndpoint, SubgraphExecutorBoxedArc>>;
 type WebSocketTargetsBySubgraphMap =
     DashMap<SubgraphName, DashMap<SubgraphEndpoint, Arc<WebSocketTarget>>>;
-// Built once per supergraph snapshot. Only dynamically resolved endpoints need
-// the concurrent executor cache on the request path.
+/// A subgraph's endpoint without an expression, and its HTTP executor. Built once per
+/// supergraph snapshot, so only endpoints resolved per request need the concurrent executor
+/// cache on the request path.
 struct StaticEndpoint {
     url: String,
     http: SubgraphExecutorBoxedArc,
 }
+
+/// Where a request goes: the static endpoint, borrowed with its executor, or the URL an
+/// endpoint expression gave for this request.
+enum ResolvedEndpoint<'a> {
+    Static(&'a StaticEndpoint),
+    Dynamic(String),
+}
+
+impl ResolvedEndpoint<'_> {
+    fn url(&self) -> &str {
+        match self {
+            Self::Static(endpoint) => &endpoint.url,
+            Self::Dynamic(url) => url,
+        }
+    }
+}
+
 type StaticEndpointsBySubgraphMap = HashMap<SubgraphName, StaticEndpoint>;
 type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = HashMap<SubgraphName, DurationOrProgram>;
@@ -378,10 +396,12 @@ impl SubgraphExecutorMap {
 
         // resolve once because both the normal http executor and any websocket pool lookup must
         // use the same destination, including request-dependent endpoint overrides
-        let (endpoint_str, registered) = self.resolve_endpoint(subgraph_name, client_request)?;
-        let mut executor = match registered {
-            Some(http) => http.clone(),
-            None => self.get_or_create_http_executor(subgraph_name, &endpoint_str)?,
+        let endpoint = self.resolve_endpoint(subgraph_name, client_request)?;
+        let mut executor = match &endpoint {
+            ResolvedEndpoint::Static(endpoint) => Cow::Borrowed(&endpoint.http),
+            ResolvedEndpoint::Dynamic(url) => {
+                Cow::Owned(self.get_or_create_http_executor(subgraph_name, url)?)
+            }
         };
         let mut original_executor = true;
 
@@ -391,7 +411,6 @@ impl SubgraphExecutorMap {
 
         let mut execution_result: Option<SubgraphResponse<'exec>> = None;
         if let Some(plugin_req_state) = plugin_req_state.as_ref() {
-            let http_executor = executor.clone();
             let mut start_payload = OnSubgraphExecuteStartHookPayload {
                 router_http_request: &plugin_req_state.router_http_request,
                 context: &plugin_req_state.context,
@@ -399,105 +418,74 @@ impl SubgraphExecutorMap {
                     .request_context
                     .for_plugin::<hooks::OnSubgraphExecute>(),
                 subgraph_name,
-                executor,
+                executor: Arc::clone(&executor),
                 execution_request,
             };
             for plugin in plugin_req_state.plugins.as_ref() {
                 let result = plugin.on_subgraph_execute(start_payload).await;
                 start_payload = result.payload;
                 match result.control_flow {
-                    StartControlFlow::Proceed => {
-                        // continue to next plugin
-                    }
+                    StartControlFlow::Proceed => {}
                     StartControlFlow::EndWithResponse(response) => {
                         debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
                         execution_result = Some(response);
                         break;
                     }
-                    StartControlFlow::OnEnd(callback) => {
-                        on_end_callbacks.push(callback);
-                    }
+                    StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
                 }
             }
-            // Give the ownership back to variables
             execution_request = start_payload.execution_request;
-            executor = start_payload.executor;
-            original_executor = Arc::ptr_eq(&executor, &http_executor);
+            original_executor = Arc::ptr_eq(&executor, &start_payload.executor);
+            executor = Cow::Owned(start_payload.executor);
             execution_request.write_plugin_fields_into_body();
         }
 
-        // plugins run before opportunistic websocket routing so their decisions always win
-        // over the router's transport preference
-        //
-        // a plugin can either return a response immediately or replace the executor. only
-        // consider the pool when neither happened and the original http executor is still
-        // selected. ptr_eq checks that exact executor identity without requiring trait-object
-        // equality
-        if execution_result.is_none() && original_executor {
-            // WebSocket endpoint configuration declares capability, while traffic shaping decides
-            // whether ordinary query and mutation fetches are allowed to use that capability
-            if self
+        // A plugin response or replacement executor takes precedence over WebSocket routing.
+        if execution_result.is_none()
+            && original_executor
+            && self
                 .config
                 .subscriptions
                 .get_protocol_for_subgraph(subgraph_name)
                 == SubscriptionProtocol::WebSocket
-            {
-                let reuse_connections = self
-                    .config
-                    .traffic_shaping
-                    .websocket_reuse_connections(subgraph_name);
-                match self
-                    .config
-                    .traffic_shaping
-                    .websocket_execute_mode(subgraph_name)
+        {
+            let shaping = &self.config.traffic_shaping;
+            match shaping.websocket_execute_mode(subgraph_name) {
+                WebSocketExecuteMode::ReuseExisting
+                    if shaping.websocket_reuse_connections(subgraph_name) =>
                 {
-                    WebSocketExecuteMode::Http => {
-                        // keep defaults, nothing to do here
-                    }
-                    WebSocketExecuteMode::ReuseExisting if reuse_connections => {
-                        // reusing an existing connection requires the same connection fingerprint
-                        // used when the subscription initialized the pool entry. missing identity,
-                        // missing entries, and entries still connecting are immediate HTTP misses
-                        let pooled =
-                            execution_request
-                                .connection_fingerprint
-                                .and_then(|fingerprint| {
-                                    let target = self
-                                        .websocket_targets_by_subgraph
-                                        .get(subgraph_name)?
-                                        .get(&*endpoint_str)?
-                                        .clone();
-                                    self.websocket_pool.get_initialized(
-                                        &WebSocketConnectionId::new(target, fingerprint),
-                                    )
-                                });
-                        self.telemetry_context
-                            .metrics
-                            .websocket_pool
-                            .record_connection_lookup(subgraph_name, pooled.is_some());
-                        if let Some(pooled) = pooled {
-                            executor = Arc::new(
-                                Box::new(pooled) as Box<dyn SubgraphExecutor + Send + Sync>
-                            );
-                        }
-                    }
-                    WebSocketExecuteMode::Websocket => {
-                        // the configured WebSocket executor initializes a pooled connection when
-                        // reuse is enabled, or creates a dedicated connection for this operation
-                        // when reuse is disabled
-                        //
-                        // it spawns on the ntex runtime, which an in-process operation doesn't
-                        // run on: `reject_websocket_execution` in `schema_state.rs` refuses a
-                        // supergraph that can get here in-process, and resolves subgraphs with
-                        // the same two lookups as above, so keep them in step
-                        executor =
-                            self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
-                    }
-                    WebSocketExecuteMode::ReuseExisting => {
-                        // reuse is disabled (reuse_connections=false), so there cannot be
-                        // an eligible pooled connection. keep defaults, nothing further to do
+                    // reusing an existing connection requires the same connection fingerprint
+                    // used when the subscription initialized the pool entry. missing identity,
+                    // missing entries, and entries still connecting are immediate HTTP misses
+                    let pooled = execution_request
+                        .connection_fingerprint
+                        .and_then(|fingerprint| {
+                            let target = self
+                                .websocket_targets_by_subgraph
+                                .get(subgraph_name)?
+                                .get(endpoint.url())?
+                                .clone();
+                            self.websocket_pool
+                                .get_initialized(&WebSocketConnectionId::new(target, fingerprint))
+                        });
+                    self.telemetry_context
+                        .metrics
+                        .websocket_pool
+                        .record_connection_lookup(subgraph_name, pooled.is_some());
+                    if let Some(pooled) = pooled {
+                        executor = Cow::Owned(Arc::new(
+                            Box::new(pooled) as Box<dyn SubgraphExecutor + Send + Sync>
+                        ));
                     }
                 }
+                WebSocketExecuteMode::Websocket => {
+                    // Requires ntex. Keep the protocol and mode checks in sync
+                    // with `reject_websocket_execution` in `schema_state.rs`.
+                    executor = Cow::Owned(
+                        self.get_or_create_subscription_executor(subgraph_name, endpoint.url())?,
+                    );
+                }
+                WebSocketExecuteMode::Http | WebSocketExecuteMode::ReuseExisting => {}
             }
         }
 
@@ -695,8 +683,8 @@ impl SubgraphExecutorMap {
         BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
         SubgraphExecutorError,
     > {
-        let (endpoint_str, _) = self.resolve_endpoint(subgraph_name, client_request)?;
-        let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
+        let endpoint = self.resolve_endpoint(subgraph_name, client_request)?;
+        let executor = self.get_or_create_subscription_executor(subgraph_name, endpoint.url())?;
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
         debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
         summary::record(|s| s.record_subgraph(subgraph_name));
@@ -760,7 +748,7 @@ impl SubgraphExecutorMap {
         &self,
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,
-    ) -> Result<(Cow<'_, str>, Option<&SubgraphExecutorBoxedArc>), SubgraphExecutorError> {
+    ) -> Result<ResolvedEndpoint<'_>, SubgraphExecutorError> {
         let endpoint = self
             .static_endpoints_by_subgraph
             .get(subgraph_name)
@@ -774,30 +762,29 @@ impl SubgraphExecutorMap {
                     .get_expression_for_subgraph(subgraph_name)
             });
 
-        if let Some(expression) = expression {
-            let original_url_value =
-                VrlValue::Bytes(bytes::Bytes::copy_from_slice(endpoint.url.as_bytes()));
+        let Some(expression) = expression else {
+            return Ok(ResolvedEndpoint::Static(endpoint));
+        };
+        let original_url_value =
+            VrlValue::Bytes(bytes::Bytes::copy_from_slice(endpoint.url.as_bytes()));
 
-            let subgraph_value =
-                VrlValue::Object(BTreeMap::from([("name".into(), subgraph_name.into())]));
+        let subgraph_value =
+            VrlValue::Object(BTreeMap::from([("name".into(), subgraph_name.into())]));
 
-            let value = VrlValue::Object(BTreeMap::from([
-                ("request".into(), client_request.into()),
-                ("default".into(), original_url_value),
-                ("subgraph".into(), subgraph_value),
-            ]));
+        let value = VrlValue::Object(BTreeMap::from([
+            ("request".into(), client_request.into()),
+            ("default".into(), original_url_value),
+            ("subgraph".into(), subgraph_value),
+        ]));
 
-            let endpoint_result = expression.execute(value).map_err(|err| {
-                SubgraphExecutorError::EndpointExpressionResolutionFailure(err.to_string())
-            })?;
+        let endpoint_result = expression.execute(value).map_err(|err| {
+            SubgraphExecutorError::EndpointExpressionResolutionFailure(err.to_string())
+        })?;
 
-            match endpoint_result.as_str() {
-                Some(s) => Ok((Cow::Owned(s.into_owned()), None)),
-                None => Err(SubgraphExecutorError::EndpointExpressionWrongType),
-            }
-        } else {
-            Ok((Cow::Borrowed(&endpoint.url), Some(&endpoint.http)))
-        }
+        endpoint_result
+            .as_str()
+            .map(|s| ResolvedEndpoint::Dynamic(s.into_owned()))
+            .ok_or(SubgraphExecutorError::EndpointExpressionWrongType)
     }
 
     /// Returns the HTTP executor for an already resolved endpoint.
@@ -841,8 +828,7 @@ impl SubgraphExecutorMap {
         self.register_executor(subgraph_name, endpoint_str, true)
     }
 
-    /// Registers a new HTTP subgraph executor for the given subgraph name and endpoint URL.
-    /// It makes it availble for future requests.
+    /// Compiles and registers the endpoint expression of a subgraph, evaluated per request.
     fn register_endpoint_expression(
         &mut self,
         subgraph_name: &str,
@@ -910,9 +896,9 @@ impl SubgraphExecutorMap {
     }
 
     /// Registers a subgraph executor for the given subgraph name and endpoint URL.
-    /// If `subscription_protocol` is Some, creates the appropriate executor for that protocol
-    /// and stores it in `subscription_executors_by_subgraph`.
-    /// If `subscription_protocol` is None, creates an HTTP executor and stores it in `http_executors_by_subgraph`.
+    /// With `for_subscription`, creates the executor for the subgraph's subscription protocol
+    /// and stores it in `subscription_executors_by_subgraph`. Otherwise, creates an HTTP
+    /// executor and stores it in `http_executors_by_subgraph`.
     fn register_executor(
         &self,
         subgraph_name: &str,

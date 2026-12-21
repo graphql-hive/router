@@ -29,9 +29,8 @@ pub struct OnSubgraphHttpRequestHookPayload<'exec> {
     /// The original GraphQL request that is being executed and for which the HTTP request is being sent to the subgraph.
     pub execution_request: SubgraphExecutionRequest<'exec>,
 
-    /// The flag indicating whether the request should be deduplicated or not.
-    /// If this is `true`, the router will check if there is an ongoing request with the same subgraph name and execution request,
-    /// and if there is, it will wait for the ongoing request to finish and return the same response instead of sending a new request to the subgraph.
+    /// For compatibility, `true` bypasses deduplication and sends a separate request.
+    /// With `false`, the router can reuse the response of an identical in-flight request.
     ///
     /// [Learn more about request deduplication](https://the-guild.dev/graphql/hive/docs/router/guides/performance-tuning#request-deduplication)
     pub deduplicate_request: bool,

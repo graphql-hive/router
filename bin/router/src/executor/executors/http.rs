@@ -214,44 +214,8 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
 /// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`. One a
 /// plugin put there goes: the router's hash is the one the subgraph checks.
 fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
-    let mut member = PERSISTED_QUERY_STR.to_vec();
-    member.extend_from_slice(hash.as_bytes());
-    member.extend_from_slice(b"\"}");
-    let mut span = super::common::extensions_span(body);
-    if let Some((start, end)) =
-        span.filter(|&(s, e)| sonic_rs::get(&body[s..e], &["persistedQuery"]).is_ok())
-    {
-        let Ok(mut members) =
-            sonic_rs::from_slice::<super::common::SubgraphRequestExtensions>(&body[start..end])
-        else {
-            return;
-        };
-        members.remove("persistedQuery");
-        let Ok(object) = sonic_rs::to_vec(&members) else {
-            return;
-        };
-        span = Some((start, start + object.len()));
-        body.splice(start..end, object);
-    }
-    // the existing object's opening brace
-    let open = span.map(|(start, end)| (start, end - start == 2));
-    match open {
-        Some((at, empty)) => {
-            if !empty {
-                member.push(b',');
-            }
-            body.splice(at + 1..at + 1, member);
-        }
-        None => {
-            body.pop();
-            if body.last() != Some(&b'{') {
-                body.push(b',');
-            }
-            body.extend_from_slice(EXTENSIONS_STR);
-            body.extend_from_slice(&member);
-            body.extend_from_slice(b"}}");
-        }
-    }
+    let member = [PERSISTED_QUERY_STR, hash.as_bytes(), &b"\"}"[..]];
+    super::common::insert_extensions(body, ["persistedQuery"], &member);
 }
 
 /// `apq_rejection` for a body handed back unread, read only when it has errors
@@ -615,22 +579,25 @@ pub struct SendRequestOpts<'a> {
 /// arrives, so a bogus header can't make us allocate a lot before reading anything.
 const MAX_BODY_PREALLOCATION: usize = 16 * 1024 * 1024;
 
-/// Reads the whole response body into one buffer. A body that arrives in one chunk is copied
-/// out of hyper's read buffer. Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
+/// From this size a one-chunk body is kept as hyper read it instead of copied: the copy costs
+/// more, and the body is a large enough share of the read buffer it holds on to.
+const MIN_UNCOPIED_BODY: usize = 32 * 1024;
+
+/// Reads the whole response body into one buffer. A small body that arrives in one chunk is
+/// copied out of hyper's read buffer, a large one (`MIN_UNCOPIED_BODY`) is kept as it came.
+/// Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
 /// buffer, instead of keeping all the chunks alive until the end and copying them then.
 async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
     let Some(first) = next_chunk(&mut body).await? else {
         return Ok(Bytes::new());
     };
     let Some(second) = next_chunk(&mut body).await? else {
-        // Keep large contiguous responses in their original allocation.
-        // Small slices would retain a disproportionate connection buffer.
-        if first.len() >= 32 * 1024 {
+        if first.len() >= MIN_UNCOPIED_BODY {
             return Ok(first);
         }
         // copied out: the chunk shares the connection's whole read buffer (8 KB, up to ~400 KB
-        // once big responses grew it), and holding it for the rest of the request makes hyper allocate a fresh one
-        // for the next response on that connection
+        // once big responses grew it), and holding it for the rest of the request makes hyper
+        // allocate a fresh one for the next response on that connection
         return Ok(Bytes::copy_from_slice(&first));
     };
 
@@ -936,7 +903,7 @@ impl HTTPSubgraphExecutor {
         });
 
         let mut method = http::Method::POST;
-        let mut deduplicate_request = !self.dedupe_enabled || !execution_request.dedupe;
+        let mut bypass_deduplication = !self.dedupe_enabled || !execution_request.dedupe;
 
         let mut on_end_callbacks = vec![];
         let mut response = None;
@@ -953,7 +920,7 @@ impl HTTPSubgraphExecutor {
                 method,
                 body,
                 execution_request,
-                deduplicate_request,
+                deduplicate_request: bypass_deduplication,
                 context: &plugin_req_state.context,
                 request_context: plugin_req_state
                     .request_context
@@ -979,7 +946,7 @@ impl HTTPSubgraphExecutor {
             execution_request = start_payload.execution_request;
             execution_request.body = None;
             body = start_payload.body;
-            deduplicate_request = start_payload.deduplicate_request;
+            bypass_deduplication = start_payload.deduplicate_request;
         }
 
         let mut deduplication_hint = DeduplicationHint::NotDeduped;
@@ -1001,7 +968,7 @@ impl HTTPSubgraphExecutor {
                     compression: self.compression,
                 };
 
-                if deduplicate_request {
+                if bypass_deduplication {
                     let (_permit, timeout) = acquire_slot(
                         self.semaphore.as_deref(),
                         send_request_opts.timeout,
@@ -1091,10 +1058,8 @@ impl HTTPSubgraphExecutor {
                     .await;
 
                     let (shared_response, leader_http_request_capture) = result?;
-                    if let Some(capture) = leader_http_request_capture {
-                        http_request_capture = Some(capture);
-                    }
-
+                    // only the request that went out has transport telemetry to finish
+                    http_request_capture = leader_http_request_capture;
                     shared_response
                 }
             }
@@ -1306,16 +1271,16 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         timeout: Option<Duration>,
         plugin_req_state: Option<&'a PluginRequestState<'a>>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        if execution_request.body.is_some() && self.apq.should_send_hash() {
-            return self
-                .execute_body_with_apq(execution_request, timeout, plugin_req_state)
-                .await;
-        }
-        if !self.apq.should_send_hash() || execution_request.body.is_some() {
+        if !self.apq.should_send_hash() {
             return self
                 .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
                 .await
                 .map(|(response, ..)| response);
+        }
+        if execution_request.body.is_some() {
+            return self
+                .execute_body_with_apq(execution_request, timeout, plugin_req_state)
+                .await;
         }
 
         let started = Instant::now();
@@ -2139,6 +2104,42 @@ mod tests {
     }
 
     #[test]
+    fn persisted_query_goes_into_bodies_with_whitespace() {
+        use super::add_persisted_query;
+        let pq = r#""persistedQuery":{"version":1,"sha256Hash":"h"}"#;
+        for (body, expected) in [
+            ("{ }".to_string(), format!(r#"{{ "extensions":{{{pq}}}}}"#)),
+            (
+                "{\"query\":\"{a}\"}\n".to_string(),
+                format!("{{\"query\":\"{{a}}\",\"extensions\":{{{pq}}}}}\n"),
+            ),
+            (
+                r#"{"query":"{a}","extensions":{ }}"#.to_string(),
+                format!(r#"{{"query":"{{a}}","extensions":{{{pq} }}}}"#),
+            ),
+            (
+                r#"{"query":"{a}","extensions": { "t" : 1 } }"#.to_string(),
+                format!(r#"{{"query":"{{a}}","extensions": {{{pq}, "t" : 1 }} }}"#),
+            ),
+        ] {
+            let mut bytes = body.clone().into_bytes();
+            add_persisted_query(&mut bytes, "h");
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text, expected, "{body}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        }
+
+        // the only member there, replaced: the object written again is empty
+        let mut only =
+            br#"{"query":"{a}","extensions":{ "persistedQuery" : {"sha256Hash":"old"} }}"#.to_vec();
+        add_persisted_query(&mut only, "h");
+        assert_eq!(
+            std::str::from_utf8(&only).unwrap(),
+            format!(r#"{{"query":"{{a}}","extensions":{{{pq}}}}}"#)
+        );
+    }
+
+    #[test]
     fn apq_cooldown() {
         use super::{SubgraphApq, APQ_COOLDOWN};
         let off_until = 2_000 + APQ_COOLDOWN.as_millis() as u64;
@@ -2235,7 +2236,8 @@ mod tests {
     }
 
     /// A one-chunk body from hyper is a slice of the connection's read buffer, so holding it
-    /// holds the whole buffer. `read_body` hands back a copy that owns just the body.
+    /// holds the whole buffer. For a small body, `read_body` hands back a copy that owns just
+    /// the body.
     #[tokio::test]
     async fn a_one_chunk_body_owns_only_its_bytes() {
         use bytes::Bytes;

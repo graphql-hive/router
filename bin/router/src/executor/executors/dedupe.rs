@@ -19,6 +19,8 @@ impl Hash for SendRequestOpts<'_> {
 
 fn hash_headers<H: Hasher>(headers: &HeaderMap, state: &mut H) {
     headers.keys_len().hash(state);
+    // nothing to sort with at most one value: hashed as the loop below would, without
+    // collecting the names
     if headers.len() <= 1 {
         if let Some((name, value)) = headers.iter().next() {
             name.hash(state);
