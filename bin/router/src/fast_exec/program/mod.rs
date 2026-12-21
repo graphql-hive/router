@@ -215,12 +215,15 @@ impl Key {
         std::str::from_utf8(&self.quoted_key[1..self.quoted_key.len() - 1]).unwrap_or_default()
     }
 
-    pub fn index_in(keys: &[Key], name: &str) -> u16 {
+    /// The cell of the key called `name` in `keys`, `NO_FIELD` when there's none. A per-type
+    /// alias key sits after the class's own keys, so its position isn't its cell: it points at
+    /// the cell of the key it stands for.
+    pub fn cell_in(keys: &[Key], name: &str) -> u16 {
         // bytes, not `name()`: no UTF-8 check per key compared
         let name = name.as_bytes();
         keys.iter()
-            .position(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
-            .map_or(NO_FIELD, |i| i as u16)
+            .find(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
+            .map_or(NO_FIELD, |k| k.cell)
     }
 }
 

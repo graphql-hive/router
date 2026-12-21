@@ -353,7 +353,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 s.names.name(*n).into()
             };
             let keys = &self.classes_out[class as usize].keys;
-            let mut field = Key::index_in(keys, &key);
+            let mut field = Key::cell_in(keys, &key);
             if field == NO_FIELD && key == "__typename" {
                 field = self.classes_out[class as usize].typename;
             }
@@ -423,7 +423,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let field = if (key as usize) < self.op.keys.names.len() {
             self.field_of(class, key)
         } else {
-            Key::index_in(keys, self.p.key_name(key))
+            Key::cell_in(keys, self.p.key_name(key))
         };
         let next = if field == NO_FIELD {
             NO_CLASS
@@ -572,11 +572,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 name.into()
             };
-            let mut field = Key::index_in(&self.classes_out[fc as usize].keys, &key);
+            let mut field = Key::cell_in(&self.classes_out[fc as usize].keys, &key);
             let mut alts: Vec<u16> = Vec::new();
             if args.is_empty() {
                 for &(_, tag) in p.apart_tags.iter().filter(|x| x.0 == *n) {
-                    let a = Key::index_in(
+                    let a = Key::cell_in(
                         &self.classes_out[fc as usize].keys,
                         &p.req_alias(name, "", tag),
                     );
@@ -678,7 +678,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     ) {
         let s = self.s;
         for (t, osub) in &sel.on {
-            let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
+            // a type the schema doesn't know has no objects to write for
+            let Some(&ty) = s.type_of_name.get(t) else {
+                continue;
+            };
             let mut types = s.possible_all(ty).to_vec();
             types.push(ty);
             if let Some(w) = within {

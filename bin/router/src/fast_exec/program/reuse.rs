@@ -17,7 +17,7 @@ struct Found<'a> {
 fn copy_cells(keys: &[Key], wanted: &[Leaf]) -> Option<Box<[u16]>> {
     wanted
         .iter()
-        .map(|w| Some(Key::index_in(keys, w.key)).filter(|&c| c != NO_FIELD))
+        .map(|w| Some(Key::cell_in(keys, w.key)).filter(|&c| c != NO_FIELD))
         .collect()
 }
 
@@ -446,7 +446,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.type_set(on)
             };
             let keys = &self.classes_out[class as usize].keys;
-            let field = Key::index_in(keys, key);
+            let field = Key::cell_in(keys, key);
             if field == NO_FIELD {
                 return None;
             }

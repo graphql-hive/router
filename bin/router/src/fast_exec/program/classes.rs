@@ -441,7 +441,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 continue;
             };
             let key = p.op.keys.name(p.op.fields[fid as usize].key);
-            let at = Key::index_in(keys, key);
+            let at = Key::cell_in(keys, key);
             if at != NO_FIELD {
                 cells.push(at);
             }
