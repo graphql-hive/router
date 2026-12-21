@@ -2562,6 +2562,88 @@ mod normalize_tests {
         );
     }
 
+    /// Made-up documents where items the sort treats as equal are past the small-sort sizes:
+    /// same-named fields, inline fragments and same-named spreads in one selection set,
+    /// repeated directives, and operations (which all compare equal), plus a few ordinary ones.
+    /// The router's tests build the same documents and expect the same hashes.
+    fn tie_documents() -> Vec<String> {
+        let mut selections = String::from("query Q { ");
+        for i in 0..30 {
+            selections.push_str(&format!(
+                "... on T{} {{ a{} }} f(x: $v{}) ...S @d(x: E{}) g ",
+                i % 11,
+                i % 7,
+                i % 13,
+                i % 5
+            ));
+        }
+        selections.push('}');
+
+        let mut directives = String::from("query Q { f");
+        for i in 0..30 {
+            directives.push_str(&format!(" @r(x: E{}) @q(y: $v{})", i % 9, i % 4));
+        }
+        directives.push_str(" } fragment F on T");
+        for i in 0..25 {
+            let name = if i % 3 == 0 { "s" } else { "r" };
+            directives.push_str(&format!(" @{name}(x: E{})", (i * 7) % 25));
+        }
+        directives.push_str(" { x }");
+
+        let mut operations = String::new();
+        for i in 0..30 {
+            operations.push_str(&format!(
+                "query Q{} {{ a{} }} fragment F on T{} {{ b }} ",
+                (i * 7) % 30,
+                i % 3,
+                i % 6
+            ));
+        }
+
+        vec![
+            selections,
+            directives,
+            operations,
+            "{ b a }".to_string(),
+            "query Q($b: Int = 3, $a: String) @z @a { f(y: 1, x: $a) { c b } ...F } fragment F on T { d }".to_string(),
+            "mutation M { b a(x: 1) { c } }".to_string(),
+        ]
+    }
+
+    /// md5 of the normalized text for each of `tie_documents`, the hash the router reports.
+    /// Items that compare equal come out of `sort_unstable_by` in whatever order std's sort
+    /// routine leaves them, so a toolchain or sort change can quietly change the reported text,
+    /// and every operation in Hive would show up as new. If this fails, that's what happened.
+    /// Don't just update the constants: changing the reported text is a deliberate decision.
+    const TIE_HASHES: [&str; 6] = [
+        "6190c55ac29504252076bbf74510b8b4",
+        "be99802c66e9e820a0a503b7c66f0fcd",
+        "4f05d49c8d661fad831fed21bf70ecb3",
+        "3ee388cd4efda1ab84875c74433b1555",
+        "124ca7cda9617b8f0b37c77ff55c38c7",
+        "cc600e7dada8dc0aa03df421869c475b",
+    ];
+
+    #[test]
+    fn pinned_hashes_for_tied_items() {
+        let normalized: Vec<_> = tie_documents()
+            .iter()
+            .map(|text| normalize_operation(&doc::parse(text).unwrap()))
+            .collect();
+        for (text, expected) in normalized.iter().zip(TIE_HASHES) {
+            assert_eq!(format!("{:x}", md5::compute(text)), expected, "{text}");
+        }
+        // the ordinary ones are short enough to check as text too
+        assert_eq!(
+            normalized[3..],
+            [
+                "{a b}",
+                "query Q($a:String$b:Int=0)@a@z{...F f(x:$a y:0){b c}}fragment F on T{d}",
+                "mutation M{a(x:0){c}b}",
+            ]
+        );
+    }
+
     /// Literals blanked, aliases dropped, everything but fragment and spread directive
     /// arguments sorted
     #[test]
