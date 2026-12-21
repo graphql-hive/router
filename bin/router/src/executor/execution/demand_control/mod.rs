@@ -7,13 +7,14 @@ use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
 use crate::executor::plugins::hooks::on_supergraph_load::SupergraphSnapshot;
+use crate::fast_exec::ExecutionProgram;
 use crate::pipeline::demand_control::formula::{
-    condition_var_true, is_input_object_typed, InputCost,
+    client_conditions, is_input_object_typed, CostGroup, CostVariable, InputCost,
 };
 use crate::query_planner::planner::doc::{
     Dir as DocDir, Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue,
 };
-use crate::query_planner::planner::plan_nodes::{any_of, ConditionGroup};
+use crate::query_planner::planner::plan_nodes::ConditionGroup;
 use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::sdl::Kind;
 use crate::telemetry::{
@@ -212,17 +213,16 @@ struct CompiledSelectionSetActualCostPlan {
 }
 
 impl CompiledSubgraphActualCostPlan {
-    /// Spells the router's own variables in the conditions the way the client's variables give
-    /// them: the client never sends those. `rename` gives the new name of one, `None` to keep it.
-    pub(crate) fn rename_variables(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+    /// Resolve router-generated conditions against the client's variables.
+    pub(crate) fn resolve_variables(&mut self, program: &ExecutionProgram) {
         match &mut self.root {
-            CompiledActualCostRootPlan::SelectionSet(set) => set.rename_variables(rename),
+            CompiledActualCostRootPlan::SelectionSet(set) => set.resolve_variables(program),
             CompiledActualCostRootPlan::EntityGroups(groups) => {
                 for plan in groups
                     .iter_mut()
                     .flat_map(|g| g.entity_plans_by_type.values_mut())
                 {
-                    plan.selections.rename_variables(rename);
+                    plan.selections.resolve_variables(program);
                 }
             }
         }
@@ -230,18 +230,16 @@ impl CompiledSubgraphActualCostPlan {
 }
 
 impl CompiledSelectionSetActualCostPlan {
-    fn rename_variables(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+    fn resolve_variables(&mut self, program: &ExecutionProgram) {
         for item in &mut self.items {
             let child = match item {
                 CompiledSelectionItemActualCostPlan::Field(field) => {
-                    let names = field
-                        .when
-                        .iter_mut()
-                        .flatten()
-                        .flat_map(|g| g.include_if.iter_mut().chain(g.skip_if.iter_mut()));
-                    for name in names {
-                        if let Some(new) = rename(name) {
-                            *name = new;
+                    for (var, _) in &mut field.when {
+                        let CostVariable::Client(name) = var else {
+                            continue;
+                        };
+                        if let Some(resolved) = CostVariable::synthetic(program, name) {
+                            *var = resolved;
                         }
                     }
                     &mut field.child
@@ -250,7 +248,7 @@ impl CompiledSelectionSetActualCostPlan {
                     &mut fragment.child
                 }
             };
-            child.rename_variables(rename);
+            child.resolve_variables(program);
         }
     }
 }
@@ -271,8 +269,8 @@ struct CompiledFieldActualCostPlan {
     /// How many lists wrap the type, 2 for `[[Product]]`
     list_depth: usize,
     /// When it's in the response: its `@include`/`@skip` and those of the fragments around it.
-    /// `None`: always.
-    when: Option<Vec<ConditionGroup>>,
+    /// An empty group always holds.
+    when: CostGroup,
     child: CompiledSelectionSetActualCostPlan,
 }
 
@@ -472,7 +470,7 @@ fn field_plan<'v>(
     field_name: &str,
     response_key: &str,
     arguments: impl Iterator<Item = (&'v str, &'v DocValue<'v>)>,
-    when: Option<Vec<ConditionGroup>>,
+    when: CostGroup,
     supergraph_state: &SupergraphState,
     child: impl FnOnce(&str) -> CompiledSelectionSetActualCostPlan,
 ) -> CompiledFieldActualCostPlan {
@@ -592,11 +590,11 @@ fn doc_set_plan<'d>(
         );
     }
     let mut items = Vec::with_capacity(fields.len() + fragments.len());
-    for (key, copies) in fields {
+    for (key, mut copies) in fields {
         let field = copies[0].1;
         let arguments = doc.args(field.args);
         // every copy has the same conditions: the field's own, so what's under it needs no more
-        let when = any_of(vec![copies[0].0.clone()]);
+        let when = client_conditions(std::mem::take(&mut copies[0].0));
         let child_sets: Vec<_> = copies
             .into_iter()
             .map(|(_, f)| (ConditionGroup::default(), doc.set(f.set)))
@@ -753,11 +751,12 @@ fn evaluate_field_actual_cost_plan(
     variable_values: &Option<HashMap<String, sonic_rs::Value>>,
     supergraph: &SupergraphState,
 ) -> u64 {
-    if let Some(groups) = &field.when {
-        let is_true = |name: &str| condition_var_true(variable_values, name);
-        if !groups.iter().any(|group| group.holds(is_true)) {
-            return 0;
-        }
+    if !field
+        .when
+        .iter()
+        .all(|(var, wanted)| var.holds(variable_values) == *wanted)
+    {
+        return 0;
     }
 
     let field_base_cost = field

@@ -4,6 +4,7 @@ use crate::executor::execution::demand_control::{
     demand_control_definition_cost, gather, DocFields, DocFragments,
 };
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
+use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
     planner::doc::{Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue},
@@ -23,6 +24,21 @@ use crate::pipeline::error::{ClientPipelineError, PipelineError};
 /// Each entry is (remaining path from the current selection, size expression).
 type SizeOverrides = Vec<(Vec<String>, CostExpr)>;
 
+/// All variables in a group must match their expected values.
+pub(crate) type CostGroup = Vec<(CostVariable, bool)>;
+
+pub(crate) fn client_conditions(group: ConditionGroup) -> CostGroup {
+    let include = group
+        .include_if
+        .into_iter()
+        .map(|n| (CostVariable::Client(n.into()), true));
+    let skip = group
+        .skip_if
+        .into_iter()
+        .map(|n| (CostVariable::Client(n.into()), false));
+    include.chain(skip).collect()
+}
+
 /// A mathematical cost expression compiled once per query shape.
 /// Evaluated with only variable lookups, so no schema traversal at request time.
 #[derive(Clone, Debug)]
@@ -35,13 +51,13 @@ pub(crate) enum CostExpr {
     Mul(Box<CostExpr>, Box<CostExpr>),
     /// Conditional on a boolean request variable (@skip / @include).
     Cond {
-        variable: String,
+        variable: CostVariable,
         if_true: Box<CostExpr>,
         if_false: Box<CostExpr>,
     },
     /// `expr` when any of the groups holds, 0 otherwise. Like a fetch's `run_if`.
     AnyOf {
-        groups: Vec<ConditionGroup>,
+        groups: Vec<CostGroup>,
         expr: Box<CostExpr>,
     },
     /// Integer resolved from request variables (list size via slicing arguments).
@@ -214,7 +230,22 @@ impl fmt::Display for CostExpr {
                 write!(f, "(if ${variable} then {if_true} else {if_false})")
             }
             Self::AnyOf { groups, expr } => {
-                write!(f, "(if {} then {expr} else 0)", display_run_if(groups))
+                let groups: Vec<_> = groups
+                    .iter()
+                    .map(|atoms| {
+                        let mut group = ConditionGroup::default();
+                        for (var, wanted) in atoms {
+                            let names = if *wanted {
+                                &mut group.include_if
+                            } else {
+                                &mut group.skip_if
+                            };
+                            names.push(var.to_string());
+                        }
+                        group
+                    })
+                    .collect();
+                write!(f, "(if {} then {expr} else 0)", display_run_if(&groups))
             }
             Self::ListSize {
                 field_name: _,
@@ -321,32 +352,101 @@ fn evaluate_formula_plan_node(
     Ok(())
 }
 
-/// Marks a condition's variable that reads `true` when the client didn't send it: a
-/// `@defer(if: $d)` variable, whose default is `true`
-pub(crate) const MISSING_TRUE: &str = "?";
-/// Same, and `null` reads `true` too: the conditions `@defer(if:)` makes. Not a name's
-/// character either, so no client variable looks like these.
-pub(crate) const NULL_OR_MISSING_TRUE: &str = "??";
-/// A router variable the client doesn't send, spelled out: `~+a,-b` is true unless `$a` is true
-/// and `$b` isn't. Kept as one name so a condition with many of them stays one group.
-pub(crate) const NONE_OF: &str = "~";
+/// Compile the meaning of each variable once, including the router's synthetic
+/// conditions. Only diagnostic output uses the compact prefix notation.
+#[derive(Clone, Debug)]
+pub(crate) enum CostVariable {
+    Client(Box<str>),
+    DefaultTrue(Box<str>),
+    Defer(Box<str>),
+    NoneOf(Box<[(CostVariable, bool)]>),
+    Always,
+}
 
-/// A variable of a condition group, as the run reads it
-pub(crate) fn condition_var_true(variables: &Option<VariablesMap>, name: &str) -> bool {
-    let value = |name: &str| variables.as_ref().and_then(|v| v.get(name));
-    if let Some(atoms) = name.strip_prefix(NONE_OF) {
-        return !atoms.split(',').all(|atom| {
-            let (sign, name) = atom.split_at(1);
-            condition_var_true(variables, name) == (sign == "+")
-        });
+impl CostVariable {
+    pub(crate) fn synthetic(program: &ExecutionProgram, name: &str) -> Option<Self> {
+        let id = program
+            .vars
+            .iter()
+            .position(|v| v.none_of.is_some() && &*v.name == name)?;
+        Some(Self::from_program(program, id as u16, false))
     }
-    if let Some(name) = name.strip_prefix(NULL_OR_MISSING_TRUE) {
-        return value(name).is_none_or(|v| v.is_null() || v.as_bool() == Some(true));
+
+    pub(super) fn from_program(program: &ExecutionProgram, id: u16, defer_none: bool) -> Self {
+        let var = &program.vars[id as usize];
+        if let Some(atoms) = &var.none_of {
+            // An undeclared atom never matches either polarity in OperationRun.
+            if atoms.iter().any(|&(id, _)| id == u16::MAX) {
+                return Self::Always;
+            }
+            return Self::NoneOf(
+                atoms
+                    .iter()
+                    .map(|&(id, wanted)| (Self::from_program(program, id, var.defer_none), wanted))
+                    .collect(),
+            );
+        }
+        if defer_none && program.blocks.iter().any(|b| b.var == Some(id)) {
+            Self::Defer(var.name.clone())
+        } else if var.default_bool == Some(true) {
+            Self::DefaultTrue(var.name.clone())
+        } else {
+            Self::Client(var.name.clone())
+        }
     }
-    if let Some(name) = name.strip_prefix(MISSING_TRUE) {
-        return value(name).is_none_or(|v| v.as_bool() == Some(true));
+
+    pub(crate) fn holds(&self, vars: &Option<VariablesMap>) -> bool {
+        let value = |name: &str| vars.as_ref().and_then(|v| v.get(name));
+        match self {
+            Self::Client(name) => value(name).is_some_and(|v| v.as_bool() == Some(true)),
+            Self::DefaultTrue(name) => value(name).is_none_or(|v| v.as_bool() == Some(true)),
+            Self::Defer(name) => {
+                value(name).is_none_or(|v| v.is_null() || v.as_bool() == Some(true))
+            }
+            Self::NoneOf(atoms) => !atoms.iter().all(|(var, wanted)| var.holds(vars) == *wanted),
+            Self::Always => true,
+        }
     }
-    value(name).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+#[test]
+fn defer_conditions_distinguish_null_from_missing_defaults() {
+    let default = CostVariable::DefaultTrue("d".into());
+    let defer = CostVariable::Defer("d".into());
+    for (json, expected) in [
+        ("{}", (true, true)),
+        (r#"{"d":null}"#, (false, true)),
+        (r#"{"d":false}"#, (false, false)),
+        (r#"{"d":true}"#, (true, true)),
+    ] {
+        let vars = Some(sonic_rs::from_str(json).unwrap());
+        assert_eq!(
+            (default.holds(&vars), defer.holds(&vars)),
+            expected,
+            "{json}"
+        );
+    }
+}
+
+impl fmt::Display for CostVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(name) => f.write_str(name),
+            Self::DefaultTrue(name) => write!(f, "?{name}"),
+            Self::Defer(name) => write!(f, "??{name}"),
+            Self::Always => f.write_str("true"),
+            Self::NoneOf(atoms) => {
+                f.write_str("~")?;
+                for (i, (var, wanted)) in atoms.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{}{var}", if *wanted { '+' } else { '-' })?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn eval_cost_expr(
@@ -374,15 +474,18 @@ fn eval_cost_expr(
             if_true,
             if_false,
         } => {
-            if variable_payload.variable_equals_true(variable) {
+            if variable.holds(&variable_payload.variables_map) {
                 eval_cost_expr(if_true, supergraph_state, variable_payload)
             } else {
                 eval_cost_expr(if_false, supergraph_state, variable_payload)
             }
         }
         CostExpr::AnyOf { groups, expr } => {
-            let is_true = |name: &str| condition_var_true(&variable_payload.variables_map, name);
-            if groups.iter().any(|group| group.holds(is_true)) {
+            if groups.iter().any(|group| {
+                group
+                    .iter()
+                    .all(|(var, wanted)| var.holds(&variable_payload.variables_map) == *wanted)
+            }) {
                 eval_cost_expr(expr, supergraph_state, variable_payload)
             } else {
                 Ok(0)
@@ -443,6 +546,7 @@ fn eval_cost_expr(
 /// The cost formula of selections `sels` of a request text, read with the router's parser.
 /// A mutation adds 10.
 pub(crate) fn compile_cost_expr_for_doc(
+    program: &ExecutionProgram,
     doc: &Doc<'_>,
     sels: &[DocSel],
     root_type_name: &str,
@@ -451,6 +555,7 @@ pub(crate) fn compile_cost_expr_for_doc(
     default_list_size: usize,
 ) -> CostExpr {
     let walk = CostWalk {
+        program,
         doc,
         s: supergraph_state,
         default_list_size,
@@ -464,6 +569,7 @@ pub(crate) fn compile_cost_expr_for_doc(
 }
 
 struct CostWalk<'d> {
+    program: &'d ExecutionProgram,
     doc: &'d Doc<'d>,
     s: &'d SupergraphState<'d>,
     default_list_size: usize,
@@ -525,7 +631,7 @@ impl<'d> CostWalk<'d> {
         }
         let exprs = by_when
             .into_iter()
-            .map(|(when, exprs)| apply_conditions(when, CostExpr::add_nonzero(exprs)))
+            .map(|(when, exprs)| apply_conditions(self.program, when, CostExpr::add_nonzero(exprs)))
             .collect();
         CostExpr::add_nonzero(exprs)
     }
@@ -660,19 +766,25 @@ fn by_conditions<T: Copy>(items: &[(ConditionGroup, T)]) -> Vec<(&ConditionGroup
     out
 }
 
-/// `expr` only when `when` holds. One `Cond` per variable, so a router variable among them
-/// can still be spelled out in the client's (`router_vars`)
-fn apply_conditions(when: &ConditionGroup, mut expr: CostExpr) -> CostExpr {
+/// Resolve synthetic variables while compiling the merged selection's conditions.
+fn apply_conditions(
+    program: &ExecutionProgram,
+    when: &ConditionGroup,
+    mut expr: CostExpr,
+) -> CostExpr {
+    let resolve = |name: &str| {
+        CostVariable::synthetic(program, name).unwrap_or_else(|| CostVariable::Client(name.into()))
+    };
     for variable in &when.include_if {
         expr = CostExpr::Cond {
-            variable: variable.clone(),
+            variable: resolve(variable),
             if_true: Box::new(expr),
             if_false: Box::new(CostExpr::Const(0)),
         };
     }
     for variable in &when.skip_if {
         expr = CostExpr::Cond {
-            variable: variable.clone(),
+            variable: resolve(variable),
             if_true: Box::new(CostExpr::Const(0)),
             if_false: Box::new(expr),
         };

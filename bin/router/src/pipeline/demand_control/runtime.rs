@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::formula::{MISSING_TRUE, NONE_OF, NULL_OR_MISSING_TRUE};
+use super::formula::{CostGroup, CostVariable};
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlConfig, DemandControlExposeHeadersConfig,
     DemandControlMode,
 };
 use crate::executor::execution::demand_control::{
     compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
-    CompiledActualCostPlan, DemandControlEvaluation, DemandControlExecutionActualCostContext,
-    DemandControlExecutionContext, DemandControlExecutionOperationContext,
-    DemandControlExecutionSubgraphsContext,
+    doc_conditions, CompiledActualCostPlan, DemandControlEvaluation,
+    DemandControlExecutionActualCostContext, DemandControlExecutionContext,
+    DemandControlExecutionOperationContext, DemandControlExecutionSubgraphsContext,
 };
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::executors::common::body_query;
@@ -274,13 +274,7 @@ impl DemandControlRuntime {
                 let mut plan =
                     compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state);
                 if program.vars.iter().any(|v| v.none_of.is_some()) {
-                    plan.rename_variables(&|name| {
-                        let var = program
-                            .vars
-                            .iter()
-                            .position(|v| v.none_of.is_some() && *v.name == *name)?;
-                        Some(cond_name(program, var as u16, false))
-                    });
+                    plan.resolve_variables(program);
                 }
                 actual_by_request.insert(i as u64, plan);
             }
@@ -335,6 +329,7 @@ impl DemandControlRuntime {
         let default_list_size = self.default_list_size_for_subgraph(&request.sg_name);
         let cost = |sels| {
             compile_cost_expr_for_doc(
+                program,
                 document,
                 sels,
                 root_type,
@@ -349,14 +344,13 @@ impl DemandControlRuntime {
         if let RequestKind::Entities(aliases) = &request.kind {
             if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
                 let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
-                    let expr = router_vars(program, cost(std::slice::from_ref(item)));
+                    let expr = cost(std::slice::from_ref(item));
                     when_cost(program, &alias.when, expr)
                 });
                 return CostExpr::Add(costs.collect());
             }
         }
-        let expr = router_vars(program, cost(items));
-        when_cost(program, &request.when, expr)
+        when_cost(program, &request.when, cost(items))
     }
 }
 
@@ -368,11 +362,8 @@ fn entity_groups(
     doc: &Doc,
     operation_name: Option<&str>,
     aliases: &[crate::fast_exec::program::Alias],
-) -> Option<Vec<ConditionGroup>> {
-    let op = match operation_name {
-        Some(name) => doc.ops.iter().find(|op| op.name == Some(name))?,
-        None => doc.ops.first()?,
-    };
+) -> Option<Vec<CostGroup>> {
+    let op = doc.operation(operation_name)?;
     let mut out = Vec::new();
     for path in aliases.iter().flat_map(|a| a.paths.iter()) {
         let mut keys = Vec::with_capacity(path.len());
@@ -402,7 +393,13 @@ fn entity_groups(
             return None; // a path the client's text doesn't spell (a planner alias): always
         }
     }
-    crate::query_planner::planner::plan_nodes::any_of(out)
+    let groups = crate::query_planner::planner::plan_nodes::any_of(out)?;
+    Some(
+        groups
+            .into_iter()
+            .map(super::formula::client_conditions)
+            .collect(),
+    )
 }
 
 /// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`). A key the
@@ -423,11 +420,11 @@ fn path_groups<'d>(
     let mut found = false;
     for &sel in doc.set(set) {
         let mark = (on.0.len(), on.1.len());
-        if !push_conds(doc, doc.sel_dirs(sel), on) {
-            on.0.truncate(mark.0);
-            on.1.truncate(mark.1);
+        let Some(conditions) = doc_conditions(doc, doc.sel_dirs(sel)) else {
             continue;
-        }
+        };
+        on.0.extend(conditions.include_if);
+        on.1.extend(conditions.skip_if);
         match sel {
             doc::Sel::Field(i) => {
                 let f = &doc.fields[i as usize];
@@ -455,131 +452,24 @@ fn path_groups<'d>(
     found
 }
 
-/// `@include`/`@skip` of a selection into `on`; `false` when a literal one leaves it out
-fn push_conds(doc: &Doc, dirs: &[doc::Dir], on: &mut (Vec<String>, Vec<String>)) -> bool {
-    for dir in dirs {
-        let include = match dir.name {
-            "include" => true,
-            "skip" => false,
-            _ => continue,
-        };
-        let Some(arg) = doc.args(dir.args).iter().find(|a| a.name == "if") else {
-            continue;
-        };
-        match &arg.value {
-            doc::Value::Var(v) if include => on.0.push(v.to_string()),
-            doc::Value::Var(v) => on.1.push(v.to_string()),
-            doc::Value::Bool(b) if *b != include => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
-/// A request's text reads the router's own variables in `@include`/`@skip` too, the client
-/// never sends them: each `Cond` on one becomes the client's conditions for either side
-fn router_vars(program: &ExecutionProgram, expr: CostExpr) -> CostExpr {
-    if !program.vars.iter().any(|v| v.none_of.is_some()) {
-        return expr;
-    }
-    let mut expr = expr;
-    walk(program, &mut expr);
-    return expr;
-
-    fn walk(program: &ExecutionProgram, expr: &mut CostExpr) {
-        match expr {
-            CostExpr::Add(items) => items.iter_mut().for_each(|e| walk(program, e)),
-            CostExpr::Mul(a, b) => {
-                walk(program, a);
-                walk(program, b);
-            }
-            CostExpr::AnyOf { expr, .. } => walk(program, expr),
-            CostExpr::Cond {
-                variable,
-                if_true,
-                if_false,
-            } => {
-                walk(program, if_true);
-                walk(program, if_false);
-                let own = program
-                    .vars
-                    .iter()
-                    .position(|v| v.none_of.is_some() && *v.name == **variable);
-                let Some(var) = own else {
-                    return;
-                };
-                let side = |wanted: bool, e: &CostExpr| CostExpr::AnyOf {
-                    groups: atom_groups(program, var as u16, wanted),
-                    expr: Box::new(e.clone()),
-                };
-                *expr = CostExpr::Add(vec![side(true, if_true), side(false, if_false)]);
-            }
-            CostExpr::Const(_) | CostExpr::ListSize { .. } | CostExpr::InputArgCost(_) => {}
-        }
-    }
-}
-
 /// `expr` only when one of the program's conditions in `when` holds
 fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -> CostExpr {
     let Some(ids) = when else {
         return expr;
     };
-    // one group per condition: a router variable stays one name, so many of them in one
-    // condition don't multiply the groups
-    let mut groups = Vec::new();
-    for &id in ids.iter() {
-        let (mut include_if, mut skip_if) = (Vec::new(), Vec::new());
-        for &(var, wanted) in program.conds[id as usize].iter() {
-            let name = cond_name(program, var, false);
-            match wanted {
-                true => include_if.push(name),
-                false => skip_if.push(name),
-            }
-        }
-        groups.extend(ConditionGroup::new(include_if, skip_if));
-    }
+    let groups = ids
+        .iter()
+        .map(|&id| {
+            program.conds[id as usize]
+                .iter()
+                .map(|&(var, wanted)| (CostVariable::from_program(program, var, false), wanted))
+                .collect()
+        })
+        .collect();
     CostExpr::AnyOf {
         groups,
         expr: Box::new(expr),
     }
-}
-
-/// When variable `var` is `wanted`, as groups of the client's variables (any of them)
-fn atom_groups(program: &ExecutionProgram, var: u16, wanted: bool) -> Vec<ConditionGroup> {
-    let name = cond_name(program, var, false);
-    let (include_if, skip_if) = match wanted {
-        true => (vec![name], vec![]),
-        false => (vec![], vec![name]),
-    };
-    ConditionGroup::new(include_if, skip_if)
-        .into_iter()
-        .collect()
-}
-
-/// How a condition group names variable `var`. The router's own variables aren't in the
-/// request: one is true when not all of its `none_of` hold, written out as `NONE_OF`.
-/// `defer_none`: it's an atom of a `none_of` made by `@defer(if:)`.
-fn cond_name(program: &ExecutionProgram, var: u16, defer_none: bool) -> String {
-    let v = &program.vars[var as usize];
-    let Some(atoms) = &v.none_of else {
-        // read like the run does: a `@defer(if: $d)` variable not sent is true (its default),
-        // and sent as null it's true too in the conditions `@defer(if:)` makes
-        let defer_var = program.blocks.iter().any(|b| b.var == Some(var));
-        return match (defer_none && defer_var, v.default_bool == Some(true)) {
-            (true, _) => format!("{NULL_OR_MISSING_TRUE}{}", v.name),
-            (false, true) => format!("{MISSING_TRUE}{}", v.name),
-            (false, false) => v.name.to_string(),
-        };
-    };
-    let mut name = NONE_OF.to_string();
-    for (i, &(a, w)) in atoms.iter().enumerate() {
-        if i > 0 {
-            name.push(',');
-        }
-        name.push(if w { '+' } else { '-' });
-        name.push_str(&cond_name(program, a, v.defer_none));
-    }
-    name
 }
 
 #[cfg(test)]
@@ -818,7 +708,7 @@ type Mutation @join__type(graph: A) { m: Int }
     }
 
     // each copy of a conditional mutation field is guarded by "none of the earlier ones ran":
-    // those guards stay one name each, they used to double the condition groups per copy
+    // each guard stays a single condition instead of doubling the groups per copy
     #[test]
     fn repeated_conditional_mutation_stays_linear() {
         let started = std::time::Instant::now();
