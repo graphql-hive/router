@@ -337,13 +337,14 @@ impl<'p, 's> OperationRun<'p, 's> {
         // slack for the writer's word copies past the end, so the last one doesn't double it
         let mut out = Vec::with_capacity(hint + 64);
         self.ensure_root();
-        let (error_count, nulls) = crate::executor::projection::response::response(
+        let nulls = crate::executor::projection::response::response(
             &self, extensions, rejected, patches, &mut out,
         );
+        let error_count = self.buffers.error_count + nulls.count;
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
         self.arena.give_back(self.buffers);
-        (out, error_count, nulls)
+        (out, error_count, nulls.json)
     }
 }

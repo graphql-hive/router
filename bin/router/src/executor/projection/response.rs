@@ -19,26 +19,35 @@ use crate::fast_exec::program::{json_string, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
-/// `{"data":…,"errors":[…]}`; returns how many errors it wrote. The fields `rejected` marks
-/// (what plugins took out of the operation) are written as null, `patches` (what plugins
-/// changed in the data) as they say.
+/// The errors of the nulls the writer put where the type says non-null, and of the invalid
+/// enum values it left out, that no other error explains
+#[derive(Default)]
+pub(crate) struct NullErrors {
+    /// JSON objects, commas between them
+    pub(crate) json: Vec<u8>,
+    pub(crate) count: usize,
+}
+
+/// `{"data":…,"errors":[…]}`, the errors being the run's and then the null errors, which it
+/// gives back. The fields `rejected` marks (what plugins took out of the operation) are
+/// written as null, `patches` (what plugins changed in the data) as they say.
 pub(crate) fn response(
     run: &OperationRun,
     extensions: &[u8],
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
-) -> (usize, Vec<u8>) {
+) -> NullErrors {
     out.extend_from_slice(b"{\"data\":");
-    let (nulls, null_count) = data(run, rejected, patches, out);
+    let nulls = data(run, rejected, patches, out);
     let errors = &run.buffers.errors;
-    if !errors.is_empty() || null_count > 0 {
+    if !errors.is_empty() || nulls.count > 0 {
         out.extend_from_slice(b",\"errors\":[");
         out.extend_from_slice(errors);
-        if !errors.is_empty() && null_count > 0 {
+        if !errors.is_empty() && nulls.count > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(&nulls);
+        out.extend_from_slice(&nulls.json);
         out.push(b']');
     }
     if !extensions.is_empty() {
@@ -46,25 +55,24 @@ pub(crate) fn response(
         out.extend_from_slice(extensions);
     }
     out.push(b'}');
-    (run.buffers.error_count + null_count, nulls)
+    nulls
 }
 
-/// Only what goes under `data`. Gives back the errors of the nulls it wrote (JSON objects,
-/// commas between them) and how many.
+/// Only what goes under `data`. Gives back the errors of the nulls it wrote.
 pub(crate) fn data(
     run: &OperationRun,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
-) -> (Vec<u8>, usize) {
+) -> NullErrors {
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
-        return (Vec::new(), 0);
+        return NullErrors::default();
     }
     let mut w = Writer::new(run, rejected);
     w.root(patches, out);
     if w.open.is_empty() {
-        return (Vec::new(), 0);
+        return NullErrors::default();
     }
     null_errors(run, &w.open)
 }
@@ -127,7 +135,7 @@ enum Step<'p> {
 
 /// The errors for what the writer found: every enum value, and the nulls nothing explains
 #[cold]
-fn null_errors(run: &OperationRun, open: &[Open]) -> (Vec<u8>, usize) {
+fn null_errors(run: &OperationRun, open: &[Open]) -> NullErrors {
     let errors = run_error_paths(run);
     let failed = failed_places(run);
     let mut out = Vec::new();
@@ -174,7 +182,7 @@ fn null_errors(run: &OperationRun, open: &[Open]) -> (Vec<u8>, usize) {
         }
         out.push(b'}');
     }
-    (out, count)
+    NullErrors { json: out, count }
 }
 
 /// The paths of the errors the run has so far
@@ -186,7 +194,8 @@ fn run_error_paths(run: &OperationRun) -> Vec<Vec<Seg>> {
     array.push(b'[');
     array.extend_from_slice(&run.buffers.errors);
     array.push(b']');
-    let errors: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
+    let errors: Vec<GraphQLError> =
+        sonic_rs::from_slice(&array).expect("the run's errors are JSON the router wrote");
     errors
         .into_iter()
         .filter_map(|e| e.path.map(|p| p.segments))

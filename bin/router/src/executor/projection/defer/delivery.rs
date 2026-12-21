@@ -42,9 +42,10 @@ impl<'a> Incremental<'a> {
         run.buffers.error_count = 0;
         let mut array = Vec::with_capacity(bytes.len() + 2);
         array.push(b'[');
-        array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
+        array.extend_from_slice(&bytes);
         array.push(b']');
-        let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
+        let list: Vec<GraphQLError> =
+            sonic_rs::from_slice(&array).expect("the run's errors are JSON the router wrote");
         let part = last.map_or(Part::Primary, |r| Self::part_of_request(run, r));
         if part == Part::Primary {
             self.primary_errors.extend(list);
