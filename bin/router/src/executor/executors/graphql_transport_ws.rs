@@ -19,11 +19,12 @@ pub const WS_SUBPROTOCOL: &str = "graphql-transport-ws";
 /// two of which are the close code (RFC 6455, section 5.5).
 pub const MAX_CLOSE_REASON_BYTES: usize = 123;
 
-/// A close frame the router sends to a GraphQL over WebSocket peer. Every close the router
-/// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
+/// A GraphQL over WebSocket protocol close frame. Its reason is limited to
+/// [`MAX_CLOSE_REASON_BYTES`] bytes. Heartbeat and transport close frames use
+/// [`ws::CloseCode`] directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
-    /// The router is shutting down (`1001`). Clients reconnect after it, to another instance.
+    /// The router is shutting down (`1001`). Clients can reconnect to another instance.
     GoingAway,
     SubprotocolNotAcceptable,
     ConnectionInitTimeout,

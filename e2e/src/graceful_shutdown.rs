@@ -417,7 +417,7 @@ mod graceful_shutdown_tests {
         .expect("the query never reached the products subgraph");
     }
 
-    /// Graceful shutdown waits for the WebSocket close handshake, not for in-flight operations.
+    /// The router sends `1001` without waiting for an in-flight query to finish.
     /// The router must ignore new operations while waiting for the client's close frame.
     #[ntex::test]
     async fn sends_going_away_to_a_connection_with_a_query_in_flight() {
