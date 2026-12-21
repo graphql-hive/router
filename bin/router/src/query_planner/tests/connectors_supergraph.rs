@@ -1,6 +1,6 @@
 use crate::query_planner::{
     connectors::{
-        mapping::{Selection, StringTemplate, Variables},
+        mapping::{Selection, SelectionExt, StringTemplate, Variables},
         ConnectVersion, ConnectorHttpMethod, HeaderValue,
     },
     graph::PlannerOverrideContext,

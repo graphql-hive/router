@@ -3,12 +3,12 @@
 use std::{collections::HashMap, sync::Arc};
 
 use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
-pub(crate) use hive_connectors::{
-    mapping, ConnectHttp, ConnectVersion, Connector, ConnectorPosition, Header, HeaderValue,
-    Source, SourceHttp,
+pub(crate) use hive_federation_composition::connectors::{
+    ConnectHttp, ConnectVersion, Connector, ConnectorPosition, Header, HeaderValue, Source,
+    SourceHttp,
 };
 #[cfg(test)]
-pub(crate) use hive_connectors::{ConnectorHttpMethod, Errors};
+pub(crate) use hive_federation_composition::connectors::{ConnectorHttpMethod, Errors};
 
 use super::{
     federation_spec::join_directive::JoinDirectiveDirective,
@@ -16,6 +16,7 @@ use super::{
 };
 
 pub(crate) mod expand;
+pub(crate) mod mapping;
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 

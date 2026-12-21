@@ -26,7 +26,11 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::{consumer_schema::ConsumerSchema, utils::parsing::safe_parse_schema};
+use crate::query_planner::{
+    connectors::{mapping::Selection, Connector, Source},
+    consumer_schema::ConsumerSchema,
+    utils::parsing::safe_parse_schema,
+};
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -155,6 +159,32 @@ pub struct RouterSupergraphRuntime {
 /// this snapshot and therefore cannot affect one of its subgraphs. If strict validation is ever
 /// needed, it should be introduced as an explicit opt-in policy rather than changing this tolerant
 /// behavior for every existing configuration.
+/// Returns the request and response namespaces whose headers are read without naming a header.
+fn unnamed_header_namespaces(
+    connector: &Connector,
+    source: Option<&Source>,
+    base_url: bool,
+) -> HashSet<&'static str> {
+    let source = source.filter(|_| connector.http.is_some());
+    let errors = source
+        .and_then(|source| source.errors.as_ref())
+        .into_iter()
+        .chain(connector.errors.as_ref())
+        .flat_map(|errors| errors.message.iter().chain(&errors.extensions));
+    connector
+        .request_selections(source.map(|source| &source.http), base_url)
+        .chain(
+            connector
+                .is_success
+                .as_ref()
+                .or_else(|| source?.is_success.as_ref()),
+        )
+        .chain(errors)
+        .flat_map(Selection::variable_paths)
+        .filter_map(|path| path.unnamed_header_namespace())
+        .collect()
+}
+
 fn warn_unknown_subgraphs<'a>(
     setting: &str,
     known: &HashSet<&str>,
@@ -360,7 +390,7 @@ impl RouterSupergraphRuntime {
                         .get(&format!("{}.{}", synthetic.origin_name, source.name))
                         .is_some_and(|config| config.override_url.is_some())
                 });
-                let namespaces = connector.unnamed_header_namespaces(source, !has_override_url);
+                let namespaces = unnamed_header_namespaces(connector, source, !has_override_url);
                 let headers = match (
                     namespaces.contains("request"),
                     namespaces.contains("response"),

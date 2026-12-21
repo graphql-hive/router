@@ -2893,22 +2893,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hive-connectors"
-version = "0.1.11"
-source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=00f2cc6bcd3c1d2d782b3285737f20671ad1970c#00f2cc6bcd3c1d2d782b3285737f20671ad1970c"
-dependencies = [
- "base64 0.23.1",
- "heck 0.5.0",
- "http",
- "indexmap 2.14.0",
- "percent-encoding",
- "serde",
- "serde_json",
- "strum 0.28.0",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "hive-console-sdk"
 version = "0.3.25"
 dependencies = [
@@ -2946,6 +2930,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-federation-composition"
+version = "0.1.11"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=1b9b39fb2d6ea1bc76e298e31d9f55bb25108799#1b9b39fb2d6ea1bc76e298e31d9f55bb25108799"
+dependencies = [
+ "ahash",
+ "arcstr",
+ "heck 0.5.0",
+ "http",
+ "indexmap 2.14.0",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "strum 0.28.0",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "hive-router"
 version = "0.6.2"
 dependencies = [
@@ -2955,6 +2957,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "aws-lc-rs",
+ "base64 0.23.1",
  "bitflags 2.13.0",
  "blake3",
  "boxcar",
@@ -2976,8 +2979,9 @@ dependencies = [
  "futures-util",
  "graphql-tools",
  "headers-accept",
- "hive-connectors",
+ "heck 0.5.0",
  "hive-console-sdk",
+ "hive-federation-composition",
  "http",
  "http-body-util",
  "http-serde",
@@ -7932,9 +7936,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.4"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snafu"

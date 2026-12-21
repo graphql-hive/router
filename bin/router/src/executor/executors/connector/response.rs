@@ -11,7 +11,7 @@ use crate::{
     config::traffic_shaping::CompressionAlgorithm,
     executor::response::{graphql_error::GraphQLError, value::Value as ResponseValue},
     http_utils::compression::{decompress_limited, LimitedDecodeError},
-    query_planner::connectors::mapping::Variables,
+    query_planner::connectors::mapping::{SelectionExt, Variables},
     query_planner::planner::plan_nodes::CustomScalarPaths,
 };
 
