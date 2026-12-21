@@ -1,0 +1,18 @@
+query TrailMaps {
+  nearbyTrails(region: "valley") {
+    ...MapLegend
+  }
+  hikes(day: "Sunday") {
+    ...Itinerary
+  }
+}
+
+fragment Itinerary on Hike {
+  code
+  route { ...MapLegend }
+}
+
+fragment MapLegend on Trail {
+  slug
+  map { scale }
+}

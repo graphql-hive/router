@@ -23,9 +23,8 @@ pub(super) fn read_fixture(name: &str) -> String {
         .unwrap_or_else(|e| panic!("must read fixture {name}: {e}"))
 }
 
-/// Mirror of upstream `TestSetupParameters`: a fixture identifies a
-/// schema, a query and the canned subgraph responses to feed to the
-/// mock harness.
+/// A fixture identifies a schema, an operation and the canned subgraph
+/// responses to feed to the mock harness.
 #[derive(Clone)]
 pub(super) struct Fixture {
     pub(super) schema_file: &'static str,
@@ -33,149 +32,116 @@ pub(super) struct Fixture {
     pub(super) subgraphs: serde_json::Value,
 }
 
-pub(super) fn basic_fragments() -> Fixture {
+pub(super) fn radio_highlights() -> Fixture {
     Fixture {
-        schema_file: "basic_supergraph_schema.graphql",
-        query_file: "basic_fragments_query.graphql",
+        schema_file: "radio_schema.graphql",
+        query_file: "radio_highlights.graphql",
         subgraphs: sjson!({
-            "products": {
-                "query": {
-                    "interfaceInstance1": {
-                        "__typename": "SecondObjectType",
-                        "field1": null,
-                        "field2": "hello"
+            "radio": { "query": { "station": {
+                "onAir": {"__typename": "Interview", "title": "Night Shift", "guest": "Luz"},
+                "editorsPick": {
+                    "__typename": "Roundup",
+                    "clips": [
+                        {"__typename": "Interview", "title": "First Light"},
+                        {"__typename": "Interview", "title": "High Tide"}
+                    ]
+                }
+            }}}
+        }),
+    }
+}
+
+pub(super) fn archive_episode() -> Fixture {
+    Fixture {
+        schema_file: "radio_schema.graphql",
+        query_file: "archive_episode.graphql",
+        subgraphs: sjson!({"radio": {"mutation": {"archiveEpisode": true}}}),
+    }
+}
+
+pub(super) fn hike_effort() -> Fixture {
+    Fixture {
+        schema_file: "hiking_schema.graphql",
+        query_file: "hike_effort.graphql",
+        subgraphs: sjson!({
+            "trips": {
+                "query": { "hikes": [
+                    {"__typename": "Hike", "code": "AM", "route": {"__typename": "Trail", "slug": "ridge"}},
+                    {"__typename": "Hike", "code": "PM", "route": {"__typename": "Trail", "slug": "lake"}}
+                ]},
+                "entities": [
+                    {
+                        "__typename": "Hike", "code": "AM",
+                        "route": {"__typename": "Trail", "slug": "ridge", "segments": [{"climb": 90}, {"climb": 40}]},
+                        "effort": {"minutes": 75}
                     },
-                    "someUnion": {
-                        "__typename": "FirstObjectType",
-                        "innerList": []
+                    {
+                        "__typename": "Hike", "code": "PM",
+                        "route": {"__typename": "Trail", "slug": "lake", "segments": [{"climb": 10}]},
+                        "effort": {"minutes": 25}
                     }
-                }
+                ]
+            },
+            "terrain": { "entities": [
+                {"__typename": "Trail", "slug": "ridge", "segments": [{"climb": 90}, {"climb": 40}]},
+                {"__typename": "Trail", "slug": "lake", "segments": [{"climb": 10}]}
+            ]}
+        }),
+    }
+}
+
+pub(super) fn trail_maps() -> Fixture {
+    Fixture {
+        schema_file: "hiking_schema.graphql",
+        query_file: "trail_maps.graphql",
+        subgraphs: sjson!({
+            "trips": { "query": { "hikes": [
+                {"code": "A", "route": {"__typename": "Trail", "slug": "lake"}},
+                {"code": "B", "route": {"__typename": "Trail", "slug": "ridge"}},
+                {"code": "C", "route": {"__typename": "Trail", "slug": "lake"}}
+            ]}},
+            "terrain": {
+                "query": {"nearbyTrails": [{"slug": "creek", "map": {"scale": 5000}}]},
+                "entities": [
+                    {"__typename": "Trail", "slug": "lake", "map": {"scale": 10000}},
+                    {"__typename": "Trail", "slug": "ridge", "map": {"scale": 25000}}
+                ]
             }
         }),
     }
 }
 
-pub(super) fn basic_mutation() -> Fixture {
+pub(super) fn print_preview() -> Fixture {
     Fixture {
-        schema_file: "basic_supergraph_schema.graphql",
-        query_file: "basic_mutation.graphql",
+        schema_file: "print_shop_schema.graphql",
+        query_file: "print_preview.graphql",
         subgraphs: sjson!({
-            "products": {
-                "mutation": { "doSomething": 6 }
-            }
-        }),
-    }
-}
-
-pub(super) fn federated_ships_required() -> Fixture {
-    Fixture {
-        schema_file: "federated_ships_schema.graphql",
-        query_file: "federated_ships_required_query.graphql",
-        subgraphs: sjson!({
-            "vehicles": {
-                "query": {
-                    "ships": [
-                        {"__typename": "Ship", "id": 1, "name": "Ship1", "owner": {"__typename": "User", "licenseNumber": 10}},
-                        {"__typename": "Ship", "id": 2, "name": "Ship2", "owner": {"__typename": "User", "licenseNumber": 11}},
-                        {"__typename": "Ship", "id": 3, "name": "Ship3", "owner": {"__typename": "User", "licenseNumber": 12}},
-                    ]
+            "press": {"query": {"proof": {"ink": 8, "finish": "MATTE"}}},
+            "gallery": { "query": {
+                "portfolio": {
+                    "featured": [{"caption": "Dusk"}],
+                    "archive": {"prints": [{"caption": "Fern"}, {"caption": "Pine"}]}
                 },
-                "entities": [
-                    {"__typename": "Ship", "id": 1, "owner": {"addresses": [{"zipCode": 18263}]}, "registrationFee": 129.2},
-                    {"__typename": "Ship", "id": 2, "owner": {"addresses": [{"zipCode": 61027}]}, "registrationFee": 14.0},
-                    {"__typename": "Ship", "id": 3, "owner": {"addresses": [{"zipCode": 86204}]}, "registrationFee": 97.15},
-                ]
-            },
-            "users": {
-                "entities": [
-                    {"__typename": "User", "licenseNumber": 10, "addresses": [{"zipCode": 18263}]},
-                    {"__typename": "User", "licenseNumber": 11, "addresses": [{"zipCode": 61027}]},
-                    {"__typename": "User", "licenseNumber": 12, "addresses": [{"zipCode": 86204}]},
-                ]
-            }
+                "reprints": [{"caption": "Wave"}, {"caption": "Mist"}],
+                "samples": [{"colors": ["red", "blue"]}, {"colors": ["black"]}]
+            }}
         }),
     }
 }
 
-pub(super) fn federated_ships_fragment() -> Fixture {
-    Fixture {
-        schema_file: "federated_ships_schema.graphql",
-        query_file: "federated_ships_fragment_query.graphql",
-        subgraphs: sjson!({
-            "vehicles": {
-                "query": {
-                    "ships": [
-                        {"__typename": "Ship", "id": 1, "name": "Ship1", "owner": {"__typename": "User", "licenseNumber": 100}},
-                        {"__typename": "Ship", "id": 2, "name": "Ship2", "owner": {"__typename": "User", "licenseNumber": 110}},
-                        {"__typename": "Ship", "id": 3, "name": "Ship3", "owner": {"__typename": "User", "licenseNumber": 120}},
-                        {"__typename": "Ship", "id": 4, "name": "Ship4", "owner": {"__typename": "User", "licenseNumber": 120}},
-                        {"__typename": "Ship", "id": 5, "name": "Ship5", "owner": {"__typename": "User", "licenseNumber": 120}},
-                    ]
-                }
-            },
-            "users": {
-                "query": {
-                    "users": [
-                        {"__typename": "User", "name": "User10", "licenseNumber": 10},
-                        {"__typename": "User", "name": "User11", "licenseNumber": 11},
-                    ]
-                },
-                "entities": [
-                    {"__typename": "User", "name": "User100", "licenseNumber": 100},
-                    {"__typename": "User", "name": "User110", "licenseNumber": 110},
-                    {"__typename": "User", "name": "User120", "licenseNumber": 120},
-                ]
-            }
-        }),
-    }
-}
-
-pub(super) fn custom_costs() -> Fixture {
-    Fixture {
-        schema_file: "custom_cost_schema.graphql",
-        query_file: "custom_cost_query.graphql",
-        subgraphs: sjson!({
-            "subgraphWithCost": {
-                "query": {
-                    "fieldWithCost": 2,
-                    "argWithCost": 30,
-                    "enumWithCost": "A",
-                    "inputWithCost": 5,
-                    "scalarWithCost": 6172364,
-                    "objectWithCost": { "id": 9 }
-                }
-            },
-            "subgraphWithListSize": {
-                "query": {
-                    "fieldWithListSize": ["hello", "world", "and", "nearby", "planets"],
-                    "fieldWithDynamicListSize": { "items": [{"id": 7}, {"id": 9}] }
-                }
-            }
-        }),
-    }
-}
-
-/// Per-fixture expected `subgraph_call_count` values when the request
-/// is accepted and fully executed (the reference `subgraph_call_count`
-/// values for `requests_within_max_are_accepted`).
+/// Expected subgraph call counts when the request is accepted and fully executed.
 pub(super) fn expected_call_counts(fixture: &Fixture) -> &'static [(&'static str, usize)] {
     match fixture.query_file {
-        "basic_fragments_query.graphql" => &[("products", 1)],
-        "basic_mutation.graphql" => &[("products", 1)],
-        "federated_ships_required_query.graphql" => &[("users", 1), ("vehicles", 2)],
-        "federated_ships_fragment_query.graphql" => &[("users", 2), ("vehicles", 1)],
-        "custom_cost_query.graphql" => &[("subgraphWithCost", 1), ("subgraphWithListSize", 1)],
+        "radio_highlights.graphql" | "archive_episode.graphql" => &[("radio", 1)],
+        "hike_effort.graphql" => &[("terrain", 1), ("trips", 2)],
+        "trail_maps.graphql" => &[("terrain", 2), ("trips", 1)],
+        "print_preview.graphql" => &[("press", 1), ("gallery", 1)],
         other => panic!("expected_call_counts: unknown fixture {other}"),
     }
 }
 
-/// Stand up subgraphs (with the canned mock responses) and a router
-/// pointing at them with the given inline `demand_control` YAML block,
-/// run the fixture query and return the JSON response body.
-/// Outcome of running a fixture: the GraphQL response body and the
-/// per-subgraph request counts collected from the mock harness. Mirrors
-/// the data the reference snapshots assert on (response body +
-/// per-subgraph call counts).
+/// The GraphQL response body, cost headers and per-subgraph request counts
+/// collected from the mock harness.
 pub(super) struct RunOutcome {
     pub(super) json: SonicValue,
     pub(super) call_counts: std::collections::BTreeMap<String, usize>,
@@ -183,6 +149,8 @@ pub(super) struct RunOutcome {
     pub(super) cost_actual: Option<u64>,
 }
 
+/// Starts the mock subgraphs and a router with the given `demand_control`
+/// configuration, then executes the fixture operation.
 pub(super) async fn run_fixture(fixture: &Fixture, demand_control_yaml: &str) -> RunOutcome {
     let schema_path = fixture_path(fixture.schema_file);
     let query = read_fixture(fixture.query_file);
@@ -277,7 +245,7 @@ pub(super) fn assert_rejected_estimated(json: &SonicValue, label: &str) {
 }
 
 /// Asserts the `X-Cost-Estimated` and `X-Cost-Actual` response headers match
-/// the reference snapshot values exactly.
+/// the expected costs exactly.
 pub(super) fn assert_cost(
     outcome: &RunOutcome,
     label: &str,
@@ -301,10 +269,8 @@ pub(super) fn assert_cost(
     );
 }
 
-/// Asserts the per-subgraph request counts captured by the mock harness
-/// match the expected per-subgraph counts captured for the fixtures.
-/// snapshot value. This catches query-plan regressions (missing
-/// or duplicated fetches) that pure cost-number assertions would miss.
+/// Checks the number of requests to each subgraph. This catches missing
+/// or duplicated fetches that cost assertions alone would miss.
 pub(super) fn assert_call_counts(outcome: &RunOutcome, label: &str, expected: &[(&str, usize)]) {
     for (subgraph, count) in expected {
         let actual = outcome.call_counts.get(*subgraph).copied().unwrap_or(0);
@@ -317,30 +283,29 @@ pub(super) fn assert_call_counts(outcome: &RunOutcome, label: &str, expected: &[
     }
 }
 
-/// Macro: emit one `#[ntex::test]` per fixture, calling the given async
-/// `run_case(fixture)` body. Mirrors the reference's
-/// `#[rstest::rstest] #[values(..)]` per-fixture parametrization.
+/// Emits one `#[ntex::test]` per fixture, calling the given async
+/// `run_case(fixture)` body.
 macro_rules! parametric_per_fixture {
     () => {
         #[ntex::test]
-        async fn basic_fragments() {
-            run_case(super::super::common::basic_fragments()).await
+        async fn radio_highlights() {
+            run_case(super::super::common::radio_highlights()).await
         }
         #[ntex::test]
-        async fn basic_mutation() {
-            run_case(super::super::common::basic_mutation()).await
+        async fn archive_episode() {
+            run_case(super::super::common::archive_episode()).await
         }
         #[ntex::test]
-        async fn federated_ships_required() {
-            run_case(super::super::common::federated_ships_required()).await
+        async fn hike_effort() {
+            run_case(super::super::common::hike_effort()).await
         }
         #[ntex::test]
-        async fn federated_ships_fragment() {
-            run_case(super::super::common::federated_ships_fragment()).await
+        async fn trail_maps() {
+            run_case(super::super::common::trail_maps()).await
         }
         #[ntex::test]
-        async fn custom_costs() {
-            run_case(super::super::common::custom_costs()).await
+        async fn print_preview() {
+            run_case(super::super::common::print_preview()).await
         }
     };
 }
