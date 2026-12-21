@@ -160,13 +160,30 @@ impl InvalidValue {
 pub struct VariableDefinition {
     pub name: String,
     pub ty: TypeNode,
+    pub default: Option<DefaultValue>,
+}
+
+/// A variable's default, checked against the variable's type once, when the operation is read.
+/// Requests that leave the variable out use it as it is.
+#[derive(Debug, Clone)]
+pub enum DefaultValue {
     /// already JSON, so a request doesn't convert it again
-    pub default: Option<Value>,
+    Valid(Value),
+    /// The default doesn't fit the type. Validation rejects such an operation, so this only
+    /// gets here when a plugin stands in for validation. It fails only the requests that leave
+    /// the variable out, a request that sends a value never looks at the default.
+    Invalid(Box<VariableCoercionError>),
 }
 
 impl VariableDefinition {
-    /// The variables of the operation called `operation_name` (the first one, without a name)
-    pub fn of_doc(doc: &Doc, operation_name: Option<&str>) -> Vec<VariableDefinition> {
+    /// The variables of the operation called `operation_name` (the first one, without a name),
+    /// with their defaults checked against the schema
+    pub fn of_doc(
+        doc: &Doc,
+        operation_name: Option<&str>,
+        schema_metadata: &SchemaMetadata,
+        options: ValidationOptions,
+    ) -> Vec<VariableDefinition> {
         let Some(op) = doc
             .ops
             .iter()
@@ -176,13 +193,38 @@ impl VariableDefinition {
         };
         doc.vars(op.vars)
             .iter()
-            .map(|v| VariableDefinition {
-                name: v.name.to_string(),
-                ty: type_node(&v.ty),
-                default: v.default.as_ref().map(|d| json(doc, d)),
+            .map(|v| {
+                let ty = type_node(&v.ty);
+                let default = v
+                    .default
+                    .as_ref()
+                    .map(|d| checked_default(v.name, &ty, json(doc, d), schema_metadata, options));
+                VariableDefinition {
+                    name: v.name.to_string(),
+                    ty,
+                    default,
+                }
             })
             .collect()
     }
+}
+
+fn checked_default(
+    name: &str,
+    ty: &TypeNode,
+    value: Value,
+    schema_metadata: &SchemaMetadata,
+    options: ValidationOptions,
+) -> DefaultValue {
+    let Err(invalid) = validate_runtime_value(value.as_ref(), ty, schema_metadata, options) else {
+        return DefaultValue::Valid(value);
+    };
+    let (path, reason) = invalid.path();
+    DefaultValue::Invalid(Box::new(VariableCoercionError::InvalidDefaultValue {
+        name: name.to_string(),
+        path,
+        reason,
+    }))
 }
 
 fn type_node(ty: &Ty) -> TypeNode {
@@ -254,23 +296,13 @@ pub fn collect_variables_with_options(
             continue;
         }
 
-        if let Some(default_value_coerced) = &variable_definition.default {
-            validate_runtime_value(
-                default_value_coerced.as_ref(),
-                variable_type,
-                schema_metadata,
-                options,
-            )
-            .map_err(|invalid| {
-                let (path, reason) = invalid.path();
-                VariableCoercionError::InvalidDefaultValue {
-                    name: variable_name.to_string(),
-                    path,
-                    reason,
-                }
-            })?;
-            variable_values.insert(variable_name.to_string(), default_value_coerced.clone());
-            continue;
+        match &variable_definition.default {
+            Some(DefaultValue::Valid(default)) => {
+                variable_values.insert(variable_name.to_string(), default.clone());
+                continue;
+            }
+            Some(DefaultValue::Invalid(err)) => return Err((**err).clone()),
+            None => {}
         }
 
         if variable_type.is_non_null() {

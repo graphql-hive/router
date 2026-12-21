@@ -57,7 +57,7 @@ pub(super) fn coerce_with_options(
 ) -> Outcome {
     let doc = fast::parse(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
-    let definitions = VariableDefinition::of_doc(&doc, None);
+    let definitions = VariableDefinition::of_doc(&doc, None, &SCHEMA.metadata, options);
 
     let mut variables: HashMap<String, Value> = sonic_rs::from_str(variables)
         .unwrap_or_else(|err| panic!("variables must be a JSON object: {err}\n{variables}"));

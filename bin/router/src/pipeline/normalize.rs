@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::executor::variables::VariableDefinition;
+use crate::executor::variables::{ValidationOptions, VariableDefinition};
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
 use crate::query_planner::planner::extract::{dropped_operations, extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
@@ -164,6 +164,7 @@ pub async fn normalize_request_with_cache(
     schema_state: &SchemaState,
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
+    validation_options: ValidationOptions,
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
@@ -182,7 +183,14 @@ pub async fn normalize_request_with_cache(
             .normalize_cache
             .entry(cache_key)
             .or_try_insert_with::<_, NormalizationError>(async {
-                summarize(supergraph, graphql_params, parser_payload, cache_key).map(Arc::new)
+                summarize(
+                    supergraph,
+                    graphql_params,
+                    parser_payload,
+                    cache_key,
+                    validation_options,
+                )
+                .map(Arc::new)
             })
             .await
             .map_err(PipelineError::from)
@@ -198,6 +206,7 @@ fn summarize(
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
     cache_key: u64,
+    validation_options: ValidationOptions,
 ) -> Result<GraphQLNormalizationPayload, NormalizationError> {
     let parsed = &parser_payload.parsed;
     let doc = parsed.doc();
@@ -259,7 +268,15 @@ fn summarize(
             operation_type: operation_kind,
             client_document_hash: parser_payload.cache_key_string.clone(),
         },
-        variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
+        // `validation_options` comes from the router config, fixed for the process, so the
+        // defaults checked here stay valid for as long as this payload is cached
+        variable_definitions: VariableDefinition::of_doc(
+            variables_doc,
+            name,
+            &supergraph.schemas().metadata,
+            validation_options,
+        )
+        .into(),
         may_defer: !defer_guards.is_empty(),
         defer_guards,
         has_introspection,

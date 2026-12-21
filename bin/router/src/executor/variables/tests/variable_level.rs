@@ -1,6 +1,8 @@
 //! The `CoerceVariableValues` algorithm itself (spec §6.1.2), independent of the value types.
 
-use super::harness::{assert_coerced, assert_rejected, assert_rejected_by_validation};
+use super::harness::{
+    assert_coerced, assert_forwarded, assert_rejected, assert_rejected_by_validation,
+};
 
 /// Every combination of {absent, `null`, value} × the kinds of variable definition.
 mod decision_table {
@@ -212,6 +214,38 @@ mod defaults {
             "query ($v: Int = [1]) { int(input: $v) }",
             "{}",
             r#"Variable "$v" has invalid default value: Int cannot represent non-integer value: [1]"#,
+        );
+    }
+
+    /// The default is checked once per operation, and the error keeps the path inside it.
+    #[test]
+    fn invalid_nested_default_is_rejected_with_its_path_when_used() {
+        assert_rejected(
+            r#"query ($v: IntInputObject = { foo: 1, nested: { foo: 2, deepObject: { foo: "x" } } }) { intInput(input: $v) }"#,
+            "{}",
+            r#"Variable "$v" has invalid default value at .nested.deepObject.foo: Int cannot represent non-integer value: "x""#,
+        );
+    }
+
+    /// A bad default doesn't get in the way of a request that sends the variable, even when
+    /// the value it sends is null.
+    #[test]
+    fn invalid_nested_default_is_ignored_when_a_value_is_provided() {
+        assert_coerced(
+            r#"query ($v: IntInputObject = { foo: 1, nested: { foo: "x" } }) { intInput(input: $v) }"#,
+            r#"{"v":null}"#,
+            r#"{"v":null}"#,
+        );
+    }
+
+    /// A valid default goes to subgraphs exactly as written in the operation, object fields
+    /// sorted.
+    #[test]
+    fn nested_default_is_forwarded_unchanged() {
+        assert_forwarded(
+            r#"query ($v: IntInputObject = { nested: { foo: 2, bar: null }, foo: 1, deepObject: { foo: 3 } }, $w: [String] = ["a", "b"]) { intInput(input: $v) list(input: $w) }"#,
+            "{}",
+            r#"{"v":{"deepObject":{"foo":3},"foo":1,"nested":{"bar":null,"foo":2}},"w":["a","b"]}"#,
         );
     }
 }

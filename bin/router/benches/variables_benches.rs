@@ -333,9 +333,10 @@ fn decode(raw: Option<&[u8]>) -> HashMap<String, Value> {
         .unwrap_or_default()
 }
 
-fn prepare(workload: &Workload, s: &schema::Schema) -> Prepared {
+fn prepare(workload: &Workload, s: &schema::Schema, metadata: &SchemaMetadata) -> Prepared {
     let doc = fast::parse(&workload.query).unwrap();
-    let definitions = VariableDefinition::of_doc(&doc, None);
+    let definitions =
+        VariableDefinition::of_doc(&doc, None, metadata, ValidationOptions::default());
     let o = op::parse(&workload.query, s).unwrap();
     let p = plan::plan(s, &o);
     let reqs = print::requests(&p);
@@ -442,7 +443,10 @@ fn variables_benchmark(c: &mut Criterion) {
     let consumer_schema = ConsumerSchema::new(SUPERGRAPH, false).unwrap();
     let metadata = consumer_schema.schema_metadata();
     let workloads = workloads();
-    let prepared: Vec<Prepared> = workloads.iter().map(|w| prepare(w, &s)).collect();
+    let prepared: Vec<Prepared> = workloads
+        .iter()
+        .map(|w| prepare(w, &s, &metadata))
+        .collect();
 
     for input in [Input::Decoded, Input::Raw] {
         for (workload, prepared) in workloads.iter().zip(&prepared) {

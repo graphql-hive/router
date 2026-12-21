@@ -5,7 +5,6 @@ use hive_router::executor::execution::{
     client_request_details::JwtRequestDetails, plan::CoerceVariablesPayload,
 };
 use hive_router::executor::introspection::schema::SchemaWithMetadata;
-use hive_router::executor::variables::VariableDefinition;
 use hive_router::pipeline::authorization::{
     filter_unauthorized, metadata::AuthorizationMetadata, user_auth_context::UserAuthContext,
 };
@@ -287,7 +286,7 @@ fn normalize(query: &str) -> GraphQLNormalizationPayload {
             operation_type: OperationKind::Query,
             client_document_hash: String::new(),
         },
-        variable_definitions: VariableDefinition::of_doc(parsed.doc(), None).into(),
+        variable_definitions: Arc::default(),
         may_defer: false,
         defer_guards: Default::default(),
         has_introspection: false,

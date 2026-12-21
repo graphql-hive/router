@@ -120,6 +120,63 @@ mod http_tests {
             .is_none_or(|r| r.is_empty()));
     }
 
+    /// With validation skipped by a plugin, an operation with a bad default still goes to the
+    /// subgraph when the request sends the variable, and fails as bad user input when the
+    /// default is used. The subgraph gets the default as written in its query and may reject
+    /// it itself, that part isn't the router's.
+    #[ntex::test]
+    async fn invalid_default_past_skipped_validation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_skip_validation:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<SkipValidationTestPlugin>()
+            .build()
+            .start()
+            .await;
+        let query = r#"query ($first: Int = "x") { topProducts(first: $first) { upc } }"#;
+
+        let res = router
+            .send_graphql_request(query, Some(sonic_rs::json!({ "first": 1 })), None)
+            .await;
+        assert_eq!(res.status(), 200);
+        let body = res.string_body().await;
+        assert!(!body.contains("invalid default value"), "{body}");
+        assert!(!body.contains("BAD_USER_INPUT"), "{body}");
+        assert_eq!(
+            subgraphs
+                .get_requests_log("products")
+                .map_or(0, |requests| requests.len()),
+            1
+        );
+
+        let res = router.send_graphql_request(query, None, None).await;
+        assert_eq!(res.status(), 400);
+        let body = res.string_body().await;
+        assert!(
+            body.contains(
+                r#"Variable \"$first\" has invalid default value: Int cannot represent non-integer value: \"x\""#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#""code":"BAD_USER_INPUT""#), "{body}");
+        assert_eq!(
+            subgraphs
+                .get_requests_log("products")
+                .map_or(0, |requests| requests.len()),
+            1
+        );
+    }
+
     /// Contributes a dedupe partition from the `on_graphql_validation` hook, deriving it from the
     /// number of root fields in the parsed operation. This exercises the validation-hook setter,
     /// which runs after the query is parsed but before the dedupe fingerprint is computed.

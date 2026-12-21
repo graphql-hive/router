@@ -267,6 +267,7 @@ pub(crate) async fn execute_operation<'exec>(
         schema_state,
         &graphql_params,
         &parser_payload,
+        shared_state.validation_options,
     )
     .await?;
 
