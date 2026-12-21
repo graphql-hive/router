@@ -44,6 +44,19 @@ pub struct CallbackSubscription {
 }
 
 impl CallbackSubscription {
+    pub(crate) fn complete(self, errors: Option<Vec<GraphQLError>>) {
+        let sender = self.sender;
+        if let Err(mpsc::error::TrySendError::Full(message)) =
+            sender.try_send(CallbackMessage::Complete { errors })
+        {
+            // the subgraph can wait for this callback before answering the subscription post,
+            // and the router only starts draining the buffer after that answer
+            tokio::spawn(async move {
+                let _ = sender.send(message).await;
+            });
+        }
+    }
+
     pub fn record_heartbeat(&self) {
         *self.last_heartbeat.lock().unwrap() = Some(Instant::now());
     }

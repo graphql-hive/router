@@ -6,7 +6,7 @@ use crate::config::{
     supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
-use crate::executor::executors::http_callback::{CallbackMessage, CallbackSubscriptionsMap};
+use crate::executor::executors::http_callback::CallbackSubscriptionsMap;
 use crate::executor::response::graphql_error::GraphQLErrorExtensions;
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
@@ -1134,14 +1134,10 @@ impl BackgroundTask for CallbackHeartbeatEnforcerTask {
                 );
 
                 if let Some((_, sub)) = self.callback_subscriptions.remove(&id) {
-                    // we dont care about the result of this send, if it fails it means the client
-                    // is already gone or too slow, either way we just terminate the subscription
-                    let _ = sub.sender.try_send(CallbackMessage::Complete {
-                        errors: Some(vec![GraphQLError::from_message_and_extensions(
-                            "Subgraph gone due to heartbeat timeout".to_string(),
-                            GraphQLErrorExtensions::new_from_code("SUBGRAPH_GONE"),
-                        )]),
-                    });
+                    sub.complete(Some(vec![GraphQLError::from_message_and_extensions(
+                        "Subgraph gone due to heartbeat timeout".to_string(),
+                        GraphQLErrorExtensions::new_from_code("SUBGRAPH_GONE"),
+                    )]));
                 }
             }
         }

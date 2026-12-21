@@ -200,18 +200,15 @@ fn handle_next(
 
 fn handle_complete(
     subscription_id: &str,
-    payload: &CallbackPayload<'_>,
+    errors: Option<Vec<GraphQLError>>,
     subscription: Ref<'_, String, CallbackSubscription>,
     callback_subscriptions: &CallbackSubscriptionsMap,
 ) {
     trace!(target: targets::SUBSCRIPTIONS, subscription_id = %subscription_id, "Received complete message");
-    // if the buffer is full or closed we ignore and remove the subscription, we dont send
-    // the final error message because the client is already unable to consume
-    let _ = subscription.sender.try_send(CallbackMessage::Complete {
-        errors: payload.errors.clone(),
-    });
     drop(subscription);
-    callback_subscriptions.remove(subscription_id);
+    if let Some((_, subscription)) = callback_subscriptions.remove(subscription_id) {
+        subscription.complete(errors);
+    }
 }
 
 pub async fn handler(
@@ -258,12 +255,64 @@ pub async fn handler(
                 telemetry_context,
             )?;
         }
-        CallbackAction::Complete => {
-            handle_complete(&payload.id, &payload, subscription, callback_subscriptions)
-        }
+        CallbackAction::Complete => handle_complete(
+            &payload.id,
+            payload.errors,
+            subscription,
+            callback_subscriptions,
+        ),
     };
 
     Ok(HttpResponse::NoContent()
         .header(SUBSCRIPTION_PROTOCOL_HEADER, CALLBACK_PROTOCOL_VERSION)
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn full_callback_buffer_keeps_the_terminal_error_after_the_last_event() {
+        let subscriptions = CallbackSubscriptionsMap::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(CallbackMessage::Next {
+                payload: BytesLib::new(),
+            })
+            .unwrap();
+        subscriptions.insert(
+            "1".into(),
+            CallbackSubscription {
+                subgraph_name: "reviews".into(),
+                verifier: "secret".into(),
+                sender,
+                created_at: Instant::now(),
+                last_heartbeat: Default::default(),
+            },
+        );
+
+        handle_complete(
+            "1",
+            Some(vec![GraphQLError::from_message_and_code(
+                "failed", "FAILED",
+            )]),
+            subscriptions.get("1").unwrap(),
+            &subscriptions,
+        );
+        assert!(subscriptions.is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(CallbackMessage::Next { .. })
+        ));
+        let terminal = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            Some(CallbackMessage::Complete { errors: Some(errors) }) if errors[0].message == "failed"
+        ));
+    }
 }
