@@ -403,7 +403,6 @@ pub async fn execute_query_plan<'exec>(
                     query_plan: &query_plan,
                     variable_values: opts.variable_values.clone(),
                     plugin_req_state: None,
-                    graphql_error_recorder: None,
                     extensions: ExecutionResultExtensions::default(),
                     ..opts
                 };

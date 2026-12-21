@@ -54,8 +54,8 @@ mod subscription_plugin_hooks_e2e_tests {
     use ntex::{client::ClientResponse, http};
 
     use crate::testkit::{
-        connection_init_log::ConnectionInitLog, some_header_map, ClientResponseExt, Started,
-        TestRouter, TestSubgraphs,
+        connection_init_log::ConnectionInitLog, metric_sum, scrape_metrics, some_header_map,
+        ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -671,7 +671,24 @@ mod subscription_plugin_hooks_e2e_tests {
     #[ntex::test]
     async fn plugin_response_is_the_only_event() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router_with::<RespondPlugin>(&subgraphs).await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph: { source: file, path: supergraph.graphql }
+                subscriptions: { enabled: true }
+                plugins:
+                    test_respond_to_subscription: { enabled: true }
+                telemetry:
+                    metrics:
+                        exporters:
+                            - kind: prometheus
+                "#,
+            )
+            .register_plugin::<RespondPlugin>()
+            .build()
+            .start()
+            .await;
 
         let res = router.send_graphql_request(SUBSCRIPTION, None, sse()).await;
         assert_eq!(res.status(), 200, "Expected 200 OK");
@@ -683,6 +700,17 @@ mod subscription_plugin_hooks_e2e_tests {
         event: complete
         "#);
         assert!(subgraphs.get_requests_log("reviews").is_none());
+
+        let metrics = scrape_metrics(&router).await;
+        assert_eq!(
+            metric_sum(
+                &metrics,
+                "hive_router_graphql_errors_total",
+                &[r#"code="SUBSCRIBE_REJECTED""#],
+            ),
+            1.0,
+            "expected one SUBSCRIBE_REJECTED error, got:\n{metrics}"
+        );
     }
 
     #[ntex::test]
