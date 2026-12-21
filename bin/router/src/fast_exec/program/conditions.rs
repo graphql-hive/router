@@ -250,6 +250,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         id
     }
 
+    /// `Step::on` for a step under type condition `on`, `NONE` for none
+    pub(super) fn type_filter(&mut self, on: TypeId) -> u32 {
+        if on == NONE {
+            NO_SET
+        } else {
+            self.type_set(on)
+        }
+    }
+
     /// The names of `t` and its object types
     pub(super) fn type_set(&mut self, t: TypeId) -> u32 {
         if let Some(&id) = self.scratch.type_set_ids.get(&t) {

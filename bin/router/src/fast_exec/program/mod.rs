@@ -929,57 +929,45 @@ struct Positions<'a> {
     /// how many lists deep each of `segs` is
     seg_lists: Vec<u8>,
     leaves: Vec<Leaf<'a>>,
-    /// own-path slots only: the parent fetch's position at the same path (`NONE`: none),
-    /// once asked
-    parent_at: Option<u32>,
+    /// own-path slots only: the parent fetch's position at the same path (`Some(None)` when
+    /// it has none), once asked
+    parent_at: Option<Option<u32>>,
 }
 
 impl<'a> Positions<'a> {
+    /// Position `i` and the ones above it, up to the fetch's own path. `NONE` has none.
+    fn ancestors(&self, i: usize) -> impl Iterator<Item = &Position<'a>> {
+        let first = (i != NONE as usize).then(|| &self.at[i]);
+        std::iter::successors(first, |p| {
+            (p.parent != NONE).then(|| &self.at[p.parent as usize])
+        })
+    }
+
+    /// The steps of the response path to position `i`, from `i` up
+    fn steps_up(&self, i: usize) -> impl Iterator<Item = (&'a str, TypeId)> + '_ {
+        (self.ancestors(i).map(|p| p.seg)).chain(self.segs.iter().rev().copied())
+    }
+
     /// The response path to position `i`: the fetch's path, then each position down to it
-    fn path(&self, mut i: usize) -> Box<[(&'a str, TypeId)]> {
-        let mut path = Vec::new();
-        while i != NONE as usize {
-            path.push(self.at[i].seg);
-            i = self.at[i].parent as usize;
-        }
-        path.extend(self.segs.iter().rev());
+    fn path(&self, i: usize) -> Box<[(&'a str, TypeId)]> {
+        let mut path: Vec<_> = self.steps_up(i).collect();
         path.reverse();
         path.into()
     }
 
     /// `path`'s list depths
-    fn lists(&self, mut i: usize) -> Vec<u8> {
-        let mut lists = Vec::new();
-        while i != NONE as usize {
-            lists.push(self.at[i].list);
-            i = self.at[i].parent as usize;
-        }
-        lists.extend(self.seg_lists.iter().rev());
+    fn lists(&self, i: usize) -> Vec<u8> {
+        let mut lists: Vec<u8> = (self.ancestors(i).map(|p| p.list))
+            .chain(self.seg_lists.iter().rev().copied())
+            .collect();
         lists.reverse();
         lists
     }
 
     /// Whether position `i` here and `j` in `b` sit at the same response path, without
     /// building either
-    fn same_path(a: &Self, mut i: usize, b: &Self, mut j: usize) -> bool {
-        while i != NONE as usize && j != NONE as usize {
-            if a.at[i].seg != b.at[j].seg {
-                return false;
-            }
-            i = a.at[i].parent as usize;
-            j = b.at[j].parent as usize;
-        }
-        // what's left of either side, then the fetch paths, must line up
-        let rest = |p: &Self, mut i: usize| {
-            let mut v = Vec::new();
-            while i != NONE as usize {
-                v.push(p.at[i].seg);
-                i = p.at[i].parent as usize;
-            }
-            v.extend(p.segs.iter().rev());
-            v
-        };
-        rest(a, i) == rest(b, j)
+    fn same_path(a: &Self, i: usize, b: &Self, j: usize) -> bool {
+        a.steps_up(i).eq(b.steps_up(j))
     }
 }
 

@@ -260,24 +260,27 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The positions found for `source`, see `positions_of`
     pub(super) fn pos(&self, source: Source) -> &Positions<'a> {
-        self.positions[self.slot(source)].as_ref().unwrap()
+        self.positions[self.slot(source)]
+            .as_ref()
+            .expect("positions_of ran for it")
     }
 
     /// Where the parent fetch's objects sit at entity fetch `f`'s own path, found once
     pub(super) fn parent_at(&mut self, f: u32) -> Option<usize> {
         let own = Source::OwnPath(f);
         if let Some(j) = self.pos(own).parent_at {
-            return (j != NONE).then_some(j as usize);
+            return j.map(|j| j as usize);
         }
         let parent = Source::Whole(self.p.fetches[f as usize].parent);
         self.positions_of(parent);
         let (own_pos, par) = (self.pos(own), self.pos(parent));
-        let j = (0..par.at.len())
-            .find(|&j| Positions::same_path(own_pos, 0, par, j))
-            .map_or(NONE, |j| j as u32);
+        let j = (0..par.at.len()).find(|&j| Positions::same_path(own_pos, 0, par, j));
         let slot = self.slot(own);
-        self.positions[slot].as_mut().unwrap().parent_at = Some(j);
-        (j != NONE).then_some(j as usize)
+        self.positions[slot]
+            .as_mut()
+            .expect("positions_of ran for it")
+            .parent_at = Some(j.map(|j| j as u32));
+        j
     }
 
     /// The leaf fields at position `i` of `source`, found once
@@ -326,11 +329,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         match source {
             // the objects at the fetch's own path only: its last step is the one position
             Source::OwnPath(_) => {
-                if let (true, Some(seg)) = (x.reps.len() == 1, out.segs.pop()) {
+                if x.reps.len() == 1 && !out.segs.is_empty() {
+                    let seg = out.segs.pop().expect("not empty");
+                    let list = out.seg_lists.pop().expect("one per seg");
                     out.at.push(Position {
                         parent: NONE,
                         seg,
-                        list: out.seg_lists.pop().unwrap_or(0),
+                        list,
                         possible: x.reps[0].types(),
                         first,
                         ret: x.reps[0].ty,
@@ -480,11 +485,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut steps = Vec::with_capacity(segs.len());
         let mut class = self.final_class(0);
         for &(key, on) in segs {
-            let on = if on == NONE {
-                NO_SET
-            } else {
-                self.type_set(on)
-            };
+            let on = self.type_filter(on);
             let keys = &self.classes_out[class as usize].keys;
             let field = Key::cell_in(keys, key);
             if field == NO_FIELD {

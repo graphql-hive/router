@@ -474,11 +474,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// The step of path node `n` from objects of `class`, and the class under it
     pub(super) fn path_step(&mut self, n: u32, class: u32) -> (Step, u32) {
         let (_, key, _, on) = self.p.paths.nodes[n as usize];
-        let on = if on == NONE {
-            NO_SET
-        } else {
-            self.type_set(on)
-        };
+        let on = self.type_filter(on);
         let keys = &self.classes_out[class as usize].keys;
         let field = if (key as usize) < self.op.keys.names.len() {
             self.field_of(class, key)
