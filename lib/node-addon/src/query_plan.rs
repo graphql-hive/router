@@ -6,7 +6,7 @@ use hive_router::schemas::LoadedSchemas;
 use hive_router::{
     executor::projection::plan::layout::EntryKind,
     fast_exec::{
-        program::{Atom, Key, NO_CLASS, NO_FIELD},
+        program::{Atom, Key, NO_CLASS},
         ExecutionProgram,
     },
     pipeline::progressive_override::RequestOverrideContext,
@@ -284,9 +284,7 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
         .map(|e| {
             // a key's own cell is its position, the keys the planner aliased per type
             // (`key__Type`) come after every own key
-            let stored = (e.cell_index != NO_FIELD)
-                .then(|| keys.get(e.cell_index as usize))
-                .flatten();
+            let stored = e.cell().and_then(|cell| keys.get(cell as usize));
             let from = (e.kind != EntryKind::Typename).then(|| {
                 stored
                     .map(|own| {
@@ -325,10 +323,11 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
                 },
                 from,
                 non_null: (0..=e.list_depth).map(|l| e.non_null(l)).collect(),
-                condition: (e.cond != 0)
-                    .then(|| condition(program, condition_vars(program, e.cond))),
-                parent_types: (e.type_guard != 0).then(|| {
-                    program.guards[e.type_guard as usize]
+                condition: e
+                    .cond
+                    .map(|c| condition(program, condition_vars(program, c.get()))),
+                parent_types: e.type_guard.map(|guard| {
+                    program.guards[guard.get() as usize]
                         .iter()
                         .map(|&t| schema.type_name(t).to_string())
                         .collect()

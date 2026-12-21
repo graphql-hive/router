@@ -340,12 +340,12 @@ fn field<'a>(
     obj: &ObjectCursor<'a>,
     e: &'a FieldLayout,
 ) -> ValueCursor<'a> {
-    let mut cell =
-        if e.cell_index == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
-            Cell::Missing
-        } else {
-            run.arena.cells[(obj.first + e.cell_index as u32) as usize]
-        };
+    let mut cell = match e.cell() {
+        Some(cell) if e.kind != EntryKind::Typename => {
+            run.arena.cells[(obj.first + cell as u32) as usize]
+        }
+        _ => Cell::Missing,
+    };
     // same lookups as the writer: the field under the object, and under a fragment on its type
     let mut below = None;
     if let Some((trie, at)) = obj.rejected {

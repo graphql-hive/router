@@ -6,6 +6,7 @@ use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD};
 use crate::query_planner::planner::op::{Sel, Span};
 use crate::query_planner::planner::plan::FragRef;
 use crate::query_planner::planner::schema::{Kind, Schema, TypeId, F_SAME, LIST_SHIFT, NONE};
+use std::num::NonZeroU32;
 
 /// `"key":` padded to a fixed window, written with one fixed-size copy
 pub const KEY_WINDOW: usize = 24;
@@ -41,13 +42,15 @@ impl ObjectLayout {
 pub struct DeferAnchor {
     /// Index into `ExecutionProgram::blocks`
     pub block: u32,
-    /// The condition the fragment sits under, its own block left out
-    pub cond: u32,
-    /// The object types it applies to (`ExecutionProgram::guards`), 0 every type
-    pub types: u32,
+    /// The condition the fragment sits under, its own block left out. `None` when it always
+    /// holds.
+    pub cond: Option<NonZeroU32>,
+    /// The object types it applies to (`ExecutionProgram::guards`), `None` for every type
+    pub types: Option<NonZeroU32>,
 }
 
-pub const NO_DUP: u16 = u16::MAX;
+/// `FieldLayout::duplicate_slot` of a key written at one place
+const NO_DUP: u16 = u16::MAX;
 
 /// What the writer can emit without checking conditions, guards, duplicates or concrete
 /// types, decided when the layout is built. Anything but `General` has a short key, a store
@@ -80,18 +83,23 @@ pub struct FieldLayout {
     pub list_depth: u8,
     /// Bit `i`: level `i` is non-null (0 the field, `depth` the items)
     pub non_null_mask: u16,
-    /// The cell in the store class, `NO_FIELD` when nothing writes it
-    pub cell_index: u16,
-    /// Condition id, 0 always
-    pub cond: u32,
-    /// The object types it's written for (`ExecutionProgram::guards`), 0 every type
-    pub type_guard: u32,
-    /// A key written at its first place that holds: the slot that says it's written
-    pub duplicate_slot: u16,
+    /// The cell in the store class, `NO_FIELD` when nothing writes it. Read it with `cell`,
+    /// unless the entry is `Direct`, which always has one. It isn't an `Option<u16>` because
+    /// that would take the struct past 64 bytes.
+    pub(crate) cell_index: u16,
+    /// The condition it's written under (`ExecutionProgram::conds`), `None` when it always is
+    pub cond: Option<NonZeroU32>,
+    /// The object types it's written for (`ExecutionProgram::guards`), `None` for every type
+    pub type_guard: Option<NonZeroU32>,
+    /// A key that may be written at more than one place is only written at its first place
+    /// that holds: this is the slot that says it's been written, `NO_DUP` for a key written
+    /// at one place. Read it with `duplicate_slot`, it's a `u16` for the same reason as
+    /// `cell_index`.
+    duplicate_slot: u16,
 }
 
 // the writer walks entries one after another: keep each within a cache line
-const _: () = assert!(std::mem::size_of::<FieldLayout>() <= 64);
+const _: () = assert!(std::mem::size_of::<FieldLayout>() == 64);
 
 /// What kind of value an entry holds, with what the writer needs to write it
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,7 +235,7 @@ struct Emit<'b, 'n> {
     aliased: Vec<(u32, &'n str)>,
     dups: u16,
     /// the duplicate slot of the key being emitted, once one is needed
-    key_dup: u16,
+    key_dup: Option<u16>,
 }
 
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
@@ -468,7 +476,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             sub,
             aliased: Vec::new(),
             dups: 0,
-            key_dup: NO_DUP,
+            key_dup: None,
         };
         let mut g = 0;
         while g < by_key.len() {
@@ -486,7 +494,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.classes_out[class as usize].keys[cell as usize].child
                 },
             };
-            out.key_dup = NO_DUP;
+            out.key_dup = None;
             let same_def = self.same_def(key_places, occurrences);
             let guarded = key_places.iter().any(|e| occurrences[e.1 as usize].2 != 0);
             // Fast paths, one entry for the whole key: no guards on a definition every type
@@ -726,12 +734,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .position(|&i| occurrences[i].1 == 0)
             .map_or(places.len(), |p| p + 1);
-        let duplicate_slot = if written > 1 && places.len() > 1 {
-            if out.key_dup == NO_DUP {
-                out.key_dup = out.dups;
+        let duplicate_slot = if written > 1 {
+            *out.key_dup.get_or_insert_with(|| {
                 out.dups += 1;
-            }
-            out.key_dup
+                out.dups - 1
+            })
         } else {
             NO_DUP
         };
@@ -762,8 +769,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             if let Some(a) = alias {
                 out.aliased.push((out.pending_entries.len() as u32, a));
             }
-            e.cond = occurrences[i].1;
-            e.type_guard = type_guard;
+            e.cond = NonZeroU32::new(occurrences[i].1);
+            e.type_guard = NonZeroU32::new(type_guard);
             e.duplicate_slot = duplicate_slot;
             e.direct = self.direct_write(&e);
             out.placed
@@ -774,10 +781,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// See `Direct`. Children's layouts are built before their parent's entries are placed.
     fn direct_write(&self, e: &FieldLayout) -> Direct {
-        if e.cell_index == NO_FIELD
-            || e.cond != 0
-            || e.type_guard != 0
-            || e.duplicate_slot != NO_DUP
+        if e.cell().is_none()
+            || e.cond.is_some()
+            || e.type_guard.is_some()
+            || e.duplicate_slot().is_some()
             || matches!(e.key, ResponseKey::Long(_))
         {
             return Direct::General;
@@ -821,8 +828,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             list_depth: 0,
             non_null_mask: 1,
             cell_index: field,
-            cond: 0,
-            type_guard: 0,
+            cond: None,
+            type_guard: None,
             duplicate_slot: NO_DUP,
         };
         if name == s.typename {
@@ -888,6 +895,31 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 }
 
 impl FieldLayout {
+    /// The cell in the store class, `None` when nothing writes it
+    #[inline(always)]
+    pub fn cell(&self) -> Option<u16> {
+        (self.cell_index != NO_FIELD).then_some(self.cell_index)
+    }
+
+    /// See the field
+    #[inline(always)]
+    pub fn duplicate_slot(&self) -> Option<u16> {
+        (self.duplicate_slot != NO_DUP).then_some(self.duplicate_slot)
+    }
+
+    /// Whether its condition holds, `cond_ok` being the run's answer per condition
+    #[inline(always)]
+    pub fn holds(&self, cond_ok: &[bool]) -> bool {
+        self.cond.is_none_or(|c| cond_ok[c.get() as usize])
+    }
+
+    /// Whether it's written for an object of type `ty`
+    #[inline(always)]
+    pub fn applies_to(&self, guards: &[Box<[TypeId]>], ty: TypeId) -> bool {
+        self.type_guard
+            .is_none_or(|g| guards[g.get() as usize].binary_search(&ty).is_ok())
+    }
+
     /// Appends `,"key":`: a short key as one fixed-size copy of its window, cut back to its
     /// length
     #[inline(always)]

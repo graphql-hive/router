@@ -1,6 +1,7 @@
 //! Writing a part: the fields that go out in it, the ones it announces for later, and its errors.
 
 use super::*;
+use std::num::NonZeroU32;
 
 /// The primary part's `data`
 /// `patches`: what plugins changed in it
@@ -182,10 +183,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     }
 
     /// The part condition `cond`'s fields go out in, `None` when its variables don't hold
-    pub(super) fn delivery_part(&self, cond: u32) -> Option<Part> {
-        if cond == 0 {
+    pub(super) fn delivery_part(&self, cond: Option<NonZeroU32>) -> Option<Part> {
+        let Some(cond) = cond else {
             return Some(Part::Primary);
-        }
+        };
+        let cond = cond.get();
         let s = &self.run.buffers;
         // without `@defer` there's one part, and only `cond_ok` is filled in (error paths
         // are cut to the selection through here on every response)
@@ -200,11 +202,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
 
     pub(super) fn field_delivery(&self, e: &FieldLayout, ty: TypeId) -> FieldDelivery {
         let program = self.run.program;
-        if e.type_guard != 0
-            && program.guards[e.type_guard as usize]
-                .binary_search(&ty)
-                .is_err()
-        {
+        if !e.applies_to(&program.guards, ty) {
             return FieldDelivery::Skip;
         }
         match self.delivery_part(e.cond) {
@@ -228,10 +226,13 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         // the object's own: an earlier one is at another place, or another object
         let start = self.found.len();
         for a in l.anchors.iter() {
-            if a.types != 0 && program.guards[a.types as usize].binary_search(&ty).is_err() {
+            let guards = &program.guards;
+            if a.types
+                .is_some_and(|t| guards[t.get() as usize].binary_search(&ty).is_err())
+            {
                 continue;
             }
-            if a.cond != 0 && !s.cond_vars[a.cond as usize] {
+            if a.cond.is_some_and(|c| !s.cond_vars[c.get() as usize]) {
                 continue;
             }
             let b = a.block as u16;
@@ -293,9 +294,12 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         if self.part != Part::Primary && l.duplicate_slot_count > 0 {
             // every place of a key walks the same child, so the sent copy is the one to walk:
             // a null under it then fails the part instead of overwriting what went out
-            for e in l.entries.iter().filter(|e| e.duplicate_slot != NO_DUP) {
+            for e in l.entries.iter() {
+                let Some(slot) = e.duplicate_slot() else {
+                    continue;
+                };
                 if self.field_delivery(e, ty) == FieldDelivery::Sent {
-                    sent.set(e.duplicate_slot as usize);
+                    sent.set(slot as usize);
                 }
             }
         }
@@ -304,12 +308,12 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             if status == FieldDelivery::Skip {
                 continue;
             }
-            if e.duplicate_slot != NO_DUP {
-                let d = e.duplicate_slot as usize;
-                if status == FieldDelivery::Owned && sent.has(d) || written.has(d) {
+            if let Some(slot) = e.duplicate_slot() {
+                let slot = slot as usize;
+                if status == FieldDelivery::Owned && sent.has(slot) || written.has(slot) {
                     continue;
                 }
-                written.set(d);
+                written.set(slot);
             }
             if status == FieldDelivery::Sent && self.sent_null::<CHANGED>(e, first, patch) {
                 self.gone = true;

@@ -10,9 +10,7 @@
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{
-    Direct, EntryKind, FieldLayout, ObjectLayout, NO_DUP,
-};
+use crate::executor::projection::plan::layout::{Direct, EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
 };
@@ -226,7 +224,7 @@ pub(crate) fn failed_places(run: &OperationRun) -> FailedPlaces {
                 program.layouts[program.root_layout as usize]
                     .entries
                     .iter()
-                    .filter(|e| r.root_cells.contains(&e.cell_index))
+                    .filter(|e| e.cell().is_some_and(|c| r.root_cells.contains(&c)))
                     .map(|e| vec![Some(e.response_key().to_string())]),
             ),
         }
@@ -363,20 +361,13 @@ pub(crate) fn visible_entries<'p>(
     l.entries
         .iter()
         .filter(|e| {
-            if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
+            if !e.holds(&run.buffers.cond_ok) || !e.applies_to(&program.guards, ty) {
                 return false;
             }
-            if e.type_guard != 0
-                && program.guards[e.type_guard as usize]
-                    .binary_search(&ty)
-                    .is_err()
-            {
-                return false;
+            match e.duplicate_slot() {
+                Some(slot) => !std::mem::replace(&mut seen[slot as usize], true),
+                None => true,
             }
-            if e.duplicate_slot != NO_DUP {
-                return !std::mem::replace(&mut seen[e.duplicate_slot as usize], true);
-            }
-            true
         })
         .collect()
 }
@@ -449,10 +440,9 @@ pub(crate) fn valid_enum(run: &OperationRun, values: u32, cell: Cell) -> bool {
 /// cell holds it
 #[inline(always)]
 pub(crate) fn entry_cell(run: &OperationRun, e: &FieldLayout, first: u32) -> Cell {
-    if e.cell_index == NO_FIELD {
-        Cell::Missing
-    } else {
-        run.arena.cells[(first + e.cell_index as u32) as usize]
+    match e.cell() {
+        None => Cell::Missing,
+        Some(cell) => run.arena.cells[(first + cell as u32) as usize],
     }
 }
 
@@ -501,15 +491,15 @@ pub(crate) fn root_is_null(
     let l = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
     for e in l.entries.iter() {
-        if e.kind == EntryKind::Typename || e.cell_index == NO_FIELD || !done(e.cell_index) {
+        let Some(cell_index) = e.cell() else {
             continue;
-        }
-        if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
+        };
+        if e.kind == EntryKind::Typename || !done(cell_index) || !e.holds(&run.buffers.cond_ok) {
             continue;
         }
         // nothing merged yet: every field done so far came back null
         let cell = match run.root {
-            Cell::Object { first, .. } => run.arena.cells[(first + e.cell_index as u32) as usize],
+            Cell::Object { first, .. } => run.arena.cells[(first + cell_index as u32) as usize],
             _ => Cell::Missing,
         };
         // a root field authorization nulled, or one with nulled fields under it
@@ -536,6 +526,7 @@ fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) 
     let mark = out.len();
     for e in &run.program.layouts[layout as usize].entries {
         e.write_key(out);
+        // every entry of a fixed layout is `Direct`, so it has a cell
         let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
         match (e.direct, cell) {
             (Direct::Scalar, Cell::Raw(span)) => put(out, run.arena.json(span)),
@@ -715,6 +706,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             // The plan has already checked the guards and duplicate rules.
             // Preserve the full path for masks, patches and null propagation.
             if !PATCHED && self.rejected.is_none() && e.direct == Direct::Scalar {
+                // a `Direct` entry always has a cell
                 let cell = &self.run.arena.cells[(first + e.cell_index as u32) as usize];
                 if let Cell::Raw(span) = cell {
                     e.write_key(out);
@@ -722,22 +714,15 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     continue;
                 }
             }
-            if e.cond != 0 && !self.run.buffers.cond_ok[e.cond as usize] {
+            if !e.holds(&self.run.buffers.cond_ok) || !e.applies_to(&program.guards, ty) {
                 continue;
             }
-            if e.type_guard != 0
-                && program.guards[e.type_guard as usize]
-                    .binary_search(&ty)
-                    .is_err()
-            {
-                continue;
-            }
-            if e.duplicate_slot != NO_DUP {
-                let bit = 1u64 << (e.duplicate_slot & 63);
+            if let Some(slot) = e.duplicate_slot() {
+                let bit = 1u64 << (slot & 63);
                 let word = if wide.is_empty() {
                     &mut dups
                 } else {
-                    &mut wide[e.duplicate_slot as usize / 64]
+                    &mut wide[slot as usize / 64]
                 };
                 if *word & bit != 0 {
                     continue;

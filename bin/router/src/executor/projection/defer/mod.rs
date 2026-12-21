@@ -7,7 +7,7 @@
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{OperationRun, PathSeg};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout, NO_DUP};
+use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::response::{
     entry_cell, explained, failed_places, object_type, put_typename, write_leaf, Change, Found,
     Leaf, Patch, W,

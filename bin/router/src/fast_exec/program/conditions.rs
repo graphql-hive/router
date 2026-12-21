@@ -191,7 +191,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             self.blocks[block as usize].conds.push(cond);
         }
         self.anchors
-            .push(crate::executor::projection::plan::layout::DeferAnchor { block, cond, types });
+            .push(crate::executor::projection::plan::layout::DeferAnchor {
+                block,
+                cond: std::num::NonZeroU32::new(cond),
+                types: std::num::NonZeroU32::new(types),
+            });
         let atom = self.intern_cond(&mut vec![Atom::Deferred(block as u16)]);
         self.and(cond, atom)
     }
