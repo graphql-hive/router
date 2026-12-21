@@ -671,18 +671,17 @@ impl SubgraphExecutorMap {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
-                match call_unless_slot_timeout(&recloser, subscribe_fut).await {
-                    Err(slot_timeout) => Err(slot_timeout),
+                match recloser.call(subscribe_fut).await {
                     // a stream, or a failure the breaker doesn't count
-                    Ok(Ok(setup)) => {
+                    Ok(setup) => {
                         circuit_breaker_metrics.record_success(subgraph_name);
                         setup
                     }
-                    Ok(Err(recloser::Error::Inner(e))) => {
+                    Err(recloser::Error::Inner(e)) => {
                         circuit_breaker_metrics.record_failure(subgraph_name);
                         Err(e)
                     }
-                    Ok(Err(recloser::Error::Rejected)) => {
+                    Err(recloser::Error::Rejected) => {
                         circuit_breaker_metrics.record_short_circuit(subgraph_name);
                         Err(SubgraphExecutorError::CircuitBreakerRejected)
                     }
@@ -1343,12 +1342,11 @@ mod tests {
         setup: Result<(), SubgraphExecutorError>,
     ) -> Outcome {
         let setup = async { pass_uncounted_setup_failure(setup, error_status_codes) };
-        match call_unless_slot_timeout(breaker, setup).await {
-            Ok(Ok(Ok(()))) => Outcome::Ok,
-            Ok(Ok(Err(_))) => Outcome::Ignored,
-            Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
-            Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
-            Err(_) => Outcome::SlotTimeout,
+        match breaker.call(setup).await {
+            Ok(Ok(())) => Outcome::Ok,
+            Ok(Err(_)) => Outcome::Ignored,
+            Err(recloser::Error::Inner(_)) => Outcome::Failed,
+            Err(recloser::Error::Rejected) => Outcome::Rejected,
         }
     }
 
@@ -1531,34 +1529,5 @@ mod tests {
             );
         }
         assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Ok);
-    }
-
-    #[tokio::test]
-    async fn slot_timeout_on_subscribe() {
-        // like on the execute path, a slot timeout never reached the subgraph: it neither
-        // opens the breaker nor counts as a success that keeps it closed
-        let b = breaker(0.75, 4, 1);
-        let codes = &DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES;
-        for _ in 0..6 {
-            assert_eq!(
-                subscribe(&b, codes, slot_timeout()).await,
-                Outcome::SlotTimeout
-            );
-        }
-        for _ in 0..4 {
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4503))).await,
-                Outcome::Failed
-            );
-            assert_eq!(
-                subscribe(&b, codes, slot_timeout()).await,
-                Outcome::SlotTimeout
-            );
-        }
-        assert_eq!(
-            subscribe(&b, codes, Err(handshake_refused(4503))).await,
-            Outcome::Failed
-        );
-        assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Rejected);
     }
 }
