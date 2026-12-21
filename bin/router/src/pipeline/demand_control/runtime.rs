@@ -229,7 +229,8 @@ impl DemandControlRuntime {
         over_limit
     }
 
-    pub(crate) fn compile_plan(
+    #[doc(hidden)]
+    pub fn compile_plan(
         &self,
         query_plan: &QueryPlan<Planning>,
         operation_for_plan: &OperationDefinition,
@@ -265,12 +266,15 @@ impl DemandControlRuntime {
                     operation_for_plan,
                     root_type_name,
                     supergraph_state,
+                    &self.config.default_costs,
+                    self.config.abstract_types,
                 ))
             };
 
         DemandControlFormulaPlan {
             root,
             actual_cost_plan: Arc::new(actual_cost_plan),
+            input_object_cost: self.config.default_costs.input_object,
         }
     }
 
@@ -288,7 +292,14 @@ impl DemandControlRuntime {
         if let Some(actual_plans_by_fetch_hash) = actual_plans_by_fetch_hash {
             actual_plans_by_fetch_hash
                 .entry(operation.operation.hash)
-                .or_insert_with(|| compile_actual_subgraph_cost_plan(document, supergraph_state));
+                .or_insert_with(|| {
+                    compile_actual_subgraph_cost_plan(
+                        document,
+                        supergraph_state,
+                        &self.config.default_costs,
+                        self.config.abstract_types,
+                    )
+                });
         }
         FormulaFetchNode {
             service_name: service_name.to_string(),
@@ -299,6 +310,8 @@ impl DemandControlRuntime {
                 operation_kind,
                 supergraph_state,
                 default_list_size,
+                &self.config.default_costs,
+                self.config.abstract_types,
             ),
         }
     }
@@ -362,6 +375,8 @@ impl DemandControlRuntime {
                             fetch.operation_kind.as_ref(),
                             supergraph_state,
                             default_list_size,
+                            &self.config.default_costs,
+                            self.config.abstract_types,
                         );
                         let run_if = match item {
                             SelectionItem::Field(field) => aliases

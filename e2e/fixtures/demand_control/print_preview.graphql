@@ -1,0 +1,18 @@
+query PrintPreview {
+  portfolio(window: { range: { limit: 3 } }) {
+    ...Exhibition
+  }
+  proof(spec: { dpi: 600 }) {
+    ink
+    finish
+  }
+  reprints(codes: ["A4", "B2"]) { caption }
+  samples { colors }
+}
+
+fragment Exhibition on Portfolio {
+  archive {
+    prints { caption }
+  }
+  featured { caption }
+}

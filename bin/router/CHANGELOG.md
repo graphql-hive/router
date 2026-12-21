@@ -116,6 +116,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.6.2 (2026-12-19)
+
+### Features
+
+#### The default build no longer compiles `ring`
+
+A `hive-router` built with its default features (`aws-lc-rs`) still had [`ring`](https://docs.rs/ring) in it, next to AWS-LC. Three dependencies asked for it with a feature of their own. Now each build has one crypto backend: AWS-LC with the default features, `ring` with `default-features = false, features = ["ring"]`. A CI check covers both.
+
+What changed to get there:
+
+- **The router's HTTP clients** (Hive Console CDN and usage reporting, JWKS, Apollo GraphOS) took `reqwest` with a `ring` fallback, for a process with no rustls crypto provider installed. They now take it without a backend and use the installed provider, as the rest of the router's TLS does. The router's binary installs one at startup, and an embedded router already refuses to build without one. A custom binary has to call `init_rustls_crypto_provider()` (or install another provider) before `router_entrypoint`, as the plugin system's setup does. `router_entrypoint` now checks for it, and fails with the new `RouterInitError::NoCryptoProvider` when there's none. Before, a binary built with the default features started without one and panicked when it loaded its first supergraph: its rustls had two backends to pick from. A binary built with `ring` alone could run without the call, as rustls picks its only backend by itself. It gets the error now too, so add the call.
+- **The OTLP gRPC exporter** took its TLS with `ring`. It now takes it without a backend.
+- **Expressions lose three VRL functions**: `http_request`, `dns_lookup` and `reverse_dns`. VRL's network functions depend on a `reqwest` that compiles `ring` in, so they're turned off. An expression that calls one of them is now an invalid expression: the router logs VRL's `undefined function` diagnostic and refuses it, as it does for any expression that doesn't compile. The rest of the VRL standard library is unchanged.
+
+### `hive-console-sdk`
+
+The SDK has a new feature, `ring`, on by default. It keeps what the SDK did before: its HTTP clients fall back to `ring` when the process has installed no rustls crypto provider.
+
+Without it, the SDK compiles no crypto backend, and the application has to install a provider before it creates a client (creating one panics otherwise):
+
+```toml
+hive-console-sdk = { version = "0.3", default-features = false }
+```
+
+The three VRL functions above are gone from the SDK's expressions too.
+
+### Fixes
+
+#### The `graphql.operation` span of an embedded router is an `internal` span
+
+A router embedded in an application (`RouterBuilder`, with `spans(true)`) marked the `graphql.operation` span of each `Router::execute` call as a `server` span, as the router's HTTP server does. No request crosses a process boundary there: the application owns the server span of the request it serves, so a trace had two server spans for one request, or a server span with no request behind it.
+
+The span's `otel.kind` is now `internal` for operations run with `Router::execute`. Its name, its attributes and its place in the trace are unchanged, and so are the spans of the router's HTTP and WebSocket servers.
+
+#### An embedded router stops quietly when its Tokio runtime stops
+
+A router embedded in an application (`RouterBuilder`) runs its background work on one thread of its own, on top of the application's Tokio runtime. When that runtime stopped while the router was still running, as when `main` returns without a call to `Router::shutdown`, that thread panicked with `A Tokio 1.x context was found, but it is being shutdown`: it polled a timer of a runtime that was gone. The panic changed nothing, as the process was on its way out, but it could print at every exit.
+
+The router thread now stops when the runtime does. The runtime's shutdown waits for it to get there: a millisecond or two when the thread is idle, longer when it's in the middle of something (loading a supergraph, say), and `http.shutdown_timeout` at most, for each router on the runtime.
+
+A router thread that's busy for longer than that is left behind, and the panic is still possible there: the runtime stops, and what the thread polls next that uses a timer panics with the same message. The router logs a warning when it gives up waiting.
+
+A router that stops this way doesn't shut down gracefully: its telemetry and usage reports aren't flushed, and the plugins' `on_shutdown` doesn't run. It logs a warning that says so. Call `Router::shutdown` before the runtime stops to get those.
+
+A `Router` that outlives its runtime is shut down, as after `Router::shutdown`: `is_ready()` returns `false` and `execute()` fails with `ExecuteError::ShutDown`, also when it's called from another runtime.
+
+#### `insta` is a dev-dependency only
+
+`insta` was listed under both `[dependencies]` and `[dev-dependencies]` of `hive-router`, but only tests use it. It is now a dev-dependency only, so projects that depend on the `hive-router` crate no longer compile `insta` and its dependencies.
+
+#### Deduplicated subscriptions close their upstream when the last client leaves
+
+With `traffic_shaping.router.dedupe.enabled: true`, a deduplicated subscription kept its upstream subgraph subscription open after every client had disconnected or sent `complete`. It stayed open until a supergraph reload or a restart, and later identical subscriptions joined the leaked upstream.
+
+The router now closes the upstream subscription as soon as its last client leaves, the same as without deduplication. A client subscribing while that cleanup is in progress starts a new upstream subscription instead of joining the one that is closing.
+
+## 0.6.1 (2026-12-17)
+
+### Features
+
+#### Demand control: configurable default costs and abstract type costing, and `@listSize` precedence
+
+### `default_costs`
+
+The costs used where the schema has no `@cost` can now be set. The defaults are the costs used so far:
+
+```yaml
+demand_control:
+  default_costs:
+    mutation: 10     # added once for every mutation sent to a subgraph, estimated cost only
+    scalar: 0        # every scalar returned, `String`, `Int`, `Float`, `Boolean` and `ID` included
+    enum: 0          # every enum value returned
+    input_object: 1  # every input object passed as an argument
+```
+
+They apply to both the estimated and the actual cost, except `mutation`, which only adds to the estimate. `__typename` is always free.
+
+### `@listSize` with both `slicingArguments` and `assumedSize`
+
+A slicing argument the request gives now sets the list size, and `assumedSize` is used only when it gives none. Before, `assumedSize` won even when the request asked for fewer items, like `first: 5`.
+
+A slicing argument the request leaves out, or passes as a variable it doesn't send, takes its schema default, like `items(first: Int = 10)`, and counts as given. So does a nested one, like `page.first` with `input Page { first: Int = 100 }` and `page: {}`. A list slicing argument given a single value, which GraphQL reads as a list of one, has a size of 1.
+
+`requireOneSlicingArgument` (`true` unless set) is now checked on these fields too, on lists whose items cost nothing, like `[String!]!` with the default scalar cost, and on lists inside a list of size 0: a request has to give exactly one of the slicing arguments, or it's rejected. Set `requireOneSlicingArgument: false` to let a request give none, and cost the list as `assumedSize`.
+
+### `abstract_types`
+
+How fragments on a union or interface are costed can now be chosen, for both the estimated and the actual cost:
+
+```yaml
+demand_control:
+  abstract_types: max # `sum` by default
+```
+
+- `sum` (default, the behavior so far): every fragment adds its fields, and a field selected twice counts twice.
+- `max`: an object is of one concrete type, so the selection costs as much as its costliest type. A field selected both on the interface and in a fragment, like `type` in `geoLocation { type ... on Point { type coordinates } }`, is one field of the response and counts once.
+
+With `max`,
+
+```graphql
+{
+  payload {
+    ... on StoreCreated { nameAllLocales { locale value } }
+    ... on StoreNameSet { nameAllLocales { locale value } }
+  }
+}
+```
+
+counts `nameAllLocales` once, not twice.
+
+### Union and interface type costs
+
+A field returning a union or an interface now costs as much as the costliest of its types that has a `@cost`, like `CostlyA` in `union Result = CostlyA | Other` with `type CostlyA @cost(weight: 100)`. Types without `@cost` don't count, and it's 1 when none has one. Before, it was always 1. It applies to both modes and to both the estimated and the actual cost.
+
+### Breaking changes
+
+- A request that leaves out the slicing arguments of a `@listSize` field with both `slicingArguments` and `assumedSize` used to be costed as `assumedSize`. With `requireOneSlicingArgument` `true`, which it is unless set, it's now rejected. Set `requireOneSlicingArgument: false` on fields that should keep accepting it.
+- A field returning a union or an interface whose types have a `@cost` costs more than before, see above.
+
+### Fixes
+
+- The actual cost of a fragment skipped with `@include(if:)` or `@skip(if:)` no longer counts its fields.
+
 ## 0.6.0 (2026-12-16)
 
 ### Breaking Changes

@@ -1,9 +1,14 @@
+use std::time::Duration;
+
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 
-use crate::config::primitives::{absolute_path::AbsolutePath, http_header::HttpHeaderName};
+use crate::config::{
+    primitives::{absolute_path::AbsolutePath, http_header::HttpHeaderName},
+    traffic_shaping,
+};
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct WebSocketConfig {
@@ -57,10 +62,13 @@ pub struct WebSocketConfig {
     /// upgrade) or a plugin or coprocessor ends any operation with that status. Subgraph failures
     /// in queries and mutations stay in the GraphQL result.
     ///
-    /// A subgraph's own close code is read as the status it stands for (`4403` is `403`), except
-    /// `4401`, which means the router broke the protocol and gives `4503`. Failures a new
-    /// connection runs into again, like a `400` or an `error` message from the subgraph, are
-    /// still sent as the result. The close reason names the failure's error code.
+    /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
+    /// (`4403` is `403`), except `4401`, which means the router broke the protocol and gives
+    /// `4503`. A subgraph going away (`1001`) also gives `4503`. The router sends `1001` on
+    /// graceful shutdown regardless of this setting.
+    ///
+    /// Failures a new connection runs into again, like a `400` or an `error` message from the
+    /// subgraph, are still sent as the result. The close reason names the failure's error code.
     ///
     /// Closing ends every operation on the connection, queries and mutations included, and
     /// clients resubscribe all of them. A mutation still running when the connection closes may
@@ -73,6 +81,170 @@ pub struct WebSocketConfig {
     /// By default, failures are sent as the operation's result and the connection stays open.
     #[serde(default)]
     pub close_on_retryable_error: bool,
+
+    /// How long a client has to send `connection_init` after the WebSocket connection opens.
+    ///
+    /// A client that doesn't send it in time is disconnected with the `4408` close code, as the
+    /// GraphQL over WebSocket protocol requires.
+    ///
+    /// Defaults to 10 seconds.
+    #[serde(
+        default = "default_connection_init_timeout",
+        deserialize_with = "deserialize_required_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub connection_init_timeout: Duration,
+
+    /// How the router checks that connected clients are still there.
+    ///
+    /// The router sends a WebSocket ping frame to every client connection every `interval`, and
+    /// disconnects a client that sent neither a pong nor a ping frame for longer than `timeout`.
+    /// The check runs at each ping, so such a client is disconnected between `timeout` and
+    /// `timeout` plus `interval` after it went silent.
+    ///
+    /// ```yaml
+    /// websocket:
+    ///   enabled: true
+    ///   heartbeat:
+    ///     interval: 15s
+    ///     timeout: 30s
+    ///     on_timeout: terminate
+    /// ```
+    ///
+    /// `null` turns the heartbeat off: the router sends no pings and keeps silent clients
+    /// connected until the connection itself fails. Leave it on unless something in front of
+    /// the router already checks clients, since pings also keep load balancers from dropping
+    /// idle connections.
+    ///
+    /// On by default: a ping every 5 seconds, and a close with `1002` after 10 seconds of
+    /// silence.
+    #[serde(
+        default = "default_heartbeat",
+        deserialize_with = "deserialize_heartbeat"
+    )]
+    pub heartbeat: Option<WebSocketHeartbeatConfig>,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: None,
+            headers: WebSocketHeadersConfig::default(),
+            permessage_deflate: false,
+            close_on_retryable_error: false,
+            connection_init_timeout: default_connection_init_timeout(),
+            heartbeat: default_heartbeat(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+pub struct WebSocketHeartbeatConfig {
+    /// How often the router pings each client.
+    ///
+    /// Defaults to 5 seconds.
+    #[serde(
+        default = "default_heartbeat_interval",
+        deserialize_with = "deserialize_required_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub interval: Duration,
+
+    /// How long a client can go without sending a pong or ping frame before the router
+    /// disconnects it, checked at each ping. Must be longer than `interval`.
+    ///
+    /// Defaults to 10 seconds.
+    #[serde(
+        default = "default_heartbeat_timeout",
+        deserialize_with = "deserialize_required_nonzero_duration",
+        serialize_with = "humantime_serde::serialize"
+    )]
+    #[schemars(with = "String")]
+    pub timeout: Duration,
+
+    /// How the router disconnects a client that missed the heartbeat `timeout`.
+    #[serde(default)]
+    pub on_timeout: WebSocketHeartbeatTimeoutAction,
+}
+
+impl Default for WebSocketHeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            interval: default_heartbeat_interval(),
+            timeout: default_heartbeat_timeout(),
+            on_timeout: WebSocketHeartbeatTimeoutAction::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSocketHeartbeatTimeoutAction {
+    /// Sends a close frame with the `1002` (protocol error) code. This is the default.
+    ///
+    /// Some clients treat `1002` as fatal and stop reconnecting, `graphql-ws` among them.
+    #[default]
+    Close,
+    /// Drops the connection without a close frame, the way RFC 6455 fails a connection.
+    ///
+    /// The client sees an abnormal closure (`1006`), which clients like `graphql-ws` reconnect
+    /// after. A client that stopped answering pings is often not reading at all, so it wouldn't
+    /// see a close frame anyway.
+    Terminate,
+}
+
+/// How long a client has to send `connection_init`, unless `connection_init_timeout` sets
+/// another.
+pub const DEFAULT_CONNECTION_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the router pings each client, unless `heartbeat.interval` sets another.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a client can stay silent, unless `heartbeat.timeout` sets another.
+pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn default_connection_init_timeout() -> Duration {
+    DEFAULT_CONNECTION_INIT_TIMEOUT
+}
+
+fn default_heartbeat() -> Option<WebSocketHeartbeatConfig> {
+    Some(WebSocketHeartbeatConfig::default())
+}
+
+fn default_heartbeat_interval() -> Duration {
+    DEFAULT_HEARTBEAT_INTERVAL
+}
+
+fn default_heartbeat_timeout() -> Duration {
+    DEFAULT_HEARTBEAT_TIMEOUT
+}
+
+/// A duration that can't be left out with `null` and refuses `0s`, which would ping nonstop or
+/// disconnect right away.
+fn deserialize_required_nonzero_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    traffic_shaping::deserialize_nonzero_duration(deserializer)?
+        .ok_or_else(|| de::Error::custom("must be a duration, not null"))
+}
+
+/// `null` turns the heartbeat off. A timeout that isn't longer than the interval would
+/// disconnect every client at the first ping.
+fn deserialize_heartbeat<'de, D>(
+    deserializer: D,
+) -> Result<Option<WebSocketHeartbeatConfig>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let heartbeat = Option::<WebSocketHeartbeatConfig>::deserialize(deserializer)?;
+    if heartbeat.is_some_and(|heartbeat| heartbeat.timeout <= heartbeat.interval) {
+        return Err(de::Error::custom(
+            "heartbeat timeout must be longer than the heartbeat interval",
+        ));
+    }
+    Ok(heartbeat)
 }
 
 #[derive(Default, Deserialize, Serialize, JsonSchema, Debug)]

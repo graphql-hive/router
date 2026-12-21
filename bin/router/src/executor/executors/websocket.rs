@@ -117,6 +117,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
         let subgraph_name = self.target.subgraph_name.clone();
         let tls_config = self.tls_config.clone();
         let permessage_deflate = self.target.permessage_deflate;
+        let connection_ack_timeout = self.target.connection_ack_timeout;
         let custom_scalar_paths = execution_request.custom_scalar_paths.cloned();
         debug!(
             target: targets::WEBSOCKET_CLIENT,
@@ -154,7 +155,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                 })?;
                 let client = WsClient::new(wsconn);
 
-                let mut client = match client.init(init_payload).await {
+                let mut client = match client.init(init_payload, connection_ack_timeout).await {
                     Ok(client) => client,
                     Err(e) => {
                         return Err(SubgraphExecutorError::WebSocketHandshakeFailure(
@@ -233,6 +234,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
         let subgraph_name = self.target.subgraph_name.clone();
         let tls_config = self.tls_config.clone();
         let permessage_deflate = self.target.permessage_deflate;
+        let connection_ack_timeout = self.target.connection_ack_timeout;
         let custom_scalar_paths = execution_request.custom_scalar_paths.cloned();
         let headers = execution_request.headers.clone();
         let init_payload = (!headers.is_empty()).then(|| headers.into());
@@ -273,7 +275,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
             };
             let client = WsClient::new(wsconn);
 
-            let mut client = match client.init(init_payload).await {
+            let mut client = match client.init(init_payload, connection_ack_timeout).await {
                 Ok(client) => client,
                 Err(e) => {
                     let _ = tx.try_send(Err(SubgraphExecutorError::WebSocketHandshakeFailure(

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -5,6 +6,7 @@ use std::sync::{
 
 use http::{header, StatusCode};
 use ntex::{
+    channel::oneshot,
     service::{Ctx, Service},
     web, Middleware,
 };
@@ -24,9 +26,13 @@ use crate::{RouterAppState, RouterSharedState};
 /// urql or Apollo Client advertise `text/event-stream`/`multipart/mixed` on every
 /// operation, so regular queries would otherwise count toward (and get rejected
 /// by) the limit.
+///
+/// The router installs this middleware on every connection, even when the limit is disabled.
+/// It also keeps upgraded connections in the HTTP server's graceful shutdown wait so that
+/// WebSocket clients can finish the close handshake.
 #[derive(Clone)]
 pub struct LongLivedClientLimitService {
-    // false means the middleware is entirely bypassed on every request
+    // false means the limit is entirely bypassed on every request
     enabled: bool,
 }
 
@@ -48,6 +54,7 @@ impl<S> Middleware<S, RouterAppState> for LongLivedClientLimitService {
         LongLivedClientLimitMiddleware {
             service,
             enabled: self.enabled,
+            upgrade_done: Cell::new(None),
         }
     }
 }
@@ -55,6 +62,7 @@ impl<S> Middleware<S, RouterAppState> for LongLivedClientLimitService {
 pub struct LongLivedClientLimitMiddleware<S> {
     service: S,
     enabled: bool,
+    upgrade_done: Cell<Option<oneshot::Receiver<()>>>,
 }
 
 impl<S> Service<RouterAppState, web::WebRequest<()>> for LongLivedClientLimitMiddleware<S>
@@ -66,13 +74,27 @@ where
 
     ntex::forward_bind!(RouterAppState, service);
     ntex::forward_ready!(RouterAppState, service);
-    ntex::forward_shutdown!(RouterAppState, service);
+
+    async fn shutdown(&self, ctx: Ctx<'_, Self, RouterAppState>) {
+        // ntex detaches the upgrade handler, then shuts down this connection's app.
+        // keep its http in-flight guard until the handler ends or the worker times out.
+        if let Some(done) = self.upgrade_done.take() {
+            let _ = done.await;
+        }
+        ctx.shutdown(&self.service).await;
+    }
 
     async fn call(
         &self,
         req: web::WebRequest<()>,
         ctx: Ctx<'_, Self, RouterAppState>,
     ) -> Result<Self::Res, Self::Error> {
+        let _upgrade_guard = req.head().upgrade().then(|| {
+            let (tx, rx) = oneshot::channel();
+            self.upgrade_done.set(Some(rx));
+            tx
+        });
+
         if !self.enabled {
             return ctx.call(&self.service, req).await;
         }

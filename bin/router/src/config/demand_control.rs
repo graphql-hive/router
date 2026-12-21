@@ -37,6 +37,63 @@ pub struct DemandControlConfig {
     /// Note: the "actual" value calculated in any mode is not used for enforcment.
     #[serde(default)]
     pub actual_cost_mode: DemandControlActualCostMode,
+
+    /// Costs used where the schema sets no `@cost`, in both the estimated and the actual cost,
+    /// except `mutation`, which only adds to the estimate.
+    #[serde(default)]
+    pub default_costs: DemandControlDefaultCosts,
+
+    /// How fragments on a union or an interface are costed, in both the estimated and the
+    /// actual cost.
+    ///
+    /// - `sum` (default): every fragment adds its fields, and a field selected twice, like `id`
+    ///   and `... on User { id }`, counts twice.
+    /// - `max`: an object is of one type, so it costs as much as its costliest type's fields,
+    ///   and a field selected twice counts once.
+    #[serde(default)]
+    pub abstract_types: DemandControlAbstractTypes,
+}
+
+/// How fragments on a union or an interface are costed
+#[derive(Default, Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DemandControlAbstractTypes {
+    /// Every fragment adds its fields, a field selected twice counts twice
+    #[default]
+    Sum,
+    /// The costliest type's fields, a field selected twice counts once
+    Max,
+}
+
+/// Costs used where the schema sets no `@cost`. `__typename` is always free.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct DemandControlDefaultCosts {
+    /// Added once for every mutation sent to a subgraph, to the estimated cost only. Defaults to
+    /// `10`.
+    pub mutation: u64,
+    /// Every scalar returned, built-in ones (`String`, `Int`, `Float`, `Boolean`, `ID`) included.
+    /// Defaults to `0`.
+    pub scalar: u64,
+    /// Every enum value returned. Defaults to `0`.
+    #[serde(rename = "enum")]
+    pub enum_value: u64,
+    /// Every input object passed as an argument, on top of the `@cost` of its fields.
+    /// Defaults to `1`.
+    pub input_object: u64,
+}
+
+impl Default for DemandControlDefaultCosts {
+    fn default() -> Self {
+        Self {
+            mutation: 10,
+            scalar: 0,
+            enum_value: 0,
+            input_object: 1,
+        }
+    }
 }
 
 /// Default header name used to expose the configured `max` cost limit when

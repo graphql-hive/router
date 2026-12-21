@@ -3,6 +3,7 @@ mod subscription_metrics_e2e_tests {
     use std::time::Duration;
 
     use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
@@ -274,7 +275,7 @@ mod subscription_metrics_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut ws_client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let ws_payload = SubscribePayload {

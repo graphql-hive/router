@@ -811,6 +811,27 @@ fn test_graphql_execute_span() {
     assert_fields(&span, &[attributes::HIVE_KIND, attributes::OTEL_KIND]);
 }
 
+// An operation run in-process has the same span, as an internal one: the application that
+// embeds the router owns the server span.
+#[test]
+fn test_graphql_operation_span_in_process() {
+    let layer = RecordingLayer::default();
+    let subscriber = Registry::default().with(layer.clone());
+
+    with_default(subscriber, || {
+        let in_process = GraphQLOperationSpan::in_process();
+        layer.assert_recorded_value(&in_process, attributes::OTEL_KIND, "Internal");
+        layer.assert_recorded_value(&in_process, attributes::HIVE_KIND, "graphql.operation");
+
+        // one callsite: the same name and fields as the span of an operation served over HTTP
+        let served = GraphQLOperationSpan::new();
+        assert_eq!(
+            in_process.metadata().map(|metadata| metadata.callsite()),
+            served.metadata().map(|metadata| metadata.callsite()),
+        );
+    });
+}
+
 #[test]
 fn test_graphql_operation_span() {
     let layer = RecordingLayer::default();
@@ -843,6 +864,9 @@ fn test_graphql_operation_span() {
                 attributes::HIVE_GRAPHQL_OPERATION_HASH,
             ],
         );
+
+        // the router is the server of an operation it received over HTTP or a WebSocket
+        layer.assert_recorded_value(&span, attributes::OTEL_KIND, "Server");
 
         span.record_hive_target(Some("example/router/test"));
         layer.assert_recorded_value(&span, attributes::HIVE_TARGET, "example/router/test");

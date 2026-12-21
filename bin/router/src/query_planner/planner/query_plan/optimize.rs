@@ -1486,7 +1486,12 @@ mod tests {
                         })
                         .collect(),
                 );
-                let cost_plan = compile_actual_subgraph_cost_plan(&operation.document, &supergraph);
+                let cost_plan = compile_actual_subgraph_cost_plan(
+                    &operation.document,
+                    &supergraph,
+                    &crate::config::demand_control::DemandControlDefaultCosts::default(),
+                    Default::default(),
+                );
                 let cost = estimate_actual_subgraph_response_cost_with_compiled_plan(
                     &cost_plan,
                     &response,

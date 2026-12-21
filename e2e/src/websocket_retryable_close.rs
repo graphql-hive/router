@@ -74,25 +74,29 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     async fn read_until_end(client: &mut RawWebSocketClient) -> Vec<RawFrame> {
-        let mut frames = Vec::new();
-        while let Some(frame) = client.next_frame().await {
-            let ends = match &frame {
-                RawFrame::Ping | RawFrame::Pong => continue,
-                RawFrame::Close { .. } => true,
-                RawFrame::Text(text) if text.contains(r#""type":"error""#) => {
-                    // a trailing complete would arrive before the pong
-                    client.send_text(r#"{"type":"ping"}"#).await;
-                    assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
-                    true
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = Vec::new();
+            while let Some(frame) = client.next_frame().await {
+                let ends = match &frame {
+                    RawFrame::Ping | RawFrame::Pong => continue,
+                    RawFrame::Close { .. } => true,
+                    RawFrame::Text(text) if text.contains(r#""type":"error""#) => {
+                        // a trailing complete would arrive before the pong
+                        client.send_text(r#"{"type":"ping"}"#).await;
+                        assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
+                        true
+                    }
+                    RawFrame::Text(text) => text.contains(r#""type":"complete""#),
+                };
+                frames.push(frame);
+                if ends {
+                    break;
                 }
-                RawFrame::Text(text) => text.contains(r#""type":"complete""#),
-            };
-            frames.push(frame);
-            if ends {
-                break;
             }
-        }
-        frames
+            frames
+        })
+        .await
+        .expect("the operation did not end in time")
     }
 
     /// The frames with the close reasons left out, for the tests about the close code.
@@ -551,13 +555,17 @@ mod websocket_retryable_close_e2e_tests {
         client.complete("1").await;
         // the operation ends normally: no close, and the connection stays usable
         client.send_text(r#"{"type":"ping"}"#).await;
-        loop {
-            let frame = client.next_text().await;
-            if frame.contains(r#""type":"pong""#) {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = client.next_text().await;
+                if frame.contains(r#""type":"pong""#) {
+                    break;
+                }
+                assert!(!frame.contains(r#""type":"error""#), "{frame}");
             }
-            assert!(!frame.contains(r#""type":"error""#), "{frame}");
-        }
+        })
+        .await
+        .expect("the router did not send a pong in time")
     }
 
     // supergraph reloads

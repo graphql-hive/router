@@ -14,5 +14,6 @@ path = "src/main.rs"
 graphql-tools =  { path = "../../lib/graphql-tools" }
 rand = { workspace = true }
 tokio = { workspace = true }
-reqwest = { workspace = true, features = ["json"] }
+# `rustls-tls`: this tool installs no crypto provider, so its client needs the `ring` fallback
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde_json = { workspace = true }

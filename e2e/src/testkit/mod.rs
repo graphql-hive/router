@@ -1047,6 +1047,11 @@ impl TestRouter<Built> {
             .listen(serv_listener, srv_cfg)
             .expect("failed to bind real http server for test router")
             .run();
+            // like the production server, open websockets close with `1001` once it stops
+            ntex::rt::spawn(hive_router::cancel_on_server_stop(
+                server.clone(),
+                shared_state.server_shutdown.clone(),
+            ));
 
             ntex::util::Either::Right(RealHttpServer {
                 addr: serv_local_addr,
@@ -1252,15 +1257,19 @@ pub const REVIEW_ADDED_QUERY: &str = "subscription { reviewAdded { id } }";
 
 /// Subscribes to `reviewAdded` over SSE and returns the whole body once the stream ends.
 pub async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
-    let res = router
-        .send_graphql_request(
-            REVIEW_ADDED_QUERY,
-            None,
-            some_header_map! { ntex::http::header::ACCEPT => "text/event-stream" },
-        )
-        .await;
-    assert_eq!(res.status(), ntex::http::StatusCode::OK);
-    res.string_body().await
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let res = router
+            .send_graphql_request(
+                REVIEW_ADDED_QUERY,
+                None,
+                some_header_map! { ntex::http::header::ACCEPT => "text/event-stream" },
+            )
+            .await;
+        assert_eq!(res.status(), ntex::http::StatusCode::OK);
+        res.string_body().await
+    })
+    .await
+    .expect("the SSE subscription did not end in time")
 }
 
 pub trait ClientResponseExt {
