@@ -2895,6 +2895,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-connectors"
+version = "0.1.11"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=00f2cc6bcd3c1d2d782b3285737f20671ad1970c#00f2cc6bcd3c1d2d782b3285737f20671ad1970c"
+dependencies = [
+ "base64 0.23.1",
+ "heck 0.5.0",
+ "http",
+ "indexmap 2.14.0",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "strum 0.28.0",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "hive-console-sdk"
 version = "0.3.25"
 dependencies = [
@@ -2954,6 +2970,7 @@ dependencies = [
  "cookie",
  "dashmap",
  "datadog-opentelemetry",
+ "encoding_rs",
  "envconfig",
  "flate2",
  "futures",
@@ -2961,6 +2978,7 @@ dependencies = [
  "futures-util",
  "graphql-tools",
  "headers-accept",
+ "hive-connectors",
  "hive-console-sdk",
  "http",
  "http-body-util",
