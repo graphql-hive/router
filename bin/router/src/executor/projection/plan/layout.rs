@@ -1032,7 +1032,7 @@ impl FieldLayout {
     /// The response key, read back from its `,"key":`
     pub fn response_key(&self) -> &str {
         let quoted = self.quoted_key();
-        std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
+        std::str::from_utf8(&quoted[2..quoted.len() - 2]).expect("a key is made from a str")
     }
 
     /// Level `level` is non-null: 0 the field, `list_depth` the items

@@ -406,7 +406,7 @@ pub(crate) fn object_type(
             .plain_str(run.arena.cells[(first + tn as u32) as usize])
     };
     // one possible type: it's that one, unless it's @inaccessible or, on an abstract field, the
-    // subgraph names another type (null, as main)
+    // subgraph names another type, which makes the value null
     if types.len() == 1 {
         let t = types[0];
         let named_other = t != children.ty

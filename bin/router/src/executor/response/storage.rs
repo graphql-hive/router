@@ -1,6 +1,6 @@
 //! Where a request's response data lives: plain `Copy` cells in a few `Vec`s, pointing at the
 //! subgraph bodies by index. Nothing to drop, so clearing it is O(1) and keeps the capacity for
-//! the next request. (From the indexed pipeline, plugin bits left out.)
+//! the next request.
 
 use std::cell::RefCell;
 use std::ops::Range;

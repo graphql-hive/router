@@ -10,20 +10,37 @@ impl Arena {
     pub fn merge(&mut self, widths: &[u16], target: Cell, source: Cell) -> Option<Cell> {
         match (target, source) {
             (_, Cell::Missing | Cell::Null) => None,
-            (Cell::Object { class: a, first: t }, Cell::Object { class: b, first: s })
-                if a == b =>
-            {
-                if t != s {
-                    self.merge_object(widths, widths[a as usize], t, s);
+            (
+                Cell::Object {
+                    class: target_class,
+                    first: target_first,
+                },
+                Cell::Object {
+                    class: source_class,
+                    first: source_first,
+                },
+            ) if target_class == source_class => {
+                if target_first != source_first {
+                    let width = widths[target_class as usize];
+                    self.merge_object(widths, width, target_first, source_first);
                 }
                 None
             }
-            (Cell::List { start: t, len: tl }, Cell::List { start: s, len: sl }) => {
-                for i in 0..tl.min(sl) {
-                    let target = self.items[(t + i) as usize];
-                    let source = self.items[(s + i) as usize];
+            (
+                Cell::List {
+                    start: target_start,
+                    len: target_len,
+                },
+                Cell::List {
+                    start: source_start,
+                    len: source_len,
+                },
+            ) => {
+                for i in 0..target_len.min(source_len) {
+                    let target = self.items[(target_start + i) as usize];
+                    let source = self.items[(source_start + i) as usize];
                     if let Some(v) = self.merge(widths, target, source) {
-                        self.items[(t + i) as usize] = v;
+                        self.items[(target_start + i) as usize] = v;
                     }
                 }
                 None

@@ -414,8 +414,8 @@ pub(crate) fn named_seed(r: usize, k: usize) -> u64 {
 }
 
 /// A list's tag, its length below: apart from the small tags of the other cells, so a list's
-/// length never reads as the cell after it (`[null,[null,null,null,null]]` and
-/// `[[null,null,null,null],null]` hashed the same when a list was `3 + len` and null `7`)
+/// length never reads as the cell after it, and `[null,[null,null,null,null]]` and
+/// `[[null,null,null,null],null]` hash apart
 const LIST: u64 = 1 << 62;
 
 #[inline]
@@ -460,7 +460,7 @@ pub(crate) fn hash(bytes: &[u8]) -> u64 {
 mod tests {
     #[test]
     fn values_built_to_collide_dont() {
-        // these two hashed the same under the old unkeyed FNV
+        // these two hash the same under an unkeyed FNV
         assert_ne!(
             super::hash(br#""user-000000001""#),
             super::hash(br#""ku2637y0~J;[0)""#)
