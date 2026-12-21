@@ -375,10 +375,9 @@ async fn initialize_connection(
     )
     .await
     .map_err(|error| PoolInitError::Connect(error.to_string()))?;
-    let client = WsClient::new(wsconn).with_ack_timeout(id.target.connection_ack_timeout);
     let init_payload = (!init.headers.is_empty()).then(|| init.headers.into());
-    let mut client = client
-        .init(init_payload)
+    let mut client = WsClient::new(wsconn)
+        .init(init_payload, id.target.connection_ack_timeout)
         .await
         .map_err(|error| PoolInitError::Handshake(error.to_string()))?;
     let dispatcher_done = client.take_dispatcher_done();

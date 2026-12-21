@@ -136,9 +136,9 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                         e.to_string(),
                     )
                 })?;
-                let client = WsClient::new(wsconn).with_ack_timeout(connection_ack_timeout);
+                let client = WsClient::new(wsconn);
 
-                let mut client = match client.init(init_payload).await {
+                let mut client = match client.init(init_payload, connection_ack_timeout).await {
                     Ok(client) => client,
                     Err(e) => {
                         return Err(SubgraphExecutorError::WebSocketHandshakeFailure(
@@ -256,9 +256,9 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                     return;
                 }
             };
-            let client = WsClient::new(wsconn).with_ack_timeout(connection_ack_timeout);
+            let client = WsClient::new(wsconn);
 
-            let mut client = match client.init(init_payload).await {
+            let mut client = match client.init(init_payload, connection_ack_timeout).await {
                 Ok(client) => client,
                 Err(e) => {
                     let _ = tx.try_send(Err(SubgraphExecutorError::WebSocketHandshakeFailure(

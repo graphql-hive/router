@@ -9,6 +9,7 @@ mod websocket_timers_e2e_tests {
         Started, TestRouter, TestSubgraphs,
     };
     use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload,
         websocket_client::{self, WsClient, WsInitError},
@@ -257,7 +258,7 @@ mod websocket_timers_e2e_tests {
             .await;
 
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("failed to init the client");
         // 11 events 250ms apart outlive the 1s timeout more than twice
@@ -597,9 +598,7 @@ mod websocket_timers_e2e_tests {
 
         let result = tokio::time::timeout(
             WAIT,
-            WsClient::new(connection)
-                .with_ack_timeout(Duration::from_millis(100))
-                .init(None),
+            WsClient::new(connection).init(None, Duration::from_millis(100)),
         )
         .await
         .expect("init should give up at the ack timeout");

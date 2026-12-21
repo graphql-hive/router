@@ -1,4 +1,3 @@
-use crate::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::logging::targets;
 use bytes::Bytes;
@@ -175,7 +174,6 @@ type WsStateRef = Rc<RefCell<WsState<ClientSubscription>>>;
 /// to the appropriate subscription streams as well as handling connection-level messages.
 pub struct Connected {
     connection: WsConnection<Sealed>,
-    ack_timeout: Duration,
 }
 
 pub struct Initialized {
@@ -193,23 +191,15 @@ pub struct WsClient<State> {
 impl WsClient<Connected> {
     pub fn new(connection: WsConnection<Sealed>) -> Self {
         Self {
-            state: Connected {
-                connection,
-                ack_timeout: DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
-            },
+            state: Connected { connection },
         }
-    }
-
-    /// Sets how long [`init`](Self::init) waits for the server's `connection_ack` before closing
-    /// the connection with `4504`. Defaults to [`DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT`].
-    pub fn with_ack_timeout(mut self, ack_timeout: Duration) -> Self {
-        self.state.ack_timeout = ack_timeout;
-        self
     }
 
     /// Initialize a new GraphQL over WebSocket client.
     ///
-    /// This sends the connection init message and waits for the server to acknowledge.
+    /// Sends `connection_init` and waits up to `ack_timeout` for the server's `connection_ack`.
+    /// If the timeout expires, sends a `4504` close frame and returns [`WsInitError::ConnectionAckTimeout`].
+    ///
     /// After acknowledgement, spawns background tasks for:
     /// - Message dispatching
     /// - Heartbeat pings
@@ -218,6 +208,7 @@ impl WsClient<Connected> {
     pub async fn init(
         self,
         payload: Option<ConnectionInitPayload>,
+        ack_timeout: Duration,
     ) -> Result<WsClient<Initialized>, WsInitError> {
         debug!(target: targets::WEBSOCKET_CLIENT, "Initialising WebSocket client connection");
 
@@ -229,7 +220,7 @@ impl WsClient<Connected> {
         // send init and wait for ack or connection close
         sink.send(ClientMessage::init(payload)).await?;
         let ack = wait_for_ack(&mut receiver, &sink, &state);
-        let Ok(acknowledged) = tokio::time::timeout(self.state.ack_timeout, ack).await else {
+        let Ok(acknowledged) = tokio::time::timeout(ack_timeout, ack).await else {
             warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket connection acknowledgement timeout, closing connection");
             let _ = sink
                 .send(CloseCode::ConnectionAcknowledgementTimeout.into())
