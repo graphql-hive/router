@@ -48,6 +48,7 @@ mod subscription_plugin_hooks_e2e_tests {
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
+        telemetry::logging::targets,
         GraphQLError,
     };
     use insta::assert_snapshot;
@@ -55,7 +56,7 @@ mod subscription_plugin_hooks_e2e_tests {
 
     use crate::testkit::{
         connection_init_log::ConnectionInitLog, metric_sum, scrape_metrics, some_header_map,
-        ClientResponseExt, Started, TestRouter, TestSubgraphs,
+        stdout::CaptureStdoutExt, ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -129,14 +130,25 @@ mod subscription_plugin_hooks_e2e_tests {
         }
     }
 
-    /// Waits for the first chunk of a streamed response, the subscription is set up then.
-    async fn first_chunk(response: &mut ClientResponse) -> String {
-        let chunk = tokio::time::timeout(WAIT, response.next())
-            .await
-            .expect("the subscription should send an event within 5s")
-            .expect("the subscription should not end before its first event")
-            .expect("the subscription's first event should be readable");
-        String::from_utf8(chunk.to_vec()).expect("the event should be UTF-8")
+    /// Waits for the first complete SSE event, which can span multiple response chunks.
+    async fn first_event(response: &mut ClientResponse) -> String {
+        tokio::time::timeout(WAIT, async {
+            let mut body = Vec::new();
+            loop {
+                let chunk = response
+                    .next()
+                    .await
+                    .expect("the subscription should not end before its first event")
+                    .expect("the subscription's first event should be readable");
+                body.extend_from_slice(&chunk);
+                if let Some(end) = body.windows(2).position(|pair| pair == b"\n\n") {
+                    body.truncate(end);
+                    return String::from_utf8(body).expect("the event should be UTF-8");
+                }
+            }
+        })
+        .await
+        .expect("the subscription should send an event within 5s")
     }
 
     async fn body(response: ClientResponse) -> String {
@@ -635,7 +647,11 @@ mod subscription_plugin_hooks_e2e_tests {
         let router = router_with::<ReplaceExecutorPlugin<EndlessOverSse>>(&subgraphs).await;
         let mut res = router.send_graphql_request(SUBSCRIPTION, None, sse()).await;
         assert_eq!(res.status(), 200, "Expected 200 OK");
-        first_chunk(&mut res).await;
+        let event = first_event(&mut res).await;
+        assert!(
+            event.contains(r#"data: {"data":{"reviewAdded":{"product":{"upc":"1"}}}}"#),
+            "{event}"
+        );
 
         drop(res);
 
@@ -679,6 +695,7 @@ mod subscription_plugin_hooks_e2e_tests {
                 subscriptions: { enabled: true }
                 plugins:
                     test_respond_to_subscription: { enabled: true }
+                log: { level: info, format: json }
                 telemetry:
                     metrics:
                         exporters:
@@ -690,16 +707,32 @@ mod subscription_plugin_hooks_e2e_tests {
             .start()
             .await;
 
-        let res = router.send_graphql_request(SUBSCRIPTION, None, sse()).await;
-        assert_eq!(res.status(), 200, "Expected 200 OK");
+        let (logs, response) = tokio::time::timeout(WAIT, async {
+            let res = router.send_graphql_request(SUBSCRIPTION, None, sse()).await;
+            assert_eq!(res.status(), 200, "Expected 200 OK");
+            res.string_body().await
+        })
+        .capture_stdout_json_and_result()
+        .await;
+        let response = response.expect("the subscription should complete within 5s");
 
-        assert_snapshot!(body(res).await, @r#"
+        assert_snapshot!(response, @r#"
         event: next
         data: {"data":null,"errors":[{"message":"Not allowed","extensions":{"code":"SUBSCRIBE_REJECTED"}}]}
 
         event: complete
         "#);
         assert!(subgraphs.get_requests_log("reviews").is_none());
+
+        let summary = logs
+            .lines_json
+            .iter()
+            .find(|line| {
+                line.get("target")
+                    .is_some_and(|target| target == targets::SUMMARY)
+            })
+            .expect("missing request summary");
+        assert_eq!(summary["error_count"], 1);
 
         let metrics = scrape_metrics(&router).await;
         assert_eq!(
@@ -747,10 +780,13 @@ mod subscription_plugin_hooks_e2e_tests {
         let events = ws_events(&router, None).await;
 
         assert_eq!(events.len(), 1);
-        let errors = events[0].errors.as_ref().expect("Expected GraphQL errors");
+        let payload = events[0].bytes.as_deref().expect("expected a next frame");
         assert_eq!(
-            errors[0].extensions.code.as_deref(),
-            Some("SUBSCRIBE_REJECTED")
+            serde_json::from_slice::<serde_json::Value>(payload).unwrap(),
+            serde_json::json!({
+                "data": null,
+                "errors": [{"message": "Not allowed", "extensions": {"code": "SUBSCRIBE_REJECTED"}}]
+            })
         );
         assert!(subgraphs.get_requests_log("reviews").is_none());
     }
@@ -976,7 +1012,7 @@ mod subscription_plugin_hooks_e2e_tests {
         );
     }
 
-    /// Implements every hook but `on_subgraph_execute`.
+    /// Implements `on_graphql_params` but not `on_subgraph_execute`.
     #[derive(Default)]
     struct OtherHooksPlugin;
 
@@ -1147,21 +1183,23 @@ mod subscription_plugin_hooks_e2e_tests {
             .send_graphql_request(LOOPING_SUBSCRIPTION, None, headers)
             .await;
         assert_eq!(res.status(), 200, "Expected 200 OK");
-        first_chunk(&mut res).await;
+        let event = first_event(&mut res).await;
+        assert!(
+            event.contains(r#"data: {"data":{"reviewAddedLooping":{"id":""#),
+            "{event}"
+        );
         res
     }
 
     /// A router whose reviews subscriptions go over WebSocket to `log`, with `traffic_shaping` as
     /// the traffic shaping config.
     async fn websocket_router<P: RouterPlugin>(
-        subgraphs: &TestSubgraphs<Started>,
         log: &ConnectionInitLog,
         traffic_shaping: &str,
     ) -> TestRouter<Started> {
         let plugin = P::plugin_name();
-        let url = log.url();
         TestRouter::builder()
-            .with_subgraphs(subgraphs)
+            .with_subgraphs_url(log.url())
             .inline_config(format!(
                 r#"
                 supergraph:
@@ -1173,10 +1211,6 @@ mod subscription_plugin_hooks_e2e_tests {
                         subgraphs:
                             reviews:
                                 path: /reviews/ws
-                override_subgraph_urls:
-                    subgraphs:
-                        reviews:
-                            url: "{url}/reviews"
                 traffic_shaping:
                     {traffic_shaping}
                 plugins:
@@ -1203,10 +1237,8 @@ mod subscription_plugin_hooks_e2e_tests {
 
     #[ntex::test]
     async fn pooled_subgraph_websocket_keeps_the_headers_it_was_opened_with() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
         let log = reviews_over_websocket().await;
         let router = websocket_router::<CountCallsPlugin<PooledCalls>>(
-            &subgraphs,
             &log,
             "all: { pool_idle_timeout: 5s }",
         )
@@ -1222,10 +1254,8 @@ mod subscription_plugin_hooks_e2e_tests {
 
     #[ntex::test]
     async fn unpooled_subgraph_websocket_sends_each_subscriptions_headers() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
         let log = reviews_over_websocket().await;
         let router = websocket_router::<CountCallsPlugin<UnpooledCalls>>(
-            &subgraphs,
             &log,
             "subgraphs: { reviews: { websocket: { reuse_connections: false } } }",
         )
@@ -1289,15 +1319,11 @@ mod subscription_plugin_hooks_e2e_tests {
 
     #[ntex::test]
     async fn plugin_partitions_the_subgraph_websocket_pool() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
         let log = reviews_over_websocket().await;
         // without the plugin, every client would share one connection
-        let router = websocket_router::<PartitionPoolPlugin>(
-            &subgraphs,
-            &log,
-            "router: { dedupe: { headers: none } }",
-        )
-        .await;
+        let router =
+            websocket_router::<PartitionPoolPlugin>(&log, "router: { dedupe: { headers: none } }")
+                .await;
 
         let _first = start_looping(&router, identity("one")).await;
         let _second = start_looping(&router, identity("two")).await;
