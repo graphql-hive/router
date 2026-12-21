@@ -8,6 +8,7 @@ use strum::IntoStaticStr;
 use crate::executor::{
     executors::{
         graphql_transport_ws::{status_from_close_code, RetryableClose},
+        multipart_subscribe, sse,
         websocket_client::WsClientError,
     },
     response::subgraph_response::SubgraphResponse,
@@ -111,10 +112,10 @@ pub enum SubgraphExecutorError {
     MultipartBoundaryParseFailure(String),
     #[error("Error reading multipart subscription stream: {0}")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_MULTIPART_STREAM_ERROR")]
-    MultipartStreamError(String),
+    MultipartStreamError(Box<multipart_subscribe::ParseError>),
     #[error("Error reading SSE subscription stream: {0}")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_SSE_STREAM_ERROR")]
-    SseStreamError(String),
+    SseStreamError(Box<sse::ParseError>),
     #[error("Subgraph stream responded with a not-OK status code '{0}'")]
     #[strum(serialize = "SUBGRAPH_STREAM_STATUS_CODE_NOT_OK")]
     StreamStatusCodeNotOk(StatusCode),
@@ -171,9 +172,23 @@ impl SubgraphExecutorError {
             | Self::WebSocketArbiterChannelClosed
             | Self::WebSocketClientFailure(
                 WsClientError::MessageDispatcherClosed | WsClientError::SendFailed(_),
-            )
-            | Self::MultipartStreamError(_)
-            | Self::SseStreamError(_) => Some(RetryableClose::ServiceUnavailable),
+            ) => Some(RetryableClose::ServiceUnavailable),
+            Self::MultipartStreamError(error) => match error.as_ref() {
+                multipart_subscribe::ParseError::StreamReadError(_) => {
+                    Some(RetryableClose::ServiceUnavailable)
+                }
+                multipart_subscribe::ParseError::InvalidUtf8(_)
+                | multipart_subscribe::ParseError::InvalidSubgraphResponse(_)
+                | multipart_subscribe::ParseError::MissingBoundary
+                | multipart_subscribe::ParseError::InvalidBoundary(_)
+                | multipart_subscribe::ParseError::BufferSizeLimitExceeded => None,
+            },
+            Self::SseStreamError(error) => match error.as_ref() {
+                sse::ParseError::StreamReadError(_) => Some(RetryableClose::ServiceUnavailable),
+                sse::ParseError::InvalidUtf8(_)
+                | sse::ParseError::InvalidSubgraphResponse(_)
+                | sse::ParseError::BufferSizeLimitExceeded => None,
+            },
             // configuration, or what the subgraph sent: the same on a new connection
             Self::EndpointParseFailure(..)
             | Self::WebSocketEndpointBuildFailure(..)
@@ -340,8 +355,12 @@ mod tests {
             SubgraphExecutorError::WebSocketClientFailure(WsClientError::MessageDispatcherClosed),
             SubgraphExecutorError::CircuitBreakerRejected,
             SubgraphExecutorError::RequestSlotTimeout,
-            SubgraphExecutorError::SseStreamError("reset".into()),
-            SubgraphExecutorError::MultipartStreamError("reset".into()),
+            SubgraphExecutorError::SseStreamError(Box::new(sse::ParseError::StreamReadError(
+                "reset".into(),
+            ))),
+            SubgraphExecutorError::MultipartStreamError(Box::new(
+                multipart_subscribe::ParseError::StreamReadError("reset".into()),
+            )),
             SubgraphExecutorError::WebSocketStreamClosedEmpty("ws://subgraph".into()),
             SubgraphExecutorError::WebSocketArbiterChannelClosed,
             SubgraphExecutorError::ResponseBodyReadFailure(
