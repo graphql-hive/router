@@ -448,6 +448,74 @@ mod websocket_retryable_close_e2e_tests {
 
     // HTTP subscription subgraphs
 
+    const HTTP_CONFIG: &str = r#"
+        supergraph:
+            source: file
+            path: supergraph.graphql
+        websocket:
+            enabled: true
+            close_on_retryable_error: true
+        subscriptions:
+            enabled: true
+        "#;
+
+    #[ntex::test]
+    async fn broken_http_subscription_body_closes_with_4503() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let config = format!(
+            r#"{HTTP_CONFIG}
+        headers:
+            all:
+                request:
+                    - insert:
+                        name: x-break-after
+                        value: "1"
+        "#
+        );
+        let router = router_with_config(subgraphs.url(), config).await;
+        assert_eq!(
+            subscribe(&router).await,
+            [
+                next_with_id(1),
+                close_with(
+                    4503,
+                    "Service unavailable: SUBGRAPH_SUBSCRIPTION_SSE_STREAM_ERROR"
+                ),
+            ]
+        );
+    }
+
+    #[ntex::test]
+    async fn malformed_http_subscription_events_end_only_the_operation() {
+        for (content_type, body, code) in [
+            (
+                "text/event-stream",
+                "event: next\ndata: not-json\n\n",
+                "SUBGRAPH_SUBSCRIPTION_SSE_STREAM_ERROR",
+            ),
+            (
+                "multipart/mixed; boundary=graphql",
+                "--graphql\r\nContent-Type: application/json\r\n\r\nnot-json\r\n--graphql--\r\n",
+                "SUBGRAPH_SUBSCRIPTION_MULTIPART_STREAM_ERROR",
+            ),
+        ] {
+            let subgraphs = TestSubgraphs::builder()
+                .with_on_request(move |_| Some(ResponseLike::new(
+                    StatusCode::OK,
+                    Some(body.into()),
+                    some_header_map! { hive_router::http::header::CONTENT_TYPE => content_type },
+                )))
+                .build()
+                .start()
+                .await;
+            let router = router_with_config(subgraphs.url(), HTTP_CONFIG.into()).await;
+            let frames = subscribe(&router).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_text_contains(&frames[0], r#""type":"error""#);
+            assert_text_contains(&frames[0], code);
+        }
+    }
+
     async fn subscribe_to_http_subgraph(status: StatusCode) -> Vec<RawFrame> {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(move |req| {
@@ -456,23 +524,7 @@ mod websocket_retryable_close_e2e_tests {
             .build()
             .start()
             .await;
-        let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
-            .inline_config(
-                r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                websocket:
-                    enabled: true
-                    close_on_retryable_error: true
-                subscriptions:
-                    enabled: true
-                "#,
-            )
-            .build()
-            .start()
-            .await;
+        let router = router_with_config(subgraphs.url(), HTTP_CONFIG.into()).await;
         subscribe(&router).await
     }
 
@@ -525,23 +577,7 @@ mod websocket_retryable_close_e2e_tests {
             .build()
             .start()
             .await;
-        let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
-            .inline_config(
-                r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                websocket:
-                    enabled: true
-                    close_on_retryable_error: true
-                subscriptions:
-                    enabled: true
-                "#,
-            )
-            .build()
-            .start()
-            .await;
+        let router = router_with_config(subgraphs.url(), HTTP_CONFIG.into()).await;
         let mut client = RawWebSocketClient::connect(&router).await;
 
         client
