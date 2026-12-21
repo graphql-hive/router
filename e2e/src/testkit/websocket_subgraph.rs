@@ -1,5 +1,5 @@
 //! A GraphQL over WebSocket (`graphql-transport-ws`) subgraph whose handshake and streams the
-//! test scripts: a slow, missing or refused `connection_ack`, and subscriptions that complete,
+//! test scripts: a slow or refused `connection_ack`, and subscriptions that complete,
 //! stay open or lose their connection after a number of events.
 //!
 //! Every subscription gets the same events, `{"reviewAdded":{"id":"1"}}`,
@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -30,8 +30,6 @@ use sonic_rs::{JsonValueTrait, Value};
 pub enum InitReply {
     /// Sends `connection_ack` after this delay.
     Ack(Duration),
-    /// Never answers.
-    Silent,
     /// Closes the connection with this close code.
     Close(u16),
 }
@@ -143,16 +141,6 @@ impl MockWebSocketSubgraph {
     pub fn open_subscriptions(&self) -> usize {
         self.record.open_subscriptions.load(Ordering::SeqCst)
     }
-
-    /// The close codes of the close frames the router sent, in order. `None` for a close frame
-    /// without a code.
-    pub fn received_closes(&self) -> Vec<Option<u16>> {
-        self.record
-            .received_closes
-            .lock()
-            .expect("the close record is not poisoned")
-            .clone()
-    }
 }
 
 impl Drop for MockWebSocketSubgraph {
@@ -166,7 +154,6 @@ struct Record {
     connections: AtomicUsize,
     inits: AtomicUsize,
     open_subscriptions: AtomicUsize,
-    received_closes: Mutex<Vec<Option<u16>>>,
 }
 
 #[derive(Clone)]
@@ -189,15 +176,7 @@ async fn serve(mut socket: WebSocket, state: MockState) {
     while let Some(Ok(message)) = socket.recv().await {
         let text = match message {
             Message::Text(text) => text,
-            Message::Close(frame) => {
-                state
-                    .record
-                    .received_closes
-                    .lock()
-                    .expect("the close record is not poisoned")
-                    .push(frame.map(|frame| frame.code));
-                return;
-            }
+            Message::Close(_) => return,
             _ => continue,
         };
         let message: Value = sonic_rs::from_str(&text).expect("the router sent valid json");
@@ -209,7 +188,6 @@ async fn serve(mut socket: WebSocket, state: MockState) {
                         tokio::time::sleep(delay).await;
                         send(&mut socket, r#"{"type":"connection_ack"}"#.to_string()).await;
                     }
-                    InitReply::Silent => {}
                     InitReply::Close(code) => {
                         close(&mut socket, code).await;
                         return;
