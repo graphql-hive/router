@@ -486,14 +486,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         s.fields[f as usize].flags & crate::query_planner::planner::schema::F_SAME
                             != 0
                     }));
-            if !guarded && same_def {
-                parts.push(Part {
-                    at: 0,
-                    def: None,
-                    types: Vec::new(),
-                });
-                words.resize(w, u64::MAX);
+            // A single type guard already identifies the exact set on which to
+            // write a unique field, provided its definition is unambiguous.
+            let direct = if !guarded && same_def {
+                Some((0, self.pos_types[0]))
+            } else if guarded && kg.len() == 1 {
+                let guard = occ[kg[0].1 as usize].2;
+                let types = &self.guards[guard as usize];
+                (same_def || types.len() == 1).then(|| (guard, types[0]))
             } else {
+                None
+            };
+            if direct.is_none() {
                 // places per type, a row of `w` words each, 64 places a word: every type gets
                 // the unguarded ones, the guarded ones only their types. Row `n`: an object
                 // only known as the interface, unguarded places only
@@ -507,8 +511,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
                 let any_all = masks.iter().any(|&v| v != 0);
-                for _ in 0..n {
-                    masks.extend_from_within(0..w);
+                if w == 1 {
+                    masks.resize(n + 1, masks[0]);
+                } else {
+                    for _ in 0..n {
+                        masks.extend_from_within(0..w);
+                    }
                 }
                 // the types a guarded place names; without unguarded places, the only ones
                 // that get any
@@ -587,31 +595,41 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.named = named;
             }
             let mut key_dup = NO_DUP;
-            for Part { at, types, .. } in parts.iter() {
-                let mask = &words[*at as usize..*at as usize + w];
-                // the interface itself (see above) doesn't count toward "every type"
-                let objs = types.iter().filter(|&&t| t != ret).count();
-                let (guard, rep) = if types.is_empty() || objs == self.pos_types.len() {
-                    (0, self.pos_types[0])
-                } else {
-                    // objects come first, the interface last
-                    let rep = types[0];
-                    let mut t = types.clone().into_boxed_slice();
-                    t.sort_unstable();
-                    (self.guard(t), rep)
-                };
+            enum Placement {
+                All(u32, TypeId),
+                Selected(Part),
+            }
+            let all = direct.map(|(guard, ty)| Placement::All(guard, ty));
+            for part in all
+                .into_iter()
+                .chain(parts.drain(..).map(Placement::Selected))
+            {
                 places.clear();
-                for (wi, &word) in mask.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let b = wi * 64 + bits.trailing_zeros() as usize;
-                        if b >= kg.len() {
-                            break;
-                        }
-                        places.push(kg[b].1 as usize);
-                        bits &= bits - 1;
+                let (guard, rep) = match part {
+                    Placement::All(guard, ty) => {
+                        places.extend(kg.iter().map(|&(_, i)| i as usize));
+                        (guard, ty)
                     }
-                }
+                    Placement::Selected(Part { at, mut types, .. }) => {
+                        let mask = &words[at as usize..at as usize + w];
+                        for (wi, &word) in mask.iter().enumerate() {
+                            let mut bits = word;
+                            while bits != 0 {
+                                let b = wi * 64 + bits.trailing_zeros() as usize;
+                                places.push(kg[b].1 as usize);
+                                bits &= bits - 1;
+                            }
+                        }
+                        // Objects come first. The interface itself doesn't count toward every type.
+                        let rep = types[0];
+                        if types.iter().filter(|&&t| t != ret).count() == self.pos_types.len() {
+                            (0, self.pos_types[0])
+                        } else {
+                            types.sort_unstable();
+                            (self.guard(types.into_boxed_slice()), rep)
+                        }
+                    }
+                };
                 let f = &op.fields[occ[places[0]].0 as usize];
                 // the sub-selections of every place, each under its own condition
                 sub.clear();
@@ -651,11 +669,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     .get(f.name as usize)
                     .copied()
                     .filter(|&n| n != name);
-                for &i in places.iter().take(written) {
+                let entries = std::iter::repeat_n(template, written.min(places.len()));
+                for (&i, mut e) in places.iter().zip(entries) {
                     if let Some(a) = alias {
                         aliased.push((ents.len() as u32, a));
                     }
-                    let mut e = template.clone();
                     e.cond = occ[i].1;
                     e.type_guard = guard;
                     e.duplicate_slot = dup;
@@ -667,15 +685,19 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         placed.sort_unstable();
         // entries move to place order: their aliases go with them
-        let aliased: Box<[(u16, Box<str>)]> = placed
-            .iter()
-            .enumerate()
-            .filter_map(|(at, &(_, x))| {
-                // pushed as the entries were: sorted by entry
-                let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
-                Some((at as u16, aliased[a].1.into()))
-            })
-            .collect();
+        let aliased: Box<[(u16, Box<str>)]> = if aliased.is_empty() {
+            Box::default()
+        } else {
+            placed
+                .iter()
+                .enumerate()
+                .filter_map(|(at, &(_, x))| {
+                    // pushed as the entries were: sorted by entry
+                    let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
+                    Some((at as u16, aliased[a].1.into()))
+                })
+                .collect()
+        };
         let entries: Box<[FieldLayout]> = placed
             .iter()
             .map(|&(_, x)| ents[x as usize].take().unwrap())
