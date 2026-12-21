@@ -901,18 +901,16 @@ traffic_shaping:
             None,
             "supergraph.graphql",
             &["test_end_recorder", "test_pending"],
-            "traffic_shaping:\n    router:\n        max_long_lived_clients: 2",
+            "    connection_init_timeout: 1s\ntraffic_shaping:\n    router:\n        max_long_lived_clients: 2",
         )
         .await;
-        // the fixed 10 seconds connection init timeout, and some
-        let wait = Duration::from_secs(15);
 
-        let mut silent_client = RawWebSocketClient::new(router.ws().await, wait);
-        let mut late_client = RawWebSocketClient::new(router.ws().await, wait);
+        let mut silent_client = connect(&router).await;
+        let mut late_client = connect(&router).await;
         late_client.send_init(Some(r#"{"id":"late"}"#)).await;
         wait_for("pending late").await;
 
-        let (silent, late) = tokio::time::timeout(wait, async {
+        let (silent, late) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(silent_client.until_close(), late_client.until_close())
         })
         .await

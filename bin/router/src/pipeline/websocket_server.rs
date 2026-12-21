@@ -10,7 +10,7 @@ use ntex::service::{Ctx, Service};
 use ntex::url::Url;
 use ntex::web::{ws, HttpRequest, HttpResponse};
 use sonic_rs::{JsonContainerTrait, Value};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
@@ -25,8 +25,8 @@ use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
-    close_unresponsive_peer, handshake_timeout, parse_frame_to_text, ping_until_unresponsive,
-    FrameNotParsedToText, HeartbeatEnd, WsState, HANDSHAKE_TIMEOUT,
+    close_unresponsive_peer, parse_frame_to_text, ping_until_unresponsive, wait_for_handshake,
+    FrameNotParsedToText, HeartbeatEnd, WsState,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest};
@@ -125,9 +125,9 @@ struct WsConnectionService {
     pending_tasks: RefCell<Option<(oneshot::Receiver<()>, oneshot::Receiver<()>)>>,
     heartbeat_tx: RefCell<Option<oneshot::Sender<()>>>,
     conn_guard: RefCell<Option<ActiveClientConnectionGuard>>,
-    /// The plugins' `on_websocket_connection_init` hooks, `None` without plugins or when the
+    /// The plugins' `on_websocket_connection_init` hooks, unset without plugins or when the
     /// subprotocol was refused.
-    init_hooks: Option<ConnectionInitHooks>,
+    init_hooks: OnceCell<ConnectionInitHooks>,
 }
 
 impl WsConnectionService {
@@ -167,20 +167,6 @@ impl WsConnectionService {
             }
         }
 
-        let init_hooks = match (
-            has_accepted_subprotocol,
-            &shared_state.plugins,
-            &plugin_context,
-        ) {
-            (true, Some(plugins), Some(context)) => Some(ConnectionInitHooks::new(
-                plugins.clone(),
-                context.clone(),
-                // the timeout the handshake timeout task waits, from about the same moment
-                tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
-            )),
-            _ => None,
-        };
-
         let (heartbeat_tx, heartbeat_rx) = oneshot::channel();
         let (acknowledged_tx, acknowledged_rx) = oneshot::channel();
 
@@ -198,7 +184,7 @@ impl WsConnectionService {
             pending_tasks: RefCell::new(Some((heartbeat_rx, acknowledged_rx))),
             heartbeat_tx: RefCell::new(Some(heartbeat_tx)),
             conn_guard: RefCell::new(conn_guard),
-            init_hooks,
+            init_hooks: OnceCell::new(),
         }
     }
 }
@@ -223,20 +209,33 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
             }
 
+            let timeout = tokio::time::sleep(
+                self.shared_state
+                    .router_config
+                    .websocket
+                    .connection_init_timeout,
+            );
+            if let (true, Some(plugins), Some(context)) = (
+                self.has_accepted_subprotocol,
+                &self.shared_state.plugins,
+                &self.plugin_context,
+            ) {
+                self.init_hooks.get_or_init(|| {
+                    ConnectionInitHooks::new(plugins.clone(), context.clone(), timeout.deadline())
+                });
+            }
+
             rt::spawn(watch_connection(
                 self.state.clone(),
                 sink.clone(),
                 heartbeat_rx,
                 self.shared_state.clone(),
             ));
-            rt::spawn(handshake_timeout(
+            rt::spawn(wait_for_handshake(
                 self.state.clone(),
                 sink,
                 acknowledged_rx,
-                self.shared_state
-                    .router_config
-                    .websocket
-                    .connection_init_timeout,
+                timeout,
                 CloseCode::ConnectionInitTimeout,
             ));
         }
@@ -251,7 +250,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         if !self.has_accepted_subprotocol {
             return Ok(None);
         }
-        if let Some(init_hooks) = &self.init_hooks {
+        if let Some(init_hooks) = self.init_hooks.get() {
             init_hooks.record_received(&frame);
         }
         let response = match parse_frame_to_text(frame, &self.state) {
@@ -267,7 +266,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 &self.ws_uri,
                 &self.ws_path,
                 &self.upgrade_headers,
-                self.init_hooks.as_ref(),
+                self.init_hooks.get(),
             )
             .await),
             Err(FrameNotParsedToText::Message(msg)) => Ok(Some(msg)),
@@ -277,7 +276,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
             }
             Err(FrameNotParsedToText::None) => Ok(None),
         };
-        if let (Some(init_hooks), Ok(message)) = (&self.init_hooks, &response) {
+        if let (Some(init_hooks), Ok(message)) = (self.init_hooks.get(), &response) {
             init_hooks.record_sent(message.as_ref());
         }
         response
@@ -299,7 +298,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         // drop conn_guard here to decrement the connection counter
         self.conn_guard.borrow_mut().take();
         // last, the connection is gone by now
-        if let Some(init_hooks) = &self.init_hooks {
+        if let Some(init_hooks) = self.init_hooks.get() {
             init_hooks.run_end_callbacks(&self.request_context, acknowledged);
         }
     }
@@ -308,7 +307,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
 impl Drop for WsConnectionService {
     fn drop(&mut self) {
         // the end callbacks ran in `shutdown`, unless the connection was dropped without one
-        let Some(init_hooks) = &self.init_hooks else {
+        let Some(init_hooks) = self.init_hooks.get() else {
             return;
         };
         if std::thread::panicking() {

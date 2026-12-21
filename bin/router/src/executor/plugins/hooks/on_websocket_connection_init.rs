@@ -35,8 +35,8 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 /// backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving
 /// `connection_ack` resets its retry count.
 ///
-/// The hook has until the connection init timeout, counted from when the connection opened, to
-/// finish. When it doesn't, the router drops the hook's future and closes the connection with
+/// The hook has until `websocket.connection_init_timeout`, counted from when the connection
+/// opened, to finish. Otherwise the router drops the hook's future and closes the connection with
 /// `4504` "Connection acknowledgement timeout", which `graphql-ws` retries. `4408` stays the
 /// code for a client that didn't send `connection_init` in time. The router also drops the
 /// future when the client disconnects while the hook runs, so code after an `await` might never

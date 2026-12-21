@@ -161,12 +161,29 @@ pub(crate) async fn close_unresponsive_peer(sink: &WsSink) {
 pub async fn handshake_timeout<T>(
     state: Rc<RefCell<WsState<T>>>,
     sink: WsSink,
-    mut stop_rx: oneshot::Receiver<()>,
+    stop_rx: oneshot::Receiver<()>,
     timeout: Duration,
     timeout_close_code: CloseCode,
 ) {
+    wait_for_handshake(
+        state,
+        sink,
+        stop_rx,
+        tokio::time::sleep(timeout),
+        timeout_close_code,
+    )
+    .await;
+}
+
+pub(crate) async fn wait_for_handshake<T>(
+    state: Rc<RefCell<WsState<T>>>,
+    sink: WsSink,
+    mut stop_rx: oneshot::Receiver<()>,
+    timeout: tokio::time::Sleep,
+    timeout_close_code: CloseCode,
+) {
     tokio::select! {
-        _ = tokio::time::sleep(timeout) => {
+        _ = timeout => {
             // handshake_received should always be here false, but double check
             // just to avoid any potential race conditions
             if !state.borrow().handshake_received {
