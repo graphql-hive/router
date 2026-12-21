@@ -451,6 +451,7 @@ pub async fn execute_query_plan<'exec>(
                 )) = stream_result {
                     // like errors in a next payload, these already carry their own extensions
                     initial_errors.extend(errors);
+                    record_errors(&opts.span, None, &initial_errors, initial_errors.len());
                     let (mut errors, _) = errors_for_client(
                         None, error_masking_runtime.as_ref().as_ref(), initial_errors,
                     );
