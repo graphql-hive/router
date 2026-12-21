@@ -15,7 +15,6 @@ use crate::shared_state::SharedRouterResponseGuard;
 pub type SubscriptionId = String;
 
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub enum SubscriptionEvent {
     /// A normal subscription event from the upstream, already serialized.
     /// Uses Bytes for zero-copy cloning across broadcast receivers.
