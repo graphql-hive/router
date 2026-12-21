@@ -408,8 +408,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// `variables`: the client's `variables` JSON object (or empty).
     pub fn new(program: &'p ExecutionProgram, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
         let n = program.requests.len();
-        let mut arena = Arena::take();
-        let mut s = std::mem::take(&mut arena.run);
+        let (mut arena, mut s) = Arena::take();
         arena.guesses.resize(
             program.guesses as usize,
             crate::executor::response::storage::NO_GUESS,
@@ -430,7 +429,9 @@ impl<'p, 's> OperationRun<'p, 's> {
             remaining_requests: n,
             buffers: s,
         };
-        run.read_variables();
+        if !program.vars.is_empty() || !program.blocks.is_empty() {
+            run.read_variables();
+        }
         run
     }
 }

@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
+use crate::executor::execution::plan::RunBuffers;
 use bytes::Bytes;
 
 /// One JSON value. Scalars are byte ranges of a subgraph body, as the subgraph wrote them.
@@ -53,8 +54,6 @@ pub struct Arena {
     /// The parser's next-key guesses: per class, the key that came after each key last time
     /// (slot 0 the first key). `NO_GUESS`: the next key in the class.
     pub guesses: Vec<u16>,
-    /// The run's own buffers, pooled along
-    pub run: crate::executor::execution::plan::RunBuffers,
 }
 
 /// Something doesn't fit the arena's `u32` offsets: the response is too large, not malformed.
@@ -78,9 +77,15 @@ const POOL_SIZE: usize = 64;
 /// The most the pool keeps on one thread, so a few huge responses don't pin their memory.
 const POOL_BUDGET: usize = 4 << 20;
 
+// Pool both halves together. A live run owns each exactly once.
+struct PoolEntry {
+    arena: Arena,
+    buffers: RunBuffers,
+    cumulative_bytes: usize,
+}
+
 thread_local! {
-    // Each entry includes the cumulative retained bytes up to that point.
-    static POOL: RefCell<Vec<(Arena, usize)>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<Vec<PoolEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Appends a copy of `range`, its references moved by `cells` and `items`.
@@ -97,21 +102,28 @@ fn relocate(values: &mut Vec<Cell>, range: Range<usize>, cells: u32, items: u32)
 }
 
 impl Arena {
-    pub fn take() -> Arena {
+    pub(crate) fn take() -> (Arena, RunBuffers) {
         POOL.with_borrow_mut(Vec::pop)
-            .map(|(arena, _)| arena)
+            .map(|entry| (entry.arena, entry.buffers))
             .unwrap_or_default()
     }
 
-    pub fn give_back(mut self) {
+    pub(crate) fn give_back(mut self, mut buffers: RunBuffers) {
         self.clear();
+        buffers.clear();
         POOL.with_borrow_mut(|pool| {
             if pool.len() == POOL_SIZE {
                 return;
             }
-            let total = pool.last().map_or(0, |entry| entry.1) + self.kept_bytes();
+            let total = pool.last().map_or(0, |entry| entry.cumulative_bytes)
+                + self.kept_bytes()
+                + buffers.estimated_retained_bytes();
             if total <= POOL_BUDGET {
-                pool.push((self, total));
+                pool.push(PoolEntry {
+                    arena: self,
+                    buffers,
+                    cumulative_bytes: total,
+                });
             }
         });
     }
@@ -121,7 +133,6 @@ impl Arena {
             * size_of::<Cell>()
             + self.bodies.capacity() * size_of::<Bytes>()
             + self.guesses.capacity() * size_of::<u16>()
-            + self.run.estimated_retained_bytes()
     }
 
     pub fn clear(&mut self) {
@@ -130,7 +141,6 @@ impl Arena {
         self.items.clear();
         self.scratch.clear();
         self.guesses.clear();
-        self.run.clear();
     }
 
     #[inline]
@@ -268,10 +278,11 @@ mod tests {
             ..Arena::default()
         };
         POOL.with_borrow_mut(Vec::clear);
-        large().give_back();
-        large().give_back();
-        Arena::take().give_back();
-        assert!(Arena::take().bodies.capacity() > 0);
-        assert_eq!(Arena::take().bodies.capacity(), 0);
+        large().give_back(RunBuffers::default());
+        large().give_back(RunBuffers::default());
+        let (arena, buffers) = Arena::take();
+        arena.give_back(buffers);
+        assert!(Arena::take().0.bodies.capacity() > 0);
+        assert_eq!(Arena::take().0.bodies.capacity(), 0);
     }
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// `@defer(if: $d) with `"d": null` defers, like a missing `if` (its default is `true`): the
+/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`): the
 /// `@defer` variables sent as null. Only the conditions `@defer(if:)` makes read them as true:
 /// `@include(if: $d)` and `@skip(if: $d)` still read null as not true.
 #[cold]

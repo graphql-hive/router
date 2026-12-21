@@ -343,9 +343,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
-        let mut arena = std::mem::take(&mut self.arena);
-        arena.run = std::mem::take(&mut self.buffers);
-        arena.give_back();
+        self.arena.give_back(self.buffers);
         (out, error_count, nulls)
     }
 }
