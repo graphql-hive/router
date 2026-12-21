@@ -991,21 +991,23 @@ traffic_shaping:
             None,
             "supergraph.graphql",
             &["test_end_recorder", "test_pending"],
-            "    connection_init_timeout: 1s\ntraffic_shaping:\n    router:\n        max_long_lived_clients: 2",
+            "    connection_init_timeout: 2s\ntraffic_shaping:\n    router:\n        max_long_lived_clients: 2",
         )
         .await;
 
-        let mut silent_client = connect(&router).await;
-        let mut late_client = connect(&router).await;
-        late_client.send_init(Some(r#"{"id":"late"}"#)).await;
-        wait_for("pending late").await;
-
         let (silent, late) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut silent_client = connect(&router).await;
+            let mut late_client = connect(&router).await;
+            // the hook would finish within a fresh timeout, but not the second left after init
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            late_client
+                .send_init(Some(r#"{"id":"late","delayMs":1500}"#))
+                .await;
+            wait_for("pending late").await;
             tokio::join!(silent_client.until_close(), late_client.until_close())
         })
         .await
         .expect("the router did not close both connections after the init timeout");
-        drop((silent_client, late_client));
         assert!(silent.texts.is_empty(), "{silent:?}");
         assert_eq!(silent.code, 4408, "{silent:?}");
         assert!(late.texts.is_empty(), "never acknowledged: {late:?}");
