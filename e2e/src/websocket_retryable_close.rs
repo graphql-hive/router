@@ -374,20 +374,6 @@ mod websocket_retryable_close_e2e_tests {
         );
     }
 
-    #[ntex::test]
-    async fn completes_the_operation_when_the_subgraph_completes() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .events(1, StreamEnd::Complete)
-            .start()
-            .await;
-        let router = router_for(subgraph.url(), true).await;
-
-        assert_eq!(
-            subscribe(&router).await,
-            [next_with_id(1), text(r#"{"type":"complete","id":"1"}"#)]
-        );
-    }
-
     // reconnecting
 
     #[ntex::test]

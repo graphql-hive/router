@@ -7,7 +7,6 @@
 //! [`MockWebSocketSubgraph::url`] and subscribe to `reviewAdded { id }`.
 
 use std::{
-    net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -15,15 +14,33 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::{
-        ws::{CloseFrame, Message, WebSocket},
-        State, WebSocketUpgrade,
-    },
-    response::Response,
-    Router,
-};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use hive_router::executor::executors::graphql_transport_ws::WS_SUBPROTOCOL;
 use sonic_rs::{JsonValueTrait, Value};
+use tokio::sync::mpsc;
+
+/// Starts a subgraph and hands each upgraded connection to the receiver.
+/// Dropping the receiver stops the listener.
+pub async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let shutdown = tx.clone();
+    let app = axum::Router::new().fallback(move |upgrade: WebSocketUpgrade| async move {
+        upgrade
+            .protocols([WS_SUBPROTOCOL])
+            .on_upgrade(move |socket| async move {
+                let _ = tx.send(socket).await;
+            })
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown.closed().await })
+            .await
+            .unwrap();
+    });
+    (format!("http://{addr}"), rx)
+}
 
 /// How the mock answers a connection's `connection_init`.
 #[derive(Clone, Copy, Debug)]
@@ -89,25 +106,19 @@ impl MockWebSocketSubgraphBuilder {
     }
 
     pub async fn start(self) -> MockWebSocketSubgraph {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind the mock websocket subgraph");
-        let addr = listener
-            .local_addr()
-            .expect("the mock websocket subgraph has a local address");
+        let (url, mut sockets) = start_subgraph().await;
         let state = MockState {
             behavior: Arc::new(self),
             record: Arc::default(),
         };
         let record = state.record.clone();
-        let app = Router::new().fallback(upgrade).with_state(state);
         let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("the mock websocket subgraph failed");
+            while let Some(socket) = sockets.recv().await {
+                tokio::spawn(serve(socket, state.clone()));
+            }
         });
         MockWebSocketSubgraph {
-            addr,
+            url,
             record,
             server,
         }
@@ -115,7 +126,7 @@ impl MockWebSocketSubgraphBuilder {
 }
 
 pub struct MockWebSocketSubgraph {
-    addr: SocketAddr,
+    url: String,
     record: Arc<Record>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -128,7 +139,7 @@ impl MockWebSocketSubgraph {
     /// The base url to give the router, like `TestRouterBuilder::with_subgraphs_url`. The mock
     /// answers WebSocket upgrades on every path.
     pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        self.url.clone()
     }
 
     /// How many `connection_init` messages the mock received.
@@ -160,12 +171,6 @@ struct Record {
 struct MockState {
     behavior: Arc<MockWebSocketSubgraphBuilder>,
     record: Arc<Record>,
-}
-
-async fn upgrade(State(state): State<MockState>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade
-        .protocols(["graphql-transport-ws"])
-        .on_upgrade(move |socket| serve(socket, state))
 }
 
 async fn serve(mut socket: WebSocket, state: MockState) {

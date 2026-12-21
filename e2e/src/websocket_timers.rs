@@ -3,12 +3,11 @@ mod websocket_timers_e2e_tests {
     use std::future::Future;
     use std::time::{Duration, Instant};
 
-    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::extract::ws::{Message, WebSocket};
     use futures::StreamExt;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
-        graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
-        websocket_client::WsClient,
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
     use ntex::{util::Bytes, ws};
     use sonic_rs::{json, JsonValueTrait, Value};
@@ -17,6 +16,7 @@ mod websocket_timers_e2e_tests {
     use crate::testkit::{
         subscribe_over_sse,
         websocket::{RawFrame, RawWebSocketClient},
+        websocket_subgraph::start_subgraph,
         ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
@@ -287,27 +287,6 @@ mod websocket_timers_e2e_tests {
                 ),
             }
         }
-    }
-
-    async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = mpsc::channel(1);
-        let shutdown = tx.clone();
-        let app = axum::Router::new().fallback(move |upgrade: WebSocketUpgrade| async move {
-            upgrade
-                .protocols([WS_SUBPROTOCOL])
-                .on_upgrade(move |socket| async move {
-                    let _ = tx.send(socket).await;
-                })
-        });
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { shutdown.closed().await })
-                .await
-                .unwrap();
-        });
-        (format!("http://{addr}"), rx)
     }
 
     async fn read_message(socket: &mut WebSocket) -> Value {

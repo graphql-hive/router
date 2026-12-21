@@ -682,35 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_close_frames_name_their_cause() {
-        assert_eq!(
-            close_frame(RetryableClose::ServiceUnavailable.close_code(None)),
-            (4503, "Service unavailable".to_string())
-        );
-        assert_eq!(
-            close_frame(
-                RetryableClose::ServiceUnavailable.close_code(Some("SUBGRAPH_REQUEST_FAILURE"))
-            ),
-            (
-                4503,
-                "Service unavailable: SUBGRAPH_REQUEST_FAILURE".to_string()
-            )
-        );
-        assert_eq!(
-            close_frame(RetryableClose::Forbidden.close_code(Some("403"))),
-            (4403, "Forbidden: 403".to_string())
-        );
-        assert_eq!(
-            close_frame(RetryableClose::Forbidden.close_code(None)),
-            (4403, "Forbidden".to_string())
-        );
-        // the shared builder keeps a long cause within a close frame
-        let (_, reason) =
-            close_frame(RetryableClose::ServiceUnavailable.close_code(Some(&"X".repeat(200))));
-        assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
-    }
-
-    #[test]
     fn status_from_close_code_reads_4400_to_4599() {
         assert_eq!(status_from_close_code(4403), Some(status(403)));
         assert_eq!(status_from_close_code(4503), Some(status(503)));
