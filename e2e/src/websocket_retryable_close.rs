@@ -367,7 +367,7 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
-    async fn keeps_the_operation_open_after_a_subgraph_completes() {
+    async fn completes_the_operation_when_the_subgraph_completes() {
         let subgraph = MockWebSocketSubgraph::builder()
             .events(1, StreamEnd::Complete)
             .start()
@@ -418,6 +418,7 @@ mod websocket_retryable_close_e2e_tests {
         assert_eq!(client.next_text().await, text_of(&next_with_id(1)));
         assert_eq!(subgraph.open_subscriptions(), 1);
 
+        // the option covers queries and mutations too, every operation on the connection ends
         // a query a plugin ends with 503 closes the connection, and the subscription with it
         client.subscribe("2", "{ __typename }").await;
         let closed = client.until_close().await;
@@ -781,18 +782,6 @@ mod websocket_retryable_close_e2e_tests {
         );
         assert_text_contains(&frames[0], "ENDED_BY_PLUGIN");
         assert_text_contains(&frames[1], r#""type":"complete""#);
-    }
-
-    #[ntex::test]
-    async fn closes_a_query_when_a_plugin_ends_it_with_503() {
-        // the option covers queries and mutations too, every operation on the connection ends
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router_with_plugin(&subgraphs.url(), true, "{ status: 503 }").await;
-        let mut client = RawWebSocketClient::connect(&router).await;
-
-        client.subscribe("1", "{ __typename }").await;
-
-        assert_eq!(client.close_code().await, Some(4503));
     }
 
     // transports other than WebSocket

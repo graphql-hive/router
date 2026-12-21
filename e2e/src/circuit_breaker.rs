@@ -2789,60 +2789,33 @@ mod circuit_breaker_e2e_tests {
     }
 
     #[ntex::test]
-    async fn should_open_circuit_breaker_on_websocket_subscription_4503_by_default() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Close(4503))
-            .start()
-            .await;
-        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+    async fn should_open_circuit_breaker_on_listed_websocket_subscription_statuses() {
+        for (code, error_status_codes) in [(4503, ""), (4403, "error_status_codes: [403]")] {
+            let subgraph = MockWebSocketSubgraph::builder()
+                .init_reply(InitReply::Close(code))
+                .start()
+                .await;
+            let router = router_with_websocket_subgraphs(subgraph.url(), error_status_codes).await;
 
-        let mut bodies = Vec::new();
-        for _ in 1..=6 {
-            bodies.push(subscribe_over_sse(&router).await);
+            let mut bodies = Vec::new();
+            for _ in 1..=6 {
+                bodies.push(subscribe_over_sse(&router).await);
+            }
+
+            assert!(
+                bodies[0].contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "{code}: {bodies:?}"
+            );
+            assert!(
+                bodies[5].contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"),
+                "{code}: {bodies:?}"
+            );
+            assert!(
+                subgraph.inits() < 6,
+                "{code}: the open breaker should stop attempts, the subgraph got {}",
+                subgraph.inits()
+            );
         }
-
-        assert!(
-            bodies[0].contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
-            "{bodies:?}"
-        );
-        assert!(
-            bodies[5].contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"),
-            "{bodies:?}"
-        );
-        assert!(
-            subgraph.inits() < 6,
-            "the open breaker should stop attempts, the subgraph got {}",
-            subgraph.inits()
-        );
-    }
-
-    #[ntex::test]
-    async fn should_open_circuit_breaker_on_subscription_credential_refusals_when_listed() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Close(4403))
-            .start()
-            .await;
-        let router =
-            router_with_websocket_subgraphs(subgraph.url(), "error_status_codes: [403]").await;
-
-        let mut bodies = Vec::new();
-        for _ in 1..=6 {
-            bodies.push(subscribe_over_sse(&router).await);
-        }
-
-        assert!(
-            bodies[0].contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
-            "{bodies:?}"
-        );
-        assert!(
-            bodies[5].contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"),
-            "{bodies:?}"
-        );
-        assert!(
-            subgraph.inits() < 6,
-            "the open breaker should stop attempts, the subgraph got {}",
-            subgraph.inits()
-        );
     }
 
     #[ntex::test]
