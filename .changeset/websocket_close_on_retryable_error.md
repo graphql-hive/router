@@ -14,7 +14,7 @@ websocket:
   close_on_retryable_error: true
 ```
 
-The router closes with `4503` when a subscription's upstream connection drops or its subgraph is unreachable, a supergraph reload ends a subscription, or no usable supergraph is loaded.
+The router closes with `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no usable supergraph is loaded.
 
 When a subgraph refuses a subscription (including the WebSocket upgrade) or a plugin or coprocessor ends any operation with a status, the router closes with `4503` for `408`, `429` or a `5xx` status. It closes with `4403` for `401` or `403` so the client can reconnect with new credentials (`graphql-ws` retries `4403` but gives up after `4401`). Subgraph failures in queries and mutations stay in the GraphQL result.
 

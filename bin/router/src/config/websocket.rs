@@ -52,8 +52,9 @@ pub struct WebSocketConfig {
     /// these codes, but take an `error` message, or a `next` followed by `complete`, as final.
     /// Enabling this makes such failures recoverable without client code:
     ///
-    /// - `4503` when a subscription's upstream connection drops or its subgraph is unreachable,
-    ///   a supergraph reload ends a subscription, or no usable supergraph is loaded.
+    /// - `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat
+    ///   times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no
+    ///   usable supergraph is loaded.
     /// - `4503` for `408`, `429` or a `5xx` status, and `4403` for `401` or `403` so the client
     ///   can reconnect with new credentials. `graphql-ws` gives up after `4401`, but retries
     ///   `4403`.
