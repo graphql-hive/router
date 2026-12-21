@@ -788,7 +788,10 @@ impl<'a, 'p> Parser<'a, 'p> {
         // Subgraphs answer fields in the order they were asked, so the key read after this
         // one last time is the likely next one. A class mixes the selections of several
         // requests, so that isn't always the next key in the class.
+        // The class's guesses start at `base`: the first is for the object's first key, the
+        // one after key `k` at `base + k + 1`. Without a guess, it's the next key in the class.
         let base = c.guesses as usize;
+        let slot_after = |key: usize| base + key + 1;
         let mut slot = base;
         loop {
             let next = match self.arena.guesses[slot] {
@@ -797,7 +800,7 @@ impl<'a, 'p> Parser<'a, 'p> {
             };
             if let Some(key) = keys.get(next).filter(|k| self.at_key_colon(k)) {
                 self.pos += key.quoted as usize + 1;
-                slot = base + next + 1;
+                slot = slot_after(next);
                 self.field(key, first, next)?;
             } else {
                 self.whitespace();
@@ -810,16 +813,16 @@ impl<'a, 'p> Parser<'a, 'p> {
                     Some(at) => {
                         let key = &keys[at];
                         self.arena.guesses[slot] = at as u16;
-                        slot = base + at + 1;
+                        slot = slot_after(at);
                         self.pos += key.quoted as usize;
                         self.expect(b':').ok_or(Malformed)?;
                         self.field(key, first, at)?;
                     }
                     None => {
                         // a key we didn't ask for, or one written with escapes
-                        let (a, b) = self.read_key_range().ok_or(Malformed)?;
+                        let (key_start, key_end) = self.read_key_range().ok_or(Malformed)?;
                         self.expect(b':').ok_or(Malformed)?;
-                        match escaped_key(keys, &self.input[a - 1..b + 1]) {
+                        match escaped_key(keys, &self.input[key_start - 1..key_end + 1]) {
                             Some(at) => self.field(&keys[at], first, at)?,
                             None => self.skip_value().ok_or(Malformed)?,
                         }
