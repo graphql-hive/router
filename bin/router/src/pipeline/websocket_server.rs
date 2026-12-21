@@ -273,11 +273,9 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
 /// (going away) once the router starts to stop. One task per connection does both, so shutdown
 /// adds no task per connection.
 ///
-/// The `1001` goes out right away, even with operations in flight: ntex's graceful stop doesn't
-/// wait for upgraded connections, so the worker drops them as soon as its HTTP requests are done,
-/// and waiting would lose the close frame too. Nothing is sent after it, the sink drops every
-/// later message, so subscriptions end without `complete` and clients resubscribe them once they
-/// reconnect.
+/// The router sends `1001` without waiting for operations in flight. The sink drops later
+/// results, so active subscriptions end without `complete`. The HTTP middleware keeps the
+/// worker alive for the close handshake, bounded by the graceful shutdown timeout.
 ///
 /// Waiting for the router to stop borrows the token from the shared state. Polling it takes the
 /// token's mutex, which happens when the connection opens and closes and at each heartbeat

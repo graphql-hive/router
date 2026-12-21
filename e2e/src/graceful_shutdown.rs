@@ -417,9 +417,7 @@ mod graceful_shutdown_tests {
         .expect("the query never reached the products subgraph");
     }
 
-    /// ntex's graceful stop doesn't wait for upgraded connections, so an operation in flight on
-    /// a WebSocket is cut when the router stops, as it was before. The client is still told
-    /// with `1001`, so it reconnects and retries instead of waiting on a dead socket.
+    /// Graceful shutdown waits for the WebSocket close handshake, not for in-flight operations.
     #[ntex::test]
     async fn sends_going_away_to_a_connection_with_a_query_in_flight() {
         let subgraphs = TestSubgraphs::builder()
@@ -445,14 +443,18 @@ mod graceful_shutdown_tests {
         client.init().await;
         query_in_flight(&mut client, &subgraphs, "1").await;
 
-        let close = stop_within(
-            &router,
-            Duration::from_secs(3),
-            until_going_away(&mut client),
-        )
+        stop_within(&router, Duration::from_secs(3), async {
+            let close = client.until_close().await;
+            assert_going_away(&close);
+            assert!(close.texts.is_empty(), "{close:?}");
+            assert_eq!(
+                client.next_frame_within(Duration::from_millis(250)).await,
+                None,
+                "the router should wait for the client's close frame"
+            );
+            answer_close(&mut client).await;
+        })
         .await;
-
-        assert_going_away(&close);
     }
 
     /// Regression test for the class of bug fixed in #1445: `ntex-server` made graceful
@@ -579,15 +581,19 @@ mod graceful_shutdown_tests {
 
         send_sigterm(&child);
 
-        let code = tokio::time::timeout(Duration::from_secs(10), websocket.close_code())
+        let close = tokio::time::timeout(Duration::from_secs(10), until_going_away(&mut websocket))
             .await
             .expect("the websocket stayed open after SIGTERM");
-        assert_eq!(code, Some(1001), "expected a going away close frame");
+        assert_going_away(&close);
 
-        tokio::time::timeout(Duration::from_secs(15), child.wait())
+        let exit_status = tokio::time::timeout(Duration::from_secs(15), child.wait())
             .await
             .expect("hive_router subprocess did not exit after SIGTERM")
             .expect("failed to wait on hive_router subprocess");
+        assert!(
+            exit_status.success(),
+            "expected hive_router to exit cleanly after a graceful SIGTERM shutdown, got {exit_status:?}"
+        );
     }
 
     /// Starts the prebuilt `hive_router` binary with `envs` on a free port, and waits until it's

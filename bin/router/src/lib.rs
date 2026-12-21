@@ -163,14 +163,21 @@ impl BackgroundTask for CallbackServer {
     }
 }
 
-/// Cancels `token` once `server` starts to stop, so open WebSocket connections tell their clients
-/// the router is going away (`1001`) instead of being dropped without a close frame.
+/// Cancels `token` when `server` starts stopping or has already stopped. This signals open
+/// WebSocket connections to send `1001` (going away).
 pub async fn cancel_on_server_stop(server: ntex::server::Server, token: CancellationToken) {
     use ntex::server::ServerStatus;
-    while !matches!(
-        server.status_changed().await,
-        ServerStatus::Stopping | ServerStatus::Stopped
-    ) {}
+    loop {
+        // capture the change before checking so we can't miss a concurrent stop
+        let changed = server.status_changed();
+        if matches!(
+            server.status(),
+            ServerStatus::Stopping | ServerStatus::Stopped
+        ) {
+            break;
+        }
+        changed.await;
+    }
     token.cancel();
 }
 

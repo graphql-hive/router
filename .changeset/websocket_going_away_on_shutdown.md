@@ -4,12 +4,12 @@ hive-router: patch
 
 # WebSocket clients get `1001` when the router shuts down
 
-When the router stopped, its open WebSocket connections were dropped without a close frame. The HTTP server's graceful stop doesn't wait for connections that upgraded to WebSocket, so they ended as soon as the HTTP requests in flight were done. Clients only noticed once their own heartbeat or the TCP connection failed, and kept waiting on subscriptions that would never send again.
+When the router stopped, the HTTP server could drop upgraded connections as soon as the last HTTP request finished. WebSocket clients had to wait for a heartbeat or TCP failure to discover the disconnect.
 
-Now, as soon as the router starts to stop, every open WebSocket connection is closed with `1001` (going away), once, and nothing is sent after it. That includes connections that haven't sent `connection_init` yet, and it works with `websocket.heartbeat` turned off.
+During graceful shutdown, the router sends `1001` (going away) to open WebSocket connections, even before `connection_init` or with `websocket.heartbeat` turned off. It waits for the close handshake, not for operations to finish. The WebSocket close timeout and `http.shutdown_timeout` bound this wait. A forced shutdown or an expired deadline can still cut the connection before the close frame arrives.
 
-This changes default behaviour, and there is no option to restore the old one, since the old one was the same disconnect without the close frame. What you will notice: during a deployment, WebSocket clients reconnect to another instance right away. Subscriptions end without `complete`, so clients like `graphql-ws` resubscribe them after reconnecting.
+This behavior is always on. Clients can reconnect as soon as they receive `1001`. Active subscriptions end without `complete`, so clients like `graphql-ws` can resubscribe after reconnecting.
 
-Operations in flight on a WebSocket connection when the router stops are still cut off, as before: their results are not sent, and the `1001` follows instead. A client can't tell whether a mutation cut off this way was applied.
+No results are sent after the close frame. A client still can't tell whether an in-flight mutation was applied.
 
-For Rust API users: `CloseCode` has a new `GoingAway` variant, `RouterSharedState` has a new `server_shutdown` token, and `cancel_on_server_stop` cancels it once an `ntex` server starts to stop, for embedders that run their own server.
+For Rust API users: `CloseCode` has a new `GoingAway` variant and `RouterSharedState` has a new `server_shutdown` token. If you run your own `ntex` server, use `cancel_on_server_stop` to cancel that token when the server starts stopping. The router's `LongLivedClientLimitService` middleware keeps upgraded connections in the graceful shutdown wait even when the client limit is disabled.
