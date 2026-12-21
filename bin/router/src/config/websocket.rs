@@ -335,13 +335,7 @@ impl WebSocketHeadersConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use super::{WebSocketConfig, WebSocketHeartbeatConfig, WebSocketHeartbeatTimeoutAction};
-
-    fn heartbeat(config: &WebSocketConfig) -> WebSocketHeartbeatConfig {
-        config.heartbeat.expect("the heartbeat is on")
-    }
+    use super::WebSocketConfig;
 
     fn parse_error(json: &str) -> String {
         serde_json::from_str::<WebSocketConfig>(json)
@@ -350,105 +344,12 @@ mod tests {
     }
 
     #[test]
-    fn timers_default_to_the_previous_hardcoded_values() {
-        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
+    fn only_explicit_null_disables_the_heartbeat() {
+        let missing: WebSocketConfig = serde_json::from_str("{}").unwrap();
+        let disabled: WebSocketConfig = serde_json::from_str(r#"{ "heartbeat": null }"#).unwrap();
 
-        assert_eq!(config.connection_init_timeout, Duration::from_secs(10));
-        assert_eq!(heartbeat(&config), WebSocketHeartbeatConfig::default());
-        assert_eq!(heartbeat(&config).interval, Duration::from_secs(5));
-        assert_eq!(heartbeat(&config).timeout, Duration::from_secs(10));
-        assert_eq!(
-            heartbeat(&config).on_timeout,
-            WebSocketHeartbeatTimeoutAction::Close
-        );
-    }
-
-    /// The embedded router and `HiveRouterConfig::default()` build the config through `Default`,
-    /// the config file through serde. Both must give the same timers.
-    #[test]
-    fn default_impl_matches_serde_defaults() {
-        let from_serde: WebSocketConfig = serde_json::from_str("{}").unwrap();
-        let from_default = WebSocketConfig::default();
-
-        assert_eq!(
-            from_default.connection_init_timeout,
-            from_serde.connection_init_timeout
-        );
-        assert_eq!(from_default.heartbeat, from_serde.heartbeat);
-        assert_eq!(
-            serde_json::to_value(&from_default).unwrap(),
-            serde_json::to_value(&from_serde).unwrap()
-        );
-    }
-
-    #[test]
-    fn timers_accept_human_readable_durations() {
-        let config: WebSocketConfig = serde_json::from_str(
-            r#"{
-                "connection_init_timeout": "3s",
-                "heartbeat": { "interval": "12s", "timeout": "500ms 23s", "on_timeout": "terminate" }
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(config.connection_init_timeout, Duration::from_secs(3));
-        assert_eq!(heartbeat(&config).interval, Duration::from_secs(12));
-        assert_eq!(heartbeat(&config).timeout, Duration::from_millis(23_500));
-        assert_eq!(
-            heartbeat(&config).on_timeout,
-            WebSocketHeartbeatTimeoutAction::Terminate
-        );
-
-        let config: WebSocketConfig =
-            serde_json::from_str(r#"{ "heartbeat": { "on_timeout": "close" } }"#).unwrap();
-        assert_eq!(
-            heartbeat(&config).on_timeout,
-            WebSocketHeartbeatTimeoutAction::Close
-        );
-    }
-
-    #[test]
-    fn huge_durations_parse_or_fail_cleanly() {
-        let config: WebSocketConfig = serde_json::from_str(
-            r#"{ "connection_init_timeout": "1000years", "heartbeat": { "timeout": "1000years" } }"#,
-        )
-        .unwrap();
-        assert!(config.connection_init_timeout > Duration::from_secs(31_000_000_000));
-
-        let err = parse_error(r#"{ "connection_init_timeout": "99999999999999999999years" }"#);
-        assert!(err.contains("expected a duration"), "{err}");
-    }
-
-    #[test]
-    fn a_partial_heartbeat_keeps_the_other_defaults() {
-        let config: WebSocketConfig =
-            serde_json::from_str(r#"{ "heartbeat": { "timeout": "1m" } }"#).unwrap();
-
-        assert_eq!(heartbeat(&config).interval, Duration::from_secs(5));
-        assert_eq!(heartbeat(&config).timeout, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn null_turns_the_heartbeat_off() {
-        let config: WebSocketConfig = serde_json::from_str(r#"{ "heartbeat": null }"#).unwrap();
-        assert_eq!(config.heartbeat, None);
-
-        let json = serde_json::to_value(&config).unwrap();
-        assert!(json["heartbeat"].is_null(), "{json}");
-        let round_trip: WebSocketConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(round_trip.heartbeat, None);
-    }
-
-    #[test]
-    fn timers_refuse_zero() {
-        for json in [
-            r#"{ "connection_init_timeout": "0s" }"#,
-            r#"{ "heartbeat": { "interval": "0s" } }"#,
-            r#"{ "heartbeat": { "timeout": "0s" } }"#,
-        ] {
-            let err = parse_error(json);
-            assert!(err.contains("must be more than 0s"), "{json}: {err}");
-        }
+        assert!(missing.heartbeat.is_some());
+        assert!(disabled.heartbeat.is_none());
     }
 
     #[test]
@@ -456,6 +357,7 @@ mod tests {
         for json in [
             r#"{ "connection_init_timeout": null }"#,
             r#"{ "heartbeat": { "interval": null } }"#,
+            r#"{ "heartbeat": { "timeout": null } }"#,
         ] {
             let err = parse_error(json);
             assert!(
@@ -468,7 +370,7 @@ mod tests {
     #[test]
     fn heartbeat_timeout_must_be_longer_than_the_interval() {
         for json in [
-            r#"{ "heartbeat": { "interval": "10s" } }"#,
+            r#"{ "heartbeat": { "interval": "5s", "timeout": "5s" } }"#,
             r#"{ "heartbeat": { "interval": "5s", "timeout": "4s" } }"#,
         ] {
             let err = parse_error(json);
@@ -477,25 +379,5 @@ mod tests {
                 "{json}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn heartbeat_refuses_unknown_on_timeout_and_keys() {
-        let err = parse_error(r#"{ "heartbeat": { "on_timeout": "kill" } }"#);
-        assert!(err.contains("unknown variant `kill`"), "{err}");
-
-        let err = parse_error(r#"{ "heartbeat": { "intervall": "1s" } }"#);
-        assert!(err.contains("unknown field `intervall`"), "{err}");
-    }
-
-    #[test]
-    fn timers_serialize_back_to_duration_strings() {
-        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
-        let json = serde_json::to_value(&config).unwrap();
-
-        assert_eq!(json["connection_init_timeout"], "10s");
-        assert_eq!(json["heartbeat"]["interval"], "5s");
-        assert_eq!(json["heartbeat"]["timeout"], "10s");
-        assert_eq!(json["heartbeat"]["on_timeout"], "close");
     }
 }

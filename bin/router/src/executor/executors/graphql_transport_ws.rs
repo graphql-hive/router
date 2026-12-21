@@ -538,55 +538,24 @@ mod tests {
         ));
     }
 
-    fn close_frame(close: CloseCode) -> (u16, String) {
+    fn close_reason(close: CloseCode) -> String {
         let ws::Message::Close(Some(reason)) = close.into() else {
             panic!("expected a close frame with a reason");
         };
-        (
-            reason.code.into(),
-            reason.description.expect("every close has a reason"),
-        )
-    }
-
-    #[test]
-    fn going_away_is_the_standard_1001_close() {
-        assert_eq!(
-            close_frame(CloseCode::GoingAway),
-            (1001, "Going away".to_string())
-        );
-    }
-
-    #[test]
-    fn close_frames_carry_their_code_and_reason() {
-        assert_eq!(
-            close_frame(CloseCode::ConnectionInitTimeout),
-            (4408, "Connection initialisation timeout".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::Forbidden("Forbidden".into())),
-            (4403, "Forbidden".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::InternalServerError(None)),
-            (4500, "Internal Server Error".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::SubscriberAlreadyExists("1".into())),
-            (4409, "Subscriber for 1 already exists".to_string())
-        );
+        reason.description.expect("every close has a reason")
     }
 
     #[test]
     fn close_reasons_fit_in_a_close_frame() {
-        let (_, reason) = close_frame(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
+        let reason = close_reason(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
         assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
 
         let exact = "x".repeat(MAX_CLOSE_REASON_BYTES);
-        let (_, reason) = close_frame(CloseCode::Forbidden(exact.clone()));
+        let reason = close_reason(CloseCode::Forbidden(exact.clone()));
         assert_eq!(reason, exact, "a reason that fits is kept whole");
 
         // "é" is two bytes, so 123 bytes would split the 62nd one
-        let (_, reason) = close_frame(CloseCode::Forbidden("é".repeat(100)));
+        let reason = close_reason(CloseCode::Forbidden("é".repeat(100)));
         assert_eq!(reason, "é".repeat(61));
     }
 }

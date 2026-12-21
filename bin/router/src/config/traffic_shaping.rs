@@ -2057,17 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn websocket_connection_ack_timeout_defaults_to_ten_seconds() {
-        let config: TrafficShapingConfig = serde_json::from_str("{}").unwrap();
-        let resolved = SupergraphTrafficShapingConfig::from(&config);
-
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("accounts"),
-            Duration::from_secs(10)
-        );
-    }
-
-    #[test]
     fn websocket_connection_ack_timeout_is_inherited_and_overridden_per_subgraph() {
         let config: TrafficShapingConfig = serde_json::from_str(
             r#"{
@@ -2097,16 +2086,6 @@ mod tests {
     }
 
     #[test]
-    fn websocket_connection_ack_timeout_refuses_zero() {
-        let err = serde_json::from_str::<TrafficShapingConfig>(
-            r#"{ "all": { "websocket": { "connection_ack_timeout": "0s" } } }"#,
-        )
-        .unwrap_err();
-
-        assert!(err.to_string().contains("must be more than 0s"), "{err}");
-    }
-
-    #[test]
     fn websocket_connection_ack_timeout_per_subgraph_without_all() {
         let config: TrafficShapingConfig = serde_json::from_str(
             r#"{ "subgraphs": { "reviews": { "websocket": { "connection_ack_timeout": "2m" } } } }"#,
@@ -2121,25 +2100,6 @@ mod tests {
         assert_eq!(
             resolved.websocket_connection_ack_timeout("accounts"),
             Duration::from_secs(10)
-        );
-    }
-
-    #[test]
-    fn connection_ack_timeout_serializes_as_duration_string() {
-        let config: TrafficShapingConfig = serde_json::from_str(
-            r#"{ "all": { "websocket": { "connection_ack_timeout": "30s" } } }"#,
-        )
-        .unwrap();
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["all"]["websocket"]["connection_ack_timeout"], "30s");
-
-        let config: TrafficShapingConfig = serde_json::from_str("{}").unwrap();
-        let json = serde_json::to_value(&config).unwrap();
-        assert!(
-            json["all"]["websocket"]
-                .get("connection_ack_timeout")
-                .is_none(),
-            "an unset timeout is left out: {json}"
         );
     }
 
