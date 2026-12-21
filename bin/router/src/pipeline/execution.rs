@@ -990,7 +990,7 @@ fn finish_with_plugins<'exec>(
         response_headers = done.headers;
         // plugins can make the policy stricter, never cacheable for mutations or errors
         if mutation || !errors.is_empty() {
-            cache_control::finalize(&mut response_headers, true, 0);
+            cache_control::force_no_store(&mut response_headers);
         }
     }
     executed.response_headers = response_headers;

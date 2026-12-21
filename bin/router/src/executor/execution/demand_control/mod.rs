@@ -59,10 +59,6 @@ pub struct DemandControlExecutionSubgraphsContext {
     /// map value is the configured per-subgraph max (used when synthesising
     /// the rejection error).
     pub blocked_subgraphs: BTreeMap<String, u64>,
-    /// How to handle subgraphs whose estimated cost exceeds their per-subgraph max.
-    /// This is handed to the subgraph execution layer to determine whether
-    /// execution is blocked or not.
-    pub blocked_subgraphs_enforcement_mode: DemandControlMode,
 }
 
 impl DemandControlExecutionSubgraphsContext {
@@ -311,7 +307,7 @@ pub fn compile_actual_subgraph_cost_plan(
                 doc,
                 &[(ConditionGroup::default(), doc.set(op.set))],
                 root_type_name,
-                false,
+                SetLevel::Nested,
                 supergraph_state,
                 &[],
             )),
@@ -334,7 +330,7 @@ pub fn compile_actual_subgraph_cost_plan(
                             doc,
                             &[(ConditionGroup::default(), doc.set(field.set))],
                             ty,
-                            false,
+                            SetLevel::Nested,
                             supergraph_state,
                             &[],
                         ),
@@ -552,7 +548,7 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
                 doc,
                 &[(ConditionGroup::default(), doc.set(op.set))],
                 root_type_name,
-                true,
+                SetLevel::Root,
                 supergraph_state,
                 masked,
             )
@@ -571,7 +567,7 @@ fn doc_set_plan<'d>(
     doc: &'d Doc<'d>,
     sets: &[(ConditionGroup, &'d [DocSel])],
     parent: &str,
-    root: bool,
+    level: SetLevel,
     supergraph_state: &SupergraphState,
     // name positions of fields taken out (`ExecutionProgram::masked`), sorted
     masked: &[u32],
@@ -583,7 +579,7 @@ fn doc_set_plan<'d>(
             doc,
             set,
             parent,
-            root,
+            level,
             on,
             &mut fields,
             &mut fragments,
@@ -607,17 +603,35 @@ fn doc_set_plan<'d>(
             arguments.iter().map(|a| (a.name, &a.value)),
             when,
             supergraph_state,
-            |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state, masked),
+            |ty| {
+                doc_set_plan(
+                    doc,
+                    &child_sets,
+                    ty,
+                    SetLevel::Nested,
+                    supergraph_state,
+                    masked,
+                )
+            },
         )));
     }
     for (condition, sets) in fragments {
         items.push(CompiledSelectionItemActualCostPlan::InlineFragment(
             fragment_plan(parent, condition, supergraph_state, |ty| {
-                doc_set_plan(doc, &sets, ty, false, supergraph_state, masked)
+                doc_set_plan(doc, &sets, ty, SetLevel::Nested, supergraph_state, masked)
             }),
         ));
     }
     CompiledSelectionSetActualCostPlan { items }
+}
+
+/// Which selection set `gather` reads
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetLevel {
+    /// The operation's root, where the router answers `__schema` and `__type` itself, so they
+    /// cost nothing
+    Root,
+    Nested,
 }
 
 /// The selections of `sels` the way the response has them: fields by response key and
@@ -630,7 +644,7 @@ pub(crate) fn gather<'d>(
     doc: &'d Doc<'d>,
     sels: &'d [DocSel],
     parent: &str,
-    root: bool,
+    level: SetLevel,
     on: &ConditionGroup,
     fields: &mut DocFields<'d>,
     fragments: &mut DocFragments<'d>,
@@ -647,7 +661,7 @@ pub(crate) fn gather<'d>(
         let (condition, inner) = match sel {
             DocSel::Field(i) => {
                 let field = &doc.fields[i as usize];
-                if root && (field.name == "__schema" || field.name == "__type") {
+                if level == SetLevel::Root && (field.name == "__schema" || field.name == "__type") {
                     continue;
                 }
                 // authorization or a plugin's filter took it out: nothing comes back to count
@@ -678,7 +692,7 @@ pub(crate) fn gather<'d>(
             }
         };
         match condition.filter(|c| *c != parent) {
-            None => gather(doc, inner, parent, root, &when, fields, fragments, masked),
+            None => gather(doc, inner, parent, level, &when, fields, fragments, masked),
             Some(c) => match fragments.iter_mut().find(|(t, _)| *t == c) {
                 Some((_, sets)) => sets.push((when, inner)),
                 None => fragments.push((c, vec![(when, inner)])),

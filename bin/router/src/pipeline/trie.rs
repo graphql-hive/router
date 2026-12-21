@@ -30,7 +30,7 @@ struct PathNode<'p> {
     /// condition) to child position, hashed by content.
     children: HashMap<PathSegment<'p>, PathIndex>,
     /// If true, the field corresponding to this path is marked. What a mark
-    /// means is entirely up to the caller (e.g. nulling, per `rebuilder.rs`).
+    /// means is entirely up to the caller (the response writer nulls it).
     marked: bool,
 }
 
@@ -88,11 +88,11 @@ impl<'p> Trie<'p> {
         trie
     }
 
-    // readers check a field under both the plain node and its `Fragment(T)` child, and the
-    // typed hit wins. so the typed subtree has to hold everything the plain one does, or
-    // a rejection under the plain path gets lost when both have the same field.
-    // parents always sit before their children in `nodes`, so walking by index top-down
-    // sees every copy before it has to pass it further down.
+    // Readers check a field under both the plain node and its `Fragment(T)` child, and the
+    // typed hit wins. So the typed subtree has to hold everything the plain one does, or a
+    // rejection under the plain path gets lost when both have the same field. Parents always
+    // sit before their children in `nodes`, so walking by index top-down sees every copy
+    // before it has to pass it further down.
     fn copy_fields_into_fragments(&mut self) {
         let mut i = 0;
         while i < self.nodes.len() {
@@ -103,18 +103,21 @@ impl<'p> Trie<'p> {
                 .map(|(_, child)| *child)
                 .collect();
             for fragment in fragments {
-                self.copy_children(PathIndex::new(i), fragment, true);
+                self.copy_children(PathIndex::new(i), fragment, Children::FieldsOnly);
             }
             i += 1;
         }
     }
 
-    // `to` is never inside `from`'s copied children (fields only at the top), so no loops
-    fn copy_children(&mut self, from: PathIndex, to: PathIndex, fields_only: bool) {
+    /// Copies `from`'s children under `to`, with everything under them. `to` is never inside
+    /// what's copied (the top level copies fields only), so this can't loop.
+    fn copy_children(&mut self, from: PathIndex, to: PathIndex, which: Children) {
         let children: Vec<(PathSegment<'p>, PathIndex)> = self.nodes[from.get()]
             .children
             .iter()
-            .filter(|(segment, _)| !fields_only || matches!(segment, PathSegment::Field(_)))
+            .filter(|(segment, _)| {
+                which == Children::All || matches!(segment, PathSegment::Field(_))
+            })
             .map(|(segment, child)| (*segment, *child))
             .collect();
         for (segment, child) in children {
@@ -130,7 +133,7 @@ impl<'p> Trie<'p> {
             if self.nodes[child.get()].marked {
                 self.nodes[target.get()].marked = true;
             }
-            self.copy_children(child, target, false);
+            self.copy_children(child, target, Children::All);
         }
     }
 
@@ -174,6 +177,14 @@ impl<'p> Trie<'p> {
         let child_node = &self.nodes[child_path_position.get()];
         Some((child_path_position, child_node.marked))
     }
+}
+
+/// Which children `Trie::copy_children` copies
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Children {
+    /// Only fields, not fragments
+    FieldsOnly,
+    All,
 }
 
 #[cfg(test)]

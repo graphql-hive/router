@@ -174,7 +174,6 @@ impl DemandControlRuntime {
             subgraphs: DemandControlExecutionSubgraphsContext {
                 enforcement_mode: self.config.subgraphs_budget.mode,
                 blocked_subgraphs: self.list_blocked_subgraphs(&evaluation),
-                blocked_subgraphs_enforcement_mode: self.config.subgraphs_budget.mode,
             },
             evaluation,
         })
@@ -243,6 +242,7 @@ impl DemandControlRuntime {
         supergraph_state: &SupergraphState,
     ) -> DemandControlFormulaPlan {
         let by_subgraph = self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph;
+        let has_router_variables = program.vars.iter().any(|v| v.none_of.is_some());
         let mut actual_by_request = AHashMap::new();
         let mut nodes = Vec::with_capacity(program.requests.len());
         for (i, request) in program.requests.iter().enumerate() {
@@ -268,14 +268,22 @@ impl DemandControlRuntime {
             if by_subgraph {
                 let mut plan =
                     compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state);
-                if program.vars.iter().any(|v| v.none_of.is_some()) {
+                if has_router_variables {
                     plan.resolve_variables(program);
                 }
                 actual_by_request.insert(i as u64, plan);
             }
-            let mut estimated_expr =
-                self.request_cost(program, request, &document, &kind, supergraph_state);
-            // entities under a field the client's @skip/@include leave out aren't asked for
+            let mutation = matches!(kind, OperationKind::Mutation);
+            let mut estimated_expr = self.request_cost(
+                program,
+                request,
+                &document,
+                root_type,
+                mutation,
+                supergraph_state,
+            );
+            // Entities under a field that the client's @skip or @include leave out aren't
+            // asked for.
             if let RequestKind::Entities(aliases) = &request.kind {
                 if let Some(groups) = entity_groups(program, doc, operation_name, aliases) {
                     estimated_expr = CostExpr::AnyOf {
@@ -316,11 +324,10 @@ impl DemandControlRuntime {
         program: &ExecutionProgram,
         request: &RequestTemplate,
         document: &Doc,
-        kind: &OperationKind,
+        root_type: &str,
+        mutation: bool,
         supergraph_state: &SupergraphState,
     ) -> CostExpr {
-        let root_type = supergraph_state.expect_root_type_name(Some(kind));
-        let mutation = matches!(kind, OperationKind::Mutation);
         let default_list_size = self.default_list_size_for_subgraph(&request.sg_name);
         let cost = |sels| {
             compile_cost_expr_for_doc(
@@ -334,8 +341,8 @@ impl DemandControlRuntime {
             )
         };
         let items = document.set(document.ops[0].set);
-        // an alias that's off costs nothing, so each one is costed on its own. The text has
-        // the aliases in order, one `_entities` field each
+        // An alias that's off costs nothing, so each one is priced on its own. The text has the
+        // aliases in order, one `_entities` field each.
         if let RequestKind::Entities(aliases) = &request.kind {
             if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
                 let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
@@ -392,17 +399,18 @@ fn entity_groups(
         if keys.is_empty() {
             return None;
         }
-        let found = out.len();
+        let groups_before = out.len();
         path_groups(
             doc,
             op.set,
             &keys,
-            &mut (Vec::new(), Vec::new()),
+            &mut ConditionGroup::default(),
             &mut out,
             0,
         );
-        if out.len() == found {
-            return None; // a path the client's text doesn't spell (a planner alias): always
+        // A path the client's text doesn't spell (a planner alias) is always there.
+        if out.len() == groups_before {
+            return None;
         }
     }
     let groups = crate::query_planner::planner::plan_nodes::any_of(out)?;
@@ -414,29 +422,34 @@ fn entity_groups(
     )
 }
 
-/// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`). A key the
-/// client's text doesn't have, like the planner's own `org` for a `@requires`, lives wherever its
-/// parent does, so it takes the parent's conditions. `false` when `set` has no `keys[0]` at all.
+/// How deep `path_groups` follows fragments and fields. Validation rejects fragment cycles,
+/// so this only keeps the walk bounded.
+const MAX_PATH_DEPTH: u32 = 256;
+
+/// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`). `on` holds
+/// the conditions of the selections the walk is in. A key the client's text doesn't have, like
+/// the planner's own `org` for a `@requires`, lives wherever its parent does, so it takes the
+/// parent's conditions. Returns false when `set` has no `keys[0]` at all. Past
+/// `MAX_PATH_DEPTH` it gives up and returns true, so the parent's conditions are used.
 fn path_groups<'d>(
     doc: &'d Doc<'d>,
     set: doc::Range,
     keys: &[&str],
-    on: &mut (Vec<String>, Vec<String>),
+    on: &mut ConditionGroup,
     out: &mut Vec<ConditionGroup>,
     depth: u32,
 ) -> bool {
-    // validated: no fragment cycles, but stay bounded anyway
-    if depth > 256 {
+    if depth > MAX_PATH_DEPTH {
         return true;
     }
     let mut found = false;
     for &sel in doc.set(set) {
-        let mark = (on.0.len(), on.1.len());
+        let mark = (on.include_if.len(), on.skip_if.len());
         let Some(conditions) = doc_conditions(doc, doc.sel_dirs(sel)) else {
             continue;
         };
-        on.0.extend(conditions.include_if);
-        on.1.extend(conditions.skip_if);
+        on.include_if.extend(conditions.include_if);
+        on.skip_if.extend(conditions.skip_if);
         match sel {
             doc::Sel::Field(i) => {
                 let f = &doc.fields[i as usize];
@@ -444,7 +457,10 @@ fn path_groups<'d>(
                     found = true;
                     let rest = &keys[1..];
                     if rest.is_empty() || !path_groups(doc, f.set, rest, on, out, depth + 1) {
-                        out.extend(ConditionGroup::new(on.0.clone(), on.1.clone()));
+                        out.extend(ConditionGroup::new(
+                            on.include_if.clone(),
+                            on.skip_if.clone(),
+                        ));
                     }
                 }
             }
@@ -458,8 +474,8 @@ fn path_groups<'d>(
                 }
             }
         }
-        on.0.truncate(mark.0);
-        on.1.truncate(mark.1);
+        on.include_if.truncate(mark.0);
+        on.skip_if.truncate(mark.1);
     }
     found
 }
@@ -474,7 +490,7 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
         .map(|&id| {
             program.conds[id as usize]
                 .iter()
-                .map(|&(var, wanted)| (CostVariable::from_program(program, var, false), wanted))
+                .map(|&(var, wanted)| (CostVariable::from_program(program, var), wanted))
                 .collect()
         })
         .collect();

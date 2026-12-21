@@ -1,7 +1,7 @@
 use crate::executor::execution::demand_control::CompiledActualCostPlan;
 use crate::executor::execution::demand_control::DemandControlEvaluation;
 use crate::executor::execution::demand_control::{
-    demand_control_definition_cost, gather, DocFields, DocFragments,
+    demand_control_definition_cost, gather, DocFields, DocFragments, SetLevel,
 };
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
 use crate::fast_exec::ExecutionProgram;
@@ -122,13 +122,14 @@ pub(crate) struct InputCost {
 }
 
 impl InputCost {
-    pub(crate) fn of(value: &DocValue, ty: &Ty, s: &SupergraphState) -> Self {
+    pub(crate) fn of(value: &DocValue, ty: &Ty, schema: &SupergraphState) -> Self {
         let mut cost = Self::default();
-        cost.add(value, ty, s);
+        cost.add(value, ty, schema);
         cost
     }
 
-    fn add(&mut self, value: &DocValue, ty: &Ty, s: &SupergraphState) {
+    /// Adds a literal's cost. A variable in it is priced per request, see `eval`.
+    fn add(&mut self, value: &DocValue, ty: &Ty, schema: &SupergraphState) {
         match value {
             DocValue::Var(name) => self.vars.push((name.to_string(), ty.into())),
             DocValue::List(items) => {
@@ -136,34 +137,32 @@ impl InputCost {
                     return;
                 };
                 for item in items {
-                    self.add(item, inner, s);
+                    self.add(item, inner, schema);
                 }
             }
             DocValue::Object(fields) => {
-                let Some(input) = input_object(ty, s) else {
+                let Some(input) = input_object(ty, schema) else {
                     return;
                 };
-                // every input object counts 1, on top of its fields' `@cost`
-                self.constant = self.constant.saturating_add(1);
+                self.constant = self.constant.saturating_add(INPUT_OBJECT_COST);
                 for (name, v) in fields {
-                    let Some(field) = input.fields.get(*name) else {
+                    let Some((weight, field_type)) = input_field(input, name) else {
                         continue;
                     };
-                    let weight = field.cost().map(|c| c.weight).unwrap_or(0);
                     self.constant = self.constant.saturating_add(weight);
-                    self.add(v, &field.field_type, s);
+                    self.add(v, field_type, schema);
                 }
             }
             _ => {}
         }
     }
 
-    pub(crate) fn eval(&self, s: &SupergraphState, variables: &Option<VariablesMap>) -> u64 {
+    pub(crate) fn eval(&self, schema: &SupergraphState, variables: &Option<VariablesMap>) -> u64 {
         self.vars.iter().fold(self.constant, |total, (name, ty)| {
             let cost = variables
                 .as_ref()
                 .and_then(|v| v.get(name))
-                .map(|json| estimate_variable_cost(json, ty, s))
+                .map(|json| json_input_cost(json, ty, schema))
                 .unwrap_or(0);
             total.saturating_add(cost)
         })
@@ -271,8 +270,8 @@ impl fmt::Display for CostExpr {
 fn write_atom(f: &mut fmt::Formatter<'_>, var: &CostVariable, wanted: bool) -> fmt::Result {
     match (var, wanted) {
         (CostVariable::Always, wanted) => write!(f, "{wanted}"),
-        (var, true) => write!(f, "${var}"),
-        (var, false) => write!(f, "!${var}"),
+        (var, true) => write!(f, "{var}"),
+        (var, false) => write!(f, "!{var}"),
     }
 }
 
@@ -405,7 +404,7 @@ impl CostVariable {
             .vars
             .iter()
             .position(|v| v.none_of.is_some() && &*v.name == name)?;
-        Some(Self::from_program(program, id as u16, false))
+        Some(Self::from_program(program, id as u16))
     }
 
     /// What `name` means in a condition: the router's variable of that name, else the client's.
@@ -413,7 +412,14 @@ impl CostVariable {
         Self::router_variable(program, name).unwrap_or_else(|| Self::Client(name.into()))
     }
 
-    pub(super) fn from_program(program: &ExecutionProgram, id: u16, defer_none: bool) -> Self {
+    /// The program's variable `id`, read the way the run reads it
+    pub(super) fn from_program(program: &ExecutionProgram, id: u16) -> Self {
+        Self::of_var(program, id, false)
+    }
+
+    /// The program's variable `id`. `in_defer_none` is set for an atom of a router variable
+    /// that reads deferred blocks' variables, where `null` defers.
+    fn of_var(program: &ExecutionProgram, id: u16, in_defer_none: bool) -> Self {
         let var = &program.vars[id as usize];
         if let Some(atoms) = &var.none_of {
             // An undeclared atom never matches either polarity in OperationRun.
@@ -423,11 +429,11 @@ impl CostVariable {
             return Self::NoneOf(
                 atoms
                     .iter()
-                    .map(|&(id, wanted)| (Self::from_program(program, id, var.defer_none), wanted))
+                    .map(|&(id, wanted)| (Self::of_var(program, id, var.defer_none), wanted))
                     .collect(),
             );
         }
-        if defer_none && program.blocks.iter().any(|b| b.var == Some(id)) {
+        if in_defer_none && program.blocks.iter().any(|b| b.var == Some(id)) {
             Self::Defer(var.name.clone())
         } else if var.default_bool == Some(true) {
             Self::DefaultTrue(var.name.clone())
@@ -450,81 +456,24 @@ impl CostVariable {
     }
 }
 
-#[test]
-fn defer_conditions_distinguish_null_from_missing_defaults() {
-    let default = CostVariable::DefaultTrue("d".into());
-    let defer = CostVariable::Defer("d".into());
-    for (json, expected) in [
-        ("{}", (true, true)),
-        (r#"{"d":null}"#, (false, true)),
-        (r#"{"d":false}"#, (false, false)),
-        (r#"{"d":true}"#, (true, true)),
-    ] {
-        let vars = Some(sonic_rs::from_str(json).unwrap());
-        assert_eq!(
-            (default.holds(&vars), defer.holds(&vars)),
-            expected,
-            "{json}"
-        );
-    }
-}
-
-#[test]
-fn conditions_display_without_a_condition_group() {
-    use CostVariable::{Always, Client, DefaultTrue, Defer, NoneOf};
-    let expr = |groups: Vec<CostGroup>| CostExpr::AnyOf {
-        groups,
-        expr: Box::new(CostExpr::Const(7)),
-    };
-    // `Always` is a literal, not a variable named `true`
-    let cond = CostExpr::Cond {
-        variable: Always,
-        if_true: Box::new(CostExpr::Const(1)),
-        if_false: Box::new(CostExpr::Const(0)),
-    };
-    assert_eq!(cond.to_string(), "(if true then 1 else 0)");
-    assert_eq!(expr(vec![]).to_string(), "(if false then 7 else 0)");
-    assert_eq!(
-        expr(vec![vec![(Always, true)], vec![(Always, false)]]).to_string(),
-        "(if true || false then 7 else 0)"
-    );
-    // includes before skips, a group is parenthesized only next to another one
-    let group = vec![
-        (Client("s".into()), false),
-        (DefaultTrue("d".into()), true),
-        (Defer("f".into()), true),
-    ];
-    assert_eq!(
-        expr(vec![group.clone()]).to_string(),
-        "(if $?d && $??f && !$s then 7 else 0)"
-    );
-    assert_eq!(
-        expr(vec![group, vec![(Client("a".into()), true)]]).to_string(),
-        "(if ($?d && $??f && !$s) || $a then 7 else 0)"
-    );
-    let none_of = NoneOf(vec![(Client("a".into()), true), (Client("b".into()), false)].into());
-    assert_eq!(
-        expr(vec![vec![(none_of, false)]]).to_string(),
-        "(if !$~+a,-b then 7 else 0)"
-    );
-}
-
+/// A condition variable as diagnostics print it: `$a`, `default($a)`, `defer($a)`,
+/// `noneOf($a, !$b)`, `true`
 impl fmt::Display for CostVariable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Client(name) => f.write_str(name),
-            Self::DefaultTrue(name) => write!(f, "?{name}"),
-            Self::Defer(name) => write!(f, "??{name}"),
+            Self::Client(name) => write!(f, "${name}"),
+            Self::DefaultTrue(name) => write!(f, "default(${name})"),
+            Self::Defer(name) => write!(f, "defer(${name})"),
             Self::Always => f.write_str("true"),
             Self::NoneOf(atoms) => {
-                f.write_str("~")?;
+                f.write_str("noneOf(")?;
                 for (i, (var, wanted)) in atoms.iter().enumerate() {
                     if i != 0 {
-                        f.write_str(",")?;
+                        f.write_str(", ")?;
                     }
-                    write!(f, "{}{var}", if *wanted { '+' } else { '-' })?;
+                    write_atom(f, var, *wanted)?;
                 }
-                Ok(())
+                f.write_str(")")
             }
         }
     }
@@ -624,8 +573,11 @@ fn eval_cost_expr(
     }
 }
 
+/// What a mutation costs on top of its fields
+const MUTATION_COST: u64 = 10;
+
 /// The cost formula of selections `sels` of a request text, read with the router's parser.
-/// A mutation adds 10.
+/// A mutation adds `MUTATION_COST`.
 pub(crate) fn compile_cost_expr_for_doc(
     program: &ExecutionProgram,
     doc: &Doc<'_>,
@@ -638,12 +590,12 @@ pub(crate) fn compile_cost_expr_for_doc(
     let walk = CostWalk {
         program,
         doc,
-        s: supergraph_state,
+        schema: supergraph_state,
         default_list_size,
     };
     let fields_expr = walk.set(&[sels], root_type_name, &Vec::new());
     if mutation {
-        CostExpr::add_nonzero(vec![CostExpr::Const(10), fields_expr])
+        CostExpr::add_nonzero(vec![CostExpr::Const(MUTATION_COST), fields_expr])
     } else {
         fields_expr
     }
@@ -652,7 +604,7 @@ pub(crate) fn compile_cost_expr_for_doc(
 struct CostWalk<'d> {
     program: &'d ExecutionProgram,
     doc: &'d Doc<'d>,
-    s: &'d SupergraphState<'d>,
+    schema: &'d SupergraphState<'d>,
     default_list_size: usize,
 }
 
@@ -670,27 +622,18 @@ impl<'d> CostWalk<'d> {
                 doc,
                 sels,
                 parent,
-                false,
+                SetLevel::Nested,
                 &always,
                 &mut fields,
                 &mut fragments,
                 &[],
             );
         }
-        // what costs, by the conditions it's under: one check per set of conditions
-        let mut by_when: Vec<(&ConditionGroup, Vec<CostExpr>)> = Vec::with_capacity(1);
-        let mut add = |when, expr| {
-            if matches!(expr, CostExpr::Const(0)) {
-                return;
-            }
-            match by_when.iter_mut().find(|(w, _)| *w == when) {
-                Some((_, exprs)) => exprs.push(expr),
-                None => by_when.push((when, vec![expr])),
-            }
-        };
-        // copies under different conditions are priced apart, each when it's on
+        // What costs something, with the conditions it's under
+        let mut priced: Vec<(&ConditionGroup, CostExpr)> = Vec::new();
+        // Copies of a field under different conditions are priced apart, each when it's on.
         for (_, copies) in &fields {
-            for (when, merged) in by_conditions(copies) {
+            for (when, merged) in by_conditions(copies.iter().map(|(when, f)| (when, *f))) {
                 let name = merged[0].name;
                 let own = overrides
                     .iter()
@@ -701,23 +644,28 @@ impl<'d> CostWalk<'d> {
                     .filter(|(path, _)| path.len() > 1 && path[0] == name)
                     .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
                     .collect();
-                add(when, self.field(&merged, parent, own, inherited));
+                priced.push((when, self.field(&merged, parent, own, inherited)));
             }
         }
-        // `... on T @include(if: $a)` goes to the subgraph as it is, costed only when on
+        // `... on T @include(if: $a)` goes to the subgraph as it is, priced only when it's on.
         for (ty, sets) in &fragments {
-            for (when, sets) in by_conditions(sets) {
-                add(when, self.set(&sets, ty, overrides));
+            for (when, sets) in by_conditions(sets.iter().map(|(when, set)| (when, *set))) {
+                priced.push((when, self.set(&sets, ty, overrides)));
             }
         }
-        let exprs = by_when
+        // One check per set of conditions
+        let priced = priced
+            .into_iter()
+            .filter(|(_, expr)| !matches!(expr, CostExpr::Const(0)));
+        let exprs = by_conditions(priced)
             .into_iter()
             .map(|(when, exprs)| apply_conditions(self.program, when, CostExpr::add_nonzero(exprs)))
             .collect();
         CostExpr::add_nonzero(exprs)
     }
 
-    /// `merged`: the copies of one response field, the first one's name and arguments count
+    /// The cost of one response field. `merged` holds its copies, and the first copy's name
+    /// and arguments are the ones that count.
     fn field(
         &self,
         merged: &[&'d DocField<'d>],
@@ -736,7 +684,7 @@ impl<'d> CostWalk<'d> {
         let args = doc.args(field.args);
         let arg = |name: &str| args.iter().find(|a| a.name == name).map(|a| &a.value);
         let field_def = self
-            .s
+            .schema
             .definitions
             .get(parent)
             .and_then(|def| def.fields().get(field.name));
@@ -754,9 +702,11 @@ impl<'d> CostWalk<'d> {
                 let Some(arg_type) = def.argument_type(a.name) else {
                     continue;
                 };
-                if is_input_object_typed(arg_type, self.s) {
+                if is_input_object_typed(arg_type, self.schema) {
                     base_parts.push(CostExpr::InputArgCost(InputCost::of(
-                        &a.value, arg_type, self.s,
+                        &a.value,
+                        arg_type,
+                        self.schema,
                     )));
                 }
             }
@@ -787,16 +737,10 @@ impl<'d> CostWalk<'d> {
             parent
         };
 
-        let return_type_cost = demand_control_definition_cost(self.s, return_type_name);
+        let return_type_cost = demand_control_definition_cost(self.schema, return_type_name);
         let child_sets: Vec<&[DocSel]> = merged.iter().map(|f| doc.set(f.set)).collect();
         let children_expr = self.set(&child_sets, return_type_name, &child_overrides);
-        let mut per_item = Vec::new();
-        if return_type_cost > 0 {
-            per_item.push(CostExpr::Const(return_type_cost));
-        }
-        if !matches!(children_expr, CostExpr::Const(0)) {
-            per_item.push(children_expr);
-        }
+        let per_item = per_item_terms(return_type_cost, children_expr);
         // base + list_size × (type_cost + child_cost)
         let Some(list_size) = own_list_size_expr else {
             base_parts.extend(per_item);
@@ -820,31 +764,40 @@ impl<'d> CostWalk<'d> {
                 DocSel::Inline(i) => doc.inlines[*i as usize].cond,
                 _ => None,
             })
-            .map(|ty| demand_control_definition_cost(self.s, ty))
+            .map(|ty| demand_control_definition_cost(self.schema, ty))
             .max()
             .unwrap_or(0);
         let children = self.set(&[sels], parent, &Vec::new());
-        let mut per_entity = Vec::new();
-        if entity_type_cost > 0 {
-            per_entity.push(CostExpr::Const(entity_type_cost));
-        }
-        if !matches!(children, CostExpr::Const(0)) {
-            per_entity.push(children);
-        }
+        let per_entity = per_item_terms(entity_type_cost, children);
         CostExpr::mul(entity_count, CostExpr::add_nonzero(per_entity))
     }
 }
 
 /// `items` grouped by their conditions, in the order they're first seen
-fn by_conditions<T: Copy>(items: &[(ConditionGroup, T)]) -> Vec<(&ConditionGroup, Vec<T>)> {
+fn by_conditions<'c, T>(
+    items: impl IntoIterator<Item = (&'c ConditionGroup, T)>,
+) -> Vec<(&'c ConditionGroup, Vec<T>)> {
     let mut out: Vec<(&ConditionGroup, Vec<T>)> = Vec::with_capacity(1);
     for (when, item) in items {
         match out.iter_mut().find(|(w, _)| *w == when) {
-            Some((_, group)) => group.push(*item),
-            None => out.push((when, vec![*item])),
+            Some((_, group)) => group.push(item),
+            None => out.push((when, vec![item])),
         }
     }
     out
+}
+
+/// What each item of a list costs, as the terms of a sum: its type's cost and its selections'.
+/// Terms that cost nothing are left out.
+fn per_item_terms(type_cost: u64, children: CostExpr) -> Vec<CostExpr> {
+    let mut terms = Vec::with_capacity(2);
+    if type_cost > 0 {
+        terms.push(CostExpr::Const(type_cost));
+    }
+    if !matches!(children, CostExpr::Const(0)) {
+        terms.push(children);
+    }
+    terms
 }
 
 /// `expr` under `when`, its variables read as the program defines them.
@@ -900,107 +853,102 @@ fn compile_cost_expr_for_list_size<'a>(
     }
 }
 
-/// A variable's value, priced by the variable's declared type
-fn estimate_variable_cost(
-    value: &Value,
-    value_type: &TypeNode,
-    supergraph_state: &SupergraphState,
-) -> u64 {
-    if value.is_null() {
-        return 0;
-    }
-    if let Some(array) = value.as_array() {
-        return match value_type.unwrap_non_null() {
-            TypeNode::List(inner) => array
-                .iter()
-                .map(|item| estimate_variable_cost(item, inner, supergraph_state))
-                .sum(),
-            _ => 0,
-        };
-    }
-    let (Some(object), TypeNode::Named(type_name)) =
-        (value.as_object(), value_type.unwrap_non_null())
-    else {
-        return 0;
-    };
-    let Some(input) = supergraph_state
-        .definitions
-        .get(type_name.as_str())
-        .filter(|d| d.kind == Kind::InputObject)
-    else {
-        return 0;
-    };
-    estimate_input_object_cost(object.iter(), input, |nested_value, nested_type| {
-        estimate_input_json_value_cost(nested_value, nested_type, supergraph_state)
-    })
-}
-
-/// A value inside an input object, priced by its field's type
-fn estimate_input_json_value_cost(
-    value: &Value,
-    value_type: &Ty,
-    supergraph_state: &SupergraphState,
-) -> u64 {
-    if value.is_null() {
-        return 0;
-    }
-    if let Some(array) = value.as_array() {
-        return match value_type.unwrap_non_null() {
-            Ty::List(inner) => array
-                .iter()
-                .map(|item| estimate_input_json_value_cost(item, inner, supergraph_state))
-                .sum(),
-            _ => 0,
-        };
-    }
-    // only an object has fields to price: look the type up only for one
-    let Some(object) = value.as_object() else {
-        return 0;
-    };
-    let Some(input) = input_object(value_type, supergraph_state) else {
-        return 0;
-    };
-    estimate_input_object_cost(object.iter(), input, |nested_value, nested_type| {
-        estimate_input_json_value_cost(nested_value, nested_type, supergraph_state)
-    })
-}
+/// Every input object costs this much, on top of its fields' `@cost(weight)`. So an input
+/// object without `@cost` directives still uses up budget, in proportion to the depth and
+/// breadth of the values passed in.
+const INPUT_OBJECT_COST: u64 = 1;
 
 /// The input object `ty` names, `None` for a list or anything else
 fn input_object<'d, 's>(
-    ty: &Ty,
-    supergraph_state: &'d SupergraphState<'s>,
+    ty: &impl InputType,
+    schema: &'d SupergraphState<'s>,
 ) -> Option<&'d SupergraphDefinition<'s>> {
-    let Ty::Named(type_name) = ty.unwrap_non_null() else {
-        return None;
-    };
-    supergraph_state
+    schema
         .definitions
-        .get(*type_name)
+        .get(ty.named()?)
         .filter(|d| d.kind == Kind::InputObject)
 }
 
-fn estimate_input_object_cost<'a, V, I, F>(
-    fields: I,
-    input_object: &SupergraphDefinition,
-    nested_cost: F,
-) -> u64
-where
-    V: 'a,
-    I: Iterator<Item = (&'a str, &'a V)>,
-    F: Fn(&V, &Ty) -> u64,
-{
-    fields
-        .filter_map(|(field_name, field_value)| {
-            let input_field = input_object.fields.get(field_name)?;
-            let field_cost = input_field.cost().map(|cost| cost.weight).unwrap_or(0);
-            Some(field_cost.saturating_add(nested_cost(field_value, &input_field.field_type)))
+/// An input object's field called `name`: its `@cost(weight)` and its type
+fn input_field<'d, 's>(
+    input: &'d SupergraphDefinition<'s>,
+    name: &str,
+) -> Option<(u64, &'d Ty<'s>)> {
+    let field = input.fields.get(name)?;
+    let weight = field.cost().map(|cost| cost.weight).unwrap_or(0);
+    Some((weight, &field.field_type))
+}
+
+/// The two ways an input type is written: a variable's declared type is a `TypeNode`, and an
+/// input object field's type is a `Ty`
+trait InputType {
+    /// The item type, when this is a list (null or not)
+    fn list_item(&self) -> Option<&Self>;
+    /// The named type, when this isn't a list (null or not)
+    fn named(&self) -> Option<&str>;
+}
+
+impl InputType for TypeNode {
+    fn list_item(&self) -> Option<&Self> {
+        match self.unwrap_non_null() {
+            TypeNode::List(item) => Some(item),
+            _ => None,
+        }
+    }
+
+    fn named(&self) -> Option<&str> {
+        match self.unwrap_non_null() {
+            TypeNode::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+impl InputType for Ty<'_> {
+    fn list_item(&self) -> Option<&Self> {
+        match self.unwrap_non_null() {
+            Ty::List(item) => Some(item),
+            _ => None,
+        }
+    }
+
+    fn named(&self) -> Option<&str> {
+        match self.unwrap_non_null() {
+            Ty::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// A variable's JSON value, priced by its type
+fn json_input_cost(value: &Value, ty: &impl InputType, schema: &SupergraphState) -> u64 {
+    if value.is_null() {
+        return 0;
+    }
+    if let Some(array) = value.as_array() {
+        let Some(item) = ty.list_item() else {
+            return 0;
+        };
+        return array
+            .iter()
+            .map(|item_value| json_input_cost(item_value, item, schema))
+            .sum();
+    }
+    // Only an object has fields to price, so the type is only looked up for one.
+    let Some(object) = value.as_object() else {
+        return 0;
+    };
+    let Some(input) = input_object(ty, schema) else {
+        return 0;
+    };
+    object
+        .iter()
+        .filter_map(|(name, field_value)| {
+            let (weight, field_type) = input_field(input, name)?;
+            Some(weight.saturating_add(json_input_cost(field_value, field_type, schema)))
         })
         .sum::<u64>()
-        // Every input object instance contributes a default cost of 1 in
-        // addition to any per-field `@cost(weight)` contributions, so an
-        // input object without `@cost` directives still consumes budget
-        // proportional to the depth/breadth of the values being passed in.
-        .saturating_add(1)
+        .saturating_add(INPUT_OBJECT_COST)
 }
 
 pub(crate) fn is_input_object_typed(value_type: &Ty, supergraph_state: &SupergraphState) -> bool {
@@ -1030,4 +978,68 @@ fn resolve_integer_from_json_value(value: &Value, path: &[String]) -> Option<u64
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defer_conditions_distinguish_null_from_missing_defaults() {
+        let default = CostVariable::DefaultTrue("d".into());
+        let defer = CostVariable::Defer("d".into());
+        for (json, expected) in [
+            ("{}", (true, true)),
+            (r#"{"d":null}"#, (false, true)),
+            (r#"{"d":false}"#, (false, false)),
+            (r#"{"d":true}"#, (true, true)),
+        ] {
+            let vars = Some(sonic_rs::from_str(json).unwrap());
+            assert_eq!(
+                (default.holds(&vars), defer.holds(&vars)),
+                expected,
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditions_display_without_a_condition_group() {
+        use CostVariable::{Always, Client, DefaultTrue, Defer, NoneOf};
+        let expr = |groups: Vec<CostGroup>| CostExpr::AnyOf {
+            groups,
+            expr: Box::new(CostExpr::Const(7)),
+        };
+        // `Always` is a literal, not a variable named `true`
+        let cond = CostExpr::Cond {
+            variable: Always,
+            if_true: Box::new(CostExpr::Const(1)),
+            if_false: Box::new(CostExpr::Const(0)),
+        };
+        assert_eq!(cond.to_string(), "(if true then 1 else 0)");
+        assert_eq!(expr(vec![]).to_string(), "(if false then 7 else 0)");
+        assert_eq!(
+            expr(vec![vec![(Always, true)], vec![(Always, false)]]).to_string(),
+            "(if true || false then 7 else 0)"
+        );
+        // includes before skips, a group is parenthesized only next to another one
+        let group = vec![
+            (Client("s".into()), false),
+            (DefaultTrue("d".into()), true),
+            (Defer("f".into()), true),
+        ];
+        assert_eq!(
+            expr(vec![group.clone()]).to_string(),
+            "(if default($d) && defer($f) && !$s then 7 else 0)"
+        );
+        assert_eq!(
+            expr(vec![group, vec![(Client("a".into()), true)]]).to_string(),
+            "(if (default($d) && defer($f) && !$s) || $a then 7 else 0)"
+        );
+        let none_of = NoneOf(vec![(Client("a".into()), true), (Client("b".into()), false)].into());
+        assert_eq!(
+            expr(vec![vec![(none_of, false)]]).to_string(),
+            "(if !noneOf($a, !$b) then 7 else 0)"
+        );
+    }
 }

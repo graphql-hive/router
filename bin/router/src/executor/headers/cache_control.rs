@@ -229,6 +229,24 @@ pub fn forbid(aggregator: &mut ResponseHeaderAggregator) {
     );
 }
 
+/// Turns the `Cache-Control` the subgraphs sent into `no-store`. Without one, it stays absent.
+pub fn force_no_store(aggregator: &mut ResponseHeaderAggregator) {
+    if aggregator
+        .entries
+        .contains_key(&http::header::CACHE_CONTROL)
+    {
+        set_no_store(aggregator);
+    }
+}
+
+fn set_no_store(aggregator: &mut ResponseHeaderAggregator) {
+    let value = NO_STORE_HEADER_VALUE.clone();
+    aggregator.entries.insert(
+        http::header::CACHE_CONTROL,
+        (HeaderAggregationStrategy::Last, vec![value]),
+    );
+}
+
 /// Collapse all accumulated `Cache-Control` header values in the aggregator into
 /// a single, restrictively merged value and write it back, replacing whatever was
 /// there before.
@@ -290,11 +308,7 @@ pub fn finalize(
     };
 
     if force_no_store {
-        let value = NO_STORE_HEADER_VALUE.clone();
-        aggregator.entries.insert(
-            http::header::CACHE_CONTROL,
-            (HeaderAggregationStrategy::Last, vec![value]),
-        );
+        set_no_store(aggregator);
         return;
     }
 

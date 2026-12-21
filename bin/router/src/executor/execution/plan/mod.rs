@@ -503,7 +503,7 @@ impl Executed<'_, '_> {
             );
         } else if !nulls.is_empty() {
             // finalized before writing (the plugins' end hooks), so without the writer's errors
-            cache_control::finalize(&mut self.response_headers, true, self.with_headers);
+            cache_control::force_no_store(&mut self.response_headers);
         }
         response_header_sink.store(self.response_headers);
         PlanExecutionOutput {
