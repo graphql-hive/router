@@ -1,11 +1,4 @@
-//! A `graphql-transport-ws` client whose every frame the test controls, for the cases
-//! [`TestRouter::ws`](super::TestRouter::ws) can't produce: it never answers a ping or a close
-//! frame on its own, so it can stay silent, misbehave, and see exactly how the router closes the
-//! connection.
-//!
-//! Reads panic after [`RawWebSocketClient::DEFAULT_WAIT`] or the bound set by
-//! [`RawWebSocketClient::with_wait`]. [`RawWebSocketClient::next_frame_within`] takes its own
-//! timeout and returns `None` when it expires.
+//! A `graphql-transport-ws` client that leaves ping and close replies to the test.
 
 use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
@@ -15,45 +8,14 @@ use ntex::{
     util::Either,
     ws,
 };
-
-/// A frame the router sent to a [`RawWebSocketClient`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum RawFrame {
-    Text(String),
-    Ping,
-    Pong,
-    /// A close frame, with its close code and reason when it has them.
-    Close {
-        code: Option<u16>,
-        reason: Option<String>,
-    },
-}
-
-impl From<ws::Frame> for RawFrame {
-    fn from(frame: ws::Frame) -> Self {
-        match frame {
-            ws::Frame::Text(text) => {
-                Self::Text(String::from_utf8(text.to_vec()).expect("text frames are utf-8"))
-            }
-            ws::Frame::Ping(_) => Self::Ping,
-            ws::Frame::Pong(_) => Self::Pong,
-            ws::Frame::Close(reason) => Self::Close {
-                code: reason.as_ref().map(|reason| reason.code.into()),
-                reason: reason.and_then(|reason| reason.description),
-            },
-            other => panic!("unexpected frame {other:?}"),
-        }
-    }
-}
+use tokio::time::timeout;
 
 /// How a connection ended, from [`RawWebSocketClient::until_close`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RawClose {
     /// The text frames the router sent before it closed the connection, in order.
     pub texts: Vec<String>,
-    /// The close code, or `None` when the connection ended without a close frame or the close
-    /// frame had no code.
-    pub code: Option<u16>,
+    pub code: u16,
     /// The close reason, when the close frame had one.
     pub reason: Option<String>,
 }
@@ -65,31 +27,20 @@ pub struct RawWebSocketClient {
 }
 
 impl RawWebSocketClient {
-    /// How long a read waits for the router before it fails the test.
-    pub const DEFAULT_WAIT: Duration = Duration::from_secs(5);
-
-    /// Opens a connection to the router at `addr` on `path`.
-    pub async fn connect(addr: SocketAddr, path: &str) -> Self {
-        let uri = format!("ws://{addr}{path}")
-            .parse()
-            .expect("a valid websocket url");
-        let (io, codec, _) =
-            tokio::time::timeout(Self::DEFAULT_WAIT, websocket_client::connect(&uri, None))
-                .await
-                .expect("the router did not accept the websocket connection in time")
-                .expect("failed to connect to the router")
-                .into_inner();
-        Self {
-            io,
-            codec,
-            wait: Self::DEFAULT_WAIT,
-        }
+    pub fn new(connection: ws::WsConnection<Sealed>, wait: Duration) -> Self {
+        let (io, codec, _) = connection.into_inner();
+        Self { io, codec, wait }
     }
 
-    /// Waits at most `wait` on every later read, instead of [`Self::DEFAULT_WAIT`].
-    pub fn with_wait(mut self, wait: Duration) -> Self {
-        self.wait = wait;
-        self
+    /// Opens a connection to a real server without [`TestRouter::ws`](super::TestRouter::ws).
+    pub async fn connect(addr: SocketAddr) -> Self {
+        let uri = format!("ws://{addr}/graphql").parse().unwrap();
+        let wait = Duration::from_secs(5);
+        let connection = timeout(wait, websocket_client::connect(&uri, None))
+            .await
+            .expect("the router did not accept the websocket connection in time")
+            .expect("failed to connect to the router");
+        Self::new(connection, wait)
     }
 
     /// Sends a frame.
@@ -100,41 +51,12 @@ impl RawWebSocketClient {
             .expect("failed to send a frame");
     }
 
-    /// Sends a text frame.
-    pub async fn send_text(&mut self, text: &str) {
-        self.send(ws::Message::Text(text.to_string().into())).await;
-    }
-
-    /// Sends `connection_init`, with `payload` (a JSON object) when given, without waiting for
-    /// the router's answer.
-    pub async fn send_init(&mut self, payload: Option<&str>) {
-        match payload {
-            Some(payload) => {
-                self.send_text(&format!(
-                    r#"{{"type":"connection_init","payload":{payload}}}"#
-                ))
-                .await
-            }
-            None => self.send_text(r#"{"type":"connection_init"}"#).await,
-        }
-    }
-
     /// Sends `connection_init` and reads frames up to the router's `connection_ack`.
     pub async fn init(&mut self) {
-        self.init_with(None).await;
-    }
-
-    /// Sends `connection_init` with `payload` (a JSON object) when given, and reads frames up to
-    /// the router's `connection_ack`. Returns the `connection_ack` message.
-    pub async fn init_with(&mut self, payload: Option<&str>) -> String {
-        self.send_init(payload).await;
-        loop {
-            match self.next_frame().await {
-                Some(RawFrame::Text(text)) if text.contains(r#""connection_ack""#) => return text,
-                Some(RawFrame::Ping | RawFrame::Pong) => continue,
-                other => panic!("expected connection_ack, got {other:?}"),
-            }
-        }
+        self.send(ws::Message::Text(r#"{"type":"connection_init"}"#.into()))
+            .await;
+        let ack = self.next_text().await;
+        assert!(ack.contains(r#""connection_ack""#), "{ack}");
     }
 
     /// Sends `subscribe` for `query` with the operation id `id`.
@@ -144,76 +66,72 @@ impl RawWebSocketClient {
             "type": "subscribe",
             "payload": { "query": query },
         });
-        self.send_text(&payload.to_string()).await;
-    }
-
-    /// Sends `complete` for the operation `id`.
-    pub async fn complete(&mut self, id: &str) {
-        self.send_text(&format!(r#"{{"type":"complete","id":"{id}"}}"#))
+        self.send(ws::Message::Text(payload.to_string().into()))
             .await;
     }
 
-    /// The next frame, or `None` once the connection is gone. Fails the test when nothing
-    /// arrives within the client's wait.
-    pub async fn next_frame(&mut self) -> Option<RawFrame> {
-        let wait = self.wait;
-        self.next_frame_within(wait)
-            .await
-            .unwrap_or_else(|| panic!("the router sent nothing within {wait:?}"))
-    }
-
-    /// The next frame within `wait`: `None` when nothing arrived in time, `Some(None)` once the
-    /// connection is gone. For asserting that the router stays quiet.
-    pub async fn next_frame_within(&mut self, wait: Duration) -> Option<Option<RawFrame>> {
-        let received = tokio::time::timeout(wait, self.io.recv(&self.codec))
-            .await
-            .ok()?;
-        match received {
-            Ok(frame) => Some(frame.map(RawFrame::from)),
-            Err(Either::Right(err)) if err.kind() == ErrorKind::ConnectionReset => Some(None),
+    async fn recv(&mut self) -> Option<ws::Frame> {
+        match self.io.recv(&self.codec).await {
+            Ok(frame) => frame,
+            Err(Either::Right(err)) if err.kind() == ErrorKind::ConnectionReset => None,
             Err(err) => panic!("failed to read a websocket frame: {err:?}"),
         }
     }
 
+    /// The next frame, or `None` once the connection is gone. Fails the test when nothing
+    /// arrives within the client's wait.
+    pub async fn next_frame(&mut self) -> Option<ws::Frame> {
+        timeout(self.wait, self.recv())
+            .await
+            .expect("the router sent nothing in time")
+    }
+
+    /// Fails if the router sends a frame or disconnects during `wait`.
+    pub async fn assert_silent_for(&mut self, wait: Duration) {
+        timeout(wait, self.recv())
+            .await
+            .expect_err("expected the connection to stay open and silent");
+    }
+
     /// The next text frame, skipping pings and pongs. Fails the test on anything else.
     pub async fn next_text(&mut self) -> String {
-        loop {
-            match self.next_frame().await {
-                Some(RawFrame::Text(text)) => return text,
-                Some(RawFrame::Ping | RawFrame::Pong) => continue,
-                other => panic!("expected a text frame, got {other:?}"),
+        timeout(self.wait, async {
+            loop {
+                match self.recv().await {
+                    Some(ws::Frame::Text(text)) => {
+                        return String::from_utf8(text.to_vec()).unwrap()
+                    }
+                    Some(ws::Frame::Ping(_) | ws::Frame::Pong(_)) => continue,
+                    other => panic!("expected a text frame, got {other:?}"),
+                }
             }
-        }
+        })
+        .await
+        .expect("the router did not send a text frame in time")
     }
 
-    /// Reads frames until the router closes the connection, keeping the text frames.
+    /// Reads frames until the router sends a close code, keeping the text frames.
     pub async fn until_close(&mut self) -> RawClose {
-        let mut texts = Vec::new();
-        loop {
-            match self.next_frame().await {
-                Some(RawFrame::Text(text)) => texts.push(text),
-                Some(RawFrame::Ping | RawFrame::Pong) => continue,
-                Some(RawFrame::Close { code, reason }) => {
-                    return RawClose {
-                        texts,
-                        code,
-                        reason,
+        timeout(self.wait, async {
+            let mut texts = Vec::new();
+            loop {
+                match self.recv().await {
+                    Some(ws::Frame::Text(text)) => {
+                        texts.push(String::from_utf8(text.to_vec()).unwrap())
                     }
-                }
-                None => {
-                    return RawClose {
-                        texts,
-                        code: None,
-                        reason: None,
+                    Some(ws::Frame::Ping(_) | ws::Frame::Pong(_)) => continue,
+                    Some(ws::Frame::Close(Some(reason))) => {
+                        return RawClose {
+                            texts,
+                            code: reason.code.into(),
+                            reason: reason.description,
+                        }
                     }
+                    other => panic!("expected a close code, got {other:?}"),
                 }
             }
-        }
-    }
-
-    /// Reads frames until the router closes the connection. Returns the close code, or `None`
-    /// when the connection ended without a close frame or the frame had no code.
-    pub async fn close_code(&mut self) -> Option<u16> {
-        self.until_close().await.code
+        })
+        .await
+        .expect("the router did not send a close frame in time")
     }
 }

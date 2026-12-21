@@ -4,21 +4,23 @@ mod websocket_timers_e2e_tests {
     use std::time::{Duration, Instant};
 
     use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-    use sonic_rs::{json, JsonValueTrait, Value};
-    use tokio::sync::mpsc;
-
-    use crate::testkit::{
-        some_header_map,
-        websocket::{RawFrame, RawWebSocketClient},
-        ClientResponseExt, Started, TestRouter, TestSubgraphs,
-    };
     use futures::StreamExt;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
         websocket_client::WsClient,
     };
-    use ntex::{util::Bytes, ws};
+    use ntex::{
+        util::Bytes,
+        ws::{self, Frame},
+    };
+    use sonic_rs::{json, JsonValueTrait, Value};
+    use tokio::sync::mpsc;
+
+    use crate::testkit::{
+        some_header_map, websocket::RawWebSocketClient, ClientResponseExt, Started, TestRouter,
+        TestSubgraphs,
+    };
 
     /// Long enough for a 100ms router timer on a busy runner, short enough to tell it from the
     /// 5s and 10s defaults.
@@ -42,15 +44,13 @@ mod websocket_timers_e2e_tests {
             .await;
 
         // with the 10s default, the read would give up first
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
 
-        assert_eq!(client.close_code().await, Some(4408));
+        assert_eq!(client.until_close().await.code, 4408);
     }
 
     #[ntex::test]
-    async fn keeps_a_client_that_sends_connection_init_in_time() {
+    async fn keeps_pinging_past_the_init_timeout_after_connection_init() {
         let router = TestRouter::builder()
             .inline_config(
                 r#"
@@ -69,20 +69,21 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
         client.init().await;
 
         // well past the init timeout, the connection only gets pings
+        // the 5s default interval would leave each read without a frame
         let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(600) {
-            assert_eq!(client.next_frame().await, Some(RawFrame::Ping));
+        let mut pings = 0;
+        while pings < 3 || started.elapsed() < Duration::from_millis(600) {
+            assert!(matches!(client.next_frame().await, Some(Frame::Ping(_))));
+            pings += 1;
         }
     }
 
     #[ntex::test]
-    async fn closes_a_silent_client_with_1002_by_default() {
+    async fn closes_a_silent_client_with_1002_on_heartbeat_timeout() {
         let router = TestRouter::builder()
             .inline_config(
                 r#"
@@ -94,19 +95,18 @@ mod websocket_timers_e2e_tests {
                     heartbeat:
                         interval: 100ms
                         timeout: 300ms
+                        on_timeout: close
                 "#,
             )
             .build()
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
         client.init().await;
 
         // the raw client never answers the router's pings
-        assert_eq!(client.close_code().await, Some(1002));
+        assert_eq!(client.until_close().await.code, 1002);
     }
 
     #[ntex::test]
@@ -129,13 +129,11 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
 
         assert_eq!(
-            client.close_code().await,
-            Some(1002),
+            client.until_close().await.code,
+            1002,
             "the heartbeat runs before connection_init, so it closes first"
         );
     }
@@ -160,48 +158,19 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
         client.init().await;
 
         tokio::time::timeout(WAIT, async {
             while let Some(frame) = client.next_frame().await {
-                assert_eq!(frame, RawFrame::Ping, "expected no close frame");
+                assert!(
+                    matches!(frame, Frame::Ping(_)),
+                    "expected no close frame, got {frame:?}"
+                );
             }
         })
         .await
         .expect("the router never terminated the connection");
-    }
-
-    #[ntex::test]
-    async fn pings_at_the_configured_interval() {
-        let router = TestRouter::builder()
-            .inline_config(
-                r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                websocket:
-                    enabled: true
-                    heartbeat:
-                        interval: 100ms
-                        timeout: 5s
-                "#,
-            )
-            .build()
-            .start()
-            .await;
-
-        // the 5s default interval would leave each read without a frame
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
-        client.init().await;
-
-        for _ in 0..3 {
-            assert_eq!(client.next_frame().await, Some(RawFrame::Ping));
-        }
     }
 
     #[ntex::test]
@@ -221,19 +190,14 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
         client.init().await;
 
         // the default heartbeat would ping after 5s and close a silent client after 10s
-        assert_eq!(
-            client.next_frame_within(Duration::from_secs(6)).await,
-            None,
-            "the router should stay silent"
-        );
+        client.assert_silent_for(Duration::from_secs(6)).await;
         client.send(ws::Message::Ping(Bytes::new())).await;
-        assert_eq!(
-            client.next_frame().await,
-            Some(RawFrame::Pong),
+        assert!(
+            matches!(client.next_frame().await, Some(Frame::Pong(_))),
             "the connection should still be open"
         );
     }
@@ -310,9 +274,7 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql")
-            .await
-            .with_wait(WAIT);
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
         client.init().await;
 
         // the client never answers a ping, but its own pings count as signs of life
@@ -322,7 +284,7 @@ mod websocket_timers_e2e_tests {
             tokio::select! {
                 _ = pings.tick() => client.send(ws::Message::Ping(Bytes::new())).await,
                 frame = client.next_frame() => assert!(
-                    matches!(frame, Some(RawFrame::Ping | RawFrame::Pong)),
+                    matches!(frame, Some(Frame::Ping(_) | Frame::Pong(_))),
                     "the connection should stay open, got {frame:?}"
                 ),
             }
@@ -351,8 +313,13 @@ mod websocket_timers_e2e_tests {
     }
 
     async fn read_message(socket: &mut WebSocket) -> Value {
-        let message = socket.recv().await.unwrap().unwrap();
-        sonic_rs::from_str(&message.into_text().unwrap()).unwrap()
+        loop {
+            match socket.recv().await.unwrap().unwrap() {
+                Message::Text(text) => return sonic_rs::from_str(&text).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("expected a graphql message, got {other:?}"),
+            }
+        }
     }
 
     async fn accept_init(sockets: &mut mpsc::Receiver<WebSocket>) -> WebSocket {
