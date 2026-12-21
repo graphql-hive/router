@@ -248,20 +248,15 @@ impl DemandControlRuntime {
         for (i, request) in program.requests.iter().enumerate() {
             // the request's operation, read back from its `{"query":"…","variables":{` head
             let Some((_, text)) = body_query(&request.body_prefix) else {
+                nodes.push(unreadable_request(request, "no query in the body"));
                 continue;
             };
             let Ok(document) = doc::parse_printed(&text) else {
-                // our own text should always read back; if it doesn't, price the fetch out
-                // of reach instead of letting it through for free
-                debug_assert!(false, "subgraph request text doesn't parse: {text}");
-                tracing::error!(text = %text, "demand control can't read a subgraph request");
-                nodes.push(FormulaPlanNode::Fetch(FormulaFetchNode {
-                    service_name: request.sg_name.to_string(),
-                    estimated_expr: CostExpr::Const(u64::MAX),
-                }));
+                nodes.push(unreadable_request(request, &text));
                 continue;
             };
             let Some(op) = document.ops.first() else {
+                nodes.push(unreadable_request(request, &text));
                 continue;
             };
             let kind = match op.kind {
@@ -352,6 +347,23 @@ impl DemandControlRuntime {
         }
         when_cost(program, &request.when, cost(items))
     }
+}
+
+/// A request whose operation demand control can't read back. We print that text ourselves, so
+/// this shouldn't happen. If it does, the request gets a cost no budget allows, so it can't go
+/// out for free.
+#[cold]
+fn unreadable_request(request: &RequestTemplate, text: &str) -> FormulaPlanNode {
+    tracing::error!(
+        target: targets::DEMAND_CONTROL,
+        subgraph_name = %request.sg_name,
+        text,
+        "demand control can't read a subgraph request, pricing it out of reach"
+    );
+    FormulaPlanNode::Fetch(FormulaFetchNode {
+        service_name: request.sg_name.to_string(),
+        estimated_expr: CostExpr::Const(u64::MAX),
+    })
 }
 
 /// When entities of `aliases` can be there at all: any way the client's operation reaches one of
@@ -523,6 +535,54 @@ type Node @join__type(graph: A) { id: ID next: Node }
         let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
         // node and 56 nexts, one each
         assert_eq!(cost.estimated_cost, 57);
+    }
+
+    // a request whose text can't be read back is priced out of reach, whichever way reading it
+    // fails
+    #[test]
+    fn unreadable_request_is_priced_out_of_reach() {
+        let parsed = Parsed::new("{ amount }".into()).unwrap();
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let input = PlanningInput {
+            parsed: &parsed,
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer: false,
+        };
+        let state = SupergraphState::new(&crate::sdl::parse(SDL).unwrap());
+        let config: DemandControlConfig = sonic_rs::from_str(
+            r#"{"enabled":true,"operation_cost":{"max":10,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
+        )
+        .unwrap();
+        let runtime =
+            DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
+        let bodies: [&[u8]; 3] = [
+            // no query at all
+            br#"{"variables":{"#,
+            // a query that doesn't parse
+            br#"{"query":"{ amount","variables":{"#,
+            // a document with no operation in it
+            br#"{"query":"fragment F on Query { amount }","variables":{"#,
+        ];
+        for body in bodies {
+            let mut program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+            let requests = &mut Arc::get_mut(&mut program).unwrap().requests;
+            assert_eq!(requests.len(), 1);
+            requests[0].body_prefix = body.into();
+            let plan = runtime.compile_program(&program, parsed.doc(), None, "Query", &state);
+            let variables = CoerceVariablesPayload {
+                variables_map: None,
+            };
+            let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
+            assert_eq!(
+                cost.estimated_cost,
+                u64::MAX,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     /// The estimated cost of `query` on `sdl` for each of `variables`
