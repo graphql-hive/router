@@ -697,6 +697,9 @@ async fn handle_text_frame(
 
                   match shared_response {
                       SharedRouterResponse::Single(response) => {
+                          if let Some(close) = close_for_status(close_on_retryable_error, &id, response.status) {
+                              return Some(close);
+                          }
                           let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
                           Some(ServerMessage::complete(&id))
                       }
@@ -878,6 +881,19 @@ fn retryable_close_frame(
     Some(close.into())
 }
 
+fn close_for_status(
+    close_on_retryable_error: bool,
+    id: &str,
+    status: http::StatusCode,
+) -> Option<ws::Message> {
+    retryable_close_frame(
+        close_on_retryable_error,
+        RetryableClose::from_status(status),
+        id,
+        Some(status.as_str()),
+    )
+}
+
 /// Sends a response that a plugin or coprocessor ended the operation with as the
 /// operation's only result.
 ///
@@ -889,13 +905,7 @@ async fn forward_early_response(
     mut response: HttpResponse,
     close_on_retryable_error: bool,
 ) -> Option<ws::Message> {
-    let status = response.status();
-    if let Some(close) = retryable_close_frame(
-        close_on_retryable_error,
-        RetryableClose::from_status(status),
-        id,
-        Some(status.as_str()),
-    ) {
+    if let Some(close) = close_for_status(close_on_retryable_error, id, response.status()) {
         return Some(close);
     }
 
