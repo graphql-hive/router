@@ -292,7 +292,7 @@ pub(crate) const MAX_DEPTH: u32 = 50;
 const MAX_PRINTED_DEPTH: u32 = 512;
 
 struct Parser<'a> {
-    lx: Lex<'a>,
+    lexer: Lex<'a>,
     values: ValueReader,
     doc: Doc<'a>,
     stack: Vec<Sel>,
@@ -360,7 +360,7 @@ pub fn parse_with_limit(src: &str, max_tokens: u32) -> Result<Doc<'_>, ParseErro
 
 fn parse_inner(src: &str, max_tokens: u32, max_depth: u32) -> Result<Doc<'_>, ParseError> {
     let mut p = Parser {
-        lx: Lex::with_limit(src, max_tokens),
+        lexer: Lex::with_limit(src, max_tokens),
         values: ValueReader::new(max_depth),
         doc: Doc {
             src,
@@ -371,58 +371,58 @@ fn parse_inner(src: &str, max_tokens: u32, max_depth: u32) -> Result<Doc<'_>, Pa
     let done = p.document();
     p.doc.decoded = p.values.decoded;
     // past the limit the rest reads as the end of the text, so it may even look complete
-    if p.lx.over_limit {
+    if p.lexer.over_limit {
         let message = "token limit exceeded".to_string();
-        return Err(ParseError::at(src, p.lx.start, message, true));
+        return Err(ParseError::at(src, p.lexer.start, message, true));
     }
     match done {
         Ok(()) => Ok(p.doc),
-        Err(message) => Err(ParseError::at(src, p.lx.start, message, false)),
+        Err(message) => Err(ParseError::at(src, p.lexer.start, message, false)),
     }
 }
 
 impl<'a> Parser<'a> {
     fn document(&mut self) -> Result<(), String> {
-        if self.lx.tk == Tk::Eof {
-            return Err(self.lx.err("expected an operation or a fragment"));
+        if self.lexer.tk == Tk::Eof {
+            return Err(self.lexer.err("expected an operation or a fragment"));
         }
-        while self.lx.tk != Tk::Eof {
+        while self.lexer.tk != Tk::Eof {
             self.definition()?;
         }
         Ok(())
     }
 
     fn at(&self) -> u32 {
-        self.lx.start as u32
+        self.lexer.start as u32
     }
 
     fn open(&mut self, c: u8) -> Result<(), String> {
-        self.values.open(&mut self.lx, c)
+        self.values.open(&mut self.lexer, c)
     }
 
     fn close(&mut self, c: u8) -> Result<(), String> {
-        self.values.close(&mut self.lx, c)
+        self.values.close(&mut self.lexer, c)
     }
 
     fn definition(&mut self) -> Result<(), String> {
-        if self.lx.tk == Tk::P(b'{') {
+        if self.lexer.tk == Tk::P(b'{') {
             let pos = self.at();
             let set = self.selection_set()?;
             self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
             return Ok(());
         }
-        let kind = match self.lx.text() {
-            _ if self.lx.tk != Tk::Name => return Err(self.lx.err("expected a definition")),
+        let kind = match self.lexer.text() {
+            _ if self.lexer.tk != Tk::Name => return Err(self.lexer.err("expected a definition")),
             "query" => OpKind::Query,
             "mutation" => OpKind::Mutation,
             "subscription" => OpKind::Subscription,
             "fragment" => return self.fragment(),
-            _ => return Err(self.lx.err("expected a definition")),
+            _ => return Err(self.lexer.err("expected a definition")),
         };
         let pos = self.at();
-        self.lx.bump();
-        let name = if self.lx.tk == Tk::Name {
-            Some(self.lx.name()?)
+        self.lexer.bump();
+        let name = if self.lexer.tk == Tk::Name {
+            Some(self.lexer.name()?)
         } else {
             None
         };
@@ -455,13 +455,13 @@ impl<'a> Parser<'a> {
 
     fn fragment(&mut self) -> Result<(), String> {
         let pos = self.at();
-        self.lx.bump();
-        let name = self.lx.name()?;
-        if !self.lx.is("on") {
-            return Err(self.lx.err("expected 'on'"));
+        self.lexer.bump();
+        let name = self.lexer.name()?;
+        if !self.lexer.is("on") {
+            return Err(self.lexer.err("expected 'on'"));
         }
-        self.lx.bump();
-        let cond = self.lx.name()?;
+        self.lexer.bump();
+        let cond = self.lexer.name()?;
         let dirs = self.directives()?;
         let set = self.selection_set()?;
         self.doc.defs.push(Def::Frag(self.doc.frags.len() as u32));
@@ -477,24 +477,24 @@ impl<'a> Parser<'a> {
 
     fn var_defs(&mut self) -> Result<Range, String> {
         let start = self.doc.vars.len() as u32;
-        if self.lx.tk != Tk::P(b'(') {
+        if self.lexer.tk != Tk::P(b'(') {
             return Ok((start, start));
         }
         self.open(b'(')?;
         loop {
             let pos = self.at();
             // a description means nothing to validation
-            if self.lx.tk == Tk::Str {
-                self.values.description(&mut self.lx)?;
+            if self.lexer.tk == Tk::Str {
+                self.values.description(&mut self.lexer)?;
             }
             let dollar = self.at();
-            self.lx.expect(b'$')?;
-            let name = self.lx.name()?;
-            self.lx.expect(b':')?;
-            let ty = self.values.ty(&mut self.lx)?;
-            let default = if self.lx.tk == Tk::P(b'=') {
-                self.lx.bump();
-                Some(self.values.value(&mut self.lx, true)?)
+            self.lexer.expect(b'$')?;
+            let name = self.lexer.name()?;
+            self.lexer.expect(b':')?;
+            let ty = self.values.ty(&mut self.lexer)?;
+            let default = if self.lexer.tk == Tk::P(b'=') {
+                self.lexer.bump();
+                Some(self.values.value(&mut self.lexer, true)?)
             } else {
                 None
             };
@@ -503,9 +503,9 @@ impl<'a> Parser<'a> {
                 name,
                 ty,
                 default,
-                span: (dollar, self.lx.prev_end() as u32),
+                span: (dollar, self.lexer.prev_end() as u32),
             });
-            if self.lx.tk == Tk::P(b')') {
+            if self.lexer.tk == Tk::P(b')') {
                 break;
             }
         }
@@ -521,10 +521,10 @@ impl<'a> Parser<'a> {
     fn directives_spanned(&mut self) -> Result<(Range, Range), String> {
         let start = self.doc.dirs.len() as u32;
         let text_start = self.at();
-        while self.lx.tk == Tk::P(b'@') {
+        while self.lexer.tk == Tk::P(b'@') {
             let pos = self.at();
-            self.lx.bump();
-            let name = self.lx.name()?;
+            self.lexer.bump();
+            let name = self.lexer.name()?;
             let args = self.arguments()?;
             self.doc.dirs.push(Dir { pos, name, args });
         }
@@ -532,23 +532,23 @@ impl<'a> Parser<'a> {
         let text_end = if end == start {
             text_start
         } else {
-            self.lx.prev_end() as u32
+            self.lexer.prev_end() as u32
         };
         Ok(((start, end), (text_start, text_end)))
     }
 
     fn arguments(&mut self) -> Result<Range, String> {
         let start = self.doc.args.len() as u32;
-        if self.lx.tk != Tk::P(b'(') {
+        if self.lexer.tk != Tk::P(b'(') {
             return Ok((start, start));
         }
         self.open(b'(')?;
         loop {
-            let name = self.lx.name()?;
-            self.lx.expect(b':')?;
-            let value = self.values.value(&mut self.lx, false)?;
+            let name = self.lexer.name()?;
+            self.lexer.expect(b':')?;
+            let value = self.values.value(&mut self.lexer, false)?;
             self.doc.args.push(Arg { name, value });
-            if self.lx.tk == Tk::P(b')') {
+            if self.lexer.tk == Tk::P(b')') {
                 break;
             }
         }
@@ -561,7 +561,7 @@ impl<'a> Parser<'a> {
         let mark = self.stack.len();
         loop {
             self.selection()?;
-            if self.lx.tk == Tk::P(b'}') {
+            if self.lexer.tk == Tk::P(b'}') {
                 break;
             }
         }
@@ -572,22 +572,22 @@ impl<'a> Parser<'a> {
     }
 
     fn selection(&mut self) -> Result<(), String> {
-        if self.lx.tk == Tk::Name {
+        if self.lexer.tk == Tk::Name {
             return self.field();
         }
-        if self.lx.tk != Tk::Spread {
-            return Err(self.lx.err("expected a selection"));
+        if self.lexer.tk != Tk::Spread {
+            return Err(self.lexer.err("expected a selection"));
         }
-        self.lx.bump();
+        self.lexer.bump();
         let pos = self.at();
-        let cond = if self.lx.is("on") {
-            self.lx.bump();
-            Some(self.lx.name()?)
+        let cond = if self.lexer.is("on") {
+            self.lexer.bump();
+            Some(self.lexer.name()?)
         } else {
             None
         };
-        if cond.is_none() && self.lx.tk == Tk::Name {
-            let name = self.lx.name()?;
+        if cond.is_none() && self.lexer.tk == Tk::Name {
+            let name = self.lexer.name()?;
             let (dirs, dirs_span) = self.directives_spanned()?;
             self.stack.push(Sel::Spread(self.doc.spreads.len() as u32));
             self.doc.spreads.push(Spread {
@@ -613,22 +613,22 @@ impl<'a> Parser<'a> {
 
     fn field(&mut self) -> Result<(), String> {
         let pos = self.at();
-        let first = self.lx.name()?;
-        let (alias, name) = if self.lx.tk == Tk::P(b':') {
-            self.lx.bump();
-            (Some(first), self.lx.name()?)
+        let first = self.lexer.name()?;
+        let (alias, name) = if self.lexer.tk == Tk::P(b':') {
+            self.lexer.bump();
+            (Some(first), self.lexer.name()?)
         } else {
             (None, first)
         };
         let args_start = self.at();
         let args = self.arguments()?;
-        let args_span = if args.0 == args.1 && self.lx.start as u32 == args_start {
+        let args_span = if args.0 == args.1 && self.lexer.start as u32 == args_start {
             (0, 0)
         } else {
-            (args_start, self.lx.prev_end() as u32)
+            (args_start, self.lexer.prev_end() as u32)
         };
         let (dirs, dirs_span) = self.directives_spanned()?;
-        let set = if self.lx.tk == Tk::P(b'{') {
+        let set = if self.lexer.tk == Tk::P(b'{') {
             self.selection_set()?
         } else {
             (0, 0)
@@ -658,8 +658,8 @@ impl ValueReader {
     }
 
     #[inline]
-    pub fn open(&mut self, lx: &mut Lex<'_>, c: u8) -> Result<(), String> {
-        lx.expect(c)?;
+    pub fn open(&mut self, lexer: &mut Lex<'_>, c: u8) -> Result<(), String> {
+        lexer.expect(c)?;
         self.depth += 1;
         if self.depth > self.max_depth {
             return Err("recursion limit exceeded".into());
@@ -668,98 +668,103 @@ impl ValueReader {
     }
 
     #[inline]
-    pub fn close(&mut self, lx: &mut Lex<'_>, c: u8) -> Result<(), String> {
-        lx.expect(c)?;
+    pub fn close(&mut self, lexer: &mut Lex<'_>, c: u8) -> Result<(), String> {
+        lexer.expect(c)?;
         self.depth -= 1;
         Ok(())
     }
 
     /// A string nothing reads back, checked like any other
     #[inline]
-    pub fn description<'a>(&mut self, lx: &mut Lex<'a>) -> Result<&'a str, String> {
-        let raw = &lx.src[lx.start..lx.end];
-        crate::check_string(raw).map_err(|e| lx.err(e))?;
-        lx.bump();
+    pub fn description<'a>(&mut self, lexer: &mut Lex<'a>) -> Result<&'a str, String> {
+        let raw = &lexer.src[lexer.start..lexer.end];
+        crate::check_string(raw).map_err(|e| lexer.err(e))?;
+        lexer.bump();
         Ok(raw)
     }
 
     /// A string value: its raw token, and its text in `decoded` when that isn't a slice of it
     #[inline]
-    fn string<'a>(&mut self, lx: &mut Lex<'a>) -> Result<&'a str, String> {
-        let raw = &lx.src[lx.start..lx.end];
-        let text = crate::decode(raw).map_err(|e| lx.err(e))?;
+    fn string<'a>(&mut self, lexer: &mut Lex<'a>) -> Result<&'a str, String> {
+        let raw = &lexer.src[lexer.start..lexer.end];
+        let text = crate::decode(raw).map_err(|e| lexer.err(e))?;
         if let std::borrow::Cow::Owned(text) = text {
-            self.decoded.push((lx.start as u32, text.into_boxed_str()));
+            self.decoded
+                .push((lexer.start as u32, text.into_boxed_str()));
         }
-        lx.bump();
+        lexer.bump();
         Ok(raw)
     }
 
     #[inline]
-    pub fn ty<'a>(&mut self, lx: &mut Lex<'a>) -> Result<Ty<'a>, String> {
-        let t = if lx.tk == Tk::P(b'[') {
-            self.open(lx, b'[')?;
-            let t = self.ty(lx)?;
-            self.close(lx, b']')?;
+    pub fn ty<'a>(&mut self, lexer: &mut Lex<'a>) -> Result<Ty<'a>, String> {
+        let t = if lexer.tk == Tk::P(b'[') {
+            self.open(lexer, b'[')?;
+            let t = self.ty(lexer)?;
+            self.close(lexer, b']')?;
             Ty::List(Box::new(t))
         } else {
-            Ty::Named(lx.name()?)
+            Ty::Named(lexer.name()?)
         };
-        if lx.tk != Tk::P(b'!') {
+        if lexer.tk != Tk::P(b'!') {
             return Ok(t);
         }
-        lx.bump();
+        lexer.bump();
         Ok(Ty::NonNull(Box::new(t)))
     }
 
     /// A value, without variables when `const_only`
     #[inline]
-    pub fn value<'a>(&mut self, lx: &mut Lex<'a>, const_only: bool) -> Result<Value<'a>, String> {
-        match lx.tk {
+    pub fn value<'a>(
+        &mut self,
+        lexer: &mut Lex<'a>,
+        const_only: bool,
+    ) -> Result<Value<'a>, String> {
+        match lexer.tk {
             Tk::Name => {
-                let v = match lx.text() {
+                let v = match lexer.text() {
                     "true" => Value::Bool(true),
                     "false" => Value::Bool(false),
                     "null" => Value::Null,
                     t => Value::Enum(t),
                 };
-                lx.bump();
+                lexer.bump();
                 Ok(v)
             }
             Tk::Num => {
-                let v = number(lx.text()).ok_or_else(|| lx.err("bad number"))?;
-                lx.bump();
+                let v = number(lexer.text()).ok_or_else(|| lexer.err("bad number"))?;
+                lexer.bump();
                 Ok(v)
             }
-            Tk::Str => Ok(Value::Str(self.string(lx)?)),
+            Tk::Str => Ok(Value::Str(self.string(lexer)?)),
             Tk::P(b'$') if !const_only => {
-                lx.bump();
-                Ok(Value::Var(lx.name()?))
+                lexer.bump();
+                Ok(Value::Var(lexer.name()?))
             }
             Tk::P(b'[') => {
-                self.open(lx, b'[')?;
+                self.open(lexer, b'[')?;
                 let mut items = Vec::new();
-                while lx.tk != Tk::P(b']') {
-                    if lx.tk == Tk::Eof {
-                        return Err(lx.err("expected ']'"));
+                while lexer.tk != Tk::P(b']') {
+                    if lexer.tk == Tk::Eof {
+                        return Err(lexer.err("expected ']'"));
                     }
-                    items.push(self.value(lx, const_only)?);
+                    items.push(self.value(lexer, const_only)?);
                 }
-                self.close(lx, b']')?;
+                self.close(lexer, b']')?;
                 Ok(Value::List(items))
             }
             Tk::P(b'{') => {
-                self.open(lx, b'{')?;
+                self.open(lexer, b'{')?;
                 let mut fields = Vec::new();
-                while lx.tk != Tk::P(b'}') {
-                    let name = lx.name()?;
-                    lx.expect(b':')?;
-                    fields.push((name, self.value(lx, const_only)?));
+                while lexer.tk != Tk::P(b'}') {
+                    let name = lexer.name()?;
+                    lexer.expect(b':')?;
+                    fields.push((name, self.value(lexer, const_only)?));
                 }
-                self.close(lx, b'}')?;
+                self.close(lexer, b'}')?;
                 Ok(Value::Object(fields))
             }
-            _ => Err(lx.err("expected a value")),
+            _ => Err(lexer.err("expected a value")),
         }
     }
 }

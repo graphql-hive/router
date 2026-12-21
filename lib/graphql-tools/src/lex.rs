@@ -4,16 +4,16 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 #[derive(Default, Clone, Copy)]
-pub struct Fx(u64);
+pub struct FxHasher(u64);
 
-impl Fx {
+impl FxHasher {
     #[inline]
     fn add(&mut self, w: u64) {
         self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
 
-impl Hasher for Fx {
+impl Hasher for FxHasher {
     fn finish(&self) -> u64 {
         self.0
     }
@@ -41,7 +41,7 @@ impl Hasher for Fx {
     }
 }
 
-pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Names to small ids. Strings borrow from the (leaked or long-lived) source text.
 #[derive(Default)]
@@ -81,15 +81,15 @@ pub enum Tk {
 #[derive(Clone)]
 pub struct Lex<'a> {
     pub src: &'a str,
-    s: &'a [u8],
+    bytes: &'a [u8],
     pos: usize,
     pub tk: Tk,
     pub start: usize,
     pub end: usize,
     /// End of the token before the current one
-    prev: usize,
+    prev_end: usize,
     /// Tokens it may still read (`limits.max_tokens`)
-    left: u32,
+    tokens_left: u32,
     /// It stopped at the token limit. Every token after that reads as the end of the text.
     pub over_limit: bool,
 }
@@ -103,13 +103,13 @@ impl<'a> Lex<'a> {
     pub fn with_limit(src: &'a str, max_tokens: u32) -> Self {
         let mut l = Lex {
             src,
-            s: src.as_bytes(),
+            bytes: src.as_bytes(),
             pos: 0,
             tk: Tk::Eof,
             start: 0,
             end: 0,
-            prev: 0,
-            left: max_tokens,
+            prev_end: 0,
+            tokens_left: max_tokens,
             over_limit: false,
         };
         l.bump();
@@ -120,7 +120,7 @@ impl<'a> Lex<'a> {
     pub fn text(&self) -> &'a str {
         match self.tk {
             // an unterminated one has no closing quotes to cut: nothing, never a cut character
-            Tk::Str if self.s[self.start..].starts_with(b"\"\"\"") => {
+            Tk::Str if self.bytes[self.start..].starts_with(b"\"\"\"") => {
                 self.src.get(self.start + 3..self.end - 3).unwrap_or("")
             }
             Tk::Str => self.src.get(self.start + 1..self.end - 1).unwrap_or(""),
@@ -133,34 +133,34 @@ impl<'a> Lex<'a> {
     }
 
     pub fn bump(&mut self) {
-        self.prev = self.end;
+        self.prev_end = self.end;
         self.skip_ignored();
         self.start = self.pos;
-        if self.pos >= self.s.len() {
+        if self.pos >= self.bytes.len() {
             self.tk = Tk::Eof;
             self.end = self.pos;
             return;
         }
-        if self.left == 0 {
+        if self.tokens_left == 0 {
             self.over_limit = true;
             self.tk = Tk::Eof;
             self.end = self.pos;
             return;
         }
-        self.left -= 1;
-        let c = self.s[self.pos];
+        self.tokens_left -= 1;
+        let c = self.bytes[self.pos];
         self.tk = match c {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                while self.pos < self.s.len() && is_name_byte(self.s[self.pos]) {
+                while self.pos < self.bytes.len() && is_name_byte(self.bytes[self.pos]) {
                     self.pos += 1;
                 }
                 Tk::Name
             }
             b'-' | b'0'..=b'9' => {
                 self.pos += 1;
-                while self.pos < self.s.len()
+                while self.pos < self.bytes.len()
                     && matches!(
-                        self.s[self.pos],
+                        self.bytes[self.pos],
                         b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
                     )
                 {
@@ -168,7 +168,7 @@ impl<'a> Lex<'a> {
                 }
                 // a name can't start right after a number (`123on`): one bad number, not two
                 // values
-                while self.pos < self.s.len() && is_name_byte(self.s[self.pos]) {
+                while self.pos < self.bytes.len() && is_name_byte(self.bytes[self.pos]) {
                     self.pos += 1;
                 }
                 Tk::Num
@@ -177,7 +177,7 @@ impl<'a> Lex<'a> {
                 self.string();
                 Tk::Str
             }
-            b'.' if self.s[self.pos..].starts_with(b"...") => {
+            b'.' if self.bytes[self.pos..].starts_with(b"...") => {
                 self.pos += 3;
                 Tk::Spread
             }
@@ -199,14 +199,16 @@ impl<'a> Lex<'a> {
     }
 
     fn skip_ignored(&mut self) {
-        while self.pos < self.s.len() {
-            match self.s[self.pos] {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
                 b' ' | b'\t' | b'\n' | b'\r' | b',' => self.pos += 1,
                 // the byte order mark
-                0xEF if self.s[self.pos..].starts_with(b"\xEF\xBB\xBF") => self.pos += 3,
+                0xEF if self.bytes[self.pos..].starts_with(b"\xEF\xBB\xBF") => self.pos += 3,
                 b'#' => {
                     // a comment ends at either line terminator
-                    while self.pos < self.s.len() && !matches!(self.s[self.pos], b'\n' | b'\r') {
+                    while self.pos < self.bytes.len()
+                        && !matches!(self.bytes[self.pos], b'\n' | b'\r')
+                    {
                         self.pos += 1;
                     }
                 }
@@ -216,7 +218,7 @@ impl<'a> Lex<'a> {
     }
 
     fn string(&mut self) {
-        self.pos = string_end(self.s, self.pos);
+        self.pos = string_end(self.bytes, self.pos);
     }
 
     pub fn expect(&mut self, p: u8) -> Result<(), String> {
@@ -285,7 +287,7 @@ impl<'a> Lex<'a> {
 
     /// End of the token just consumed, before any whitespace or comments after it
     pub fn prev_end(&self) -> usize {
-        self.prev
+        self.prev_end
     }
 }
 

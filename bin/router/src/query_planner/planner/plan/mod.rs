@@ -7,7 +7,7 @@
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
 use super::cond;
-use super::lex::{Fx, FxMap, Interner};
+use super::lex::{FxHasher, FxMap, Interner};
 use super::op::{Op, Sel, Span};
 use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
 use crate::fast_exec::program::SPREAD;
@@ -1737,7 +1737,7 @@ pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
+type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 fn map_for<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())

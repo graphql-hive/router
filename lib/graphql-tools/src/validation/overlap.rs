@@ -4,7 +4,7 @@
 use super::doc::{Range, Sel, Ty};
 use super::fmt::same_value;
 use super::schema::{FieldDef, Kind, Schema, TypeDef};
-use super::validate::V;
+use super::validate::Validator;
 use crate::lex::FxMap;
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
@@ -27,10 +27,10 @@ pub struct Overlap<'x, 'a> {
     collected: FxMap<SetKey, Rc<Collected<'a, 'x>>>,
     /// selection sets (by parent type) the quick check went through without a conflict,
     /// nested ones included: nothing left to compare in them
-    cleared: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
+    cleared: HashSet<SetKey, BuildHasherDefault<crate::lex::FxHasher>>,
     /// Sets the quick check went through for their response shape only, nested ones included.
     /// Their field names and arguments are still to be checked.
-    shaped: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
+    shaped: HashSet<SetKey, BuildHasherDefault<crate::lex::FxHasher>>,
 }
 
 struct Collected<'a, 'x> {
@@ -101,15 +101,15 @@ impl<'a, 'x> FieldMap<'a, 'x> {
 }
 
 impl<'x, 'a> Overlap<'x, 'a> {
-    pub fn within(&mut self, v: &mut V<'x, 'a>, parent: Option<u32>, r: Range) {
+    pub fn within(&mut self, v: &mut Validator<'x, 'a>, parent: Option<u32>, r: Range) {
         // documents with spreads always take the walk below, skip the lookups
-        let quick = v.d.spreads.is_empty();
+        let quick = v.doc.spreads.is_empty();
         if quick && (self.cleared.contains(&set_key(parent, r)) || self.quick(v, parent, r)) {
             return;
         }
         let mut visited = Vec::new();
         let conflicts = {
-            let v: &V<'x, 'a> = v;
+            let v: &Validator<'x, 'a> = v;
             let collected = self.fields(v, parent, r);
             let Collected {
                 fields: map,
@@ -150,18 +150,21 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn find_conflict(
         &mut self,
-        v: &V<'x, 'a>,
+        v: &Validator<'x, 'a>,
         name: &str,
         e1: &Entry<'x>,
         e2: &Entry<'x>,
         parents_exclusive: bool,
         visited: &mut Vec<&'a str>,
     ) -> Option<Conflict> {
-        let d = v.d;
-        let (f1, f2) = (&d.fields[e1.field as usize], &d.fields[e2.field as usize]);
+        let doc = v.doc;
+        let (f1, f2) = (
+            &doc.fields[e1.field as usize],
+            &doc.fields[e2.field as usize],
+        );
         let mut exclusive = parents_exclusive;
         if !parents_exclusive {
-            if let (Some(p1), Some(p2)) = (v.s.ty(e1.parent()), v.s.ty(e2.parent())) {
+            if let (Some(p1), Some(p2)) = (v.schema.ty(e1.parent()), v.schema.ty(e2.parent())) {
                 exclusive =
                     p1.name != p2.name && p1.kind == Kind::Object && p2.kind == Kind::Object;
             }
@@ -179,7 +182,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
                     f1.name, f2.name
                 )));
             }
-            let (a1, a2) = (d.args(f1.args), d.args(f2.args));
+            let (a1, a2) = (doc.args(f1.args), doc.args(f2.args));
             let same = a1.len() == a2.len()
                 && a1.iter().all(|x| {
                     a2.iter()
@@ -193,7 +196,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
         let t1 = e1.def.map(|x| &x.ty);
         let t2 = e2.def.map(|x| &x.ty);
         if let (Some(t1), Some(t2)) = (t1, t2) {
-            if type_conflict(v.s, t1, t2) {
+            if type_conflict(v.schema, t1, t2) {
                 return Some(simple(format!(
                     "they return conflicting types \"{t1}\" and \"{t2}\""
                 )));
@@ -202,8 +205,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if f1.set.0 == f1.set.1 || f2.set.0 == f2.set.1 {
             return None;
         }
-        let p1 = t1.and_then(|t| v.s.type_id(t.inner()));
-        let p2 = t2.and_then(|t| v.s.type_id(t.inner()));
+        let p1 = t1.and_then(|t| v.schema.type_id(t.inner()));
+        let p2 = t2.and_then(|t| v.schema.type_id(t.inner()));
         let sub = self.between_sub_sets(v, exclusive, p1, f1.set, p2, f2.set, visited);
         if sub.is_empty() {
             return None;
@@ -227,7 +230,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn between_sub_sets(
         &mut self,
-        v: &V<'x, 'a>,
+        v: &Validator<'x, 'a>,
         exclusive: bool,
         p1: Option<u32>,
         r1: Range,
@@ -258,17 +261,17 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn fields_and_fragment(
         &mut self,
-        v: &V<'x, 'a>,
+        v: &Validator<'x, 'a>,
         out: &mut Vec<Conflict>,
         map: &FieldMap<'a, 'x>,
         name: &'a str,
         exclusive: bool,
         visited: &mut Vec<&'a str>,
     ) {
-        let Some(&fi) = v.frags.get(name) else {
+        let Some(&frag_index) = v.frags.get(name) else {
             return;
         };
-        let c2 = self.fragment_fields(v, fi);
+        let c2 = self.fragment_fields(v, frag_index);
         if c2.fragment_names.contains(&name) {
             return;
         }
@@ -287,7 +290,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn between_fragments(
         &mut self,
-        v: &V<'x, 'a>,
+        v: &Validator<'x, 'a>,
         out: &mut Vec<Conflict>,
         a: &'a str,
         b: &'a str,
@@ -321,7 +324,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
 
     fn between(
         &mut self,
-        v: &V<'x, 'a>,
+        v: &Validator<'x, 'a>,
         out: &mut Vec<Conflict>,
         exclusive: bool,
         fields1: &FieldMap<'a, 'x>,
@@ -355,7 +358,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
     /// names), goes to the pairwise walk, which says what conflicts and where, word for word
     /// as before. So do documents with fragment spreads: the walk compares each fragment once,
     /// while writing them out here could cost far more.
-    fn quick(&mut self, v: &V<'x, 'a>, parent: Option<u32>, r: Range) -> bool {
+    fn quick(&mut self, v: &Validator<'x, 'a>, parent: Option<u32>, r: Range) -> bool {
         #[cfg(test)]
         if PAIRWISE_ONLY.with(|x| x.get()) {
             return false;
@@ -384,12 +387,17 @@ impl<'x, 'a> Overlap<'x, 'a> {
         true
     }
 
-    fn fragment_fields(&mut self, v: &V<'x, 'a>, fi: u32) -> Rc<Collected<'a, 'x>> {
-        let f = &v.d.frags[fi as usize];
-        self.fields(v, v.s.type_id(f.cond), f.set)
+    fn fragment_fields(&mut self, v: &Validator<'x, 'a>, frag_index: u32) -> Rc<Collected<'a, 'x>> {
+        let f = &v.doc.frags[frag_index as usize];
+        self.fields(v, v.schema.type_id(f.cond), f.set)
     }
 
-    fn fields(&mut self, v: &V<'x, 'a>, parent: Option<u32>, r: Range) -> Rc<Collected<'a, 'x>> {
+    fn fields(
+        &mut self,
+        v: &Validator<'x, 'a>,
+        parent: Option<u32>,
+        r: Range,
+    ) -> Rc<Collected<'a, 'x>> {
         self.collected
             .entry(set_key(parent, r))
             .or_insert_with(|| {
@@ -405,7 +413,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
     }
 }
 
-impl<'x, 'a> V<'x, 'a> {
+impl<'x, 'a> Validator<'x, 'a> {
     /// The fields of a set by response name, inline fragments written out, and the fragments
     /// it spreads
     fn collect_by_response_name(
@@ -415,31 +423,31 @@ impl<'x, 'a> V<'x, 'a> {
         map: &mut FieldMap<'a, 'x>,
         names: &mut Vec<&'a str>,
     ) {
-        let d = self.d;
-        let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
-        for &sel in d.set(r) {
+        let doc = self.doc;
+        let parent_type: Option<&'x TypeDef<'x>> = self.schema.ty(parent);
+        for &sel in doc.set(r) {
             match sel {
-                Sel::Field(fi) => {
-                    let f = &d.fields[fi as usize];
-                    let def = pt.and_then(|t| t.field(f.name));
+                Sel::Field(field_index) => {
+                    let f = &doc.fields[field_index as usize];
+                    let def = parent_type.and_then(|t| t.field(f.name));
                     let key = f.alias.unwrap_or(f.name);
                     let i = *map.ids.entry(key).or_insert_with(|| {
                         map.list.push((key, Vec::new()));
                         map.list.len() - 1
                     });
-                    map.list[i].1.push(Entry::new(parent, fi, def));
+                    map.list[i].1.push(Entry::new(parent, field_index, def));
                 }
-                Sel::Spread(si) => {
-                    let name = d.spreads[si as usize].name;
+                Sel::Spread(spread_index) => {
+                    let name = doc.spreads[spread_index as usize].name;
                     if !names.contains(&name) {
                         names.push(name);
                     }
                 }
-                Sel::Inline(ii) => {
-                    let fr = &d.inlines[ii as usize];
+                Sel::Inline(inline_index) => {
+                    let inline = &doc.inlines[inline_index as usize];
                     // an unknown condition falls back to the parent type
-                    let t = fr.cond.and_then(|c| self.s.type_id(c)).or(parent);
-                    self.collect_by_response_name(t, fr.set, map, names);
+                    let t = inline.cond.and_then(|c| self.schema.type_id(c)).or(parent);
+                    self.collect_by_response_name(t, inline.set, map, names);
                 }
             }
         }
@@ -484,7 +492,7 @@ enum Check {
 }
 
 struct Quick<'v, 'x, 'a> {
-    v: &'v V<'x, 'a>,
+    v: &'v Validator<'x, 'a>,
     /// sets checked for shape and names both, by parent type: nothing left in them
     cleared: Vec<SetKey>,
     /// sets checked for shape only
@@ -501,24 +509,31 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         check: Check,
         out: &mut Vec<Entry<'x>>,
     ) -> bool {
-        let d = self.v.d;
+        let doc = self.v.doc;
         if check == Check::ShapeAndNames {
             self.cleared.push(set_key(parent, r));
         } else {
             self.shaped.push(set_key(parent, r));
         }
-        let pt: Option<&'x TypeDef<'x>> = self.v.s.ty(parent);
-        for &sel in d.set(r) {
+        let parent_type: Option<&'x TypeDef<'x>> = self.v.schema.ty(parent);
+        for &sel in doc.set(r) {
             match sel {
-                Sel::Field(fi) => {
-                    let name = d.fields[fi as usize].name;
-                    out.push(Entry::new(parent, fi, pt.and_then(|t| t.field(name))));
+                Sel::Field(field_index) => {
+                    let name = doc.fields[field_index as usize].name;
+                    out.push(Entry::new(
+                        parent,
+                        field_index,
+                        parent_type.and_then(|t| t.field(name)),
+                    ));
                 }
-                Sel::Inline(ii) => {
-                    let fr = &d.inlines[ii as usize];
+                Sel::Inline(inline_index) => {
+                    let inline = &doc.inlines[inline_index as usize];
                     // like `collect`: an unknown condition falls back to the parent type
-                    let t = fr.cond.and_then(|c| self.v.s.type_id(c)).or(parent);
-                    if !self.gather(t, fr.set, check, out) {
+                    let t = inline
+                        .cond
+                        .and_then(|c| self.v.schema.type_id(c))
+                        .or(parent);
+                    if !self.gather(t, inline.set, check, out) {
                         return false;
                     }
                 }
@@ -533,11 +548,11 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
     fn subs(&mut self, fields: &[Entry<'x>], check: Check) -> Option<Vec<Entry<'x>>> {
         let mut out = Vec::new();
         for e in fields {
-            let set = self.v.d.fields[e.field as usize].set;
+            let set = self.v.doc.fields[e.field as usize].set;
             if set.0 == set.1 {
                 continue;
             }
-            let p = e.def.and_then(|x| self.v.s.type_id(x.ty.inner()));
+            let p = e.def.and_then(|x| self.v.schema.type_id(x.ty.inner()));
             if !self.gather(p, set, check, &mut out) {
                 return None;
             }
@@ -553,9 +568,9 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         mut list: Vec<Entry<'x>>,
         mut f: impl FnMut(&mut Self, &[Entry<'x>]) -> bool,
     ) -> bool {
-        let d = self.v.d;
+        let doc = self.v.doc;
         let key = |e: &Entry| {
-            let f = &d.fields[e.field as usize];
+            let f = &doc.fields[e.field as usize];
             f.alias.unwrap_or(f.name)
         };
         list.sort_unstable_by(|a, b| key(a).cmp(key(b)));
@@ -570,13 +585,13 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         let Some(first) = defs.next() else {
             return true;
         };
-        defs.all(|d| !type_conflict(self.v.s, &first.ty, &d.ty))
+        defs.all(|d| !type_conflict(self.v.schema, &first.ty, &d.ty))
     }
 
     /// The object type a field is on. One on an abstract (or unknown) type meets every field.
     fn obj(&self, e: &Entry) -> Option<u32> {
         self.v
-            .s
+            .schema
             .ty(e.parent())
             .filter(|t| t.kind == Kind::Object)
             .and(e.parent())
@@ -603,9 +618,9 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
                 return false;
             }
             // its sub-selection would meet each object type's: rare, left to the pairwise walk
-            let d = self.v.d;
+            let doc = self.v.doc;
             let deep = g.iter().any(|e| {
-                let set = d.fields[e.field as usize].set;
+                let set = doc.fields[e.field as usize].set;
                 self.obj(e).is_none() && set.0 != set.1
             });
             if deep {
@@ -670,12 +685,12 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
 
     /// All the same field with the same arguments
     fn same(&self, fields: &[Entry<'x>]) -> bool {
-        let d = self.v.d;
+        let doc = self.v.doc;
         let Some((first, rest)) = fields.split_first() else {
             return true;
         };
-        let f1 = &d.fields[first.field as usize];
-        let a1 = d.args(f1.args);
+        let f1 = &doc.fields[first.field as usize];
+        let a1 = doc.args(f1.args);
         // with an argument repeated, "the same" isn't one thing
         let repeats = |a: &[super::doc::Arg]| {
             a.iter()
@@ -686,8 +701,8 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
             return false;
         }
         rest.iter().all(|e| {
-            let f2 = &d.fields[e.field as usize];
-            let a2 = d.args(f2.args);
+            let f2 = &doc.fields[e.field as usize];
+            let a2 = doc.args(f2.args);
             f1.name == f2.name
                 && a1.len() == a2.len()
                 && !repeats(a2)

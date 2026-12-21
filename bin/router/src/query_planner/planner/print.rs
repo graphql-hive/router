@@ -686,7 +686,7 @@ impl Leaves {
     fn repeated(&mut self, out: &str, start: usize, client: bool) -> bool {
         use std::hash::BuildHasher;
         let text = &out[start..];
-        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
+        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default().hash_one(text);
         match self.0.entry(h) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let (s, e) = *e.get();
@@ -720,7 +720,7 @@ impl Leaves {
     fn field_hash(&mut self, out: &str, start: usize, head: usize, end: usize) -> bool {
         use std::hash::BuildHasher;
         // apart from the leaves' hashes
-        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default()
+        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default()
             .hash_one(&out[start..head])
             ^ 0x9e37_79b9_7f4a_7c15;
         match self.0.entry(h) {
@@ -731,7 +731,7 @@ impl Leaves {
                 }
                 // the same head with another selection: by the whole text then, so a later
                 // copy of this one is still found
-                let full = std::hash::BuildHasherDefault::<super::lex::Fx>::default()
+                let full = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default()
                     .hash_one(&out[start..end])
                     ^ 0x6a09_e667_f3bc_c909;
                 match self.0.entry(full) {
@@ -755,7 +755,7 @@ impl Leaves {
     /// Whether the client leaf `text` was printed in this selection
     fn has(&self, out: &str, text: &str) -> bool {
         use std::hash::BuildHasher;
-        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
+        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default().hash_one(text);
         (self.0.get(&h)).is_some_and(|&(s, e)| {
             e & CLIENT != 0 && out.get(s as usize..(e & !CLIENT) as usize) == Some(text)
         })

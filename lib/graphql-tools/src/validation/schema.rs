@@ -180,26 +180,25 @@ impl<'s> Schema<'s> {
             let id = s.type_id(name?);
             s.ty(id).filter(|t| t.kind == Kind::Object).and(id)
         };
-        let (q, m, sub) = (
-            object(doc.root_type("query", "Query")),
-            object(doc.root_type("mutation", "Mutation")),
-            object(doc.root_type("subscription", "Subscription")),
-        );
-        s.query = q;
-        s.mutation = m;
-        s.subscription = sub;
+        let query = object(doc.root_type("query", "Query"));
+        let mutation = object(doc.root_type("mutation", "Mutation"));
+        let subscription = object(doc.root_type("subscription", "Subscription"));
+        s.query = query;
+        s.mutation = mutation;
+        s.subscription = subscription;
         // interface name -> every distinct type name implementing it (the way graphql-tools'
         // type map has them), in definition order: one pass over the types
         let mut implementers: FxMap<&'s str, Vec<u32>> = FxMap::default();
-        for (o, t) in s.types.iter().enumerate() {
-            if s.type_ids.get(t.name) != Some(&(o as u32)) {
+        for (type_index, t) in s.types.iter().enumerate() {
+            let type_index = type_index as u32;
+            if s.type_ids.get(t.name) != Some(&type_index) {
                 continue;
             }
             for &interface in &t.interfaces {
                 let list = implementers.entry(interface).or_default();
                 // an interface listed twice counts once
-                if list.last() != Some(&(o as u32)) {
-                    list.push(o as u32);
+                if list.last() != Some(&type_index) {
+                    list.push(type_index);
                 }
             }
         }
