@@ -140,8 +140,8 @@ impl<'p, 's> OperationRun<'p, 's> {
         let targets = self.buffers.targets.get(request as usize)?.get(at)?;
         let alias_paths = &aliases.get(a)?.paths;
         // an object can sit at several places too: merged duplicates share what's under them
-        let mut objects: Vec<u32> = (targets.iter().filter(|t| t.1 == index))
-            .map(|t| t.0)
+        let mut objects: Vec<u32> = (targets.iter().filter(|t| t.entity == index))
+            .map(|t| t.object)
             .collect();
         objects.sort_unstable();
         objects.dedup();

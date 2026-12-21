@@ -246,7 +246,11 @@ impl<'p, 's> OperationRun<'p, 's> {
                     if alias.copy_shared {
                         merged.resize(len as usize, false);
                     }
-                    for &(target, idx) in targets {
+                    for &EntityTarget {
+                        object: target,
+                        entity: idx,
+                    } in targets
+                    {
                         if idx >= len {
                             continue;
                         }

@@ -2,7 +2,7 @@
 //! the store cell by cell, each distinct entity once.
 
 use crate::executor::execution::entity_reuse::SourceObject;
-use crate::executor::execution::plan::{write_cell_raw, OperationRun};
+use crate::executor::execution::plan::{write_cell_raw, EntityTarget, OperationRun};
 use crate::executor::response::storage::{Arena, Cell, Span};
 use crate::fast_exec::program::{
     Alias, RepresentationField, RepresentationTemplate, Reuse, NO_FIELD,
@@ -85,7 +85,7 @@ impl OperationRun<'_, '_> {
         alias: &Alias,
         walked: bool,
         body: &mut Vec<u8>,
-        targets: &mut Vec<(u32, u32)>,
+        targets: &mut Vec<EntityTarget>,
     ) -> u32 {
         self.buffers.seen.clear();
         let mut found = std::mem::take(&mut self.buffers.found);
@@ -129,7 +129,10 @@ impl OperationRun<'_, '_> {
             };
             match action {
                 Action::Copy(reuse, from) => self.copy_from_source(reuse, first, from),
-                Action::Send(index) => targets.push((first, index)),
+                Action::Send(index) => targets.push(EntityTarget {
+                    object: first,
+                    entity: index,
+                }),
             }
         }
         self.buffers.found = found;

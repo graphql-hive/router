@@ -140,7 +140,7 @@ impl<'p, 's> OperationRun<'p, 's> {
             .into_iter()
             .flatten()
             .flatten()
-            .map(|t| t.0)
+            .map(|t| t.object)
     }
 
     /// Request `i` failed, or sent an error the router couldn't place

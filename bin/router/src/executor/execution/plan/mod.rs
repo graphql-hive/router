@@ -215,8 +215,16 @@ struct ContextGroup {
     reps: Vec<u8>,
     count: u32,
     seen: FxMap<u64, u32>,
-    /// (target block, entity index)
-    targets: Vec<(u32, u32)>,
+    targets: Vec<EntityTarget>,
+}
+
+/// An entity a request sends, and the object its answer merges into
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntityTarget {
+    /// The object's first cell
+    pub(crate) object: u32,
+    /// The entity's index in the request's representations
+    pub(crate) entity: u32,
 }
 
 /// A subgraph request to send
@@ -286,8 +294,8 @@ pub struct RunBuffers {
     stopped: bool,
     /// unfinished dependencies per request
     waiting_on: Vec<u32>,
-    /// entity targets of each sent request: per alias (target block, entity index)
-    targets: Vec<Vec<Vec<(u32, u32)>>>,
+    /// entity targets of each sent request, per alias
+    targets: Vec<Vec<Vec<EntityTarget>>>,
     /// Errors so far, as JSON array elements separated by commas
     pub(crate) errors: Vec<u8>,
     /// How many errors `errors` has
@@ -392,7 +400,10 @@ mod buffer_tests {
         let mut buffers = RunBuffers::default();
         buffers.targets.push(vec![Vec::new()]);
         let before = buffers.estimated_retained_bytes();
-        buffers.targets[0][0].push((42, 3));
+        buffers.targets[0][0].push(EntityTarget {
+            object: 42,
+            entity: 3,
+        });
         let capacity = buffers.targets[0][0].capacity();
         buffers.clear();
         assert!(buffers.targets[0][0].is_empty());

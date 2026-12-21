@@ -253,7 +253,10 @@ impl<'p, 's> OperationRun<'p, 's> {
                 if idx == part.count {
                     part.count += 1;
                 }
-                part.targets.push((first, idx));
+                part.targets.push(EntityTarget {
+                    object: first,
+                    entity: idx,
+                });
             }
         }
         groups.retain(|g| g.count > 0);
