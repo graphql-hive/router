@@ -161,9 +161,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         let mut exclusive = parents_exclusive;
         if !parents_exclusive {
             if let (Some(p1), Some(p2)) = (v.s.ty(e1.parent()), v.s.ty(e2.parent())) {
-                exclusive = p1.name != p2.name
-                    && p1.kind == super::schema::Kind::Object
-                    && p2.kind == super::schema::Kind::Object;
+                exclusive =
+                    p1.name != p2.name && p1.kind == Kind::Object && p2.kind == Kind::Object;
             }
         }
         let simple = |msg: String| Conflict {

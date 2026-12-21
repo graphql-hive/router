@@ -8,15 +8,7 @@ use super::doc::Ty;
 use crate::lex::FxMap;
 use crate::sdl;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Scalar,
-    Object,
-    Interface,
-    Union,
-    Enum,
-    InputObject,
-}
+pub use crate::sdl::Kind;
 
 pub struct InputValue<'s> {
     pub(crate) name: &'s str,
@@ -328,39 +320,25 @@ fn fields<'s>(list: &[sdl::Field<'s>]) -> (Vec<FieldDef<'s>>, FxMap<&'s str, u32
 fn type_def<'s>(t: &sdl::TypeDef<'s>) -> TypeDef<'s> {
     let mut d = TypeDef {
         name: t.name,
-        kind: Kind::Scalar,
+        kind: t.kind,
         fields: Vec::new(),
         field_ids: FxMap::default(),
         interfaces: Vec::new(),
         members: Vec::new(),
         enum_values: Vec::new(),
         input_fields: Vec::new(),
-        one_of: t.kind == sdl::Kind::InputObject && t.dirs.iter().any(|d| d.name == "oneOf"),
+        one_of: t.kind == Kind::InputObject && t.dirs.iter().any(|d| d.name == "oneOf"),
         possible: Vec::new(),
     };
     match t.kind {
-        sdl::Kind::Scalar => {}
-        sdl::Kind::Object | sdl::Kind::Interface => {
-            d.kind = if t.kind == sdl::Kind::Object {
-                Kind::Object
-            } else {
-                Kind::Interface
-            };
+        Kind::Scalar => {}
+        Kind::Object | Kind::Interface => {
             (d.fields, d.field_ids) = fields(&t.fields);
             d.interfaces = t.interfaces.clone();
         }
-        sdl::Kind::Union => {
-            d.kind = Kind::Union;
-            d.members = t.members.clone();
-        }
-        sdl::Kind::Enum => {
-            d.kind = Kind::Enum;
-            d.enum_values = t.values.iter().map(|v| v.name).collect();
-        }
-        sdl::Kind::InputObject => {
-            d.kind = Kind::InputObject;
-            d.input_fields = t.inputs.iter().map(input_value).collect();
-        }
+        Kind::Union => d.members = t.members.clone(),
+        Kind::Enum => d.enum_values = t.values.iter().map(|v| v.name).collect(),
+        Kind::InputObject => d.input_fields = t.inputs.iter().map(input_value).collect(),
     }
     d
 }
