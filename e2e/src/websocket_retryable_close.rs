@@ -196,24 +196,27 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn closes_with_4503_when_the_subgraph_says_the_router_broke_the_protocol() {
         // 4401 in graphql-transport-ws: subscribed before connection_ack, the router's fault
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Close(4401))
-            .start()
-            .await;
-        let router = router_for(subgraph.url(), true).await;
+        // 4429: sent connection_init twice
+        for code in [4401, 4429] {
+            let subgraph = MockWebSocketSubgraph::builder()
+                .init_reply(InitReply::Close(code))
+                .start()
+                .await;
+            let router = router_for(subgraph.url(), true).await;
 
-        assert_eq!(
-            subscribe(&router).await,
-            [close_with(
-                4503,
-                "Service unavailable: SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"
-            )]
-        );
+            assert_eq!(
+                subscribe(&router).await,
+                [close_with(
+                    4503,
+                    "Service unavailable: SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"
+                )]
+            );
+        }
     }
 
     #[ntex::test]
     async fn closes_with_4503_when_the_subgraph_is_unavailable() {
-        for code in [4429, 4500, 4503] {
+        for code in [4500, 4503] {
             let subgraph = MockWebSocketSubgraph::builder()
                 .init_reply(InitReply::Close(code))
                 .start()

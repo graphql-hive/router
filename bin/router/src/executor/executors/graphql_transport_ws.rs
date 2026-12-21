@@ -95,11 +95,11 @@ impl From<CloseCode> for ws::Message {
     }
 }
 
-/// The HTTP status a `graphql-transport-ws` close code from `4400` to `4599` stands for: the
-/// protocol's close codes are `4000` plus an HTTP status, so `4403` is `403`. `None` for any
-/// other code.
+/// Returns the HTTP status encoded by a subgraph close code in `4400` to `4599`, or `None`
+/// for other codes and two protocol violations: the router subscribed before `connection_ack`
+/// (`4401`) or sent `connection_init` twice (`4429`).
 pub fn status_from_close_code(code: u16) -> Option<http::StatusCode> {
-    if !(4400..=4599).contains(&code) {
+    if !(4400..=4599).contains(&code) || matches!(code, 4401 | 4429) {
         return None;
     }
     http::StatusCode::from_u16(code - 4000).ok()
@@ -136,16 +136,11 @@ impl RetryableClose {
     /// The close for an operation whose subgraph WebSocket closed, during the handshake or
     /// mid-stream, with this close code (`None` when it closed without one).
     ///
-    /// A code from `4400` to `4599` stands for an HTTP status and is read like one, except
-    /// `4401`: in `graphql-transport-ws` it means the router subscribed before the subgraph's
-    /// `connection_ack`, a fault on the router's side and not the client's credentials. Any other
-    /// code, `1001` included, is about the router's own connection to the subgraph, which a new
-    /// client connection gets afresh.
+    /// Uses the HTTP status returned by [`status_from_close_code`]. Other codes, including
+    /// `1001`, `4401` and `4429`, concern the router's own connection to the subgraph, which
+    /// a new client connection gets afresh.
     pub fn from_subgraph_close(code: Option<u16>) -> Option<Self> {
-        let Some(status) = code
-            .filter(|code| *code != 4401)
-            .and_then(status_from_close_code)
-        else {
+        let Some(status) = code.and_then(status_from_close_code) else {
             return Some(Self::ServiceUnavailable);
         };
         Self::from_status(status)
@@ -773,7 +768,7 @@ mod tests {
     fn status_from_close_code_reads_4400_to_4599() {
         assert_eq!(status_from_close_code(4403), Some(status(403)));
         assert_eq!(status_from_close_code(4503), Some(status(503)));
-        for code in [1001, 4000, 4399, 4600] {
+        for code in [1001, 4000, 4399, 4401, 4429, 4600] {
             assert_eq!(status_from_close_code(code), None, "{code}");
         }
     }

@@ -207,7 +207,7 @@ impl SubgraphExecutorError {
 
     /// The HTTP status the subgraph refused or failed the request with, when it gave one. A
     /// `graphql-transport-ws` close code from `4400` to `4599` stands for the HTTP status it
-    /// encodes (`4403` is `403`).
+    /// encodes (`4403` is `403`), except for protocol violations `4401` and `4429`.
     pub fn subgraph_status(&self) -> Option<StatusCode> {
         match self {
             Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
@@ -361,10 +361,6 @@ mod tests {
     #[test]
     fn subgraph_status_reads_the_status_a_close_code_encodes() {
         assert_eq!(
-            handshake_failure(Some(4401)).subgraph_status(),
-            Some(StatusCode::UNAUTHORIZED)
-        );
-        assert_eq!(
             handshake_failure(Some(4403)).subgraph_status(),
             Some(StatusCode::FORBIDDEN)
         );
@@ -382,6 +378,8 @@ mod tests {
         for error in [
             handshake_failure(None),
             handshake_failure(Some(1001)),
+            handshake_failure(Some(4401)),
+            handshake_failure(Some(4429)),
             handshake_failure(Some(1011)),
             handshake_failure(Some(4000)),
             handshake_failure(Some(4600)),

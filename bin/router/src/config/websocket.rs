@@ -63,8 +63,8 @@ pub struct WebSocketConfig {
     /// in queries and mutations stay in the GraphQL result.
     ///
     /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
-    /// (`4403` is `403`), except `4401`, which means the router broke the protocol and gives
-    /// `4503`. A subgraph going away (`1001`) also gives `4503`. The router sends `1001` on
+    /// (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the
+    /// protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`. The router sends `1001` on
     /// graceful shutdown regardless of this setting.
     ///
     /// Failures a new connection runs into again, like a `400` or an `error` message from the

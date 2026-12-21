@@ -144,7 +144,7 @@ fn status_counts_as_failure(status: StatusCode, error_status_codes: &[StatusCode
 /// success, as `Ok(Err(..))`, like a response with an unlisted status on the execute path. A
 /// setup failure that carries the subgraph's status, an HTTP status or a `graphql-transport-ws`
 /// close code that encodes one, counts only when `error_status_codes` lists that status, so by
-/// default a subgraph refusing credentials (`401`, `403`, `4401`, `4403`) doesn't open the
+/// default a subgraph refusing credentials (`401`, `403`, `4403`) doesn't open the
 /// breaker for every other client. A failure without a status, like an unreachable subgraph,
 /// always counts.
 fn pass_uncounted_setup_failure<T>(
@@ -1370,7 +1370,6 @@ mod tests {
     #[test]
     fn subscribe_breaker_ignores_refused_credentials_by_default() {
         for error in [
-            handshake_refused(4401),
             handshake_refused(4403),
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::UNAUTHORIZED),
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::FORBIDDEN),
@@ -1409,6 +1408,8 @@ mod tests {
     #[test]
     fn subscribe_breaker_counts_unavailable_and_unreachable_subgraphs() {
         for error in [
+            handshake_refused(4401),
+            handshake_refused(4429),
             handshake_refused(4503),
             handshake_refused(4504),
             // not a status: 1011 is the WebSocket internal error, 4000 and 4600 encode none
@@ -1445,7 +1446,8 @@ mod tests {
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::FORBIDDEN),
             &codes
         ));
-        assert!(!counts(handshake_refused(4401), &codes));
+        assert!(counts(handshake_refused(4401), &codes));
+        assert!(counts(handshake_refused(4429), &codes));
         // a subgraph answering 503 is not a failure for a list without it
         assert!(!counts(handshake_refused(4503), &codes));
     }
@@ -1454,7 +1456,6 @@ mod tests {
     fn wildcard_matchers_apply_to_close_codes() {
         let four_hundreds = [StatusCodeMatcher::Hundreds(4)];
         assert!(counts(handshake_refused(4403), &four_hundreds));
-        assert!(counts(handshake_refused(4401), &four_hundreds));
         assert!(!counts(handshake_refused(4503), &four_hundreds));
 
         let fifties = [StatusCodeMatcher::Tens(50)];
