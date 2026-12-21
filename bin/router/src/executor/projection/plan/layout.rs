@@ -314,12 +314,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .map(|&(set, cond)| (self.canon(set), cond))
             .collect();
-        if let Some(&id) = self.groups.get(&selections) {
+        if let Some(&id) = self.scratch.groups.get(&selections) {
             return id;
         }
-        let id = self.group_list.len() as u32;
-        self.groups.insert(selections.clone(), id);
-        self.group_list.push(selections);
+        let id = self.scratch.group_list.len() as u32;
+        self.scratch.groups.insert(selections.clone(), id);
+        self.scratch.group_list.push(selections);
         id
     }
 
@@ -330,14 +330,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if self.has_defer {
             return set;
         }
-        let known = self.canon_sets[set as usize];
+        let known = self.scratch.canon_sets[set as usize];
         if known != NONE {
             return known;
         }
         // the parser's content id: same fields, fragments and conditions as written
         let sig = self.op.set_sig[set as usize];
-        let c = *self.canon_ids.entry(sig).or_insert(set);
-        self.canon_sets[set as usize] = c;
+        let c = *self.scratch.canon_ids.entry(sig).or_insert(set);
+        self.scratch.canon_sets[set as usize] = c;
         c
     }
 
@@ -348,11 +348,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if t == NONE {
             return None;
         }
-        if let Some(&n) = self.narrowed.get(&(at.ret, type_set, t)) {
+        if let Some(&n) = self.scratch.narrowed.get(&(at.ret, type_set, t)) {
             return n;
         }
         let n = self.narrow_new(type_set, t, at);
-        self.narrowed.insert((at.ret, type_set, t), n);
+        self.scratch.narrowed.insert((at.ret, type_set, t), n);
         n
     }
 
@@ -386,12 +386,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     fn guard(&mut self, types: Box<[TypeId]>) -> u32 {
-        if let Some(&id) = self.guard_ids.get(&types) {
+        if let Some(&id) = self.scratch.guard_ids.get(&types) {
             return id;
         }
         let id = self.guards.len() as u32;
         self.guards.push(types.clone());
-        self.guard_ids.insert(types, id);
+        self.scratch.guard_ids.insert(types, id);
         id
     }
 
@@ -481,18 +481,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     fn cond_type(&mut self, cond: Span) -> TypeId {
-        if let Some(&t) = self.cond_types.get(&cond.0) {
+        if let Some(&t) = self.scratch.cond_types.get(&cond.0) {
             return t;
         }
         let t = self.s.type_by_name(self.op.text(cond)).unwrap_or(NONE);
-        self.cond_types.insert(cond.0, t);
+        self.scratch.cond_types.insert(cond.0, t);
         t
     }
 
     /// The client layout of `group` read from objects of `class` at a field of type `ret`: one
     /// for every concrete type there. Entries that only some types get are kept to them.
     pub(crate) fn layout(&mut self, group: u32, class: u32, ret: TypeId) -> u32 {
-        if let Some(&id) = self.layout_ids.get(&(group, class, ret)) {
+        if let Some(&id) = self.scratch.layout_ids.get(&(group, class, ret)) {
             return id;
         }
         let op = self.op;
@@ -500,11 +500,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             ret,
             types: self.s.written_types(ret),
         };
-        let mut buffers = self.layout_bufs.pop().unwrap_or_default();
+        let mut buffers = self.scratch.layout_bufs.pop().unwrap_or_default();
         buffers.occurrences.clear();
         buffers.spreads.clear();
-        for i in 0..self.group_list[group as usize].len() {
-            let (set, cond) = self.group_list[group as usize][i];
+        for i in 0..self.scratch.group_list[group as usize].len() {
+            let (set, cond) = self.scratch.group_list[group as usize][i];
             self.collect(set, cond, 0, at, &mut buffers);
         }
         let LayoutBufs {
@@ -521,7 +521,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         } = &mut *buffers;
         let anchors = std::mem::take(anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;
-        self.layout_ids.insert((group, class, ret), id);
+        self.scratch.layout_ids.insert((group, class, ret), id);
         self.layouts.push(ObjectLayout {
             fixed: false,
             entries: Box::new([]),
@@ -643,7 +643,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         layout.aliased = aliased;
         layout.entries = entries;
         layout.duplicate_slot_count = duplicate_slots_used;
-        self.layout_bufs.push(buffers);
+        self.scratch.layout_bufs.push(buffers);
         id
     }
 
@@ -701,7 +701,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         // One mask of `mask_words` words per type: every type gets the unguarded places, and
         // the guarded ones only go to their types. The last mask is for an object only known
         // as the interface, which gets the unguarded places only.
-        let mut type_masks = std::mem::take(&mut self.type_masks);
+        let mut type_masks = std::mem::take(&mut self.scratch.type_masks);
         type_masks.clear();
         type_masks.resize(mask_words, 0);
         for (b, kp) in key_places.iter().enumerate() {
@@ -717,7 +717,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         // The types a guarded place names. Without unguarded places, they're the only ones
         // that get any.
-        let mut types_with_places = std::mem::take(&mut self.types_with_places);
+        let mut types_with_places = std::mem::take(&mut self.scratch.types_with_places);
         types_with_places.clear();
         for (b, kp) in key_places.iter().enumerate() {
             let type_set = occurrences[kp.place as usize].types;
@@ -776,8 +776,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 add_to_group(groups, words, mask, def, at.ret);
             }
         }
-        self.type_masks = type_masks;
-        self.types_with_places = types_with_places;
+        self.scratch.type_masks = type_masks;
+        self.scratch.types_with_places = types_with_places;
     }
 
     /// The type guard of a group and the type its entry is made for. A group of every object
@@ -934,12 +934,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 EntryKind::Object(self.children_of(sub_selections, key.child_class, ret))
             }
             Kind::Other => match s.enums.get(&ret) {
-                Some(values) => EntryKind::Enum(match self.enum_ids.get(&ret) {
+                Some(values) => EntryKind::Enum(match self.scratch.enum_ids.get(&ret) {
                     Some(&i) => i,
                     None => {
                         let i = self.enums.len() as u32;
                         self.enums.push(values.iter().map(|v| quoted(v)).collect());
-                        self.enum_ids.insert(ret, i);
+                        self.scratch.enum_ids.insert(ret, i);
                         i
                     }
                 }),
@@ -961,11 +961,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// selections `sub_selections`; builds their layout the first time
     fn children_of(&mut self, sub_selections: &[(u32, u32)], child_class: u32, ret: TypeId) -> u32 {
         let group = self.group(sub_selections);
-        if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
+        if let Some(&idx) = self.scratch.children_ids.get(&(group, child_class, ret)) {
             return idx;
         }
         let idx = self.children.len() as u32;
-        self.children_ids.insert((group, child_class, ret), idx);
+        self.scratch
+            .children_ids
+            .insert((group, child_class, ret), idx);
         self.children.push(Children {
             layout: 0,
             ty: NONE,

@@ -132,12 +132,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if atoms.windows(2).any(contradicts) {
             return NEVER;
         }
-        if let Some(&id) = self.cond_ids.get(atoms) {
+        if let Some(&id) = self.scratch.cond_ids.get(atoms) {
             return id;
         }
         let id = self.conds.len() as u32;
         self.conds.push(atoms.clone().into());
-        self.cond_ids.insert(atoms.clone(), id);
+        self.scratch.cond_ids.insert(atoms.clone(), id);
         id
     }
 
@@ -252,7 +252,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The names of `t` and its object types
     pub(super) fn type_set(&mut self, t: TypeId) -> u32 {
-        if let Some(&id) = self.type_set_ids.get(&t) {
+        if let Some(&id) = self.scratch.type_set_ids.get(&t) {
             return id;
         }
         let s = self.s;
@@ -264,7 +264,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let id = self.type_sets.len() as u32;
         self.type_sets.push(names.into());
-        self.type_set_ids.insert(t, id);
+        self.scratch.type_set_ids.insert(t, id);
         id
     }
 }

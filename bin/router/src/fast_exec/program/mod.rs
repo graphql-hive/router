@@ -675,7 +675,10 @@ fn build_inner(
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
     let described = std::mem::take(&mut b.described);
-    b.put_back();
+    // the containers go back, empty, for the next build on this thread
+    let mut scratch = std::mem::take(&mut b.scratch);
+    scratch.clear();
+    SCRATCH.set(Some(scratch));
     let innermost_blocks = if b.blocks.is_empty() {
         Vec::new()
     } else {
@@ -965,57 +968,110 @@ impl<'a> Positions<'a> {
     }
 }
 
-macro_rules! scratch {
-    ($($f:ident: $t:ty),* $(,)?; keep $($k:ident: $kt:ty),* $(,)?) => {
-        /// The builder's own containers (none of them ends up in the program), kept per thread
-        /// between builds so a build doesn't allocate them again
-        #[derive(Default)]
-        struct Scratch {
-            $($f: $t,)*
-            $($k: $kt,)*
-        }
-
-        impl Builder<'_, '_, '_> {
-            /// hands the scratch containers back, empty, for the next build on this thread
-            fn put_back(&mut self) {
-                let mut sc = Scratch {
-                    $($f: std::mem::take(&mut self.$f),)*
-                    $($k: std::mem::take(&mut self.$k),)*
-                };
-                $(sc.$f.clear();)*
-                SCRATCH.set(Some(Box::new(sc)));
-            }
-        }
-    };
-}
-
-scratch! {
+/// The builder's own containers (none of them ends up in the program), kept per thread
+/// between builds so a build doesn't allocate them again
+#[derive(Default)]
+pub(crate) struct Scratch {
     classes: Vec<StoreClassBuilder>,
     set_lists: FxMap<Vec<u32>, u32>,
+    /// class of each path node, NO_CLASS until asked
     path_class: Vec<u32>,
     walked: FxMap<(u32, u32), ()>,
+    /// final class id of each root class
     final_ids: Vec<u32>,
     cond_ids: FxMap<Vec<Atom>, u32>,
-    groups: FxMap<Vec<(u32, u32)>, u32>,
-    group_list: Vec<Vec<(u32, u32)>>,
-    canon_sets: Vec<u32>,
-    canon_ids: FxMap<u32, u32>,
-    layout_ids: FxMap<(u32, u32, TypeId), u32>,
-    guard_ids: FxMap<Box<[TypeId]>, u32>,
-    narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
-    type_masks: Vec<u64>,
-    children_ids: FxMap<(u32, u32, TypeId), u32>,
-    cond_types: FxMap<u32, TypeId>,
+    pub(crate) groups: FxMap<Vec<(u32, u32)>, u32>,
+    pub(crate) group_list: Vec<Vec<(u32, u32)>>,
+    /// per selection set, the first set written the same way (`canon`)
+    pub(crate) canon_sets: Vec<u32>,
+    pub(crate) canon_ids: FxMap<u32, u32>,
+    /// layouts by (group, class, field type): one per place in the response, shared by every
+    /// concrete type there
+    pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
+    /// `narrow`'s answers by (field type, type set, type condition)
+    pub(crate) narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    /// `group_types`' place mask per type
+    pub(crate) type_masks: Vec<u64>,
+    /// child lists by (group, class, field type)
+    pub(crate) children_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// type of each type condition, by where it starts in the text
+    pub(crate) cond_types: FxMap<u32, TypeId>,
+    /// per key id, a scratch index while one class groups its keys, else u32::MAX
     key_slot: Vec<u32>,
-    enum_ids: FxMap<TypeId, u32>,
+    pub(crate) enum_ids: FxMap<TypeId, u32>,
     type_set_ids: FxMap<TypeId, u32>,
+    /// per path node, its store step and the class under it, found once
     path_steps: Vec<Option<(Step, u32)>>,
+    /// Final class id to the builder root that already indexes its keys.
     class_roots: Vec<u32>,
-    types_with_places: Vec<u32>,
+    /// `group_types`' types with places
+    pub(crate) types_with_places: Vec<u32>,
     chain: Vec<u32>,
-    key_stack: Vec<u32>;
-    keep
-    layout_bufs: Vec<Box<LayoutBufs>>,
+    /// `replay_keys`' class stack
+    key_stack: Vec<u32>,
+    /// `layout`'s buffers, kept as they are between builds. Boxed: taking one and putting it
+    /// back moves a pointer, not seven vectors.
+    #[allow(clippy::vec_box)]
+    pub(crate) layout_bufs: Vec<Box<LayoutBufs>>,
+}
+
+impl Scratch {
+    /// Empties every container but keeps its memory
+    fn clear(&mut self) {
+        let Scratch {
+            classes,
+            set_lists,
+            path_class,
+            walked,
+            final_ids,
+            cond_ids,
+            groups,
+            group_list,
+            canon_sets,
+            canon_ids,
+            layout_ids,
+            guard_ids,
+            narrowed,
+            type_masks,
+            children_ids,
+            cond_types,
+            key_slot,
+            enum_ids,
+            type_set_ids,
+            path_steps,
+            class_roots,
+            types_with_places,
+            chain,
+            key_stack,
+            // each `layout` clears its own when it takes one
+            layout_bufs: _,
+        } = self;
+        classes.clear();
+        set_lists.clear();
+        path_class.clear();
+        walked.clear();
+        final_ids.clear();
+        cond_ids.clear();
+        groups.clear();
+        group_list.clear();
+        canon_sets.clear();
+        canon_ids.clear();
+        layout_ids.clear();
+        guard_ids.clear();
+        narrowed.clear();
+        type_masks.clear();
+        children_ids.clear();
+        cond_types.clear();
+        key_slot.clear();
+        enum_ids.clear();
+        type_set_ids.clear();
+        path_steps.clear();
+        class_roots.clear();
+        types_with_places.clear();
+        chain.clear();
+        key_stack.clear();
+    }
 }
 
 thread_local! {
@@ -1039,54 +1095,24 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// response key names, by key id
     key_names: Vec<std::borrow::Cow<'a, str>>,
     key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
-    classes: Vec<StoreClassBuilder>,
     /// (class, key) -> its place in `children_by_key`, for classes with more than
     /// `KID_SCAN` keys (fewer are scanned)
     kid_at: FxMap<(u32, u32), u32>,
-    set_lists: FxMap<Vec<u32>, u32>,
-    /// class of each path node, NO_CLASS until asked
-    path_class: Vec<u32>,
-    walked: FxMap<(u32, u32), ()>,
-    /// final class id of each root class
-    final_ids: Vec<u32>,
+    /// Containers that only live while the program is built, see `Scratch`
+    pub(crate) scratch: Box<Scratch>,
     pub(crate) classes_out: Vec<StoreClass>,
     vars: Vec<Var>,
     conds: Vec<Box<[Atom]>>,
-    cond_ids: FxMap<Vec<Atom>, u32>,
-    pub(crate) groups: FxMap<Vec<(u32, u32)>, u32>,
-    pub(crate) group_list: Vec<Vec<(u32, u32)>>,
-    /// per selection set, the first set written the same way (`canon`)
-    pub(crate) canon_sets: Vec<u32>,
-    pub(crate) canon_ids: FxMap<u32, u32>,
     root_group: u32,
     pub(crate) layouts: Vec<ObjectLayout>,
-    /// layouts by (group, class, field type): one per place in the response, shared by every
-    /// concrete type there
-    pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
     /// type sets entries are kept to (`FieldLayout::type_guard`), 0 for none
     pub(crate) guards: Vec<Box<[TypeId]>>,
-    pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
-    /// `narrow`'s answers by (field type, type set, type condition)
-    pub(crate) narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
     /// Some escaped field is asked for only on some object types (`Plan::unit_objs`): reps
     /// may need splitting per object type
     objs_narrowed: bool,
-    /// `group_types`' place mask per type, kept to reuse its memory
-    pub(crate) type_masks: Vec<u64>,
-    /// child lists by (group, class, field type)
-    pub(crate) children_ids: FxMap<(u32, u32, TypeId), u32>,
-    /// type of each type condition, by where it starts in the text
-    pub(crate) cond_types: FxMap<u32, TypeId>,
-    /// per key id, a scratch index while one class groups its keys, else u32::MAX
-    key_slot: Vec<u32>,
-    /// boxed: taking one and putting it back moves a pointer, not seven vectors
-    #[allow(clippy::vec_box)]
-    pub(crate) layout_bufs: Vec<Box<LayoutBufs>>,
     pub(crate) children: Vec<Children>,
     pub(crate) enums: Vec<Box<[Box<[u8]>]>>,
-    pub(crate) enum_ids: FxMap<TypeId, u32>,
     type_sets: Vec<Box<[Box<[u8]>]>>,
-    type_set_ids: FxMap<TypeId, u32>,
     reuse: bool,
     /// Record each alias's reuse in response terms too (`build_described`)
     describe: bool,
@@ -1096,15 +1122,6 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// per `Builder::slot`, the object positions a source fills (entity reuse), found when
     /// first asked
     positions: Vec<Option<Positions<'a>>>,
-    /// per path node, its store step and the class under it, found once
-    path_steps: Vec<Option<(Step, u32)>>,
-    /// Final class id to the builder root that already indexes its keys.
-    class_roots: Vec<u32>,
-    /// `group_types`' types with places, kept to reuse its memory
-    pub(crate) types_with_places: Vec<u32>,
-    chain: Vec<u32>,
-    /// `replay_keys`' class stack
-    key_stack: Vec<u32>,
     /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
     pub(crate) has_defer: bool,
     pub(crate) blocks: Vec<DeferBlock>,
@@ -1185,52 +1202,28 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             op,
             key_names: Vec::new(),
             key_ids: map(op.fields.len()),
-            classes: sc.classes,
             kid_at: FxMap::default(),
-            set_lists: sc.set_lists,
-            path_class: sc.path_class,
-            walked: sc.walked,
-            final_ids: sc.final_ids,
+            scratch: sc,
             classes_out: Vec::new(),
             vars,
             conds: vec![Box::new([])],
-            cond_ids: sc.cond_ids,
-            groups: sc.groups,
-            group_list: sc.group_list,
-            canon_sets: sc.canon_sets,
-            canon_ids: sc.canon_ids,
             root_group: 0,
             layouts: Vec::new(),
-            layout_ids: sc.layout_ids,
             guards: vec![Box::new([])],
-            guard_ids: sc.guard_ids,
-            narrowed: sc.narrowed,
             objs_narrowed: p.unit_objs.values().any(|o| !o.is_empty()),
-            type_masks: sc.type_masks,
-            children_ids: sc.children_ids,
-            cond_types: sc.cond_types,
-            key_slot: sc.key_slot,
-            layout_bufs: sc.layout_bufs,
             children: Vec::new(),
             enums: Vec::new(),
-            enum_ids: sc.enum_ids,
             type_sets: Vec::new(),
-            type_set_ids: sc.type_set_ids,
             reuse: false,
             describe: false,
             described: Vec::new(),
             last_described: None,
             positions: Vec::new(),
-            path_steps: sc.path_steps,
-            class_roots: sc.class_roots,
-            types_with_places: sc.types_with_places,
-            chain: sc.chain,
-            key_stack: sc.key_stack,
             has_defer: crate::query_planner::planner::print::has_defer(op.src),
             blocks: Vec::new(),
             block_ids: FxMap::default(),
         };
-        b.cond_ids.insert(Vec::new(), 0);
+        b.scratch.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
         // borrowed: no copy of the names
         for &name in &op.keys.names {

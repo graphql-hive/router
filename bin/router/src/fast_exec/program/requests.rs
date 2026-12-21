@@ -386,7 +386,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// A path program: the cells from the root to the objects at `path` (final classes).
     pub(super) fn path(&mut self, path: u32) -> Path {
         let nodes = &self.p.paths.nodes;
-        let mut chain = std::mem::take(&mut self.chain);
+        let mut chain = std::mem::take(&mut self.scratch.chain);
         chain.clear();
         let mut n = path;
         while n != 0 {
@@ -397,11 +397,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut class = self.final_class(0);
         for &n in chain.iter().rev() {
             // a node's prefix always ends at the same class, so its step is the same too
-            let (step, next) = match self.path_steps[n as usize] {
+            let (step, next) = match self.scratch.path_steps[n as usize] {
                 Some(x) => x,
                 None => {
                     let x = self.path_step(n, class);
-                    self.path_steps[n as usize] = Some(x);
+                    self.scratch.path_steps[n as usize] = Some(x);
                     x
                 }
             };
@@ -411,7 +411,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 break;
             }
         }
-        self.chain = chain;
+        self.scratch.chain = chain;
         steps.into()
     }
 

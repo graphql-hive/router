@@ -21,8 +21,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     pub(super) fn new_class(&mut self) -> u32 {
-        let id = self.classes.len() as u32;
-        self.classes.push(StoreClassBuilder {
+        let id = self.scratch.classes.len() as u32;
+        self.scratch.classes.push(StoreClassBuilder {
             parent: id,
             children_by_key: Vec::new(),
             aliases: Vec::new(),
@@ -31,9 +31,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     pub(super) fn find(&mut self, mut c: u32) -> u32 {
-        while self.classes[c as usize].parent != c {
-            let gp = self.classes[self.classes[c as usize].parent as usize].parent;
-            self.classes[c as usize].parent = gp;
+        while self.scratch.classes[c as usize].parent != c {
+            let gp = self.scratch.classes[self.scratch.classes[c as usize].parent as usize].parent;
+            self.scratch.classes[c as usize].parent = gp;
             c = gp;
         }
         c
@@ -47,20 +47,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             if a == b {
                 continue;
             }
-            self.classes[b as usize].parent = a;
-            for x in std::mem::take(&mut self.classes[b as usize].aliases) {
-                if !self.classes[a as usize].aliases.contains(&x) {
-                    self.classes[a as usize].aliases.push(x);
+            self.scratch.classes[b as usize].parent = a;
+            for x in std::mem::take(&mut self.scratch.classes[b as usize].aliases) {
+                if !self.scratch.classes[a as usize].aliases.contains(&x) {
+                    self.scratch.classes[a as usize].aliases.push(x);
                 }
             }
-            let kids = std::mem::take(&mut self.classes[b as usize].children_by_key);
+            let kids = std::mem::take(&mut self.scratch.classes[b as usize].children_by_key);
             for (k, cb) in kids {
                 match self.kid_pos(a, k) {
                     Some(i) => {
-                        let ca = self.classes[a as usize].children_by_key[i].1;
+                        let ca = self.scratch.classes[a as usize].children_by_key[i].1;
                         match (ca == NO_CLASS, cb == NO_CLASS) {
                             (false, false) => work.push((ca, cb)),
-                            (true, false) => self.classes[a as usize].children_by_key[i].1 = cb,
+                            (true, false) => {
+                                self.scratch.classes[a as usize].children_by_key[i].1 = cb
+                            }
                             _ => {}
                         }
                     }
@@ -72,7 +74,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// Where key `k` is in class `c`'s `children_by_key`
     fn kid_pos(&self, c: u32, k: u32) -> Option<usize> {
-        let kids = &self.classes[c as usize].children_by_key;
+        let kids = &self.scratch.classes[c as usize].children_by_key;
         if kids.len() <= KID_SCAN {
             return kids.iter().position(|&(ka, _)| ka == k);
         }
@@ -81,7 +83,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// Adds key `k` to class `c`, `child` its class
     fn push_kid(&mut self, c: u32, k: u32, child: u32) {
-        let kids = &mut self.classes[c as usize].children_by_key;
+        let kids = &mut self.scratch.classes[c as usize].children_by_key;
         kids.push((k, child));
         let n = kids.len();
         if n == KID_SCAN + 1 {
@@ -97,12 +99,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
         let c = self.find(c);
         if let Some(i) = self.kid_pos(c, k) {
-            let child = self.classes[c as usize].children_by_key[i].1;
+            let child = self.scratch.classes[c as usize].children_by_key[i].1;
             if child != NO_CLASS || !is_object {
                 return child;
             }
             let n = self.new_class();
-            self.classes[c as usize].children_by_key[i].1 = n;
+            self.scratch.classes[c as usize].children_by_key[i].1 = n;
             return n;
         }
         let child = if is_object {
@@ -123,7 +125,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.collect_introspection_keys(self.op.root, &mut intro, &mut seen);
         let mut pass = 1;
         let root = self.new_class();
-        self.set_lists.insert(vec![self.op.root], root);
+        self.scratch.set_lists.insert(vec![self.op.root], root);
         let mut work = vec![(root, vec![self.op.root])];
         let mut flat: Vec<(u32, u32)> = Vec::new();
         while let Some((c, sets)) = work.pop() {
@@ -134,9 +136,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             // key -> its child sets, in the order seen
             let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-            self.key_slot.resize(self.key_names.len(), u32::MAX);
+            self.scratch.key_slot.resize(self.key_names.len(), u32::MAX);
             for &(k, child) in &flat {
-                let slot = &mut self.key_slot[k as usize];
+                let slot = &mut self.scratch.key_slot[k as usize];
                 if *slot == u32::MAX {
                     *slot = groups.len() as u32;
                     groups.push((k, Vec::new()));
@@ -147,7 +149,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
             for g in &groups {
-                self.key_slot[g.0 as usize] = u32::MAX;
+                self.scratch.key_slot[g.0 as usize] = u32::MAX;
             }
             for (k, mut child_sets) in groups {
                 // introspection is answered by the router as one value: kept whole, like a
@@ -157,11 +159,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     continue;
                 }
                 child_sets.sort_unstable();
-                let child = match self.set_lists.get(&child_sets) {
+                let child = match self.scratch.set_lists.get(&child_sets) {
                     Some(&id) => id,
                     None => {
                         let id = self.new_class();
-                        self.set_lists.insert(child_sets.clone(), id);
+                        self.scratch.set_lists.insert(child_sets.clone(), id);
                         work.push((id, child_sets));
                         id
                     }
@@ -244,7 +246,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if path == 0 {
             return self.find(0);
         }
-        let known = self.path_class[path as usize];
+        let known = self.scratch.path_class[path as usize];
         if known != NO_CLASS {
             return self.find(known);
         }
@@ -257,7 +259,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             key
         };
         let c = self.ensure_child_class(pc, k, true);
-        self.path_class[path as usize] = c;
+        self.scratch.path_class[path as usize] = c;
         c
     }
 
@@ -304,7 +306,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         class: u32,
         pieces: &[(u32, Vec<KeyStep>)],
     ) {
-        let mut stack = std::mem::take(&mut self.key_stack);
+        let mut stack = std::mem::take(&mut self.scratch.key_stack);
         let base = stack.len();
         let mut cur = self.find(class);
         for &step in steps {
@@ -324,19 +326,19 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
                 KeyStep::Piece(root) => {
                     // a fragment once per class it's under
-                    if self.walked.insert((root, cur), ()).is_some() {
+                    if self.scratch.walked.insert((root, cur), ()).is_some() {
                         continue;
                     }
                     if let Some((_, sub)) = pieces.iter().find(|p| p.0 == root) {
-                        self.key_stack = stack;
+                        self.scratch.key_stack = stack;
                         self.replay_keys(sub, cur, pieces);
-                        stack = std::mem::take(&mut self.key_stack);
+                        stack = std::mem::take(&mut self.scratch.key_stack);
                     }
                 }
             }
         }
         stack.truncate(base);
-        self.key_stack = stack;
+        self.scratch.key_stack = stack;
     }
 
     /// A field the planner aliased per type comes back under `key__Type`: the reader puts it
@@ -352,8 +354,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             self.s.type_name(t),
         ));
         let c = self.find(class);
-        if !self.classes[c as usize].aliases.contains(&(k, alias)) {
-            self.classes[c as usize].aliases.push((k, alias));
+        if !self.scratch.classes[c as usize]
+            .aliases
+            .contains(&(k, alias))
+        {
+            self.scratch.classes[c as usize].aliases.push((k, alias));
         }
     }
 
@@ -373,25 +378,25 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// Gives every root class its final id and its keys their cells.
     pub(super) fn finish_classes(&mut self) {
-        let n = self.classes.len();
-        self.final_ids = vec![NO_CLASS; n];
+        let n = self.scratch.classes.len();
+        self.scratch.final_ids = vec![NO_CLASS; n];
         for c in 0..n as u32 {
             if self.find(c) == c {
-                self.final_ids[c as usize] = self.class_roots.len() as u32;
-                self.class_roots.push(c);
+                self.scratch.final_ids[c as usize] = self.scratch.class_roots.len() as u32;
+                self.scratch.class_roots.push(c);
             }
         }
         // the planner's own `__typename`: under an alias when the operation uses the name
         // for another field
         let typename = self.intern_key(&self.p.added_key(self.s.typename, ""));
-        for id in 0..self.class_roots.len() {
-            let c = self.class_roots[id];
-            let class = &self.classes[c as usize];
+        for id in 0..self.scratch.class_roots.len() {
+            let c = self.scratch.class_roots[id];
+            let class = &self.scratch.classes[c as usize];
             let count = class.children_by_key.len();
             let mut keys = Vec::with_capacity(count + class.aliases.len());
             let mut tn = NO_FIELD;
             for i in 0..count {
-                let (k, child) = self.classes[c as usize].children_by_key[i];
+                let (k, child) = self.scratch.classes[c as usize].children_by_key[i];
                 if k == typename {
                     tn = keys.len() as u16;
                 }
@@ -403,7 +408,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 keys.push(Key::new(&self.key_names[k as usize], child, keys.len()));
             }
             // after every key of its own, so a key's position stays its cell
-            for &(k, alias) in &self.classes[c as usize].aliases {
+            for &(k, alias) in &self.scratch.classes[c as usize].aliases {
                 let Some(at) = self.kid_pos(c, k) else {
                     continue;
                 };
@@ -451,12 +456,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The field of key id `k` in final class `class`
     pub(crate) fn field_of(&self, class: u32, k: u32) -> u16 {
-        self.kid_pos(self.class_roots[class as usize], k)
+        self.kid_pos(self.scratch.class_roots[class as usize], k)
             .map_or(NO_FIELD, |i| i as u16)
     }
 
     pub(super) fn final_class(&mut self, c: u32) -> u32 {
         let r = self.find(c);
-        self.final_ids[r as usize]
+        self.scratch.final_ids[r as usize]
     }
 }
