@@ -14,7 +14,7 @@ The router now sends these failures as the operation's `error` message, as the [
 
 The protocol sends nothing after an `error` message, so the router no longer sends `complete` after one. Before, it did so when a supergraph reload or shutdown ended a subscription.
 
-GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. SSE, multipart and HTTP callback subscriptions send the same bytes as before.
+GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. For SSE and multipart clients, a subgraph's own `error` message now arrives as `{"errors":[...]}` instead of `{"data":null,"errors":[...]}`. Other SSE and multipart responses and HTTP callback responses are unchanged.
 
 When a subscription fails after it started, the router now records it as ended with reason `error` on every transport, and no longer counts the failure as a message sent to the client. Before, it recorded such a failure as `completed` and counted it as a sent message.
 
