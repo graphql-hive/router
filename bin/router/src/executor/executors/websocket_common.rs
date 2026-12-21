@@ -18,12 +18,13 @@ pub struct WsState<T> {
     /// The moment of the last heartbeat received from the peer. This is used
     /// to detect stale connections and drop them on timeout.
     pub last_heartbeat: Instant,
-    /// Indicates whether the handshake message has been received.
+    /// Indicates whether the handshake message has been received or the handshake timed out.
     ///
     /// - Server received ConnectionInit
     /// - Client received ConnectionAck
     ///
-    /// This flag is used to enforce the peer cant send multiple handshake messages.
+    /// The server rejects duplicate or late `connection_init` messages, including those
+    /// received while it waits for the peer to answer the timeout close.
     ///
     /// Do not confuse it with acknowledged_tx.
     pub handshake_received: bool,
@@ -187,6 +188,7 @@ pub(crate) async fn wait_for_handshake<T>(
             if !state.borrow().handshake_received {
                 warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket handshake timeout, closing connection");
 
+                state.borrow_mut().handshake_received = true;
                 let _ = sink.send(timeout_close_code.into()).await;
             }
         }

@@ -1018,6 +1018,56 @@ traffic_shaping:
         let _second = wait_for_a_slot(&router).await;
     }
 
+    async fn send_after_close(conn: ws::WsConnection<ntex::io::Sealed>, code: u16, id: &str) {
+        let (io, codec, _) = conn.into_inner();
+        let close = io.recv(&codec).await.expect("failed to read close");
+        assert!(matches!(
+            close,
+            Some(ws::Frame::Close(Some(reason))) if u16::from(reason.code) == code
+        ));
+
+        for text in [
+            &json!({"type": "connection_init", "payload": {"id": id}}).to_string(),
+            r#"{"type":"subscribe","id":"1","payload":{"query":"{ topProducts { name } }"}}"#,
+        ] {
+            io.send(ws::Message::Text(text.into()), &codec)
+                .await
+                .expect("failed to send a frame after close");
+        }
+        io.send(ws::Message::Close(None), &codec)
+            .await
+            .expect("failed to answer the close");
+
+        // the original codec discards everything after a close frame
+        let decoder = ws::Codec::new().set_client_mode();
+        assert_eq!(io.recv(&decoder).await.expect("failed to read"), None);
+    }
+
+    #[ntex::test]
+    async fn an_init_after_the_init_timeout_cannot_start_an_operation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(
+            Some(&subgraphs),
+            "supergraph.graphql",
+            &["test_end_recorder"],
+            "    connection_init_timeout: 500ms\ntraffic_shaping:\n    router:\n        max_long_lived_clients: 1",
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            send_after_close(router.ws().await, 4408, "after-timeout").await;
+        })
+        .await
+        .expect("the router did not close the connection");
+
+        wait_for_a_slot(&router).await;
+        assert!(!recorded("hook after-timeout"));
+        assert!(subgraphs
+            .get_requests_log("products")
+            .unwrap_or_default()
+            .is_empty());
+    }
+
     #[ntex::test]
     async fn the_hooks_do_not_run_when_the_subprotocol_is_refused() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -1039,28 +1089,7 @@ traffic_shaping:
                 .await
                 .expect("failed to connect")
                 .seal();
-            let (io, codec, _) = conn.into_inner();
-            let close = io.recv(&codec).await.expect("failed to read close");
-            assert!(matches!(
-                close,
-                Some(ws::Frame::Close(Some(reason))) if u16::from(reason.code) == 4406
-            ));
-
-            for text in [
-                r#"{"type":"connection_init","payload":{"id":"refused-subprotocol"}}"#,
-                r#"{"type":"subscribe","id":"1","payload":{"query":"{ topProducts { name } }"}}"#,
-            ] {
-                io.send(ws::Message::Text(text.into()), &codec)
-                    .await
-                    .expect("failed to send a frame after 4406");
-            }
-            io.send(ws::Message::Close(None), &codec)
-                .await
-                .expect("failed to answer the close");
-
-            // the original codec discards everything after a close frame
-            let decoder = ws::Codec::new().set_client_mode();
-            assert_eq!(io.recv(&decoder).await.expect("failed to read"), None);
+            send_after_close(conn, 4406, "refused-subprotocol").await;
         })
         .await
         .expect("the router did not close the connection");
