@@ -137,6 +137,8 @@ struct Nesting<'d, 'a> {
     d: &'d Doc<'a>,
     frags: FxMap<&'a str, u32>,
     visited: FxMap<&'a str, Visited>,
+    /// A fragment spreads itself somewhere. The walk goes on after one, since an operation
+    /// that is also too deep has to come out as `TooDeep`.
     cycle: bool,
 }
 
@@ -1807,9 +1809,9 @@ impl<'x, 'a> V<'x, 'a> {
         let d = self.d;
         for &def in &d.defs {
             let Def::Op(i) = def else { continue };
-            let mut crossed = None;
-            self.count_defers(n, &mut cache, d.ops[i as usize].set, 0, &mut crossed);
-            if let Some(at) = crossed {
+            let mut tally = DeferTally::up_to(n);
+            self.count_defers(&mut cache, d.ops[i as usize].set, &mut tally);
+            if let Some(at) = tally.first_crossing {
                 self.err(
                     "MAX_DEFERS_EXCEEDED",
                     "Defer limit exceeded.".into(),
@@ -1819,65 +1821,52 @@ impl<'x, 'a> V<'x, 'a> {
         }
     }
 
-    fn count_defers(
-        &self,
-        n: usize,
-        cache: &mut FxMap<&'a str, Visited>,
-        r: Range,
-        mut total: usize,
-        crossed: &mut Option<u32>,
-    ) -> usize {
+    /// Adds the defers a set plans to `tally`, fragments and fields at any depth
+    fn count_defers(&self, cache: &mut FxMap<&'a str, Visited>, r: Range, tally: &mut DeferTally) {
         let d = self.d;
-        let add = |total: usize, c: usize, at: u32, crossed: &mut Option<u32>| {
-            let t = total.saturating_add(c);
-            if crossed.is_none() && t > n {
-                *crossed = Some(at);
-            }
-            t
-        };
         for &sel in d.set(r) {
             match sel {
-                Sel::Field(f) => {
-                    total = self.count_defers(n, cache, d.fields[f as usize].set, total, crossed);
-                }
+                Sel::Field(f) => self.count_defers(cache, d.fields[f as usize].set, tally),
                 Sel::Inline(ii) => {
                     let fr = &d.inlines[ii as usize];
                     match defer_of(d, fr.dirs) {
                         Some((pos, true)) => {
-                            let inside = self.count_defers(n, cache, fr.set, 0, &mut None);
-                            let planned = inside.saturating_mul(2).saturating_add(1);
-                            total = add(total, planned, pos, crossed);
+                            let inside = self.defers_inside(cache, fr.set);
+                            tally.add(conditional_defer_cost(inside), pos);
                         }
                         defer => {
                             if let Some((pos, _)) = defer {
-                                total = add(total, 1, pos, crossed);
+                                tally.add(1, pos);
                             }
-                            total = self.count_defers(n, cache, fr.set, total, crossed);
+                            self.count_defers(cache, fr.set, tally);
                         }
                     }
                 }
                 Sel::Spread(si) => {
                     let sp = &d.spreads[si as usize];
-                    let inside = self.fragment_defers(n, cache, sp.name);
+                    let inside = self.fragment_defers(cache, sp.name);
                     match defer_of(d, sp.dirs) {
-                        Some((pos, true)) => {
-                            let planned = inside.saturating_mul(2).saturating_add(1);
-                            total = add(total, planned, pos, crossed);
-                        }
+                        Some((pos, true)) => tally.add(conditional_defer_cost(inside), pos),
                         defer => {
                             if let Some((pos, _)) = defer {
-                                total = add(total, 1, pos, crossed);
+                                tally.add(1, pos);
                             }
-                            total = add(total, inside, sp.pos, crossed);
+                            tally.add(inside, sp.pos);
                         }
                     }
                 }
             }
         }
-        total
     }
 
-    fn fragment_defers(&self, n: usize, cache: &mut FxMap<&'a str, Visited>, name: &str) -> usize {
+    /// How many defers a set plans on its own, without a limit to cross
+    fn defers_inside(&self, cache: &mut FxMap<&'a str, Visited>, r: Range) -> usize {
+        let mut tally = DeferTally::up_to(usize::MAX);
+        self.count_defers(cache, r, &mut tally);
+        tally.total
+    }
+
+    fn fragment_defers(&self, cache: &mut FxMap<&'a str, Visited>, name: &str) -> usize {
         let Some((&name, &fi)) = self.frags.get_key_value(name) else {
             return 0;
         };
@@ -1887,10 +1876,40 @@ impl<'x, 'a> V<'x, 'a> {
             None => {}
         }
         cache.insert(name, Visited::Visiting);
-        let c = self.count_defers(n, cache, self.d.frags[fi as usize].set, 0, &mut None);
+        let c = self.defers_inside(cache, self.d.frags[fi as usize].set);
         cache.insert(name, Visited::Counted(c));
         c
     }
+}
+
+/// The defers an operation plans so far, and where the count first went over the limit
+struct DeferTally {
+    limit: usize,
+    total: usize,
+    first_crossing: Option<u32>,
+}
+
+impl DeferTally {
+    fn up_to(limit: usize) -> Self {
+        DeferTally {
+            limit,
+            total: 0,
+            first_crossing: None,
+        }
+    }
+
+    fn add(&mut self, defers: usize, at: u32) {
+        self.total = self.total.saturating_add(defers);
+        if self.first_crossing.is_none() && self.total > self.limit {
+            self.first_crossing = Some(at);
+        }
+    }
+}
+
+/// A `@defer(if: $var)` is planned both ways, deferred and inline, so what's inside it counts
+/// twice, plus one for the defer itself.
+fn conditional_defer_cost(inside: usize) -> usize {
+    inside.saturating_mul(2).saturating_add(1)
 }
 
 /// The first `@defer` in a directive list: where it is and whether its `if` is a variable.
