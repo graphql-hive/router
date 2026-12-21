@@ -43,6 +43,10 @@ insta = { version = "1.42.1", features= ["filters", "json", "redactions"] }
 criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
 lazy_static = "1.5.0"
 dashmap = { version = "6.2.1" }
+# We need v8 as it's the only version that
+# correctly handles @skip and @include directives.
+async-graphql = "8.0.0-rc.5"
+async-graphql-axum = "8.0.0-rc.5"
 async-trait = "0.1.88"
 futures = "0.3.31"
 humantime = "2.3.0"
