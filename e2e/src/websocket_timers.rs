@@ -5,7 +5,7 @@ mod websocket_timers_e2e_tests {
     use crate::testkit::{
         some_header_map,
         websocket::{RawFrame, RawWebSocketClient},
-        websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
+        websocket_subgraph::{InitReply, MockWebSocketSubgraph},
         Started, TestRouter, TestSubgraphs,
     };
     use futures::StreamExt;
@@ -160,11 +160,13 @@ mod websocket_timers_e2e_tests {
             .with_wait(WAIT);
         client.init().await;
 
-        assert_eq!(
-            client.close_code().await,
-            None,
-            "the connection should end without a close frame"
-        );
+        tokio::time::timeout(WAIT, async {
+            while let Some(frame) = client.next_frame().await {
+                assert_eq!(frame, RawFrame::Ping, "expected no close frame");
+            }
+        })
+        .await
+        .expect("the router never terminated the connection");
     }
 
     #[ntex::test]
@@ -217,9 +219,9 @@ mod websocket_timers_e2e_tests {
         let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
         client.init().await;
 
-        // a client that never answers would be closed after 10s with the heartbeat on
+        // the default heartbeat would ping after 5s and close a silent client after 10s
         assert_eq!(
-            client.next_frame_within(Duration::from_millis(500)).await,
+            client.next_frame_within(Duration::from_secs(6)).await,
             None,
             "the router should stay silent"
         );
@@ -310,13 +312,14 @@ mod websocket_timers_e2e_tests {
 
         // the client never answers a ping, but its own pings count as signs of life
         let started = Instant::now();
+        let mut pings = tokio::time::interval(Duration::from_millis(50));
         while started.elapsed() < Duration::from_secs(1) {
-            client.send(ws::Message::Ping(Bytes::new())).await;
-            if let Some(frame) = client.next_frame_within(Duration::from_millis(50)).await {
-                assert!(
+            tokio::select! {
+                _ = pings.tick() => client.send(ws::Message::Ping(Bytes::new())).await,
+                frame = client.next_frame() => assert!(
                     matches!(frame, Some(RawFrame::Ping | RawFrame::Pong)),
                     "the connection should stay open, got {frame:?}"
-                );
+                ),
             }
         }
     }
@@ -504,7 +507,6 @@ mod websocket_timers_e2e_tests {
                 InitReply::Ack(Duration::from_millis(500)),
                 InitReply::Ack(Duration::ZERO),
             ])
-            .events(1, StreamEnd::Complete)
             .start()
             .await;
         let router = router_with(

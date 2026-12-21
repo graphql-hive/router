@@ -3,15 +3,16 @@
 //! frame on its own, so it can stay silent, misbehave, and see exactly how the router closes the
 //! connection.
 //!
-//! Every read waits at most [`RawWebSocketClient::DEFAULT_WAIT`] (or the bound given to
-//! [`RawWebSocketClient::with_wait`]) and panics after it, so a router that never answers fails
-//! the test instead of hanging it.
+//! Reads panic after [`RawWebSocketClient::DEFAULT_WAIT`] or the bound set by
+//! [`RawWebSocketClient::with_wait`]. [`RawWebSocketClient::next_frame_within`] takes its own
+//! timeout and returns `None` when it expires.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
 use hive_router::executor::executors::websocket_client;
 use ntex::{
     io::{Io, Sealed},
+    util::Either,
     ws,
 };
 
@@ -167,7 +168,11 @@ impl RawWebSocketClient {
         let received = tokio::time::timeout(wait, self.io.recv(&self.codec))
             .await
             .ok()?;
-        Some(received.ok().flatten().map(RawFrame::from))
+        match received {
+            Ok(frame) => Some(frame.map(RawFrame::from)),
+            Err(Either::Right(err)) if err.kind() == ErrorKind::ConnectionReset => Some(None),
+            Err(err) => panic!("failed to read a websocket frame: {err:?}"),
+        }
     }
 
     /// The next text frame, skipping pings and pongs. Fails the test on anything else.
@@ -207,7 +212,7 @@ impl RawWebSocketClient {
     }
 
     /// Reads frames until the router closes the connection. Returns the close code, or `None`
-    /// when the connection ended without a close frame.
+    /// when the connection ended without a close frame or the frame had no code.
     pub async fn close_code(&mut self) -> Option<u16> {
         self.until_close().await.code
     }
