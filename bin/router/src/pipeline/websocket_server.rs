@@ -464,14 +464,14 @@ async fn handle_text_frame(
                       )
                       .and_then(|v| v.to_str().ok());
 
-                  let payload = match OperationPreparation::prepare_with_params(
+                  let (payload, resolved_document_id) = match OperationPreparation::prepare_with_params(
                       req.into(),
                       request_context,
                       shared_state,
                       supergraph,
                       &plugin_req_state,
                       payload,
-                      // a subscribe message carries its document id in `extensions`
+                      // the resolver finds the id in the payload, like `extensions.persistedQuery`
                       None,
                       client_name,
                       client_version,
@@ -484,7 +484,7 @@ async fn handle_text_frame(
                                   operation.resolved_document_id.as_deref(),
                               )
                           });
-                          operation.graphql_params
+                          (operation.graphql_params, operation.resolved_document_id)
                       }
                       Ok(OperationPreparationResult::EarlyResponse(response)) => {
                           return forward_early_response(&sink, &id, response).await;
@@ -537,9 +537,7 @@ async fn handle_text_frame(
                           path_params: Default::default(),
                           headers: headers.as_ref().clone(),
                           graphql_params: payload,
-                          // The graphql-transport-ws Subscribe payload carries no document id
-                          // and this path never invokes the document id resolver.
-                          resolved_document_id: None,
+                          resolved_document_id: resolved_document_id.as_deref(),
                           client_name,
                           client_version,
                           supergraph,

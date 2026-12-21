@@ -984,6 +984,103 @@ async fn usage_reporting_includes_persisted_document_hash() {
     );
 }
 
+/// A WebSocket subscribe message that names a persisted document in its `extensions` reports
+/// the resolved document id too, same as over HTTP.
+#[ntex::test]
+async fn usage_reporting_includes_persisted_document_hash_over_websocket() {
+    use futures::StreamExt;
+    use hive_router::executor::executors::{
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+    };
+
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let supergraph_path = supergraph_path.to_str().unwrap();
+
+    let mock = MockUsageEndpoint::start();
+    let usage_endpoint = &mock.address;
+
+    let doc_id = "app~1.0.0~sha256:usagews";
+    let manifest = tempfile::NamedTempFile::new().expect("failed to create manifest file");
+    std::fs::write(
+        manifest.path(),
+        sonic_rs::to_string(&sonic_rs::json!({ doc_id: "{ users { id } }" }))
+            .expect("failed to serialize manifest"),
+    )
+    .expect("failed to write manifest");
+
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {supergraph_path}
+
+            websocket:
+              enabled: true
+
+            persisted_documents:
+              enabled: true
+              storage:
+                type: file
+                path: "{manifest_path}"
+
+            telemetry:
+              hive:
+                token: test-token
+                usage_reporting:
+                  enabled: true
+                  endpoint: {usage_endpoint}
+                  buffer_size: 1
+                  flush_interval: 100ms
+            "#,
+            manifest_path = manifest.path().display(),
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let mut ws_client = WsClient::new(router.ws().await)
+        .init(None)
+        .await
+        .expect("failed to init the WebSocket client");
+    let extensions = [(
+        "persistedQuery".to_string(),
+        sonic_rs::json!({ "sha256Hash": doc_id }),
+    )]
+    .into_iter()
+    .collect();
+    let payload = SubscribePayload {
+        extensions: Some(extensions),
+        ..Default::default()
+    };
+    let responses: Vec<_> = ws_client
+        .subscribe(payload, None)
+        .await
+        .expect("failed to subscribe")
+        .collect()
+        .await;
+    assert_eq!(responses.len(), 1);
+    let response = responses[0].as_ref().expect("the operation should succeed");
+    assert!(response.errors.is_none(), "unexpected errors");
+
+    mock.wait_for_reports(1).await;
+    let reports = mock.reports().await;
+    let operations = reports[0]["operations"]
+        .as_array()
+        .expect("report should contain operations");
+    assert_eq!(operations.len(), 1);
+    assert_eq!(
+        operations[0]["persistedDocumentHash"].as_str(),
+        Some(doc_id),
+        "operation should carry the resolved persisted document id: {}",
+        reports[0]
+    );
+}
+
 /// With `process_variables` enabled, input-object variables are reported from the runtime
 /// payload: only the fields present in a request appear, and executions of the same operation
 /// with different variables all contribute to its coordinates.
