@@ -173,12 +173,6 @@ impl<'s> PlannerSchemas<'s> {
                 };
                 let mut program = crate::fast_exec::build_for(s, p, requests, opts)
                     .map_err(|too_large| ProgramError::TooLarge(too_large.0))?;
-                let mut masked: Vec<u32> = (p.op.fields.iter().zip(&p.op.masked))
-                    .filter(|(_, &out)| out)
-                    .map(|(f, _)| f.name_span.0)
-                    .collect();
-                masked.sort_unstable();
-                program.masked = masked.into();
                 if let Some((name, config)) = forwarded {
                     name_requests(&mut program, name, config);
                 }

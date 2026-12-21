@@ -731,7 +731,7 @@ fn build_inner(
         guesses += c.keys.len() as u32 + 1;
     }
     let program = ExecutionProgram {
-        masked: Box::default(),
+        masked: masked_fields(p.op),
         guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
         classes,
@@ -1273,6 +1273,17 @@ pub(crate) fn is_introspection(op: &Op, fid: u32) -> bool {
 
 fn map<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())
+}
+
+/// Where the names of the fields authorization or a plugin's filter took out start in the
+/// text, sorted: `ExecutionProgram::masked`
+fn masked_fields(op: &Op) -> Box<[u32]> {
+    let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
+        .filter(|(_, &out)| out)
+        .map(|(f, _)| f.name_span.0)
+        .collect();
+    masked.sort_unstable();
+    masked.into()
 }
 
 /// The innermost block among a condition's atoms, `Primary` when it has none. Blocks are made
