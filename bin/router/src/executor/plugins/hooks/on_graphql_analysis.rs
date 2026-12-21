@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use crate::executor::operation_view::OperationView;
-use crate::query_planner::planner::doc::Doc;
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::plan::{CoerceVariablesPayload, PlanExecutionOutput, VariablesMap};
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_filter::{filter_doc, OperationFilterOutput};
+use crate::executor::operation_filter::{
+    filter_doc, FilterTarget, OperationFilterOutput, SkippedSelections,
+};
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::request_context::RequestContextPluginApi;
 
@@ -31,7 +32,7 @@ pub struct OnGraphqlAnalysisHookPayload<'exec> {
     variable_payload: &'exec CoerceVariablesPayload,
     /// What `filter_operation` walks: the client's text as parsed, the operation in it and the
     /// type its root fields are on, and whether `@defer` defers
-    filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str, bool),
+    filter_target: FilterTarget<'exec>,
     operation_filter_visitors: Vec<OperationFilterVisitor<'exec>>,
 }
 
@@ -46,7 +47,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
         graphql_params: &'exec GraphQLParams,
         schema_metadata: &'exec SchemaMetadata<'exec>,
         variable_payload: &'exec CoerceVariablesPayload,
-        filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str, bool),
+        filter_target: FilterTarget<'exec>,
     ) -> Self {
         Self {
             router_http_request,
@@ -104,17 +105,13 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
             return Ok(OperationFilterOutput::default());
         }
 
-        let (doc, operation_name, root_type_name, defer) = self.filter_target;
         let mut visitors = self.operation_filter_visitors;
         filter_doc(
             self.schema_metadata,
-            doc,
-            operation_name,
-            root_type_name,
+            self.filter_target,
             self.variable_payload,
-            defer,
-            // plugins' visitors see only what the request selects
-            false,
+            // Plugins' visitors only see what the request selects.
+            SkippedSelections::Ignore,
             |selection| {
                 for visitor in visitors.iter_mut() {
                     if let FilterDecision::Reject { error } = visitor(selection) {

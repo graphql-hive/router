@@ -222,13 +222,15 @@ impl<'s> PlannerSchemas<'s> {
     }
 
     /// The plan `program` runs for `input`, to show the client: what authorization or the
-    /// plugins' filters took out left out, `@defer`red parts as `program` makes them
+    /// plugins' filters took out left out, `@defer`red parts as `program` makes them.
+    /// Planning gives up at `deadline`.
     pub fn exposed_plan(
         &self,
         input: &PlanningInput<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<display::FetchPlan, String> {
-        self.with_requests(input, max_aliases, None, unfetchable, |_, p, reqs| {
+        self.with_requests(input, max_aliases, deadline, unfetchable, |_, p, reqs| {
             if !input.defer {
                 return Ok(display::fetch_plan(p, reqs, None));
             }
@@ -874,7 +876,7 @@ type C @join__type(graph: A, key: "id") { id: ID! d: Int }
                 .unwrap();
             assert_eq!(program.requests.len(), 1, "{q}");
             let plan = fast
-                .exposed_plan(&input(&parsed, &[], false), &|_| usize::MAX)
+                .exposed_plan(&input(&parsed, &[], false), &|_| usize::MAX, None)
                 .unwrap();
             let plan = serde_json::to_string(&plan).unwrap();
             assert_eq!(plan.matches("Fetch").count(), 1, "{q}: {plan}");
@@ -2756,7 +2758,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let fast = PlannerSchemas::new(&sdl).unwrap();
         let show = |query| {
             let plan = fast
-                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX)
+                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX, None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
@@ -2829,7 +2831,7 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
             let sdl = std::fs::read_to_string(path).unwrap();
             let fast = PlannerSchemas::new(&sdl).unwrap();
             let plan = fast
-                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX)
+                .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX, None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };

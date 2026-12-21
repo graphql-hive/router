@@ -99,24 +99,47 @@ impl<'exec> OperationFilterOutput<'exec> {
     }
 }
 
-/// Walks the parse stage's document with `visitor` deciding on each field and fragment: spreads
-/// are followed into their fragments, a fragment on the type it's already in is see-through, nested fragments fold into the most specific type, and a field reached twice
-/// gets one error. A rejected path names concrete types only, the ones the writer checks objects
-/// against, so a fragment on an interface or union stands for each of its object types.
-#[allow(clippy::too_many_arguments)]
+/// The operation an operation filter walks
+#[derive(Clone, Copy)]
+pub struct FilterTarget<'exec> {
+    pub doc: &'exec Doc<'exec>,
+    /// Picks the operation in a document with more than one
+    pub operation_name: Option<&'exec str>,
+    pub root_type_name: &'exec str,
+    /// Whether the router defers. When it doesn't, `@defer` doesn't count and a null goes
+    /// right through it.
+    pub defer: bool,
+}
+
+/// What an operation filter does with the selections `@skip` and `@include` leave out of this
+/// request
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkippedSelections {
+    /// Walk them too, so a field rejected there is in `rejected_fields` (with no error or
+    /// path). The plan then doesn't depend on the variables.
+    Walk,
+    /// Leave them out, like the request does
+    Ignore,
+}
+
+/// Walks the parse stage's document with `visitor` deciding on each field and fragment.
+/// Spreads are followed into their fragments, a fragment on the type it's already in is
+/// see-through, nested fragments fold into the most specific type, and a field reached twice
+/// gets one error. A rejected path names concrete types only, the ones the writer checks
+/// objects against, so a fragment on an interface or union stands for each of its object types.
 pub fn filter_doc<'exec>(
     schema_metadata: &'exec SchemaMetadata<'exec>,
-    doc: &'exec Doc<'exec>,
-    operation_name: Option<&str>,
-    root_type_name: &'exec str,
+    target: FilterTarget<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
-    // `@defer` counts only when the router defers: off, a null goes right through it
-    defer: bool,
-    // also walk what `@skip`/`@include` leave out of this request, so a field rejected there
-    // is in `rejected_fields` (with no error or path): the plan doesn't depend on variables
-    walk_skipped: bool,
+    skipped: SkippedSelections,
     mut visitor: impl FnMut(&Selection<'exec>) -> FilterDecision,
 ) -> Result<OperationFilterOutput<'exec>, OperationFilterError> {
+    let FilterTarget {
+        doc,
+        operation_name,
+        root_type_name,
+        defer,
+    } = target;
     let Some(op) = doc
         .ops
         .iter()
@@ -142,7 +165,7 @@ pub fn filter_doc<'exec>(
         copies: has_repeated_keys(doc),
         merged: Vec::new(),
         quiet: false,
-        walk_skipped,
+        walk_skipped: skipped == SkippedSelections::Walk,
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
     ctx.keep_typed_ones();

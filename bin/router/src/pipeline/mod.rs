@@ -16,9 +16,13 @@ use crate::{
         coprocessor::runtime::MutableRequestState,
         execution::{
             client_request_details::{
-                JwtRequestDetails, MutableClientRequestDetails, OperationDetails, PathParams,
+                ClientRequestDetails, JwtRequestDetails, MutableClientRequestDetails,
+                OperationDetails, PathParams,
             },
-            plan::{CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult},
+            plan::{
+                CoerceVariablesPayload, PlanExecutionOutput, PlanPartsOutput,
+                PlanSubscriptionOutput, QueryPlanExecutionResult,
+            },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
         headers::response::{ResponseHeaderAggregator, ResponseHeaderSink},
@@ -26,6 +30,7 @@ use crate::{
             on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
             on_graphql_params::GraphQLParams,
         },
+        operation_filter::FilterTarget,
         plugin_context::{PluginContext, PluginRequestState},
         plugins::hooks,
         request_context::{RequestContextExt, SharedRequestContext},
@@ -75,7 +80,7 @@ use crate::{
         normalize::GraphQLNormalizationPayload,
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
         progressive_override::RequestOverrideContext,
-        query_plan::{plan_operation_with_cache, QueryPlanResult},
+        query_plan::{plan_operation_with_cache, planning_timed_out, QueryPlanResult},
         request_extensions::{
             write_graphql_response_metric_status, GraphQLOperationMetricIdentity,
         },
@@ -364,46 +369,50 @@ pub async fn graphql_request_handler(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_planned_request<'exec>(
-    method: &'exec Method,
-    url: &'exec ntex::url::Url,
-    headers: HeaderMap,
-    path_params: PathParams<'exec>,
-    mut graphql_params: GraphQLParams,
-    normalize_payload: &Arc<GraphQLNormalizationPayload>,
-    supergraph: &'exec SelectedSupergraph,
-    shared_state: &'exec Arc<RouterSharedState>,
-    schema_state: &'exec Arc<SchemaState>,
-    operation_span: GraphQLOperationSpan,
-    plugin_req_state: Option<PluginRequestState<'exec>>,
-    request_context: &SharedRequestContext,
-    response_mode: &'exec ResponseMode,
+/// An operation that's parsed, validated and normalized, with the request it came on. It's
+/// what `execute_planned_request` plans and runs.
+pub(crate) struct NormalizedRequest<'a> {
+    pub method: &'a Method,
+    pub url: &'a ntex::url::Url,
+    pub headers: HeaderMap,
+    pub path_params: PathParams<'a>,
+    pub graphql_params: GraphQLParams,
+    pub normalize_payload: &'a Arc<GraphQLNormalizationPayload>,
+    pub supergraph: &'a SelectedSupergraph,
+    pub operation_span: GraphQLOperationSpan,
+    pub plugin_req_state: Option<PluginRequestState<'a>>,
+    pub request_context: &'a SharedRequestContext,
+    pub response_mode: &'a ResponseMode,
+    pub response_header_sink: ResponseHeaderSink,
+    pub connection_fingerprint: Option<ConnectionFingerprint>,
+    /// When the request times out, for the deferred parts that go out after the handler is
+    /// done
+    pub deadline: Option<Instant>,
+}
+
+pub(crate) async fn execute_planned_request(
+    request: NormalizedRequest<'_>,
+    shared_state: &Arc<RouterSharedState>,
+    schema_state: &Arc<SchemaState>,
     guard: Option<SharedRouterResponseGuard>,
-    response_header_sink: ResponseHeaderSink,
-    connection_fingerprint: Option<ConnectionFingerprint>,
-    // when the request times out, for the deferred parts that go out after the handler is done
-    deadline: Option<Instant>,
 ) -> Result<SharedRouterResponse, PipelineError> {
-    let client_operation = ClientOperation {
-        parsed: normalize_payload.parsed.clone(),
-        name: graphql_params.operation_name.clone(),
-    };
-    let jwt_request_details = match &shared_state.jwt_auth_runtime {
-        Some(jwt_auth_runtime) => match jwt_auth_runtime
-            .validate_headers(&headers, &shared_state.jwt_claims_cache)
-            .await?
-        {
-            Some(jwt_context) => JwtRequestDetails::Authenticated {
-                scopes: jwt_context.extract_scopes(),
-                claims: jwt_context.get_claims_value()?,
-                token: jwt_context.token_raw,
-                prefix: jwt_context.token_prefix,
-            },
-            None => JwtRequestDetails::Unauthenticated,
-        },
-        None => JwtRequestDetails::Unauthenticated,
-    };
+    let NormalizedRequest {
+        method,
+        url,
+        headers,
+        path_params,
+        mut graphql_params,
+        normalize_payload,
+        supergraph,
+        operation_span,
+        plugin_req_state,
+        request_context,
+        response_mode,
+        response_header_sink,
+        connection_fingerprint,
+        deadline,
+    } = request;
+    let jwt_request_details = authenticate(shared_state, &headers).await?;
     jwt_request_details.update_request_context(request_context)?;
 
     let variable_payload = coerce_request_variables(
@@ -412,21 +421,7 @@ pub async fn execute_planned_request<'exec>(
         normalize_payload,
         shared_state.validation_options,
     )?;
-
-    // How deferred parts would go out is decided before anything runs. A client that can't take
-    // parts is refused at the start of `execute_pipeline`, once the variables say something is
-    // really deferred, so it costs no subgraph calls.
-    let defer = if !normalize_payload.may_defer {
-        DeferDelivery::Disabled
-    } else {
-        match response_mode
-            .stream_content_type()
-            .and_then(StreamContentType::defer_format)
-        {
-            Some(format) => DeferDelivery::Supported { format, deadline },
-            None => DeferDelivery::Unsupported,
-        }
-    };
+    let defer = defer_delivery(normalize_payload, response_mode, deadline);
 
     let client_request_details = MutableClientRequestDetails {
         method,
@@ -440,7 +435,7 @@ pub async fn execute_planned_request<'exec>(
         jwt: jwt_request_details.into(),
         path_params,
     };
-    match execute_pipeline(
+    let result = execute_pipeline(
         client_request_details,
         &graphql_params,
         normalize_payload,
@@ -454,113 +449,24 @@ pub async fn execute_planned_request<'exec>(
         response_header_sink.clone(),
         connection_fingerprint,
         defer,
-        client_operation,
     )
-    .await?
-    {
-        QueryPlanExecutionResult::Stream(result) => {
-            // we dont use the stream content type because subscriptions
-            // can be deduplicated across transports - but we do store
-            // the header value in the shared response because the user
-            // might choose to not deduplicate across transport boundaries
-            let stream_content_type = response_mode
-                .stream_content_type()
-                .ok_or(ClientPipelineError::SubscriptionsTransportNotSupported)?;
-
-            let (producer_handle, receiver) = shared_state.active_subscriptions.register(guard);
-
-            // subscribe the sender before spawning the pump so the channel always has
-            // at least one receiver - prevents events from being lost in the window
-            // between spawn and the consumer calling subscribe()
-            let sender = producer_handle.sender().clone();
-
-            let mut body_stream = result.body;
-            let supergraph = supergraph.clone();
-            // the pump drives per-event execution (entity resolution), so it keeps the logging
-            // context of the request that created the subscription
-            let request_scope = RequestTaskScope::capture();
-            rt::spawn(request_scope.scope(async move {
-                loop {
-                    tokio::select! {
-                        chunk = body_stream.next() => {
-                            match chunk {
-                                Some(chunk) => {
-                                    if !producer_handle.send(SubscriptionEvent::Raw(bytes::Bytes::from(chunk))) {
-                                        // all receivers gone, stop draining
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                        _ = producer_handle.sender().closed() => {
-                            debug!(target: targets::SUBSCRIPTIONS, "all downstream clients disconnected, closing upstream subscription");
-                            break;
-                        }
-                        _ = supergraph.snapshot.retired() => {
-                            // the supergraph this subscription was selected from has been
-                            // retired (configured reload, or the owning plugin dropped/replaced
-                            // its variant) - terminate with the same error a full reload used to
-                            // broadcast, then stop draining.
-                            producer_handle.send(SubscriptionEvent::Error(vec![
-                                GraphQLError::from_message_and_code(
-                                    "subscription has been closed due to a schema reload",
-                                    "SUBSCRIPTION_SCHEMA_RELOAD",
-                                )
-                            ]));
-                            break;
-                        }
-                    }
-                }
-                // dropping producer_handle closes the broadcast channel
-                drop(supergraph);
-            }));
-
-            let headers = materialize_shared_response_headers(
-                stream_content_type.as_ref(),
-                &response_header_sink,
-            );
-
-            Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
-                body: sender,
-                headers,
-                error_count: result.error_count,
-                receiver: Some(receiver),
-            }))
-        }
+    .await?;
+    match result {
+        QueryPlanExecutionResult::Stream(result) => subscription_response(
+            result,
+            shared_state,
+            supergraph,
+            guard,
+            response_mode,
+            &response_header_sink,
+        ),
         QueryPlanExecutionResult::Parts(result) => {
-            // the primary part already ran, response headers come from its fetches
-            let head = result.head;
-            if head.plugin_response {
-                return Ok(single_response(
-                    PlanExecutionOutput {
-                        body: head.body,
-                        error_count: result
-                            .error_count
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        status_code: head.status,
-                    },
-                    response_mode,
-                    &response_header_sink,
-                ));
-            }
-            // a defer transport, `defer` above checked it
-            let content_type = response_mode
-                .stream_content_type()
-                .map(|stream| stream.defer_content_type(true))
-                .unwrap_or_default();
-            let headers = materialize_shared_response_headers(content_type, &response_header_sink);
-            Ok(SharedRouterResponse::Parts(SharedRouterPartsResponse {
-                status: head.status,
-                primary: crate::utils::vec_into_ntex_bytes(head.body),
-                rest: Arc::new(std::sync::Mutex::new(Some(result.rest))),
-                headers,
-                error_count: result.error_count,
-            }))
+            Ok(parts_response(result, response_mode, &response_header_sink))
         }
-        // drop the `guard` as soon as the response is ready
+        // The `guard` is dropped as soon as the response is ready.
         QueryPlanExecutionResult::Single(result) => {
-            // that protocol is for subscriptions, fail here so the request isn't reported as a success
+            // That protocol is only for subscriptions. It fails here, so the request isn't
+            // reported as a success.
             if matches!(
                 response_mode,
                 ResponseMode::StreamOnly(StreamContentType::ApolloMultipartHTTP)
@@ -574,6 +480,152 @@ pub async fn execute_planned_request<'exec>(
             ))
         }
     }
+}
+
+/// Who sent the request, as the `jwt` module finds it in the headers
+async fn authenticate(
+    shared_state: &RouterSharedState,
+    headers: &HeaderMap,
+) -> Result<JwtRequestDetails, PipelineError> {
+    let Some(jwt_auth_runtime) = &shared_state.jwt_auth_runtime else {
+        return Ok(JwtRequestDetails::Unauthenticated);
+    };
+    let Some(jwt_context) = jwt_auth_runtime
+        .validate_headers(headers, &shared_state.jwt_claims_cache)
+        .await?
+    else {
+        return Ok(JwtRequestDetails::Unauthenticated);
+    };
+    Ok(JwtRequestDetails::Authenticated {
+        scopes: jwt_context.extract_scopes(),
+        claims: jwt_context.get_claims_value()?,
+        token: jwt_context.token_raw,
+        prefix: jwt_context.token_prefix,
+    })
+}
+
+/// How the deferred parts of the response would go out. It's decided before anything runs.
+/// A client that can't take parts is refused at the start of `execute_pipeline`, once the
+/// variables say something is really deferred, so it costs no subgraph calls.
+fn defer_delivery(
+    normalize_payload: &GraphQLNormalizationPayload,
+    response_mode: &ResponseMode,
+    deadline: Option<Instant>,
+) -> DeferDelivery {
+    if !normalize_payload.may_defer {
+        return DeferDelivery::Disabled;
+    }
+    match response_mode
+        .stream_content_type()
+        .and_then(StreamContentType::defer_format)
+    {
+        Some(format) => DeferDelivery::Supported { format, deadline },
+        None => DeferDelivery::Unsupported,
+    }
+}
+
+/// Starts pumping the subscription's events to the clients that share it, and answers with
+/// the stream
+fn subscription_response(
+    result: PlanSubscriptionOutput,
+    shared_state: &RouterSharedState,
+    supergraph: &SelectedSupergraph,
+    guard: Option<SharedRouterResponseGuard>,
+    response_mode: &ResponseMode,
+    response_header_sink: &ResponseHeaderSink,
+) -> Result<SharedRouterResponse, PipelineError> {
+    // The stream content type isn't used, because subscriptions can be deduplicated across
+    // transports. The header value is still stored in the shared response, because the user
+    // might choose not to deduplicate across transport boundaries.
+    let stream_content_type = response_mode
+        .stream_content_type()
+        .ok_or(ClientPipelineError::SubscriptionsTransportNotSupported)?;
+
+    let (producer_handle, receiver) = shared_state.active_subscriptions.register(guard);
+
+    // The sender is subscribed before the pump is spawned, so the channel always has at least
+    // one receiver. Otherwise events could be lost between the spawn and the consumer calling
+    // subscribe().
+    let sender = producer_handle.sender().clone();
+
+    let mut body_stream = result.body;
+    let supergraph = supergraph.clone();
+    // The pump drives the execution of each event (entity resolution), so it keeps the logging
+    // context of the request that created the subscription.
+    let request_scope = RequestTaskScope::capture();
+    rt::spawn(request_scope.scope(async move {
+        loop {
+            tokio::select! {
+                chunk = body_stream.next() => {
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    if !producer_handle.send(SubscriptionEvent::Raw(bytes::Bytes::from(chunk))) {
+                        // All receivers are gone, so there's no one to drain for.
+                        break;
+                    }
+                }
+                _ = producer_handle.sender().closed() => {
+                    debug!(target: targets::SUBSCRIPTIONS, "all downstream clients disconnected, closing upstream subscription");
+                    break;
+                }
+                _ = supergraph.snapshot.retired() => {
+                    // The supergraph this subscription was selected from was retired (a
+                    // configured reload, or the plugin that owns it dropped or replaced it).
+                    // The subscription ends with the same error a full reload sends.
+                    producer_handle.send(SubscriptionEvent::Error(vec![
+                        GraphQLError::from_message_and_code(
+                            "subscription has been closed due to a schema reload",
+                            "SUBSCRIPTION_SCHEMA_RELOAD",
+                        )
+                    ]));
+                    break;
+                }
+            }
+        }
+        // Dropping `producer_handle` here closes the broadcast channel.
+    }));
+
+    let headers =
+        materialize_shared_response_headers(stream_content_type.as_ref(), response_header_sink);
+    Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
+        body: sender,
+        headers,
+        error_count: result.error_count,
+        receiver: Some(receiver),
+    }))
+}
+
+/// The response of an operation with `@defer`: its primary part, and the stream of later parts.
+/// The primary part already ran, so the response headers come from its fetches.
+fn parts_response(
+    result: PlanPartsOutput,
+    response_mode: &ResponseMode,
+    response_header_sink: &ResponseHeaderSink,
+) -> SharedRouterResponse {
+    let head = result.head;
+    if head.plugin_response {
+        let output = PlanExecutionOutput {
+            body: head.body,
+            error_count: result
+                .error_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            status_code: head.status,
+        };
+        return single_response(output, response_mode, response_header_sink);
+    }
+    let content_type = response_mode
+        .stream_content_type()
+        .expect("parts only go to a client that takes a stream, see defer_delivery")
+        .defer_content_type(true);
+    let headers = materialize_shared_response_headers(content_type, response_header_sink);
+    SharedRouterResponse::Parts(SharedRouterPartsResponse {
+        status: head.status,
+        primary: crate::utils::vec_into_ntex_bytes(head.body),
+        rest: Arc::new(std::sync::Mutex::new(Some(result.rest))),
+        headers,
+        error_count: result.error_count,
+    })
 }
 
 /// A whole response at once. A client that only takes streams gets it as one part, see
@@ -642,7 +694,7 @@ fn coprocessor_early_output(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_pipeline<'exec>(
+async fn execute_pipeline<'exec>(
     mut client_request_details: MutableClientRequestDetails<'exec>,
     graphql_params: &GraphQLParams,
     normalize_payload: &Arc<GraphQLNormalizationPayload>,
@@ -656,7 +708,6 @@ pub async fn execute_pipeline<'exec>(
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
     defer: DeferDelivery,
-    client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     // A client that can't take parts is refused when the variables turn a `@defer` on. That
     // happens before any stage or plugin sees the operation, and before the introspection
@@ -669,26 +720,13 @@ pub async fn execute_pipeline<'exec>(
     if normalize_payload.introspects {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
-
-    // `@policy` requirements are decided outside of the router: published to the request
-    // context before the analysis stage, read back after it
-    let required_policies = collect_required_policies(
-        shared_state.router_config,
+    publish_required_policies(
+        shared_state,
         normalize_payload,
-        &supergraph.runtime.authorization,
-        &supergraph.snapshot.schemas().metadata,
+        supergraph,
         &variable_payload,
+        request_context,
     )?;
-    if !required_policies.is_empty() {
-        request_context.update(|ctx| {
-            ctx.authorization.required_policies = Some(
-                required_policies
-                    .into_iter()
-                    .map(|policy| (policy, None))
-                    .collect(),
-            );
-        })?;
-    }
 
     let mut progressive_override_ctx = RequestOverrideContext::new(
         &supergraph.runtime.override_labels_evaluator,
@@ -724,95 +762,59 @@ pub async fn execute_pipeline<'exec>(
         }
     }
     let client_request_details = Arc::new(client_request_details.freeze());
+    let client_operation = ClientOperation {
+        parsed: normalize_payload.parsed.clone(),
+        name: graphql_params.operation_name.clone(),
+    };
 
-    let mut plugin_filtered = None;
-    let mut rejected_fields = Vec::new();
+    let mut filtered = Filtered::default();
     if let Some(plugin_req_state) = &plugin_req_state {
-        let doc = normalize_payload.doc();
-        let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
-            &plugin_req_state.router_http_request,
-            &plugin_req_state.context,
-            plugin_req_state
-                .request_context
-                .for_plugin::<hooks::OnGraphqlAnalysis>(),
-            client_operation.view(
-                &supergraph.snapshot.schemas().metadata,
-                &variable_payload.variables_map,
-            ),
-            client_request_details.clone(),
+        let analysis = analyze_with_plugins(
+            plugin_req_state,
+            &client_operation,
+            &client_request_details,
             graphql_params,
-            &supergraph.snapshot.schemas().metadata,
+            normalize_payload,
+            supergraph,
             &variable_payload,
-            (
-                doc,
-                graphql_params.operation_name.as_deref(),
-                &normalize_payload.root_type_name,
-                normalize_payload.may_defer,
-            ),
-        );
-        for plugin in plugin_req_state.plugins.iter() {
-            match plugin.on_graphql_analysis(&mut analysis_payload).await {
-                OnGraphqlAnalysisHookResult::Proceed => {}
-                OnGraphqlAnalysisHookResult::EndWithResponse(response) => {
-                    return Ok(QueryPlanExecutionResult::Single(response));
-                }
-            }
-        }
-        let mut filtered = analysis_payload.run_operation_filters()?;
-        if filtered.has_changes() {
-            // the planner leaves these out of the subgraph requests, the writer nulls their
-            // paths and adds the errors
-            rejected_fields = std::mem::take(&mut filtered.rejected_fields);
-            let paths: Vec<Vec<RejectedPathSegment>> = filtered
-                .rejected_paths
-                .iter()
-                .map(|path| path.iter().map(RejectedPathSegment::from).collect())
-                .collect();
-            plugin_filtered = Some(Rejected {
-                paths,
-                errors: filtered.errors,
-            });
-        }
+        )
+        .await?;
+        filtered = match analysis {
+            ControlFlow::Continue(filtered) => filtered,
+            ControlFlow::Break(response) => return Ok(QueryPlanExecutionResult::Single(response)),
+        };
     }
-
-    // after the analysis stage, so the `@policy` decisions and the authentication state a
-    // coprocessor or a plugin set are in
-    let mut unauthorized = None;
-    if let Some(output) = authorize(
+    // Authorization runs after the analysis stage, so the `@policy` decisions and the
+    // authentication state that a coprocessor or a plugin set are in.
+    let unauthorized = authorize(
         shared_state.router_config,
         normalize_payload,
         &supergraph.runtime.authorization,
         &supergraph.snapshot.schemas().metadata,
         &variable_payload,
         request_context,
-    )? {
-        rejected_fields.extend(output.rejected_fields);
-        rejected_fields.sort_unstable();
-        rejected_fields.dedup();
-        // When authorization only took out fields this request skips anyway, they're left
-        // out of the plan and the writer has nothing to do.
-        if !output.rejected.is_empty() {
-            unauthorized = Some(output.rejected);
-        }
-    }
-    let rejected = Rejected::merge(unauthorized, plugin_filtered);
+    )?;
+    let Filtered {
+        rejected,
+        rejected_fields,
+    } = filtered.with_unauthorized(unauthorized);
 
     let planner_rejected = normalize_payload.remap_rejected_fields(&rejected_fields);
-    // what the plan is made from, for the cached program and the plan shown to the client
-    let mut planning = PlanningInput {
+    // What the plan is made from, for the cached program and the plan shown to the client. The
+    // override labels are only known once the plugins' `on_query_plan` hooks ran.
+    let planning = |labels| PlanningInput {
         parsed: normalize_payload.planner_document(),
         name: graphql_params.operation_name.as_deref(),
-        // set once the plugins' `on_query_plan` ran
-        labels: 0,
+        labels,
         rejected: &planner_rejected,
         reuse: supergraph.snapshot.options.query_planner.entity_reuse,
         defer: normalize_payload.may_defer,
     };
-    let prepared_query_plan = plan_operation_with_cache(
+    let planned = plan_operation_with_cache(
         supergraph,
         schema_state,
         normalize_payload,
-        &mut planning,
+        &planning,
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
@@ -824,8 +826,8 @@ pub async fn execute_pipeline<'exec>(
         }),
     )
     .await?;
-    let prepared_query_plan = match prepared_query_plan {
-        QueryPlanResult::QueryPlan(prepared) => prepared,
+    let (planned, labels) = match planned {
+        QueryPlanResult::QueryPlan { planned, labels } => (planned, labels),
         QueryPlanResult::EarlyResponse(response) => {
             return Ok(QueryPlanExecutionResult::Single(response));
         }
@@ -833,7 +835,7 @@ pub async fn execute_pipeline<'exec>(
 
     let demand_control = match (
         supergraph.runtime.demand_control_runtime.as_ref(),
-        prepared_query_plan.demand_control.as_deref(),
+        planned.demand_control.as_deref(),
     ) {
         (Some(runtime), Some(formula)) => Some(Arc::new(runtime.evaluate(
             &supergraph.snapshot,
@@ -846,41 +848,17 @@ pub async fn execute_pipeline<'exec>(
 
     let exposed_plan = match expose_mode(shared_state, &client_request_details) {
         ExposeQueryPlanMode::No => None,
-        mode => {
-            let fast = &supergraph.snapshot.schemas().fast_planner;
-            let options = &supergraph.snapshot.options.query_planner;
-            // under `query_planner.timeout` like the request's own plan (it isn't cached)
-            let timeout =
-                CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
-            // planned from what the request's program was
-            let plan = fast
-                .exposed_plan(&planning, &|sg| options.max_aliases_per_request(sg))
-                .map_err(|why| {
-                    // the request's program planned fine, so this is the router's own bug
-                    tracing::error!(why, "can't show the operation's plan");
-                    InternalPipelineError::QueryPlanBuildFailed(
-                        "can't show the operation's plan".into(),
-                    )
-                })?;
-            // one with nothing to plan isn't timed, as for the request's own
-            let nothing = prepared_query_plan.program.requests.is_empty();
-            if !nothing && timeout.bail_if_cancelled().is_err() {
-                return Err(InternalPipelineError::QueryPlanBuildFailed(
-                    "query planning timed out".into(),
-                )
-                .into());
-            }
-            let json = sonic_rs::to_vec(&plan)
-                .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
-            Some(ExposedPlan {
-                dry_run: matches!(mode, ExposeQueryPlanMode::DryRun),
-                json,
-            })
-        }
+        mode => Some(expose_plan(
+            mode,
+            supergraph,
+            shared_state,
+            &planning(labels),
+            &planned.program,
+        )?),
     };
 
     let variable_payload = Arc::new(variable_payload);
-    let local = normalize_payload
+    let introspection_data = normalize_payload
         .has_introspection
         .then(|| {
             execution::introspection_body(
@@ -891,7 +869,7 @@ pub async fn execute_pipeline<'exec>(
         })
         .flatten();
     let planned_request = PlannedRequest {
-        program: prepared_query_plan.program,
+        program: planned.program,
         variable_payload,
         client_request_details,
         connection_fingerprint,
@@ -902,7 +880,7 @@ pub async fn execute_pipeline<'exec>(
         rejected,
         demand_control,
         defer,
-        introspection_data: local,
+        introspection_data,
     };
 
     execute_plan(
@@ -913,6 +891,167 @@ pub async fn execute_pipeline<'exec>(
         response_header_sink,
     )
     .await
+}
+
+/// Publishes the `@policy` policies the operation depends on to the request context. They're
+/// decided outside of the router: a coprocessor or a plugin reads them in the analysis stage,
+/// and authorization reads its decisions back after it.
+fn publish_required_policies(
+    shared_state: &RouterSharedState,
+    normalize_payload: &GraphQLNormalizationPayload,
+    supergraph: &SelectedSupergraph,
+    variable_payload: &CoerceVariablesPayload,
+    request_context: &SharedRequestContext,
+) -> Result<(), PipelineError> {
+    let required_policies = collect_required_policies(
+        shared_state.router_config,
+        normalize_payload,
+        &supergraph.runtime.authorization,
+        &supergraph.snapshot.schemas().metadata,
+        variable_payload,
+    )?;
+    if required_policies.is_empty() {
+        return Ok(());
+    }
+    request_context.update(|ctx| {
+        ctx.authorization.required_policies = Some(
+            required_policies
+                .into_iter()
+                .map(|policy| (policy, None))
+                .collect(),
+        );
+    })?;
+    Ok(())
+}
+
+/// What the plugins' operation filters and authorization took out of the operation
+#[derive(Default)]
+struct Filtered {
+    /// The paths written as null, with their errors
+    rejected: Option<Rejected>,
+    /// The fields the planner leaves out of the subgraph requests, as indexes into the
+    /// client's parse
+    rejected_fields: Vec<u32>,
+}
+
+impl Filtered {
+    /// Adds authorization's rejections, which go before the plugins'
+    fn with_unauthorized(mut self, unauthorized: Option<AuthorizeOutput>) -> Filtered {
+        let Some(unauthorized) = unauthorized else {
+            return self;
+        };
+        self.rejected_fields.extend(unauthorized.rejected_fields);
+        self.rejected_fields.sort_unstable();
+        self.rejected_fields.dedup();
+        // When authorization only took out fields this request skips anyway, they're left
+        // out of the plan and the writer has nothing to do.
+        if unauthorized.rejected.is_empty() {
+            return self;
+        }
+        self.rejected = Rejected::merge(Some(unauthorized.rejected), self.rejected);
+        self
+    }
+}
+
+/// Runs the plugins' `on_graphql_analysis` hooks, then the operation filters they registered.
+/// Gives back what the filters took out, or the response a plugin ended the operation with.
+async fn analyze_with_plugins<'a>(
+    plugin_req_state: &'a PluginRequestState<'a>,
+    client_operation: &'a ClientOperation,
+    client_request_details: &Arc<ClientRequestDetails<'a>>,
+    graphql_params: &'a GraphQLParams,
+    normalize_payload: &'a GraphQLNormalizationPayload,
+    supergraph: &'a SelectedSupergraph,
+    variable_payload: &'a CoerceVariablesPayload,
+) -> Result<ControlFlow<PlanExecutionOutput, Filtered>, PipelineError> {
+    let metadata = &supergraph.snapshot.schemas().metadata;
+    let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
+        &plugin_req_state.router_http_request,
+        &plugin_req_state.context,
+        plugin_req_state
+            .request_context
+            .for_plugin::<hooks::OnGraphqlAnalysis>(),
+        client_operation.view(metadata, &variable_payload.variables_map),
+        client_request_details.clone(),
+        graphql_params,
+        metadata,
+        variable_payload,
+        FilterTarget {
+            doc: normalize_payload.doc(),
+            operation_name: graphql_params.operation_name.as_deref(),
+            root_type_name: &normalize_payload.root_type_name,
+            defer: normalize_payload.may_defer,
+        },
+    );
+    for plugin in plugin_req_state.plugins.iter() {
+        match plugin.on_graphql_analysis(&mut analysis_payload).await {
+            OnGraphqlAnalysisHookResult::Proceed => {}
+            OnGraphqlAnalysisHookResult::EndWithResponse(response) => {
+                return Ok(ControlFlow::Break(response));
+            }
+        }
+    }
+    let filtered = analysis_payload.run_operation_filters()?;
+    if !filtered.has_changes() {
+        return Ok(ControlFlow::Continue(Filtered::default()));
+    }
+    // The planner leaves these fields out of the subgraph requests. The writer nulls their
+    // paths and adds the errors.
+    let paths = filtered
+        .rejected_paths
+        .iter()
+        .map(|path| path.iter().map(RejectedPathSegment::from).collect())
+        .collect();
+    Ok(ControlFlow::Continue(Filtered {
+        rejected: Some(Rejected {
+            paths,
+            errors: filtered.errors,
+        }),
+        rejected_fields: filtered.rejected_fields,
+    }))
+}
+
+/// The plan the client asked to see with `EXPOSE_QUERY_PLAN_HEADER`, planned from the same
+/// input as the request's program. It isn't cached, so it's planned under
+/// `query_planner.timeout` like the request's own plan.
+fn expose_plan(
+    mode: ExposeQueryPlanMode,
+    supergraph: &SelectedSupergraph,
+    shared_state: &RouterSharedState,
+    planning: &PlanningInput<'_>,
+    program: &crate::fast_exec::ExecutionProgram,
+) -> Result<ExposedPlan, PipelineError> {
+    let fast = &supergraph.snapshot.schemas().fast_planner;
+    let options = &supergraph.snapshot.options.query_planner;
+    let timeout = CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
+    // An operation with nothing to plan isn't timed, see `planning_timed_out`.
+    let deadline = if program.requests.is_empty() {
+        None
+    } else {
+        timeout.deadline()
+    };
+    let plan = fast.exposed_plan(
+        planning,
+        &|sg| options.max_aliases_per_request(sg),
+        deadline,
+    );
+    if planning_timed_out(program, &timeout) {
+        return Err(
+            InternalPipelineError::QueryPlanBuildFailed("query planning timed out".into()).into(),
+        );
+    }
+    let plan = plan.map_err(|why| {
+        // The request's program planned fine from the same input, so this is the router's
+        // own bug.
+        tracing::error!(why, "can't show the operation's plan");
+        InternalPipelineError::QueryPlanBuildFailed("can't show the operation's plan".into())
+    })?;
+    let json =
+        sonic_rs::to_vec(&plan).map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
+    Ok(ExposedPlan {
+        dry_run: matches!(mode, ExposeQueryPlanMode::DryRun),
+        json,
+    })
 }
 
 pub fn connection_fingerprint(

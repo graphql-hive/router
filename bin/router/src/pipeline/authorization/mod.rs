@@ -1,9 +1,9 @@
-//! Authorization pipeline for GraphQL operations
+//! Authorization for GraphQL operations.
 //!
-//! This module implements a three-phase authorization algorithm:
-//! 1. **Metadata Phase** - Parse and store authorization rules from the schema
-//! 2. **Analysis Phase** - Traverse operations, check authorization, apply null bubbling
-//! 3. **Reconstruction Phase** - Rebuild operations/plans with unauthorized fields removed
+//! The rules come from the schema's directives, read once per supergraph (`metadata`). Each
+//! request's operation is walked with those rules (`filter_unauthorized`). A denied non-null
+//! field nulls its nearest nullable parent. The denied paths are written as null in the
+//! response, and the fields the request goes without everywhere are left out of the plan.
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +21,9 @@ use crate::utils::StrByAddr;
 use crate::config::HiveRouterConfig;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_filter::{filter_doc, OperationFilterOutput, Selection};
+use crate::executor::operation_filter::{
+    filter_doc, FilterTarget, OperationFilterOutput, Selection, SkippedSelections,
+};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::authorization::metadata::{AuthorizationMetadata, AuthorizationRule};
 use ahash::HashMap;
@@ -148,6 +150,16 @@ impl<'op> AuthorizationChecker<'_, 'op> {
     }
 }
 
+/// The operation the request runs, as the operation filter walks it
+fn filter_target(normalized_payload: &GraphQLNormalizationPayload) -> FilterTarget<'_> {
+    FilterTarget {
+        doc: normalized_payload.doc(),
+        operation_name: normalized_payload.operation_identity.name.as_deref(),
+        root_type_name: &normalized_payload.root_type_name,
+        defer: normalized_payload.may_defer,
+    }
+}
+
 /// Collects the `@policy` policies the given operation depends on.
 ///
 /// The result is handed to coprocessors (through the request context) so they can
@@ -177,16 +189,12 @@ pub fn collect_required_policies(
         }
     };
 
-    let doc = normalized_payload.doc();
     filter_doc(
         schema_metadata,
-        doc,
-        normalized_payload.operation_identity.name.as_deref(),
-        &normalized_payload.root_type_name,
+        filter_target(normalized_payload),
         variable_payload,
-        normalized_payload.may_defer,
-        // a skipped field's policy isn't needed by this request
-        false,
+        // A skipped field's policy isn't needed by this request.
+        SkippedSelections::Ignore,
         |selection| {
             match selection {
                 Selection::Field(field) => {
@@ -234,9 +242,8 @@ pub fn filter_unauthorized<'op>(
         return Ok(None);
     }
 
-    // Phase 1 & 2: Walk the operation, decide per-field/per-fragment
-    // authorization, and let `OperationFilter` bubble non-null rejections up to
-    // the nearest nullable ancestor.
+    // Walk the operation and decide on each field and fragment. The filter bubbles a denied
+    // non-null field up to its nearest nullable parent.
 
     let mut checker = AuthorizationChecker {
         auth_metadata,
@@ -245,15 +252,13 @@ pub fn filter_unauthorized<'op>(
         cache: HashMap::default(),
     };
 
-    let doc = normalized_payload.doc();
     let operation_filter_output = filter_doc(
         schema_metadata,
-        doc,
-        normalized_payload.operation_identity.name.as_deref(),
-        &normalized_payload.root_type_name,
+        filter_target(normalized_payload),
         variable_payload,
-        normalized_payload.may_defer,
-        true,
+        // A field denied where `@skip` or `@include` leaves it out is still left out of the
+        // plan, so the plan doesn't depend on the variables.
+        SkippedSelections::Walk,
         |selection| match selection {
             Selection::Field(field) => {
                 if !checker.parent_has_auth(field.parent_type_name) {

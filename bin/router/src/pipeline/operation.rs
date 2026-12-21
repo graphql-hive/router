@@ -31,6 +31,7 @@ use crate::{
         request_extensions::GraphQLOperationMetricIdentity,
         usage_reporting,
         validation::validate_operation_with_cache,
+        NormalizedRequest,
     },
     query_planner::state::supergraph_state::OperationKind,
     schema_state::{SchemaState, SelectedSupergraph},
@@ -400,25 +401,23 @@ pub(crate) async fn execute_operation<'exec>(
                 .request_timeout
     });
     let exec = |guard| {
-        execute_planned_request(
+        let request = NormalizedRequest {
             method,
-            uri,
+            url: uri,
             headers,
             path_params,
             graphql_params,
-            &normalize_payload,
+            normalize_payload: &normalize_payload,
             supergraph,
-            shared_state,
-            schema_state,
             operation_span,
             plugin_req_state,
             request_context,
             response_mode,
-            guard,
-            response_header_sink.clone(),
+            response_header_sink: response_header_sink.clone(),
             connection_fingerprint,
             deadline,
-        )
+        };
+        execute_planned_request(request, shared_state, schema_state, guard)
     };
 
     let shared_response = if let Some(fp) = fingerprint {

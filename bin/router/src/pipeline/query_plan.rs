@@ -28,21 +28,34 @@ pub struct PlannedQuery {
     pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
 }
 
+/// Whether planning `program` went past `query_planner.timeout`. An operation without subgraph
+/// requests (introspection) had nothing to plan, so it isn't timed.
+pub(crate) fn planning_timed_out(
+    program: &crate::fast_exec::ExecutionProgram,
+    timeout: &CancellationToken,
+) -> bool {
+    !program.requests.is_empty() && timeout.bail_if_cancelled().is_err()
+}
+
 pub enum QueryPlanResult {
-    QueryPlan(PlannedQuery),
+    QueryPlan {
+        planned: PlannedQuery,
+        /// The override labels the plan was made with, as `PlanningInput::labels`
+        labels: u64,
+    },
     /// A plugin answered instead
     EarlyResponse(PlanExecutionOutput),
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub async fn plan_operation_with_cache(
+pub async fn plan_operation_with_cache<'p>(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
     normalized_operation: &GraphQLNormalizationPayload,
-    // what the plan is made from; its override labels are set here, after the plugins'
-    // `on_query_plan`, which can turn more on
-    input: &mut PlanningInput<'_>,
+    // What the plan is made from, given the override labels. Those are known here, after the
+    // plugins' `on_query_plan` hooks, which can turn more of them on.
+    planning: &(dyn Fn(u64) -> PlanningInput<'p> + Sync),
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
@@ -80,19 +93,19 @@ pub async fn plan_operation_with_cache(
 
         let options = &supergraph.snapshot.options.query_planner;
         let fast = &supergraph.snapshot.schemas().fast_planner;
-        input.labels = if fast.has_labels() {
+        let labels = if fast.has_labels() {
             fast.active_label_mask(request_override_context)
         } else {
             0
         };
-        let input = &*input;
+        let input = &planning(labels);
 
         let metrics = &schema_state.telemetry_context.metrics;
         let plan_cache_capture = metrics.cache.plan.capture_request();
         let plan_cache_key = input.cache_key();
 
-        // the name is part of the request text
-        let forwarded = normalized_operation
+        // The operation's name is part of the request text, for the subgraphs it's forwarded to.
+        let forwarded_operation_name = normalized_operation
             .operation_identity
             .name
             .as_deref()
@@ -107,15 +120,14 @@ pub async fn plan_operation_with_cache(
             .or_try_insert_with(async {
                 let program = fast.program(
                     input,
-                    forwarded,
+                    forwarded_operation_name,
                     |sg| options.max_aliases_per_request(sg),
                     cancellation_token.deadline(),
                 )?;
-                // `query_planner.timeout`: the planner gives up at the deadline, and one that
-                // got done after it (printing and building the program) fails too. Neither is
-                // cached.
-                // One without subgraph requests (introspection) had nothing to plan.
-                if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
+                // The planner gives up at the `query_planner.timeout` deadline, and a plan
+                // that was done after it (printing and building the program) fails too.
+                // Neither is cached.
+                if planning_timed_out(&program, cancellation_token) {
                     return Err(ProgramError::Unplannable("query planning timed out".into()));
                 }
                 let demand_control =
@@ -192,7 +204,10 @@ pub async fn plan_operation_with_cache(
             }
         }
 
-        Ok(QueryPlanResult::QueryPlan(prepared))
+        Ok(QueryPlanResult::QueryPlan {
+            planned: prepared,
+            labels,
+        })
     }
     .instrument(plan_span.clone())
     .await
