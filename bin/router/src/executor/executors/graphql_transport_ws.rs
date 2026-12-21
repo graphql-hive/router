@@ -537,4 +537,25 @@ mod tests {
             Err(SubgraphExecutorError::VariablesSerializationFailure(name, _)) if name == "id"
         ));
     }
+
+    fn close_reason(close: CloseCode) -> String {
+        let ws::Message::Close(Some(reason)) = close.into() else {
+            panic!("expected a close frame with a reason");
+        };
+        reason.description.expect("every close has a reason")
+    }
+
+    #[test]
+    fn close_reasons_fit_in_a_close_frame() {
+        let reason = close_reason(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
+        assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
+
+        let exact = "x".repeat(MAX_CLOSE_REASON_BYTES);
+        let reason = close_reason(CloseCode::Forbidden(exact.clone()));
+        assert_eq!(reason, exact, "a reason that fits is kept whole");
+
+        // "é" is two bytes, so 123 bytes would split the 62nd one
+        let reason = close_reason(CloseCode::Forbidden("é".repeat(100)));
+        assert_eq!(reason, "é".repeat(61));
+    }
 }
