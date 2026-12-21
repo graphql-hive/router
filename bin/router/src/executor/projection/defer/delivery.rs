@@ -25,11 +25,11 @@ impl<'a> Incremental<'a> {
     }
 
     /// The part request `r`'s data goes out in
-    pub(super) fn part_of_request(run: &OperationRun, r: u32) -> u32 {
+    pub(super) fn part_of_request(run: &OperationRun, r: u32) -> Part {
         let program = run.program;
-        match program.block_requests.iter().find(|p| p.0 == r) {
-            Some(&(_, b)) => run.buffers.effective_blocks[b as usize],
-            None => NONE,
+        match program.deferred_requests.iter().find(|d| d.request == r) {
+            Some(d) => run.buffers.effective_blocks[d.block as usize],
+            None => Part::Primary,
         }
     }
 
@@ -45,8 +45,8 @@ impl<'a> Incremental<'a> {
         array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
         array.push(b']');
         let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
-        let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
-        if part == NONE {
+        let part = last.map_or(Part::Primary, |r| Self::part_of_request(run, r));
+        if part == Part::Primary {
             self.primary_errors.extend(list);
             return;
         }
@@ -65,16 +65,16 @@ impl<'a> Incremental<'a> {
         if bodies.len() <= self.extensions_seen {
             return;
         }
-        let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
-        self.extensions[slot(part)].extend_from_slice(&bodies[self.extensions_seen..]);
+        let part = last.map_or(Part::Primary, |r| Self::part_of_request(run, r));
+        self.extensions[part.slot()].extend_from_slice(&bodies[self.extensions_seen..]);
         self.extensions_seen = bodies.len();
     }
 
-    /// Part `p`'s `extensions` member, with its comma
-    pub(super) fn write_extensions(&mut self, p: u32, out: &mut Vec<u8>) {
-        let bodies = std::mem::take(&mut self.extensions[slot(p)]);
+    /// Part `part`'s `extensions` member, with its comma
+    pub(super) fn write_extensions(&mut self, part: Part, out: &mut Vec<u8>) {
+        let bodies = std::mem::take(&mut self.extensions[part.slot()]);
         let Some(merge) = self.merge else { return };
-        let merged = merge(&bodies, p == NONE);
+        let merged = merge(&bodies, part == Part::Primary);
         if !merged.is_empty() {
             out.extend_from_slice(b",\"extensions\":");
             out.extend_from_slice(&merged);
@@ -86,10 +86,10 @@ impl<'a> Incremental<'a> {
         let program = run.program;
         let mut busy = vec![false; program.blocks.len() + 1];
         let mut deferred = vec![false; program.requests.len()];
-        for &(r, b) in program.block_requests.iter() {
-            deferred[r as usize] = true;
-            if !run.is_request_finished(r) {
-                busy[slot(run.buffers.effective_blocks[b as usize])] = true;
+        for d in program.deferred_requests.iter() {
+            deferred[d.request as usize] = true;
+            if !run.is_request_finished(d.request) {
+                busy[run.buffers.effective_blocks[d.block as usize].slot()] = true;
             }
         }
         busy[0] |= (0..program.requests.len() as u32)
@@ -105,7 +105,7 @@ impl<'a> Incremental<'a> {
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
         let busy = Self::busy(run);
-        let ready = |p: &Pending| !busy[slot(p.at.block)];
+        let ready = |p: &Pending| !busy[Part::Deferred(p.at.block).slot()];
         if !self.primary_sent {
             if busy[0] {
                 return false;
@@ -161,7 +161,7 @@ impl<'a> Incremental<'a> {
     ) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
         let mut extensions = Vec::new();
-        self.write_extensions(NONE, &mut extensions);
+        self.write_extensions(Part::Primary, &mut extensions);
         let mut errors = std::mem::take(&mut self.primary_errors);
         self.record_found(&errors);
         if let Some(hooks) = hooks.as_mut() {
@@ -175,7 +175,7 @@ impl<'a> Incremental<'a> {
                 .effective_blocks
                 .iter()
                 .enumerate()
-                .any(|(b, &e)| e == b as u32);
+                .any(|(b, &part)| part == Part::Deferred(b as u16));
             let (edited, members, patches) = (hooks.primary)(run, errors, members, has_next)?;
             errors = edited;
             self.patches = patches;
@@ -382,15 +382,16 @@ impl<'a> Incremental<'a> {
         for (p, data) in &delivered {
             self.error_count += p.errors.len().max(usize::from(data.is_none()));
         }
-        let mut blocks: Vec<u32> = delivered.iter().map(|(p, _)| p.at.block).collect();
-        blocks.dedup();
+        // Each part's slot is emptied when it's taken, so a block delivered twice adds nothing
+        // the second time.
         let mut bodies = Vec::new();
-        for b in blocks {
-            bodies.append(&mut self.extensions[slot(b)]);
+        for (p, _) in &delivered {
+            bodies.append(&mut self.extensions[Part::Deferred(p.at.block).slot()]);
         }
         if !bodies.is_empty() {
-            self.extensions[slot(delivered[0].0.at.block)] = bodies;
-            self.write_extensions(delivered[0].0.at.block, &mut body);
+            let part = Part::Deferred(delivered[0].0.at.block);
+            self.extensions[part.slot()] = bodies;
+            self.write_extensions(part, &mut body);
         }
         write_has_next(&mut body, has_next);
         body.push(b'}');
@@ -428,8 +429,11 @@ impl<'a> Incremental<'a> {
                 .chain(incoming)
             {
                 self.index_pending();
-                while block != NONE && !self.has_block(block) {
-                    block = program.blocks[block as usize].parent;
+                while let Part::Deferred(b) = block {
+                    if self.has_block(b) {
+                        break;
+                    }
+                    block = program.blocks[b as usize].parent;
                 }
                 let mut leftovers = Vec::new();
                 self.place(run, block, e, &mut leftovers);
@@ -491,8 +495,9 @@ impl<'a> Incremental<'a> {
             bodies.append(&mut self.extensions[b]);
         }
         if !bodies.is_empty() {
-            self.extensions[slot(pending[0].at.block)] = bodies;
-            self.write_extensions(pending[0].at.block, &mut body);
+            let part = Part::Deferred(pending[0].at.block);
+            self.extensions[part.slot()] = bodies;
+            self.write_extensions(part, &mut body);
         }
         write_has_next(&mut body, false);
         body.push(b'}');

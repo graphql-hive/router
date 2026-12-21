@@ -51,7 +51,7 @@ impl ErrorPaths {
 #[derive(Default)]
 pub(super) struct PartIndex {
     paths: FxHashMap<Vec<Seg>, smallvec::SmallVec<[usize; 1]>>,
-    first: FxHashMap<u32, usize>,
+    first: FxHashMap<u16, usize>,
     len: usize,
 }
 
@@ -85,7 +85,7 @@ thread_local! {
 
 enum Target {
     Object(usize),
-    Block(u32),
+    Block(Part),
 }
 
 /// An error's path cut back to what the operation selects, none when not even its first key
@@ -94,7 +94,7 @@ pub(crate) fn cut_to_selection(run: &OperationRun, error: &mut GraphQLError) {
     let Some(path) = error_path(error) else {
         return;
     };
-    let matched = Incremental::matched_len(run, run.program.root_layout, NONE, path);
+    let matched = Incremental::matched_len(run, run.program.root_layout, Part::Primary, path);
     if matched < path.len() {
         truncate_path(error, matched);
     }
@@ -116,7 +116,7 @@ pub(super) fn truncate_path(error: &mut GraphQLError, matched: usize) {
 impl<'a> Incremental<'a> {
     /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
     /// list indexes on the way counted
-    pub(super) fn matched_len(run: &OperationRun, layout: u32, part: u32, path: &[Seg]) -> usize {
+    pub(super) fn matched_len(run: &OperationRun, layout: u32, part: Part, path: &[Seg]) -> usize {
         let w = PartWriter::new(run, None, part, None);
         Self::match_from(&w, Some(layout), part, path, 0)
     }
@@ -126,7 +126,7 @@ impl<'a> Incremental<'a> {
     fn match_from(
         w: &PartWriter,
         mut layout: Option<u32>,
-        part: u32,
+        part: Part,
         path: &[Seg],
         mut n: usize,
     ) -> usize {
@@ -145,8 +145,8 @@ impl<'a> Incremental<'a> {
         let entries = program.layouts[l as usize].entries.iter().filter(|e| {
             e.response_key() == key
                 && match w.delivery_part(e.cond) {
-                    Some(o) if o == part => true,
-                    Some(o) => w.is_ancestor_part(o) && e.kind.children().is_some(),
+                    Some(delivered) if delivered == part => true,
+                    Some(delivered) => w.is_ancestor_part(delivered) && e.kind.children().is_some(),
                     None => false,
                 }
         });
@@ -176,7 +176,7 @@ impl<'a> Incremental<'a> {
         #[cfg(test)]
         MATCHES.set(MATCHES.get() + 1);
         let rest = path.strip_prefix(p.path.as_slice())?;
-        Some(p.path.len() + Self::matched_len(run, p.layout, p.block, rest))
+        Some(p.path.len() + Self::matched_len(run, p.layout, Part::Deferred(p.block), rest))
     }
 
     /// Build this only when we have errors. New children append to the index.
@@ -186,7 +186,7 @@ impl<'a> Incremental<'a> {
         }
     }
 
-    pub(super) fn has_block(&self, block: u32) -> bool {
+    pub(super) fn has_block(&self, block: u16) -> bool {
         self.index.first.contains_key(&block)
     }
 
@@ -255,14 +255,14 @@ impl<'a> Incremental<'a> {
 
     // The path picks the object. The fetch's block breaks ties and catches
     // errors with no path. A nested block may still be waiting for its parent.
-    fn target(&mut self, run: &OperationRun, block: u32, error: &GraphQLError) -> Option<Target> {
+    fn target(&mut self, run: &OperationRun, part: Part, error: &GraphQLError) -> Option<Target> {
         let path = error_path(error).unwrap_or_default();
-        let primary = Self::matched_len(run, run.program.root_layout, NONE, path);
-        if block == NONE {
+        let primary = Self::matched_len(run, run.program.root_layout, Part::Primary, path);
+        let Part::Deferred(block) = part else {
             return self
                 .owner(run, error, 0, primary)
                 .map(|(i, _)| Target::Object(i));
-        }
+        };
         self.index_pending();
         let fallback = self.index.first.get(&block).copied();
         let mut best = None;
@@ -293,26 +293,29 @@ impl<'a> Incremental<'a> {
             return Some(Target::Object(i));
         }
         let mut parent = run.program.blocks[block as usize].parent;
-        while parent != NONE && !self.has_block(parent) {
-            parent = run.program.blocks[parent as usize].parent;
+        while let Part::Deferred(b) = parent {
+            if self.has_block(b) {
+                return Some(Target::Block(part));
+            }
+            parent = run.program.blocks[b as usize].parent;
         }
-        (parent != NONE).then_some(Target::Block(block))
+        None
     }
 
     pub(super) fn place_children(&mut self, run: &OperationRun, leftovers: &mut Vec<GraphQLError>) {
-        for (block, error) in std::mem::take(&mut self.unplaced) {
-            self.place(run, block, error, leftovers);
+        for (part, error) in std::mem::take(&mut self.unplaced) {
+            self.place(run, part, error, leftovers);
         }
     }
 
     pub(super) fn place(
         &mut self,
         run: &OperationRun,
-        block: u32,
+        part: Part,
         error: GraphQLError,
         own: &mut Vec<GraphQLError>,
     ) {
-        match self.target(run, block, &error) {
+        match self.target(run, part, &error) {
             Some(Target::Object(i)) => self.pending[i].errors.push(error),
             Some(Target::Block(b)) => self.unplaced.push((b, error)),
             None => own.push(error),
@@ -331,23 +334,23 @@ impl<'a> Incremental<'a> {
         let mut own = Vec::new();
         let incoming = errors
             .into_iter()
-            .map(|e| (NONE, e))
+            .map(|e| (Part::Primary, e))
             .chain(std::mem::take(&mut self.waiting));
-        let generated = generated.into_iter().map(|e| (NONE, e));
+        let generated = generated.into_iter().map(|e| (Part::Primary, e));
         let Some(hooks) = hooks.as_mut() else {
-            for (block, error) in incoming.chain(generated) {
-                self.place(run, block, error, &mut own);
+            for (part, error) in incoming.chain(generated) {
+                self.place(run, part, error, &mut own);
             }
             return own;
         };
         // Split before calling plugins. A path edit affects placement only.
         let (held, primary): (Vec<_>, Vec<_>) = incoming
-            .partition(|(block, e)| self.primary_sent || self.target(run, *block, e).is_some());
+            .partition(|(part, e)| self.primary_sent || self.target(run, *part, e).is_some());
         for (batch, head) in [(held, false), (primary, true), (generated.collect(), false)] {
             let mut status = StatusCode::OK;
-            for (block, mut error) in batch {
+            for (part, mut error) in batch {
                 (error, status) = (hooks.error)(error, status);
-                self.place(run, block, error, &mut own);
+                self.place(run, part, error, &mut own);
             }
             if head && !self.primary_sent {
                 self.status = status;

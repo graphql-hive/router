@@ -9,8 +9,8 @@ use super::*;
 pub(super) fn write_wave_vars<'a>(
     out: &mut Vec<u8>,
     alias: &'a Alias,
-    part: Option<&Part>,
-    values: Option<&Part>,
+    part: Option<&ContextGroup>,
+    values: Option<&ContextGroup>,
     suffix: Option<usize>,
     only: Option<&[u16]>,
     written: &mut Vec<&'a [u8]>,
@@ -85,7 +85,7 @@ impl<'p, 's> OperationRun<'p, 's> {
             return false;
         }
         let by_type = &ctx.by_type[..];
-        let per: Vec<Vec<Part>> = aliases
+        let per: Vec<Vec<ContextGroup>> = aliases
             .iter()
             .map(|a| self.ctx_groups(a, by_type))
             .collect();
@@ -184,7 +184,7 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// The entities of `alias` grouped by their @fromContext values, in first-seen order;
     /// none when it doesn't run.
-    pub(super) fn ctx_groups(&mut self, alias: &Alias, by_type: &[TypeSplit]) -> Vec<Part> {
+    pub(super) fn ctx_groups(&mut self, alias: &Alias, by_type: &[TypeSplit]) -> Vec<ContextGroup> {
         if !self.conditions_met(&alias.when) {
             return Vec::new();
         }
@@ -200,7 +200,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
         let typename = self.program.classes[alias.class as usize].typename;
         let mut by_values: FxMap<Vec<u8>, usize> = FxMap::default();
-        let mut groups: Vec<Part> = Vec::new();
+        let mut groups: Vec<ContextGroup> = Vec::new();
         let mut values = Vec::new();
         let mut spans = Vec::new();
         for &(first, pi, start) in &found {
@@ -231,11 +231,11 @@ impl<'p, 's> OperationRun<'p, 's> {
                 Some(&g) => g,
                 None => {
                     by_values.insert(values.clone(), groups.len());
-                    groups.push(Part {
+                    groups.push(ContextGroup {
                         values: values.clone(),
                         spans: spans.clone(),
                         rep,
-                        ..Part::default()
+                        ..ContextGroup::default()
                     });
                     groups.len() - 1
                 }

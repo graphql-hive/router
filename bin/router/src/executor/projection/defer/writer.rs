@@ -10,7 +10,7 @@ pub(crate) fn primary<'p>(
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
 ) -> PartWriteResult<'p> {
-    let mut w = PartWriter::new(run, rejected, NONE, None);
+    let mut w = PartWriter::new(run, rejected, Part::Primary, None);
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
         return w.done();
@@ -52,11 +52,11 @@ pub(crate) fn part<'p>(
     run: &OperationRun<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
-    went_out: &rustc_hash::FxHashSet<(u32, u32)>,
+    went_out: &rustc_hash::FxHashSet<(u16, u32)>,
     at: &DeferInstance,
     out: &mut Vec<u8>,
 ) -> Result<PartWriteResult<'p>, Failed<'p>> {
-    let mut w = PartWriter::new(run, rejected, at.block, Some(went_out));
+    let mut w = PartWriter::new(run, rejected, Part::Deferred(at.block), Some(went_out));
     w.path.extend(at.path.iter().map(|s| match s {
         Seg::String(k) => PathSeg::Key(k),
         Seg::Index(i) => PathSeg::Index(*i),
@@ -82,13 +82,13 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     pub(super) fn new(
         run: &'r OperationRun<'p, 's>,
         rejected: Option<&'r Trie<'r>>,
-        ctx: u32,
-        went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
+        part: Part,
+        went_out: Option<&'r rustc_hash::FxHashSet<(u16, u32)>>,
     ) -> Self {
         PartWriter {
             run,
             rejected,
-            ctx,
+            part,
             went_out,
             path: Default::default(),
             found: Vec::new(),
@@ -155,52 +155,47 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    /// Whether part `o` went out before this one: the primary part, a part this one is
+    /// Whether `candidate` went out before this part: the primary part, a part this one is
     /// nested in, or another part written before it
-    pub(super) fn is_ancestor_part(&self, candidate_part: u32) -> bool {
-        if self.ctx == NONE {
+    pub(super) fn is_ancestor_part(&self, candidate: Part) -> bool {
+        let Part::Deferred(own) = self.part else {
             return false;
-        }
-        if candidate_part == NONE {
+        };
+        let Part::Deferred(candidate) = candidate else {
             return true;
-        }
+        };
         // another part written before, at an object this one is in
         if let Some(out) = self.went_out.filter(|s| !s.is_empty()) {
-            if (self.objects.iter()).any(|&f| out.contains(&(candidate_part, f))) {
+            if (self.objects.iter()).any(|&f| out.contains(&(candidate, f))) {
                 return true;
             }
         }
         let blocks = &self.run.program.blocks;
-        let mut b = blocks[self.ctx as usize].parent;
-        while b != NONE {
-            if b == candidate_part {
+        let mut ancestor = blocks[own as usize].parent;
+        while let Part::Deferred(b) = ancestor {
+            if b == candidate {
                 return true;
             }
-            b = blocks[b as usize].parent;
+            ancestor = blocks[b as usize].parent;
         }
         false
     }
 
     /// The part condition `cond`'s fields go out in, `None` when its variables don't hold
-    pub(super) fn delivery_part(&self, cond: u32) -> Option<u32> {
+    pub(super) fn delivery_part(&self, cond: u32) -> Option<Part> {
         if cond == 0 {
-            return Some(NONE);
+            return Some(Part::Primary);
         }
         let s = &self.run.buffers;
         // without `@defer` there's one part, and only `cond_ok` is filled in (error paths
         // are cut to the selection through here on every response)
         if self.run.program.blocks.is_empty() {
-            return s.cond_ok[cond as usize].then_some(NONE);
+            return s.cond_ok[cond as usize].then_some(Part::Primary);
         }
         if !s.cond_vars[cond as usize] {
             return None;
         }
-        let b = self.run.program.cond_block[cond as usize];
-        Some(if b == NONE {
-            NONE
-        } else {
-            s.effective_blocks[b as usize]
-        })
+        Some(s.effective_part(self.run.program.innermost_blocks[cond as usize]))
     }
 
     pub(super) fn field_delivery(&self, e: &FieldLayout, ty: TypeId) -> FieldDelivery {
@@ -213,8 +208,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             return FieldDelivery::Skip;
         }
         match self.delivery_part(e.cond) {
-            Some(o) if o == self.ctx => FieldDelivery::Owned,
-            Some(o) if self.is_ancestor_part(o) => FieldDelivery::Sent,
+            Some(part) if part == self.part => FieldDelivery::Owned,
+            Some(part) if self.is_ancestor_part(part) => FieldDelivery::Sent,
             _ => FieldDelivery::Skip,
         }
     }
@@ -239,19 +234,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             if a.cond != 0 && !s.cond_vars[a.cond as usize] {
                 continue;
             }
-            let b = a.block;
-            if s.effective_blocks[b as usize] != b {
+            let b = a.block as u16;
+            if s.effective_blocks[b as usize] != Part::Deferred(b) {
                 continue;
             }
-            let parent = program.blocks[b as usize].parent;
-            let parent = if parent == NONE {
-                NONE
-            } else {
-                s.effective_blocks[parent as usize]
-            };
+            let parent = s.effective_part(program.blocks[b as usize].parent);
             // one per object, even when the fragment shows up twice
             let dup = self.found[start..].iter().any(|i| i.block == b);
-            if parent == self.ctx && !dup {
+            if parent == self.part && !dup {
                 self.found.push(DeferInstance {
                     block: b,
                     path: self.owned_path(),
@@ -300,7 +290,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let mut sent = WrittenKeys::new(l.duplicate_slot_count);
         let mut written = WrittenKeys::new(l.duplicate_slot_count);
         let mut dirty = false;
-        if self.ctx != NONE && l.duplicate_slot_count > 0 {
+        if self.part != Part::Primary && l.duplicate_slot_count > 0 {
             // every place of a key walks the same child, so the sent copy is the one to walk:
             // a null under it then fails the part instead of overwriting what went out
             for e in l.entries.iter().filter(|e| e.duplicate_slot != NO_DUP) {

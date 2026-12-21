@@ -101,14 +101,13 @@ impl<'p, 's> OperationRun<'p, 's> {
                 },
                 None => self.program.vars[v as usize].default_bool,
             });
-            let effective_block = if deferred {
-                i as u32
-            } else if b.parent == NONE {
-                NONE
+            // parents come first, so the parent's part is known
+            let part = if deferred {
+                Part::Deferred(i as u16)
             } else {
-                s.effective_blocks[b.parent as usize]
+                s.effective_part(b.parent)
             };
-            s.effective_blocks.push(effective_block);
+            s.effective_blocks.push(part);
         }
         s.cond_vars.resize(self.program.conds.len(), true);
         for (i, atoms) in self.program.conds.iter().enumerate() {
@@ -118,7 +117,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 match atom {
                     Atom::Var { id, want } => vars &= s.var_flags[id as usize] == want,
                     Atom::Deferred(block) => {
-                        primary &= s.effective_blocks[block as usize] == NONE;
+                        primary &= s.effective_blocks[block as usize] == Part::Primary;
                     }
                 }
             }

@@ -304,7 +304,7 @@ pub(crate) async fn defer_query_plan(
         };
         // the cost of every part, for the telemetry
         if let Some(dc) = d.inputs.demand_control.as_deref() {
-            executed.run.buffers.effective_blocks.fill(NONE);
+            executed.run.buffers.effective_blocks.fill(Part::Primary);
             // the deferred fields' conditions were false for the primary part
             let buffers = &mut executed.run.buffers;
             buffers.cond_ok.copy_from_slice(&buffers.cond_vars);

@@ -14,7 +14,7 @@ use crate::executor::projection::response::{
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, ExecutionProgram};
+use crate::fast_exec::program::{json_string, ExecutionProgram, Part};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 use http::StatusCode;
@@ -39,7 +39,7 @@ pub enum IncrementalFormat {
 
 /// An object a deferred fragment applies to: one pending part
 pub(crate) struct DeferInstance {
-    pub(crate) block: u32,
+    pub(crate) block: u16,
     path: Vec<Seg>,
     layout: u32,
     ty: TypeId,
@@ -118,10 +118,10 @@ struct PartWriter<'r, 'p, 's> {
     run: &'r OperationRun<'p, 's>,
     /// Fields written as null whatever the run has: authorization's and plugin filters'
     rejected: Option<&'r Trie<'r>>,
-    /// The part being written, `NONE` for the primary one
-    ctx: u32,
+    /// The part being written
+    part: Part,
     /// The parts written with data before this one: (block, its object)
-    went_out: Option<&'r rustc_hash::FxHashSet<(u32, u32)>>,
+    went_out: Option<&'r rustc_hash::FxHashSet<(u16, u32)>>,
     path: smallvec::SmallVec<[PathSeg<'r>; 8]>,
     found: Vec<DeferInstance>,
     /// Entries this part wrote so far
@@ -173,14 +173,14 @@ pub(crate) struct Incremental<'a> {
     primary_errors: Vec<GraphQLError>,
     /// Fetch errors in arrival order, before the error hook. Pending objects only
     /// hold errors that have already gone through the hook.
-    waiting: Vec<(u32, GraphQLError)>,
+    waiting: Vec<(Part, GraphQLError)>,
     /// Already hooked, but the parent hasn't announced these blocks yet.
-    unplaced: Vec<(u32, GraphQLError)>,
+    unplaced: Vec<(Part, GraphQLError)>,
     /// The next read needs no more answers.
     pub(crate) ready: bool,
     index: PartIndex,
     /// The parts written with data so far: (block, its object)
-    went_out: rustc_hash::FxHashSet<(u32, u32)>,
+    went_out: rustc_hash::FxHashSet<(u16, u32)>,
     /// Errors of the parts out so far
     pub(crate) error_count: usize,
     /// Masking, applied as errors go out (after the plugins' hooks saw them)
@@ -191,15 +191,6 @@ pub(crate) struct Incremental<'a> {
 
 /// What `Incremental::record` calls with the errors found
 pub(crate) type Record<'a> = dyn Fn(&[GraphQLError]) + Sync + 'a;
-
-/// Where part `p` (a block, `NONE` for the primary part) keeps things
-fn slot(p: u32) -> usize {
-    if p == NONE {
-        0
-    } else {
-        p as usize + 1
-    }
-}
 
 /// Where plugins get a say, see `Incremental::step`
 pub(crate) struct Hooks<'h, 'p> {

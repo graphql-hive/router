@@ -49,7 +49,7 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
 use crate::fast_exec::program::{
-    Alias, Atom, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit,
+    Alias, Atom, CtxVar, ExecutionProgram, Part, Path, RequestKind, RunConditions, Step, TypeSplit,
     GROUP_WAVES, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::PipelineError;
@@ -204,7 +204,7 @@ impl Ticket {
 
 /// One group of @fromContext values of a request sent in parts
 #[derive(Default)]
-struct Part {
+struct ContextGroup {
     /// `,"name":value` per variable
     values: Vec<u8>,
     /// where each value is in `values`
@@ -278,9 +278,9 @@ pub struct RunBuffers {
     pub(crate) cond_ok: Vec<bool>,
     /// `@defer` only: per condition, whether its variables hold (blocks left out)
     pub(crate) cond_vars: Vec<bool>,
-    /// `@defer` only: per block, the part its fields go out in (itself, or for a block not
-    /// deferred its parent's, `NONE` for the primary part)
-    pub(crate) effective_blocks: Vec<u32>,
+    /// `@defer` only: per block, the part its fields go out in: its own, or for a block that
+    /// isn't deferred its parent's. Read it with `effective_part`.
+    pub(crate) effective_blocks: Vec<Part>,
     state: Vec<RequestState>,
     /// A mutation field made `data` null, nothing more is sent
     stopped: bool,
@@ -316,6 +316,18 @@ pub struct RunBuffers {
     merged: Vec<bool>,
     /// Entity merges waiting for every copy: (width, target block, source block)
     staged: Vec<(u16, u32, u32)>,
+}
+
+impl RunBuffers {
+    /// The part where `part`'s fields go out: a block that isn't deferred goes out with its
+    /// parent.
+    #[inline]
+    pub(crate) fn effective_part(&self, part: Part) -> Part {
+        match part {
+            Part::Primary => Part::Primary,
+            Part::Deferred(block) => self.effective_blocks[block as usize],
+        }
+    }
 }
 
 fn vec_bytes<T>(v: &Vec<T>) -> usize {

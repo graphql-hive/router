@@ -1337,12 +1337,12 @@ type Review @join__type(graph: B, key: "id") {
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         // a block reading its sibling's list waits for that request too
-        let pairs = &program.block_requests;
+        let pairs = &program.deferred_requests;
         if query.matches("@defer").count() == 2 {
             assert!(
-                pairs
+                pairs.iter().any(|a| pairs
                     .iter()
-                    .any(|a| pairs.iter().any(|b| a.0 == b.0 && a.1 != b.1)),
+                    .any(|b| a.request == b.request && a.block != b.block)),
                 "{pairs:?}"
             );
         }
@@ -1426,9 +1426,9 @@ type Val @join__type(graph: C) { x: String y: String }
         assert_eq!(program.blocks.len(), 2);
         for b in 0..2 {
             assert!(
-                program.block_requests.iter().any(|&(_, x)| x == b),
+                program.deferred_requests.iter().any(|d| d.block == b),
                 "{:?}",
-                program.block_requests
+                program.deferred_requests
             );
         }
         let mut run =

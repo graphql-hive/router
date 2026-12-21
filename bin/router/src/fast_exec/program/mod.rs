@@ -67,12 +67,12 @@ pub struct ExecutionProgram {
     pub output_hint: std::sync::atomic::AtomicU32,
     /// The `@defer` fragments, parents before their children. Empty without `@defer`.
     pub blocks: Vec<DeferBlock>,
-    /// Per condition, the innermost block among its atoms (`NONE` for none). Empty without
-    /// `@defer`.
-    pub cond_block: Vec<u32>,
-    /// (request, block): the requests a block's part waits for. A request in no pair is the
-    /// primary part's.
-    pub block_requests: Box<[(u32, u32)]>,
+    /// Per condition, the innermost block among its atoms, `Primary` when it has none. Empty
+    /// without `@defer`.
+    pub innermost_blocks: Vec<Part>,
+    /// The requests each block's part waits for. A request that isn't listed is the primary
+    /// part's. A request listed for several blocks goes with the first.
+    pub deferred_requests: Box<[RequestBlock]>,
     /// Where the names of the written fields authorization or a plugin's filter took out
     /// start in the planned text, sorted. The actual cost leaves them out.
     pub masked: Box<[u32]>,
@@ -97,11 +97,41 @@ const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 /// A spread's id among `@defer` fragments, next to inline fragment ids (same as the planner's)
 pub const SPREAD: u32 = 1 << 29;
 
+/// Which part of an incremental response something goes out in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Part {
+    Primary,
+    /// The part of `@defer` block `id` (an index into `ExecutionProgram::blocks`). A program has
+    /// at most 32767 blocks, see `too_large`.
+    Deferred(u16),
+}
+
+// Runs keep one per block, plans one per condition.
+const _: () = assert!(std::mem::size_of::<Part>() == 4);
+
+impl Part {
+    /// Where the part keeps its things in a per-part list: the primary part first, then the
+    /// blocks in order.
+    pub fn slot(self) -> usize {
+        match self {
+            Part::Primary => 0,
+            Part::Deferred(block) => block as usize + 1,
+        }
+    }
+}
+
+/// A request that a block's part waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestBlock {
+    pub request: u32,
+    pub block: u32,
+}
+
 /// A `@defer` fragment where it's written: the same fragment under another block is another
 /// block
 pub struct DeferBlock {
-    /// The block it's nested in, `NONE` for the primary part
-    pub parent: u32,
+    /// The part it's nested in
+    pub parent: Part,
     /// The inline fragment, or the spread with `SPREAD`
     pub frag: u32,
     pub label: Option<Box<str>>,
@@ -650,7 +680,7 @@ fn build_inner(
     let root_layout = b.layout(b.root_group, root_class, root_type);
     let described = std::mem::take(&mut b.described);
     b.put_back();
-    let cond_block = if b.blocks.is_empty() {
+    let innermost_blocks = if b.blocks.is_empty() {
         Vec::new()
     } else {
         b.conds.iter().map(|c| innermost(c)).collect()
@@ -682,8 +712,8 @@ fn build_inner(
         type_sets: std::mem::take(&mut b.type_sets),
         guards: std::mem::take(&mut b.guards),
         output_hint: Default::default(),
-        cond_block,
-        block_requests: block_requests(p, requests, &b.blocks),
+        innermost_blocks,
+        deferred_requests: deferred_requests(p, requests, &b.blocks),
         blocks: std::mem::take(&mut b.blocks),
     };
     (program, described)
@@ -694,27 +724,7 @@ fn build_inner(
 /// under a match of its parent. And it plans a selection written twice the same way once, for
 /// the first fragment in it: a fragment written like that one, where the request puts its
 /// data, is for it too.
-fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[(u32, u32)]> {
-    fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32, fetches: &[u32]) -> bool {
-        let planned = &p.defers[d as usize];
-        let frag = blocks[b as usize].frag;
-        if frag != planned.inline
-            && !(same_written(p, frag, planned.inline) && on_path(p, frag, fetches))
-        {
-            return false;
-        }
-        if planned.parent == NONE {
-            return true;
-        }
-        let mut a = blocks[b as usize].parent;
-        while a != NONE {
-            if matches(p, blocks, a, planned.parent, fetches) {
-                return true;
-            }
-            a = blocks[a as usize].parent;
-        }
-        false
-    }
+fn deferred_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[RequestBlock]> {
     let mut out = Vec::new();
     for (i, r) in requests.iter().enumerate() {
         if r.defer == NONE {
@@ -725,28 +735,65 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<
             .iter()
             .flat_map(|a| a.fetches.iter().copied())
             .collect();
-        for b in 0..blocks.len() as u32 {
-            if matches(p, blocks, b, r.defer, &fetches) && !out.contains(&(i as u32, b)) {
-                out.push((i as u32, b));
-            }
-        }
+        push_matching_blocks(&mut out, p, blocks, i as u32, r.defer, &fetches);
     }
-    // a block that reads a sibling's list waits for its request too, after the sibling's own
-    // pairs: the request's errors stay with the sibling
-    for &(d, f) in &p.defer_reads {
+    // A block that reads a sibling's list waits for its request too. It comes after the
+    // sibling's own entries, so the request's errors stay with the sibling.
+    for &(planned_defer, f) in &p.defer_reads {
         let Some(i) = requests
             .iter()
             .position(|r| r.aliases.iter().any(|a| a.fetches.contains(&f)))
         else {
             continue;
         };
-        for b in 0..blocks.len() as u32 {
-            if matches(p, blocks, b, d, &[f]) && !out.contains(&(i as u32, b)) {
-                out.push((i as u32, b));
-            }
-        }
+        push_matching_blocks(&mut out, p, blocks, i as u32, planned_defer, &[f]);
     }
     out.into()
+}
+
+/// Adds `request` for every block that planned defer `planned_defer` is for.
+fn push_matching_blocks(
+    out: &mut Vec<RequestBlock>,
+    p: &Plan,
+    blocks: &[DeferBlock],
+    request: u32,
+    planned_defer: u32,
+    fetches: &[u32],
+) {
+    for block in 0..blocks.len() as u32 {
+        let entry = RequestBlock { request, block };
+        if block_matches(p, blocks, block, planned_defer, fetches) && !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+}
+
+/// Whether `block` is one that planned defer `planned_defer` is for, see `deferred_requests`.
+fn block_matches(
+    p: &Plan,
+    blocks: &[DeferBlock],
+    block: u32,
+    planned_defer: u32,
+    fetches: &[u32],
+) -> bool {
+    let planned = &p.defers[planned_defer as usize];
+    let frag = blocks[block as usize].frag;
+    if frag != planned.inline
+        && !(same_written(p, frag, planned.inline) && on_path(p, frag, fetches))
+    {
+        return false;
+    }
+    if planned.parent == NONE {
+        return true;
+    }
+    let mut ancestor = blocks[block as usize].parent;
+    while let Part::Deferred(a) = ancestor {
+        if block_matches(p, blocks, a as u32, planned.parent, fetches) {
+            return true;
+        }
+        ancestor = blocks[a as usize].parent;
+    }
+    false
 }
 
 /// A written fragment with no block of its own that's written like `planned`'s
@@ -1062,7 +1109,7 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
     pub(crate) has_defer: bool,
     pub(crate) blocks: Vec<DeferBlock>,
-    block_ids: FxMap<(u32, u32), u32>,
+    block_ids: FxMap<(u32, Part), u32>,
     /// The anchors `collect` found for the layout being built
     pub(crate) anchors: Vec<crate::executor::projection::plan::layout::DeferAnchor>,
 }
@@ -1218,12 +1265,12 @@ fn map<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())
 }
 
-/// The innermost block among a condition's atoms, `NONE` for none. Blocks are made after their
-/// parents and atoms are sorted, so it's the last atom.
-pub fn innermost(atoms: &[Atom]) -> u32 {
+/// The innermost block among a condition's atoms, `Primary` when it has none. Blocks are made
+/// after their parents and atoms are sorted, so it's the last atom.
+pub fn innermost(atoms: &[Atom]) -> Part {
     match atoms.last() {
-        Some(&Atom::Deferred(block)) => block as u32,
-        _ => NONE,
+        Some(&Atom::Deferred(block)) => Part::Deferred(block),
+        _ => Part::Primary,
     }
 }
 

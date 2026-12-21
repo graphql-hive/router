@@ -213,7 +213,7 @@ where
                     let trie =
                         (!paths.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&paths));
                     if let Some(dc) = sub.inputs.demand_control.as_deref() {
-                        executed.run.buffers.effective_blocks.fill(NONE);
+                        executed.run.buffers.effective_blocks.fill(Part::Primary);
                         let vars = &sub.inputs.variable_payload.variables_map;
                         let actual = executed.actual_cost(dc, vars, trie.as_ref());
                         dc.report_telemetry(actual, owned_request.operation_name(), &sub.inputs.operation_span);
