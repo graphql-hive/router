@@ -161,9 +161,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// `cond` with the block of the `@defer` in `dirs`, when there's one: the fragment `frag`
-    /// sits under `cond`, its fields are written in the block's part. Its anchor goes to the
-    /// layout being built.
-    pub(crate) fn defer_block(&mut self, frag: FragRef, dirs: Span, cond: u32, types: u32) -> u32 {
+    /// sits under `cond`, its fields are written in the block's part. Its anchor goes to
+    /// `anchors`, the layout's.
+    pub(crate) fn defer_block(
+        &mut self,
+        frag: FragRef,
+        dirs: Span,
+        cond: u32,
+        types: u32,
+        anchors: &mut Vec<crate::executor::projection::plan::layout::DeferAnchor>,
+    ) -> u32 {
         if dirs.0 == dirs.1 {
             return cond;
         }
@@ -190,12 +197,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if !self.blocks[block as usize].conds.contains(&cond) {
             self.blocks[block as usize].conds.push(cond);
         }
-        self.anchors
-            .push(crate::executor::projection::plan::layout::DeferAnchor {
-                block,
-                cond: std::num::NonZeroU32::new(cond),
-                types: std::num::NonZeroU32::new(types),
-            });
+        anchors.push(crate::executor::projection::plan::layout::DeferAnchor {
+            block,
+            cond: std::num::NonZeroU32::new(cond),
+            types: std::num::NonZeroU32::new(types),
+        });
         let atom = self.intern_cond(&mut vec![Atom::Deferred(block as u16)]);
         self.and(cond, atom)
     }

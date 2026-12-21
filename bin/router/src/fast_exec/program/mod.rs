@@ -1003,7 +1003,7 @@ scratch! {
     layout_ids: FxMap<(u32, u32, TypeId), u32>,
     guard_ids: FxMap<Box<[TypeId]>, u32>,
     narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
-    masks: Vec<u64>,
+    type_masks: Vec<u64>,
     children_ids: FxMap<(u32, u32, TypeId), u32>,
     cond_types: FxMap<u32, TypeId>,
     key_slot: Vec<u32>,
@@ -1011,7 +1011,7 @@ scratch! {
     type_set_ids: FxMap<TypeId, u32>,
     path_steps: Vec<Option<(Step, u32)>>,
     class_roots: Vec<u32>,
-    named: Vec<u32>,
+    types_with_places: Vec<u32>,
     chain: Vec<u32>,
     key_stack: Vec<u32>;
     keep
@@ -1063,19 +1063,16 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// layouts by (group, class, field type): one per place in the response, shared by every
     /// concrete type there
     pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
-    /// the field type of the layout being built
-    pub(crate) pos_ret: TypeId,
     /// type sets entries are kept to (`FieldLayout::type_guard`), 0 for none
     pub(crate) guards: Vec<Box<[TypeId]>>,
     pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
-    /// the object types of the layout being built
-    pub(crate) pos_types: &'a [TypeId],
     /// `narrow`'s answers by (field type, type set, type condition)
     pub(crate) narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
     /// Some escaped field is asked for only on some object types (`Plan::unit_objs`): reps
     /// may need splitting per object type
     objs_narrowed: bool,
-    pub(crate) masks: Vec<u64>,
+    /// `group_types`' place mask per type, kept to reuse its memory
+    pub(crate) type_masks: Vec<u64>,
     /// child lists by (group, class, field type)
     pub(crate) children_ids: FxMap<(u32, u32, TypeId), u32>,
     /// type of each type condition, by where it starts in the text
@@ -1103,7 +1100,8 @@ pub(crate) struct Builder<'a, 's, 'o> {
     path_steps: Vec<Option<(Step, u32)>>,
     /// Final class id to the builder root that already indexes its keys.
     class_roots: Vec<u32>,
-    pub(crate) named: Vec<u32>,
+    /// `group_types`' types with places, kept to reuse its memory
+    pub(crate) types_with_places: Vec<u32>,
     chain: Vec<u32>,
     /// `replay_keys`' class stack
     key_stack: Vec<u32>,
@@ -1111,8 +1109,6 @@ pub(crate) struct Builder<'a, 's, 'o> {
     pub(crate) has_defer: bool,
     pub(crate) blocks: Vec<DeferBlock>,
     block_ids: FxMap<(FragRef, Part), u32>,
-    /// The anchors `collect` found for the layout being built
-    pub(crate) anchors: Vec<crate::executor::projection::plan::layout::DeferAnchor>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -1206,13 +1202,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             root_group: 0,
             layouts: Vec::new(),
             layout_ids: sc.layout_ids,
-            pos_ret: NONE,
             guards: vec![Box::new([])],
             guard_ids: sc.guard_ids,
-            pos_types: &[],
             narrowed: sc.narrowed,
             objs_narrowed: p.unit_objs.values().any(|o| !o.is_empty()),
-            masks: sc.masks,
+            type_masks: sc.type_masks,
             children_ids: sc.children_ids,
             cond_types: sc.cond_types,
             key_slot: sc.key_slot,
@@ -1229,13 +1223,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             positions: Vec::new(),
             path_steps: sc.path_steps,
             class_roots: sc.class_roots,
-            named: sc.named,
+            types_with_places: sc.types_with_places,
             chain: sc.chain,
             key_stack: sc.key_stack,
             has_defer: crate::query_planner::planner::print::has_defer(op.src),
             blocks: Vec::new(),
             block_ids: FxMap::default(),
-            anchors: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too

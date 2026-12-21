@@ -140,21 +140,35 @@ pub struct Children {
     pub ty: TypeId,
 }
 
-/// A field's definition on a type: (return type, name, list depth, non-null levels). Compared
-/// as a whole, so two definitions are equal only when every part is.
-type Shape = (TypeId, u32, u8, u16);
-
-/// Stands for "the same definition on every type"
-const SAME_SHAPE: Shape = (NONE, NONE, 0, 0);
+/// A field's definition on a type. Compared as a whole, so two definitions are equal only when
+/// every part is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    /// The same definition on every type
+    Same,
+    Typename,
+    Field {
+        ret: TypeId,
+        name: u32,
+        list_depth: u8,
+        /// Bit `i`: level `i` is non-null, as `FieldLayout::non_null_mask`
+        non_null: u16,
+    },
+}
 
 /// The definition of field `name` on `t`, `None` when `t` has no such field
 #[inline]
 fn field_shape_signature(s: &Schema, t: TypeId, name: u32) -> Option<Shape> {
     if name == s.typename {
-        return Some((NONE, name, 0, 1));
+        return Some(Shape::Typename);
     }
     let f = &s.fields[s.field(t, name)? as usize];
-    Some((f.ret, name, f.flags >> LIST_SHIFT, f.non_null))
+    Some(Shape::Field {
+        ret: f.ret,
+        name,
+        list_depth: f.flags >> LIST_SHIFT,
+        non_null: f.non_null,
+    })
 }
 
 /// The indices of the bits set in `mask`, ascending
@@ -183,31 +197,62 @@ fn clear_after(mask: &mut [u64], b: usize) {
     }
 }
 
-/// The occurrence of the first place in `mask`. A mask always has one: types only get a part
-/// for the places they have.
-fn first_place(mask: &[u64], key_places: &[(u32, u32)]) -> usize {
-    let b = set_bits(mask).next().expect("a part has a place");
-    key_places[b].1 as usize
+/// The place of the first bit in `mask`. A mask always has one, because types only get a
+/// group for the places they have.
+fn first_place(mask: &[u64], key_places: &[KeyPlace]) -> usize {
+    let b = set_bits(mask).next().expect("a type group has a place");
+    key_places[b].place as usize
 }
 
-/// The types a key's places apply to the same way: one entry each
-struct Part {
+/// Where a field is written in a selection: one per field the walk meets, in document order.
+/// Its index is its place.
+#[derive(Clone, Copy)]
+struct Occurrence {
+    field: u32,
+    /// The condition it's written under, 0 when it always is
+    cond: u32,
+    /// The object types it's written for (`Builder::guards`), 0 for every type
+    types: u32,
+}
+
+/// A place of a response key, sorted by key and then by place.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyPlace {
+    key: u32,
+    place: u32,
+}
+
+/// The field type of the layout being built, and its object types
+#[derive(Clone, Copy)]
+struct Position<'t> {
+    ret: TypeId,
+    types: &'t [TypeId],
+}
+
+/// The types a key's places apply to the same way. They share one entry.
+struct TypeGroup {
     /// where its place mask starts in `LayoutBufs::words`
     at: u32,
     def: Shape,
     types: Vec<TypeId>,
 }
 
-/// Adds `t` to the part with places `mask` and definition `def`, a new one when none has them
-fn add_part(parts: &mut Vec<Part>, words: &mut Vec<u64>, mask: &[u64], def: Shape, t: TypeId) {
-    let w = mask.len();
-    match parts
+/// Adds `t` to the group with places `mask` and definition `def`, a new one when none has them
+fn add_to_group(
+    groups: &mut Vec<TypeGroup>,
+    words: &mut Vec<u64>,
+    mask: &[u64],
+    def: Shape,
+    t: TypeId,
+) {
+    let mask_words = mask.len();
+    match groups
         .iter_mut()
-        .find(|p| p.def == def && words[p.at as usize..][..w] == *mask)
+        .find(|g| g.def == def && words[g.at as usize..][..mask_words] == *mask)
     {
-        Some(p) => p.types.push(t),
+        Some(g) => g.types.push(t),
         None => {
-            parts.push(Part {
+            groups.push(TypeGroup {
                 at: words.len() as u32,
                 def,
                 types: vec![t],
@@ -230,45 +275,51 @@ struct Emit<'b, 'n> {
     /// entries in the order they were made, and (place, entry) to put them in place order
     pending_entries: &'b mut Vec<Option<FieldLayout>>,
     placed: &'b mut Vec<(u32, u32)>,
-    sub: &'b mut Vec<(u32, u32)>,
+    /// (selection set, condition) of the places of the key being emitted
+    sub_selections: &'b mut Vec<(u32, u32)>,
     /// (entry, field name) of the aliased entries
     aliased: Vec<(u32, &'n str)>,
-    dups: u16,
+    /// How many duplicate slots the layout has handed out
+    duplicate_slots_used: u16,
     /// the duplicate slot of the key being emitted, once one is needed
-    key_dup: Option<u16>,
+    current_key_slot: Option<u16>,
 }
 
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
 /// in the middle of its own)
 #[derive(Default)]
 pub(crate) struct LayoutBufs {
-    /// (field, condition, type set) per place
-    occurrences: Vec<(u32, u32, u32)>,
+    occurrences: Vec<Occurrence>,
     /// (fragment, condition, type set) of the spreads walked so far
     spreads: graphql_tools::lex::FxMap<(u32, u32, u32), ()>,
+    /// The `@defer` fragments written right in the object
+    anchors: Vec<DeferAnchor>,
     /// entries, and (place, entry) to put them in place order
     pending_entries: Vec<Option<FieldLayout>>,
     placed: Vec<(u32, u32)>,
     places: Vec<usize>,
-    sub: Vec<(u32, u32)>,
-    /// (key, place) pairs
-    by_key: Vec<(u32, u32)>,
-    parts: Vec<Part>,
-    /// the parts' place masks, one bit per place of the key, 64 places a word
+    sub_selections: Vec<(u32, u32)>,
+    by_key: Vec<KeyPlace>,
+    groups: Vec<TypeGroup>,
+    /// the groups' place masks, one bit per place of the key, 64 places a word
     words: Vec<u64>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
-    /// `g` deduped already. Sets as written, not where: a selection repeated in the document
-    /// shares its layouts.
-    pub(crate) fn group(&mut self, g: &[(u32, u32)]) -> u32 {
-        let g: Vec<(u32, u32)> = g.iter().map(|&(set, c)| (self.canon(set), c)).collect();
-        if let Some(&id) = self.groups.get(&g) {
+    /// The id of a group of (selection set, condition) pairs, which has to be deduplicated
+    /// already. Sets are compared as written, not by where they are, so a selection repeated
+    /// in the document shares its layouts.
+    pub(crate) fn group(&mut self, selections: &[(u32, u32)]) -> u32 {
+        let selections: Vec<(u32, u32)> = selections
+            .iter()
+            .map(|&(set, cond)| (self.canon(set), cond))
+            .collect();
+        if let Some(&id) = self.groups.get(&selections) {
             return id;
         }
         let id = self.group_list.len() as u32;
-        self.groups.insert(g.clone(), id);
-        self.group_list.push(g);
+        self.groups.insert(selections.clone(), id);
+        self.group_list.push(selections);
         id
     }
 
@@ -290,29 +341,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         c
     }
 
-    /// The type set `t` (a type condition) leaves of `tset`, `None` when it leaves nothing
-    fn narrow(&mut self, tset: u32, cond: Span) -> Option<u32> {
+    /// The type set the type condition `cond` leaves of `type_set`, `None` when it leaves
+    /// nothing
+    fn narrow(&mut self, type_set: u32, cond: Span, at: Position<'a>) -> Option<u32> {
         let t = self.cond_type(cond);
         if t == NONE {
             return None;
         }
-        let ret = self.pos_ret;
-        if let Some(&n) = self.narrowed.get(&(ret, tset, t)) {
+        if let Some(&n) = self.narrowed.get(&(at.ret, type_set, t)) {
             return n;
         }
-        let n = self.narrow_new(tset, t);
-        self.narrowed.insert((ret, tset, t), n);
+        let n = self.narrow_new(type_set, t, at);
+        self.narrowed.insert((at.ret, type_set, t), n);
         n
     }
 
-    fn narrow_new(&mut self, tset: u32, t: TypeId) -> Option<u32> {
-        let base: &[TypeId] = if tset == 0 {
-            self.pos_types
+    fn narrow_new(&mut self, type_set: u32, t: TypeId, at: Position<'a>) -> Option<u32> {
+        let base: &[TypeId] = if type_set == 0 {
+            at.types
         } else {
-            &self.guards[tset as usize]
+            &self.guards[type_set as usize]
         };
-        // both sorted: walk the shorter, look each up in the longer. Written types, so an
-        // interface object interface nothing implements keeps itself
+        // Both are sorted, so walk the shorter and look each up in the longer. These are the
+        // written types, so an interface-object interface that nothing implements still
+        // keeps itself.
         let objs = self.s.written_types(t);
         let (short, long) = if objs.len() < base.len() {
             (objs, base)
@@ -325,7 +377,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .filter(|o| long.binary_search(o).is_ok())
             .collect();
         if kept.len() == base.len() {
-            return Some(tset);
+            return Some(type_set);
         }
         if kept.is_empty() {
             return None;
@@ -343,66 +395,86 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         id
     }
 
-    /// The fields of `group`, in document order: (field, condition, type set). A fragment
-    /// spread again under the same condition and types adds nothing new (its fields are all
-    /// in place already, first), so it's walked once: `spreads` has the ones walked. Without
-    /// that, fragments that spread the next one twice grow the walk 2^depth.
+    /// Adds the fields of `set` to `bufs.occurrences` in document order, and its `@defer`
+    /// fragments to `bufs.anchors`. A fragment spread again under the same condition and types
+    /// adds nothing new (its fields are all in place already, first), so it's walked once:
+    /// `bufs.spreads` has the ones walked. Without that, fragments that spread the next one
+    /// twice grow the walk 2^depth.
     fn collect(
         &mut self,
         set: u32,
         cond: u32,
-        tset: u32,
-        out: &mut Vec<(u32, u32, u32)>,
-        spreads: &mut graphql_tools::lex::FxMap<(u32, u32, u32), ()>,
+        type_set: u32,
+        at: Position<'a>,
+        bufs: &mut LayoutBufs,
     ) {
         let op = self.op;
         for &sel in op.set(set) {
             match sel {
-                Sel::Field(fid) => {
-                    let c = self.dirs(op.fields[fid as usize].dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        out.push((fid, c, tset));
+                Sel::Field(field) => {
+                    let own = self.dirs(op.fields[field as usize].dirs);
+                    let cond = self.and(cond, own);
+                    if cond != NEVER {
+                        bufs.occurrences.push(Occurrence {
+                            field,
+                            cond,
+                            types: type_set,
+                        });
                     }
                 }
                 Sel::Inline(i) => {
-                    let inl = &op.inlines[i as usize];
-                    let ts = match inl.cond {
-                        Some(tc) => match self.narrow(tset, tc) {
-                            Some(ts) => ts,
+                    let inline = &op.inlines[i as usize];
+                    let types = match inline.cond {
+                        Some(type_cond) => match self.narrow(type_set, type_cond, at) {
+                            Some(types) => types,
                             None => continue,
                         },
-                        None => tset,
+                        None => type_set,
                     };
-                    let c = self.dirs(inl.dirs);
-                    let mut c = self.and(cond, c);
-                    if c == NEVER {
+                    let own = self.dirs(inline.dirs);
+                    let mut cond = self.and(cond, own);
+                    if cond == NEVER {
                         continue;
                     }
                     if self.has_defer {
-                        c = self.defer_block(FragRef::Inline(i), inl.dirs, c, ts);
+                        cond = self.defer_block(
+                            FragRef::Inline(i),
+                            inline.dirs,
+                            cond,
+                            types,
+                            &mut bufs.anchors,
+                        );
                     }
-                    self.collect(inl.set, c, ts, out, spreads);
+                    self.collect(inline.set, cond, types, at, bufs);
                 }
-                Sel::Spread(sp) => {
-                    let spread = &op.spreads[sp as usize];
+                Sel::Spread(i) => {
+                    let spread = &op.spreads[i as usize];
                     let frag = &op.frags[spread.frag as usize];
-                    let Some(ts) = self.narrow(tset, frag.cond) else {
+                    let Some(types) = self.narrow(type_set, frag.cond, at) else {
                         continue;
                     };
-                    let dirs = spread.dirs;
-                    let c = self.dirs(dirs);
-                    let mut c = self.and(cond, c);
-                    if c == NEVER {
+                    let own = self.dirs(spread.dirs);
+                    let mut cond = self.and(cond, own);
+                    if cond == NEVER {
                         continue;
                     }
                     if self.has_defer {
                         // each `@defer` spread is a block of its own: walk them all
-                        c = self.defer_block(FragRef::Spread(sp), dirs, c, ts);
-                    } else if spreads.insert((spread.frag, c, ts), ()).is_some() {
+                        cond = self.defer_block(
+                            FragRef::Spread(i),
+                            spread.dirs,
+                            cond,
+                            types,
+                            &mut bufs.anchors,
+                        );
+                    } else if bufs
+                        .spreads
+                        .insert((spread.frag, cond, types), ())
+                        .is_some()
+                    {
                         continue;
                     }
-                    self.collect(frag.set, c, ts, out, spreads);
+                    self.collect(frag.set, cond, types, at, bufs);
                 }
             }
         }
@@ -424,28 +496,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return id;
         }
         let op = self.op;
-        let types = self.s.written_types(ret);
-        let saved_types = std::mem::replace(&mut self.pos_types, types);
-        let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
+        let at = Position {
+            ret,
+            types: self.s.written_types(ret),
+        };
         let mut buffers = self.layout_bufs.pop().unwrap_or_default();
+        buffers.occurrences.clear();
+        buffers.spreads.clear();
+        for i in 0..self.group_list[group as usize].len() {
+            let (set, cond) = self.group_list[group as usize][i];
+            self.collect(set, cond, 0, at, &mut buffers);
+        }
         let LayoutBufs {
             occurrences,
-            spreads,
+            anchors,
             pending_entries,
             placed,
             places,
-            sub,
+            sub_selections,
             by_key,
-            parts,
+            groups,
             words,
+            ..
         } = &mut *buffers;
-        occurrences.clear();
-        spreads.clear();
-        for i in 0..self.group_list[group as usize].len() {
-            let (set, cond) = self.group_list[group as usize][i];
-            self.collect(set, cond, 0, occurrences, spreads);
-        }
-        let anchors = std::mem::take(&mut self.anchors).into_boxed_slice();
+        let anchors = std::mem::take(anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ret), id);
         self.layouts.push(ObjectLayout {
@@ -457,33 +531,27 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         });
         pending_entries.clear();
         placed.clear();
-        // each key once, with all its places in document order: (key, place) sorted. Entries
-        // are put back in place order at the end, so the keys' order here doesn't matter. An
-        // abstract type nothing implements has no objects: nothing to write.
+        // Each key once, with all its places in document order. Entries are put back in place
+        // order at the end, so the order of the keys here doesn't matter. An abstract type
+        // that nothing implements has no objects, so there's nothing to write.
         by_key.clear();
-        if !self.pos_types.is_empty() {
-            by_key.extend(
-                occurrences
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| (op.fields[o.0 as usize].key, i as u32)),
-            );
+        if !at.types.is_empty() {
+            by_key.extend(occurrences.iter().enumerate().map(|(i, o)| KeyPlace {
+                key: op.fields[o.field as usize].key,
+                place: i as u32,
+            }));
             by_key.sort_unstable();
         }
         let mut out = Emit {
             pending_entries,
             placed,
-            sub,
+            sub_selections,
             aliased: Vec::new(),
-            dups: 0,
-            key_dup: None,
+            duplicate_slots_used: 0,
+            current_key_slot: None,
         };
-        let mut g = 0;
-        while g < by_key.len() {
-            let k = by_key[g].0;
-            let end = g + by_key[g..].iter().take_while(|e| e.0 == k).count();
-            let key_places = &by_key[g..end];
-            g = end;
+        for key_places in by_key.chunk_by(|a, b| a.key == b.key) {
+            let k = key_places[0].key;
             let cell = self.field_of(class, k);
             let key = LayoutKey {
                 name: op.keys.name(k),
@@ -494,15 +562,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.classes_out[class as usize].keys[cell as usize].child
                 },
             };
-            out.key_dup = None;
-            let same_def = self.same_def(key_places, occurrences);
-            let guarded = key_places.iter().any(|e| occurrences[e.1 as usize].2 != 0);
-            // Fast paths, one entry for the whole key: no guards on a definition every type
-            // agrees on, or a single guard that names exactly where to write it
+            out.current_key_slot = None;
+            let same_def = self.same_def(key_places, occurrences, at);
+            let guarded = key_places
+                .iter()
+                .any(|kp| occurrences[kp.place as usize].types != 0);
+            // The short ways, one entry for the whole key: no guards on a definition every type
+            // agrees on, or a single guard that names exactly where to write it.
             let direct = if !guarded && same_def {
-                Some((0, self.pos_types[0]))
+                Some((0, at.types[0]))
             } else if guarded && key_places.len() == 1 {
-                let guard = occurrences[key_places[0].1 as usize].2;
+                let guard = occurrences[key_places[0].place as usize].types;
                 let types = &self.guards[guard as usize];
                 (same_def || types.len() == 1).then(|| (guard, types[0]))
             } else {
@@ -510,27 +580,43 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             };
             places.clear();
             if let Some((guard, representative)) = direct {
-                places.extend(key_places.iter().map(|e| e.1 as usize));
-                self.emit(&mut out, occurrences, &key, places, guard, representative);
+                places.extend(key_places.iter().map(|kp| kp.place as usize));
+                self.emit(
+                    &mut out,
+                    occurrences,
+                    &key,
+                    places,
+                    guard,
+                    representative,
+                    at,
+                );
                 continue;
             }
-            parts.clear();
+            groups.clear();
             words.clear();
-            self.select_parts(key_places, occurrences, same_def, parts, words);
-            let w = key_places.len().div_ceil(64);
-            for part in parts.drain(..) {
+            self.group_types(key_places, occurrences, same_def, at, groups, words);
+            let mask_words = key_places.len().div_ceil(64);
+            for group in groups.drain(..) {
                 places.clear();
-                let mask = &words[part.at as usize..][..w];
-                places.extend(set_bits(mask).map(|b| key_places[b].1 as usize));
-                let (guard, representative) = self.part_guard(part.types);
-                self.emit(&mut out, occurrences, &key, places, guard, representative);
+                let mask = &words[group.at as usize..][..mask_words];
+                places.extend(set_bits(mask).map(|b| key_places[b].place as usize));
+                let (guard, representative) = self.group_guard(group.types, at);
+                self.emit(
+                    &mut out,
+                    occurrences,
+                    &key,
+                    places,
+                    guard,
+                    representative,
+                    at,
+                );
             }
         }
         let Emit {
             pending_entries,
             placed,
             aliased,
-            dups,
+            duplicate_slots_used,
             ..
         } = out;
         placed.sort_unstable();
@@ -538,24 +624,26 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let aliased: Box<[(u16, Box<str>)]> = placed
             .iter()
             .enumerate()
-            .filter_map(|(at, &(_, x))| {
+            .filter_map(|(new_index, &(_, entry))| {
                 // pushed as the entries were: sorted by entry
-                let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
-                Some((at as u16, aliased[a].1.into()))
+                let a = aliased.binary_search_by_key(&entry, |a| a.0).ok()?;
+                Some((new_index as u16, aliased[a].1.into()))
             })
             .collect();
         let entries: Box<[FieldLayout]> = placed
             .iter()
-            .map(|&(_, x)| pending_entries[x as usize].take().unwrap())
+            .map(|&(_, entry)| {
+                pending_entries[entry as usize]
+                    .take()
+                    .expect("each entry is placed once")
+            })
             .collect();
-        let l = &mut self.layouts[id as usize];
-        l.fixed = entries.iter().all(|e| e.direct != Direct::General);
-        l.aliased = aliased;
-        l.entries = entries;
-        l.duplicate_slot_count = dups;
+        let layout = &mut self.layouts[id as usize];
+        layout.fixed = entries.iter().all(|e| e.direct != Direct::General);
+        layout.aliased = aliased;
+        layout.entries = entries;
+        layout.duplicate_slot_count = duplicate_slots_used;
         self.layout_bufs.push(buffers);
-        self.pos_types = saved_types;
-        self.pos_ret = saved_ret;
         id
     }
 
@@ -563,197 +651,197 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// different fields on different types (`... on A { v: a } ... on B { v: b }`); one name
     /// is the same definition when the field is the type's own (an object type), or the schema
     /// says every implementation agrees.
-    fn same_def(&self, key_places: &[(u32, u32)], occurrences: &[(u32, u32, u32)]) -> bool {
-        let name_at = |e: &(u32, u32)| self.op.fields[occurrences[e.1 as usize].0 as usize].name;
+    fn same_def(&self, key_places: &[KeyPlace], occurrences: &[Occurrence], at: Position) -> bool {
+        let name_at = |kp: &KeyPlace| {
+            let field = occurrences[kp.place as usize].field;
+            self.op.fields[field as usize].name
+        };
         let name = name_at(&key_places[0]);
-        key_places.iter().all(|e| name_at(e) == name)
+        key_places.iter().all(|kp| name_at(kp) == name)
             && (name == self.s.typename
-                || self.pos_types.len() == 1
+                || at.types.len() == 1
                 || self
                     .s
-                    .field(self.pos_ret, name)
+                    .field(at.ret, name)
                     .is_some_and(|f| self.s.fields[f as usize].flags & F_SAME != 0))
     }
 
     /// The definition of the key's field on `t` at the first place of `mask`, `None` when `t`
     /// has no such field
-    fn part_shape(
+    fn group_shape(
         &self,
         same_def: bool,
         mask: &[u64],
-        key_places: &[(u32, u32)],
-        occurrences: &[(u32, u32, u32)],
+        key_places: &[KeyPlace],
+        occurrences: &[Occurrence],
         t: TypeId,
     ) -> Option<Shape> {
         if same_def {
-            return Some(SAME_SHAPE);
+            return Some(Shape::Same);
         }
-        let name = self.op.fields[occurrences[first_place(mask, key_places)].0 as usize].name;
-        field_shape_signature(self.s, t, name)
+        let field = occurrences[first_place(mask, key_places)].field;
+        field_shape_signature(self.s, t, self.op.fields[field as usize].name)
     }
 
-    /// Splits a key's places into `parts`: the types that get the same places with the same
-    /// definition. Place masks are `key_places.len().div_ceil(64)` words, a bit per place.
-    fn select_parts(
+    /// Splits the types into `groups`: the types that get the same places of a key, with the
+    /// same definition. Place masks are `key_places.len().div_ceil(64)` words, a bit per place.
+    fn group_types(
         &mut self,
-        key_places: &[(u32, u32)],
-        occurrences: &[(u32, u32, u32)],
+        key_places: &[KeyPlace],
+        occurrences: &[Occurrence],
         same_def: bool,
-        parts: &mut Vec<Part>,
+        at: Position,
+        groups: &mut Vec<TypeGroup>,
         words: &mut Vec<u64>,
     ) {
         let op = self.op;
-        let n = self.pos_types.len();
-        let w = key_places.len().div_ceil(64);
-        let at = |b: usize| (b / 64, 1u64 << (b % 64));
-        // One row of `w` words per type: every type gets the unguarded places, the guarded
-        // ones only their types. Row `n`: an object only known as the interface, unguarded
-        // places only.
-        let mut rows = std::mem::take(&mut self.masks);
-        rows.clear();
-        rows.resize(w, 0);
-        for (b, e) in key_places.iter().enumerate() {
-            if occurrences[e.1 as usize].2 == 0 {
-                let (word, bit) = at(b);
-                rows[word] |= bit;
+        let type_count = at.types.len();
+        let mask_words = key_places.len().div_ceil(64);
+        let bit_at = |b: usize| (b / 64, 1u64 << (b % 64));
+        // One mask of `mask_words` words per type: every type gets the unguarded places, and
+        // the guarded ones only go to their types. The last mask is for an object only known
+        // as the interface, which gets the unguarded places only.
+        let mut type_masks = std::mem::take(&mut self.type_masks);
+        type_masks.clear();
+        type_masks.resize(mask_words, 0);
+        for (b, kp) in key_places.iter().enumerate() {
+            if occurrences[kp.place as usize].types == 0 {
+                let (word, bit) = bit_at(b);
+                type_masks[word] |= bit;
             }
         }
-        let any_all = rows.iter().any(|&v| v != 0);
-        if w == 1 {
-            rows.resize(n + 1, rows[0]);
-        } else {
-            for _ in 0..n {
-                rows.extend_from_within(0..w);
-            }
+        let has_unguarded_place = type_masks.iter().any(|&v| v != 0);
+        type_masks.reserve(type_count * mask_words);
+        for _ in 0..type_count {
+            type_masks.extend_from_within(0..mask_words);
         }
-        // the types a guarded place names; without unguarded places, the only ones that get
-        // any
-        let mut named = std::mem::take(&mut self.named);
-        named.clear();
-        for (b, e) in key_places.iter().enumerate() {
-            let ts = occurrences[e.1 as usize].2;
-            if ts == 0 {
+        // The types a guarded place names. Without unguarded places, they're the only ones
+        // that get any.
+        let mut types_with_places = std::mem::take(&mut self.types_with_places);
+        types_with_places.clear();
+        for (b, kp) in key_places.iter().enumerate() {
+            let type_set = occurrences[kp.place as usize].types;
+            if type_set == 0 {
                 continue;
             }
-            let (word, bit) = at(b);
-            for &t in self.guards[ts as usize].iter() {
-                if let Ok(x) = self.pos_types.binary_search(&t) {
-                    let row = &mut rows[x * w..][..w];
-                    if row.iter().all(|&v| v == 0) {
-                        named.push(x as u32);
+            let (word, bit) = bit_at(b);
+            for &t in self.guards[type_set as usize].iter() {
+                if let Ok(type_index) = at.types.binary_search(&t) {
+                    let mask = &mut type_masks[type_index * mask_words..][..mask_words];
+                    if mask.iter().all(|&v| v == 0) {
+                        types_with_places.push(type_index as u32);
                     }
-                    row[word] |= bit;
+                    mask[word] |= bit;
                 }
             }
         }
         // A leaf is only written up to its first place that always holds, later places change
-        // nothing: dropping them lets the types that write the same entries share one part.
-        // Only for keys of more than 64 places: the others' layouts stay as they were (a part
-        // merged to every object type loses its guard, see `part_guard`).
-        let leaf = w > 1
-            && key_places.iter().all(|e| {
-                op.set(op.fields[occurrences[e.1 as usize].0 as usize].set)
-                    .is_empty()
+        // nothing: dropping them lets the types that write the same entries share one group.
+        // This only runs for keys with more than 64 places. For smaller keys it would merge
+        // groups into one that covers every object type, and such a group loses its guard
+        // (see `group_guard`).
+        let leaf = mask_words > 1
+            && key_places.iter().all(|kp| {
+                let field = occurrences[kp.place as usize].field;
+                op.set(op.fields[field as usize].set).is_empty()
             });
         if leaf {
-            for row in rows.chunks_exact_mut(w) {
+            for mask in type_masks.chunks_exact_mut(mask_words) {
                 let unconditional =
-                    set_bits(row).find(|&b| occurrences[key_places[b].1 as usize].1 == 0);
+                    set_bits(mask).find(|&b| occurrences[key_places[b].place as usize].cond == 0);
                 if let Some(b) = unconditional {
-                    clear_after(row, b);
+                    clear_after(mask, b);
                 }
             }
         }
-        if any_all {
-            named.clear();
-            named.extend(0..n as u32);
+        if has_unguarded_place {
+            types_with_places.clear();
+            types_with_places.extend(0..type_count as u32);
         } else {
-            named.sort_unstable();
+            types_with_places.sort_unstable();
         }
-        for &x in named.iter() {
-            let mask = &rows[x as usize * w..][..w];
-            let t = self.pos_types[x as usize];
-            if let Some(def) = self.part_shape(same_def, mask, key_places, occurrences, t) {
-                add_part(parts, words, mask, def, t);
+        for &type_index in types_with_places.iter() {
+            let mask = &type_masks[type_index as usize * mask_words..][..mask_words];
+            let t = at.types[type_index as usize];
+            if let Some(def) = self.group_shape(same_def, mask, key_places, occurrences, t) {
+                add_to_group(groups, words, mask, def, t);
             }
         }
         // an object only known as the interface (an interface object subgraph names it, or no
         // `__typename` came back) gets the unguarded places, with the interface's own
         // definition
-        let ret = self.pos_ret;
-        if any_all && self.pos_types.binary_search(&ret).is_err() {
-            let mask = &rows[n * w..][..w];
-            if let Some(def) = self.part_shape(same_def, mask, key_places, occurrences, ret) {
-                add_part(parts, words, mask, def, ret);
+        if has_unguarded_place && at.types.binary_search(&at.ret).is_err() {
+            let mask = &type_masks[type_count * mask_words..][..mask_words];
+            if let Some(def) = self.group_shape(same_def, mask, key_places, occurrences, at.ret) {
+                add_to_group(groups, words, mask, def, at.ret);
             }
         }
-        self.masks = rows;
-        self.named = named;
+        self.type_masks = type_masks;
+        self.types_with_places = types_with_places;
     }
 
-    /// The type guard of a part and the type its entry is made for. A part of every object
+    /// The type guard of a group and the type its entry is made for. A group of every object
     /// type needs no guard; the interface itself isn't one of them.
-    fn part_guard(&mut self, mut types: Vec<TypeId>) -> (u32, TypeId) {
+    fn group_guard(&mut self, mut types: Vec<TypeId>, at: Position) -> (u32, TypeId) {
         // objects come first, so `types[0]` is one whenever there is one
         let representative = types[0];
-        let ret = self.pos_ret;
-        if types.iter().filter(|&&t| t != ret).count() == self.pos_types.len() {
-            (0, self.pos_types[0])
+        if types.iter().filter(|&&t| t != at.ret).count() == at.types.len() {
+            (0, at.types[0])
         } else {
             types.sort_unstable();
             (self.guard(types.into_boxed_slice()), representative)
         }
     }
 
-    /// Makes the entry of `key` for `representative` and puts it at each of `places`, in document order:
-    /// the key is written at its first place that holds
+    /// Makes the entry of `key` for `representative` and puts it at each of `places`, in
+    /// document order: the key is written at its first place that holds
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         out: &mut Emit<'_, 's>,
-        occurrences: &[(u32, u32, u32)],
+        occurrences: &[Occurrence],
         key: &LayoutKey,
         places: &[usize],
         type_guard: u32,
         representative: TypeId,
+        at: Position,
     ) {
         let op = self.op;
-        let first = occurrences[places[0]].0;
+        let first = occurrences[places[0]].field;
         let f = &op.fields[first as usize];
         // the sub-selections of every place, each under its own condition
-        out.sub.clear();
-        out.sub.extend(
+        out.sub_selections.clear();
+        out.sub_selections.extend(
             places
                 .iter()
-                .map(|&i| (op.fields[occurrences[i].0 as usize].set, occurrences[i].1))
+                .map(|&i| {
+                    (
+                        op.fields[occurrences[i].field as usize].set,
+                        occurrences[i].cond,
+                    )
+                })
                 .filter(|&(set, _)| !op.set(set).is_empty()),
         );
-        out.sub.dedup();
+        out.sub_selections.dedup();
         // a key whose first place may not hold is written at each place until one that always
         // does, at the first that holds
         let written = places
             .iter()
-            .position(|&i| occurrences[i].1 == 0)
+            .position(|&i| occurrences[i].cond == 0)
             .map_or(places.len(), |p| p + 1);
         let duplicate_slot = if written > 1 {
-            *out.key_dup.get_or_insert_with(|| {
-                out.dups += 1;
-                out.dups - 1
+            *out.current_key_slot.get_or_insert_with(|| {
+                out.duplicate_slots_used += 1;
+                out.duplicate_slots_used - 1
             })
         } else {
             NO_DUP
         };
         // the root's introspection: one value the router puts in the root object
-        let intro = self.pos_ret == self.root_ty()
-            && crate::fast_exec::program::is_introspection(op, first);
-        let Some(template) = self.entry(
-            representative,
-            f.name,
-            key.name,
-            key.cell,
-            key.child_class,
-            out.sub,
-            intro,
-        ) else {
+        let intro =
+            at.ret == self.root_ty() && crate::fast_exec::program::is_introspection(op, first);
+        let Some(template) = self.entry(representative, f.name, key, out.sub_selections, intro)
+        else {
             return;
         };
         // the root's introspection fields have no name in the schema
@@ -764,12 +852,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .get(f.name as usize)
             .copied()
             .filter(|&n| n != key.name);
-        let entries = std::iter::repeat_n(template, written);
-        for (&i, mut e) in places.iter().zip(entries) {
+        for &i in &places[..written] {
             if let Some(a) = alias {
                 out.aliased.push((out.pending_entries.len() as u32, a));
             }
-            e.cond = NonZeroU32::new(occurrences[i].1);
+            let mut e = template.clone();
+            e.cond = NonZeroU32::new(occurrences[i].cond);
             e.type_guard = NonZeroU32::new(type_guard);
             e.duplicate_slot = duplicate_slot;
             e.direct = self.direct_write(&e);
@@ -809,25 +897,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The entry of a field `name` of `ty` with response key `key`, `None` for a field the
     /// schema doesn't have. `intro`: the root's `__schema` or `__type`, written as it was put in.
-    #[allow(clippy::too_many_arguments)]
     fn entry(
         &mut self,
         ty: TypeId,
         name: u32,
-        key: &str,
-        field: u16,
-        child_class: u32,
-        sub: &[(u32, u32)],
+        key: &LayoutKey,
+        sub_selections: &[(u32, u32)],
         intro: bool,
     ) -> Option<FieldLayout> {
         let s = self.s;
         let base = FieldLayout {
-            key: key_window(key),
+            key: key_window(key.name),
             direct: Direct::General,
             kind: EntryKind::Typename,
             list_depth: 0,
             non_null_mask: 1,
-            cell_index: field,
+            cell_index: key.cell,
             cond: None,
             type_guard: None,
             duplicate_slot: NO_DUP,
@@ -842,12 +927,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 ..base
             });
         }
-        let fd = &s.fields[s.field(ty, name)? as usize];
-        let depth = fd.flags >> LIST_SHIFT;
-        let ret = fd.ret;
+        let field_def = &s.fields[s.field(ty, name)? as usize];
+        let ret = field_def.ret;
         let kind = match s.ty(ret).kind {
             Kind::Object | Kind::Interface | Kind::Union => {
-                EntryKind::Object(self.children_of(sub, child_class, ret))
+                EntryKind::Object(self.children_of(sub_selections, key.child_class, ret))
             }
             Kind::Other => match s.enums.get(&ret) {
                 Some(values) => EntryKind::Enum(match self.enum_ids.get(&ret) {
@@ -867,16 +951,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         };
         Some(FieldLayout {
             kind,
-            list_depth: depth,
-            non_null_mask: fd.non_null,
+            list_depth: field_def.flags >> LIST_SHIFT,
+            non_null_mask: field_def.non_null,
             ..base
         })
     }
 
     /// The `Children` index of the objects of type `ret` read from `child_class` with the
-    /// selections `sub`; builds their layout the first time
-    fn children_of(&mut self, sub: &[(u32, u32)], child_class: u32, ret: TypeId) -> u32 {
-        let group = self.group(sub);
+    /// selections `sub_selections`; builds their layout the first time
+    fn children_of(&mut self, sub_selections: &[(u32, u32)], child_class: u32, ret: TypeId) -> u32 {
+        let group = self.group(sub_selections);
         if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
             return idx;
         }
