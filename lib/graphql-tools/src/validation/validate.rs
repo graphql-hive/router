@@ -260,10 +260,6 @@ impl<K: Copy + Eq + Hash, V> Table<K, V> {
         self.keys.iter().copied().zip(&self.vals)
     }
 
-    fn is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
-
     fn clear(&mut self) {
         self.keys.clear();
         self.vals.clear();
@@ -352,6 +348,9 @@ pub(crate) struct V<'x, 'a> {
     used: Scopes<'a, Vec<&'a str>>,
     // UniqueVariableNames
     var_names: Names<'a, u32>,
+    // UniqueArgumentNames and UniqueInputFieldNames, cleared for each list they check
+    argument_counts: Names<'a, usize>,
+    input_field_names: Names<'a, ()>,
     // KnownDirectives
     location: Option<Loc>,
     // KnownArgumentNames
@@ -393,6 +392,8 @@ impl<'x, 'a> V<'x, 'a> {
             defined: Table::default(),
             used: Scopes::default(),
             var_names: Names::default(),
+            argument_counts: Names::default(),
+            input_field_names: Names::default(),
             location: None,
             known_args: None,
             var_usages: Scopes::default(),
@@ -1035,18 +1036,19 @@ impl<'x, 'a> V<'x, 'a> {
             None if self.cur_in_lit().is_some() => self.check_value(v),
             None => {}
         }
-        // UniqueInputFieldNames, a table once there are lots of fields
-        let mut seen = Names::default();
-        for (i, (k, _)) in fields.iter().enumerate() {
-            let repeat = match fields.len() > SCAN {
-                true => !seen.insert(*k, ()),
-                false => fields[..i].iter().any(|(x, _)| x == k),
-            };
-            if repeat {
+        // UniqueInputFieldNames
+        if fields.len() < 2 {
+            return;
+        }
+        let mut seen = std::mem::take(&mut self.input_field_names);
+        seen.clear();
+        for (k, _) in fields {
+            if !seen.insert(*k, ()) {
                 let msg = format!("There can be only one input field named \"{k}\".");
                 self.err("UniqueInputFieldNames", msg, vec![]);
             }
         }
+        self.input_field_names = seen;
     }
 
     // ValuesOfCorrectType's validate_value
@@ -1129,30 +1131,22 @@ impl<'x, 'a> V<'x, 'a> {
 
     // ---- rules with more to them ----
 
+    /// Counts each name, then reports the repeated ones in the order first seen
     fn unique_arguments(&mut self, r: Range, pos: u32) {
         let args = self.d.args(r);
-        if args.len() > SCAN {
-            // lots of them: count by name, report in the order first seen
-            let mut counts: Names<usize> = Names::default();
-            for a in args {
-                *counts.entry(a.name) += 1;
-            }
-            for (name, &n) in counts.iter().filter(|(_, &n)| n > 1) {
-                let msg = format!("There can be only one argument named \"{name}\".");
-                self.err("UniqueArgumentNames", msg, vec![pos; n]);
-            }
+        if args.len() < 2 {
             return;
         }
-        for (i, a) in args.iter().enumerate() {
-            if args[..i].iter().any(|x| x.name == a.name) {
-                continue;
-            }
-            let n = args[i..].iter().filter(|x| x.name == a.name).count();
-            if n > 1 {
-                let msg = format!("There can be only one argument named \"{}\".", a.name);
-                self.err("UniqueArgumentNames", msg, vec![pos; n]);
-            }
+        let mut counts = std::mem::take(&mut self.argument_counts);
+        counts.clear();
+        for a in args {
+            *counts.entry(a.name) += 1;
         }
+        for (name, &n) in counts.iter().filter(|(_, &n)| n > 1) {
+            let msg = format!("There can be only one argument named \"{name}\".");
+            self.err("UniqueArgumentNames", msg, vec![pos; n]);
+        }
+        self.argument_counts = counts;
     }
 
     fn unique_directives(&mut self, r: Range) {
@@ -1424,17 +1418,15 @@ impl<'x, 'a> V<'x, 'a> {
                     None => format!("Variable \"${v}\" is never used."),
                 });
             }
-            let mut names = Names::default();
-            if defined.len() > SCAN {
-                for &v in defined {
-                    names.insert(v, ());
-                }
+            let mut defined_names = Names::default();
+            for &v in defined {
+                defined_names.insert(v, ());
             }
-            let is_undefined = |v: &&str| match names.is_empty() {
-                true => !defined.contains(v),
-                false => names.get(*v).is_none(),
-            };
-            for v in used.keys.iter().filter(|v| is_undefined(v)) {
+            for v in used
+                .keys
+                .iter()
+                .filter(|&&v| defined_names.get(v).is_none())
+            {
                 undefined.push(match op {
                     Some(op) => format!("Variable \"${v}\" is not defined by operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is not defined."),
@@ -1453,15 +1445,12 @@ impl<'x, 'a> V<'x, 'a> {
         let mut errs = Vec::new();
         let d = self.d;
         for (k, defs) in self.var_defs_by_scope.iter() {
-            // by name, the first of a name
-            // by name when there are many, the first of a name
+            // a name defined twice is checked against its first definition
             let mut by_name = Names::default();
-            if defs.len() > SCAN {
-                for &i in defs {
-                    by_name.insert(d.vars[i as usize].name, i);
-                }
+            for &i in defs {
+                by_name.insert(d.vars[i as usize].name, i);
             }
-            self.incorrect_usages(k, defs, &by_name, &mut Scopes::default(), &mut errs);
+            self.incorrect_usages(k, &by_name, &mut Scopes::default(), &mut errs);
         }
         for (msg, pos) in errs {
             self.err("VariablesInAllowedPosition", msg, vec![pos]);
@@ -1471,7 +1460,6 @@ impl<'x, 'a> V<'x, 'a> {
     fn incorrect_usages(
         &self,
         from: Scope<'a>,
-        defs: &[u32],
         by_name: &Names<'_, u32>,
         visited: &mut Scopes<'a, ()>,
         errs: &mut Vec<(String, u32)>,
@@ -1481,14 +1469,7 @@ impl<'x, 'a> V<'x, 'a> {
         }
         let d = self.d;
         for &(name, loc, has_default, one_of) in self.var_usages.get(from).into_iter().flatten() {
-            let var = match by_name.is_empty() {
-                true => defs
-                    .iter()
-                    .map(|&i| &d.vars[i as usize])
-                    .find(|v| v.name == name),
-                false => by_name.get(name).map(|&i| &d.vars[i as usize]),
-            };
-            let Some(var) = var else {
+            let Some(var) = by_name.get(name).map(|&i| &d.vars[i as usize]) else {
                 continue;
             };
             let non_null_default = var.default.as_ref().is_some_and(|v| *v != Value::Null);
@@ -1523,7 +1504,7 @@ impl<'x, 'a> V<'x, 'a> {
         }
         if let Some(spreads) = self.spreads.get(from) {
             for s in spreads {
-                self.incorrect_usages(Scope::Frag(s), defs, by_name, visited, errs);
+                self.incorrect_usages(Scope::Frag(s), by_name, visited, errs);
             }
         }
     }
