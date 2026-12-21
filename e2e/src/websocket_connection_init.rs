@@ -242,8 +242,8 @@ mod websocket_connection_init_e2e_tests {
         }
     }
 
-    /// A hook that never finishes. Records `pending <id>` when it starts and `dropped <id>`
-    /// when the router drops it.
+    /// A hook that waits for `delayMs` or forever if omitted. Records `pending <id>` when
+    /// it starts and `dropped <id>` when the router drops it.
     #[derive(Default)]
     struct PendingPlugin;
 
@@ -266,7 +266,16 @@ mod websocket_connection_init_e2e_tests {
             let id = connection_id(&payload);
             let _dropped = DropRecorder(id.clone());
             record(format!("pending {id}"));
-            std::future::pending::<()>().await;
+            if let Some(delay) = payload
+                .connection_init_payload
+                .as_ref()
+                .and_then(|init| init.fields.get("delayMs"))
+                .and_then(|delay| delay.as_u64())
+            {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
             payload.proceed()
         }
     }
@@ -738,13 +747,21 @@ traffic_shaping:
         .await;
 
         let mut client = connect(&router).await;
-        client.send_init(Some(r#"{"id":"early-operation"}"#)).await;
+        client
+            .send_init(Some(r#"{"id":"early-operation","delayMs":1000}"#))
+            .await;
         wait_for("pending early-operation").await;
         client.subscribe("1", "{ __typename }").await;
 
         let close = client.until_close().await;
         assert!(close.texts.is_empty(), "{close:?}");
         assert_eq!(close.code, Some(4401));
+
+        // keep the socket open until the delayed hook returns
+        wait_for("dropped early-operation").await;
+        drop(client);
+        wait_for(r#"end early-operation acknowledged=false close=Some((4401, "Unauthorized"))"#)
+            .await;
     }
 
     #[ntex::test]

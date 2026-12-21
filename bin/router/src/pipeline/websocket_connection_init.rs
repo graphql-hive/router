@@ -112,6 +112,11 @@ impl ConnectionInitHooks {
         // also when the hooks were cancelled: the plugins that returned get their end callbacks
         *self.end_callbacks.borrow_mut() = end_callbacks;
 
+        // another frame may have closed the connection while a hook was running
+        if self.close.borrow().is_some() {
+            return None;
+        }
+
         match outcome {
             HooksOutcome::Done(Ok(payload)) => Some(AcceptedConnectionInit {
                 init_payload: payload.connection_init_payload,
