@@ -10,7 +10,7 @@
 use super::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
 use super::fmt::{positions, unquote, value_string, vars_in};
 use super::overlap::Overlap;
-use super::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef, NONE};
+use super::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef};
 use crate::lex::FxMap;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -309,10 +309,10 @@ pub(crate) struct V<'x, 'a> {
     pub frags: FxMap<&'a str, u32>,
     pub errors: Vec<E>,
 
-    type_stack: Vec<u32>,
+    type_stack: Vec<Option<u32>>,
     lit_stack: Vec<Option<&'x Ty<'x>>>,
-    parent_stack: Vec<u32>,
-    in_type: Vec<u32>,
+    parent_stack: Vec<Option<u32>>,
+    in_type: Vec<Option<u32>>,
     in_lit: Vec<Option<&'x Ty<'x>>>,
     in_default: Vec<bool>,
 
@@ -396,20 +396,19 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     fn cur_type(&self) -> Option<&'x TypeDef<'x>> {
-        self.s.ty(*self.type_stack.last().unwrap_or(&NONE))
+        self.s.ty(self.type_stack.last().copied().flatten())
     }
     fn parent_type(&self) -> Option<&'x TypeDef<'x>> {
-        self.s.ty(*self.parent_stack.last().unwrap_or(&NONE))
+        self.s.ty(self.parent_stack.last().copied().flatten())
     }
     fn cur_in_lit(&self) -> Option<&'x Ty<'x>> {
         *self.in_lit.last().unwrap_or(&None)
     }
     fn cur_in_type(&self) -> Option<&'x TypeDef<'x>> {
-        self.s.ty(*self.in_type.last().unwrap_or(&NONE))
+        self.s.ty(self.in_type.last().copied().flatten())
     }
     fn push_in(&mut self, t: Option<&'x Ty<'x>>, has_default: bool) {
-        self.in_type
-            .push(t.map_or(NONE, |t| self.s.type_id(t.inner())));
+        self.in_type.push(t.and_then(|t| self.s.type_id(t.inner())));
         self.in_lit.push(t);
         self.in_default.push(has_default);
     }
@@ -527,7 +526,7 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     fn selection_set(&mut self, r: Range) {
-        let parent = *self.type_stack.last().unwrap_or(&NONE);
+        let parent = self.type_stack.last().copied().flatten();
         self.parent_stack.push(parent);
         self.enter_selection_set(r);
         let d = self.d;
@@ -544,7 +543,7 @@ impl<'x, 'a> V<'x, 'a> {
                 let f = &d.fields[i as usize];
                 let def = self.parent_type().and_then(|t| t.field(f.name));
                 self.type_stack
-                    .push(def.map_or(NONE, |def| self.s.type_id(def.ty.inner())));
+                    .push(def.and_then(|def| self.s.type_id(def.ty.inner())));
                 self.lit_stack.push(def.map(|def| &def.ty));
                 self.enter_field(i, def);
                 self.arguments(def.map(|def| def.args.as_slice()), f.args);
@@ -826,7 +825,7 @@ impl<'x, 'a> V<'x, 'a> {
         if r.0 == r.1 {
             return;
         }
-        let parent = *self.parent_stack.last().unwrap_or(&NONE);
+        let parent = self.parent_stack.last().copied().flatten();
         let mut overlap = std::mem::take(&mut self.overlap);
         overlap.within(self, parent, r);
         self.overlap = overlap;

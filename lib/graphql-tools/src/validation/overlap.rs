@@ -4,7 +4,7 @@
 
 use super::doc::{Range, Sel, Ty};
 use super::fmt::same_value;
-use super::schema::{FieldDef, Kind, Schema, TypeDef, NONE};
+use super::schema::{FieldDef, Kind, Schema, TypeDef};
 use super::validate::V;
 use crate::lex::FxMap;
 use std::collections::HashSet;
@@ -25,12 +25,12 @@ pub struct Overlap<'x, 'a> {
     compared: FxMap<(&'a str, &'a str), bool>,
     /// fields and spreads of a selection set seen from a parent type, they never change during
     /// a walk and the same sets get compared over and over
-    collected: FxMap<(u32, Range), Rc<Collected<'a, 'x>>>,
+    collected: FxMap<SetKey, Rc<Collected<'a, 'x>>>,
     /// selection sets (by parent type) the quick check went through without a conflict,
     /// nested ones included: nothing left to compare in them
-    clear: HashSet<(u32, Range), BuildHasherDefault<crate::lex::Fx>>,
+    clear: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
     /// sets the quick check went through for shape only, at every depth: names are left
-    shaped: HashSet<(u32, Range), BuildHasherDefault<crate::lex::Fx>>,
+    shaped: HashSet<SetKey, BuildHasherDefault<crate::lex::Fx>>,
 }
 
 type Collected<'a, 'x> = (FieldMap<'a, 'x>, Vec<&'a str>);
@@ -47,11 +47,40 @@ struct Conflict {
     right: Vec<u32>,
 }
 
+/// A selection set seen from a parent type, the type packed like `Entry::parent`
+type SetKey = (u32, Range);
+
+fn set_key(parent: Option<u32>, r: Range) -> SetKey {
+    (pack(parent), r)
+}
+
+/// A type id in a `u32`, `u32::MAX` for an unknown type. Entries and set keys are kept by the
+/// thousand, and an `Option<u32>` would grow an entry by half, so they store this instead.
+/// `Entry::parent` is the only place that reads it back.
+fn pack(type_id: Option<u32>) -> u32 {
+    type_id.unwrap_or(u32::MAX)
+}
+
+/// A field and the type it's selected on
 #[derive(Clone, Copy)]
 struct Entry<'x> {
     parent: u32,
     field: u32,
     def: Option<&'x FieldDef<'x>>,
+}
+
+impl<'x> Entry<'x> {
+    fn new(parent: Option<u32>, field: u32, def: Option<&'x FieldDef<'x>>) -> Self {
+        Entry {
+            parent: pack(parent),
+            field,
+            def,
+        }
+    }
+
+    fn parent(&self) -> Option<u32> {
+        (self.parent != u32::MAX).then_some(self.parent)
+    }
 }
 
 /// response name -> fields, in the order names were first seen
@@ -73,10 +102,10 @@ struct Cx<'v, 'x, 'a> {
 }
 
 impl<'x, 'a> Overlap<'x, 'a> {
-    pub fn within(&mut self, v: &mut V<'x, 'a>, parent: u32, r: Range) {
+    pub fn within(&mut self, v: &mut V<'x, 'a>, parent: Option<u32>, r: Range) {
         // documents with spreads always take the walk below, skip the lookups
         let quick = v.d.spreads.is_empty();
-        if quick && (self.clear.contains(&(parent, r)) || self.quick(v, parent, r)) {
+        if quick && (self.clear.contains(&set_key(parent, r)) || self.quick(v, parent, r)) {
             return;
         }
         let mut visited = Vec::new();
@@ -129,7 +158,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
         let (f1, f2) = (&d.fields[e1.field as usize], &d.fields[e2.field as usize]);
         let mut exclusive = parents_exclusive;
         if !parents_exclusive {
-            if let (Some(p1), Some(p2)) = (cx.s.ty(e1.parent), cx.s.ty(e2.parent)) {
+            if let (Some(p1), Some(p2)) = (cx.s.ty(e1.parent()), cx.s.ty(e2.parent())) {
                 exclusive = p1.name != p2.name
                     && p1.kind == super::schema::Kind::Object
                     && p2.kind == super::schema::Kind::Object;
@@ -171,8 +200,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if f1.set.0 == f1.set.1 || f2.set.0 == f2.set.1 {
             return None;
         }
-        let p1 = t1.map_or(NONE, |t| cx.s.type_id(t.inner()));
-        let p2 = t2.map_or(NONE, |t| cx.s.type_id(t.inner()));
+        let p1 = t1.and_then(|t| cx.s.type_id(t.inner()));
+        let p2 = t2.and_then(|t| cx.s.type_id(t.inner()));
         let sub = self.between_sub_sets(cx, exclusive, p1, f1.set, p2, f2.set, visited);
         if sub.is_empty() {
             return None;
@@ -196,9 +225,9 @@ impl<'x, 'a> Overlap<'x, 'a> {
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         exclusive: bool,
-        p1: u32,
+        p1: Option<u32>,
         r1: Range,
-        p2: u32,
+        p2: Option<u32>,
         r2: Range,
         visited: &mut Vec<&'a str>,
     ) -> Vec<Conflict> {
@@ -325,7 +354,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
     /// names), goes to the pairwise walk, which says what conflicts and where, word for word
     /// as before. So do documents with fragment spreads: the walk compares each fragment once,
     /// while writing them out here could cost far more.
-    fn quick(&mut self, v: &V<'x, 'a>, parent: u32, r: Range) -> bool {
+    fn quick(&mut self, v: &V<'x, 'a>, parent: Option<u32>, r: Range) -> bool {
         #[cfg(test)]
         if PAIRWISE_ONLY.with(|x| x.get()) {
             return false;
@@ -340,7 +369,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if !q.gather(parent, r, true, &mut list) {
             return false;
         }
-        let ok = if self.shaped.contains(&(parent, r)) {
+        let ok = if self.shaped.contains(&set_key(parent, r)) {
             q.common(list)
         } else {
             q.both(list)
@@ -360,9 +389,14 @@ impl<'x, 'a> Overlap<'x, 'a> {
         self.fields(cx, cx.s.type_id(f.cond), f.set)
     }
 
-    fn fields(&mut self, cx: &Cx<'_, 'x, 'a>, parent: u32, r: Range) -> Rc<Collected<'a, 'x>> {
+    fn fields(
+        &mut self,
+        cx: &Cx<'_, 'x, 'a>,
+        parent: Option<u32>,
+        r: Range,
+    ) -> Rc<Collected<'a, 'x>> {
         self.collected
-            .entry((parent, r))
+            .entry(set_key(parent, r))
             .or_insert_with(|| {
                 let mut map = FieldMap::default();
                 let mut names = Vec::new();
@@ -374,7 +408,13 @@ impl<'x, 'a> Overlap<'x, 'a> {
 }
 
 impl<'x, 'a> Cx<'_, 'x, 'a> {
-    fn collect(&self, parent: u32, r: Range, map: &mut FieldMap<'a, 'x>, names: &mut Vec<&'a str>) {
+    fn collect(
+        &self,
+        parent: Option<u32>,
+        r: Range,
+        map: &mut FieldMap<'a, 'x>,
+        names: &mut Vec<&'a str>,
+    ) {
         let d = self.v.d;
         let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
         for &sel in d.set(r) {
@@ -387,11 +427,7 @@ impl<'x, 'a> Cx<'_, 'x, 'a> {
                         map.list.push((key, Vec::new()));
                         map.list.len() - 1
                     });
-                    map.list[i].1.push(Entry {
-                        parent,
-                        field: fi,
-                        def,
-                    });
+                    map.list[i].1.push(Entry::new(parent, fi, def));
                 }
                 Sel::Spread(si) => {
                     let name = d.spreads[si as usize].name;
@@ -402,11 +438,7 @@ impl<'x, 'a> Cx<'_, 'x, 'a> {
                 Sel::Inline(ii) => {
                     let fr = &d.inlines[ii as usize];
                     // an unknown condition falls back to the parent type
-                    let t = fr
-                        .cond
-                        .map(|c| self.s.type_id(c))
-                        .filter(|&t| t != NONE)
-                        .unwrap_or(parent);
+                    let t = fr.cond.and_then(|c| self.s.type_id(c)).or(parent);
                     self.collect(t, fr.set, map, names);
                 }
             }
@@ -446,40 +478,38 @@ struct Quick<'v, 'x, 'a> {
     s: &'x Schema<'x>,
     v: &'v V<'x, 'a>,
     /// sets checked for shape and names both, by parent type: nothing left in them
-    seen: Vec<(u32, Range)>,
+    seen: Vec<SetKey>,
     /// sets checked for shape only
-    shaped: Vec<(u32, Range)>,
+    shaped: Vec<SetKey>,
 }
 
 impl<'x, 'a> Quick<'_, 'x, 'a> {
     /// The set's fields, inline fragments written out, each with the type it's on. `mark`:
     /// the set gets checked for names too, not only for shape.
-    fn gather(&mut self, parent: u32, r: Range, mark: bool, out: &mut Vec<Entry<'x>>) -> bool {
+    fn gather(
+        &mut self,
+        parent: Option<u32>,
+        r: Range,
+        mark: bool,
+        out: &mut Vec<Entry<'x>>,
+    ) -> bool {
         let d = self.v.d;
         if mark {
-            self.seen.push((parent, r));
+            self.seen.push(set_key(parent, r));
         } else {
-            self.shaped.push((parent, r));
+            self.shaped.push(set_key(parent, r));
         }
         let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
         for &sel in d.set(r) {
             match sel {
                 Sel::Field(fi) => {
                     let name = d.fields[fi as usize].name;
-                    out.push(Entry {
-                        parent,
-                        field: fi,
-                        def: pt.and_then(|t| t.field(name)),
-                    });
+                    out.push(Entry::new(parent, fi, pt.and_then(|t| t.field(name))));
                 }
                 Sel::Inline(ii) => {
                     let fr = &d.inlines[ii as usize];
                     // like `collect`: an unknown condition falls back to the parent type
-                    let t = fr
-                        .cond
-                        .map(|c| self.s.type_id(c))
-                        .filter(|&t| t != NONE)
-                        .unwrap_or(parent);
+                    let t = fr.cond.and_then(|c| self.s.type_id(c)).or(parent);
                     if !self.gather(t, fr.set, mark, out) {
                         return false;
                     }
@@ -499,7 +529,7 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
             if set.0 == set.1 {
                 continue;
             }
-            let p = e.def.map_or(NONE, |x| self.s.type_id(x.ty.inner()));
+            let p = e.def.and_then(|x| self.s.type_id(x.ty.inner()));
             if !self.gather(p, set, mark, &mut out) {
                 return None;
             }
@@ -538,9 +568,9 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
     /// The object type a field is on. One on an abstract (or unknown) type meets every field.
     fn obj(&self, e: &Entry) -> Option<u32> {
         self.s
-            .ty(e.parent)
+            .ty(e.parent())
             .filter(|t| t.kind == Kind::Object)
-            .map(|_| e.parent)
+            .and(e.parent())
     }
 
     /// The object types fields with one name are on, when there's more than one: fields on

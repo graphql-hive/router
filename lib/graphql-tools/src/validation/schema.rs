@@ -8,8 +8,6 @@ use super::doc::Ty;
 use crate::lex::FxMap;
 use crate::sdl;
 
-pub const NONE: u32 = u32::MAX;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Scalar,
@@ -121,20 +119,21 @@ impl Loc {
 pub struct Schema<'s> {
     pub(crate) types: Vec<TypeDef<'s>>,
     type_ids: FxMap<&'s str, u32>,
-    pub query: u32,
-    pub mutation: u32,
-    pub subscription: u32,
+    pub query: Option<u32>,
+    pub mutation: Option<u32>,
+    pub subscription: Option<u32>,
     pub(crate) dirs: Vec<DirDef<'s>>,
     dir_first: FxMap<&'s str, u32>,
     dir_last: FxMap<&'s str, u32>,
 }
 
 impl<'s> Schema<'s> {
-    pub fn type_id(&self, name: &str) -> u32 {
-        self.type_ids.get(name).copied().unwrap_or(NONE)
+    pub fn type_id(&self, name: &str) -> Option<u32> {
+        self.type_ids.get(name).copied()
     }
-    pub fn ty(&self, id: u32) -> Option<&TypeDef<'_>> {
-        self.types.get(id as usize)
+    /// The type behind an id from `type_id`, nothing for no id
+    pub fn ty(&self, id: Option<u32>) -> Option<&TypeDef<'_>> {
+        self.types.get(id? as usize)
     }
     pub fn type_by_name(&self, name: &str) -> Option<&TypeDef<'_>> {
         self.ty(self.type_id(name))
@@ -152,9 +151,9 @@ impl<'s> Schema<'s> {
         let mut s = Schema {
             types: Vec::new(),
             type_ids: FxMap::default(),
-            query: NONE,
-            mutation: NONE,
-            subscription: NONE,
+            query: None,
+            mutation: None,
+            subscription: None,
             dirs: Vec::new(),
             dir_first: FxMap::default(),
             dir_last: FxMap::default(),
@@ -186,11 +185,8 @@ impl<'s> Schema<'s> {
             }
         }
         let object = |name: Option<&str>| {
-            let id = name.map_or(NONE, |n| s.type_id(n));
-            match s.ty(id) {
-                Some(t) if t.kind == Kind::Object => id,
-                _ => NONE,
-            }
+            let id = s.type_id(name?);
+            s.ty(id).filter(|t| t.kind == Kind::Object).and(id)
         };
         let (q, m, sub) = (
             object(doc.root_type("query", "Query")),
@@ -224,8 +220,7 @@ impl<'s> Schema<'s> {
                 Kind::Union => s.types[id]
                     .members
                     .iter()
-                    .map(|m| s.type_id(m))
-                    .filter(|&m| m != NONE)
+                    .filter_map(|m| s.type_id(m))
                     .collect(),
                 _ => continue,
             };
