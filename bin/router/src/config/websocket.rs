@@ -49,8 +49,8 @@ pub struct WebSocketConfig {
     /// operation's failure as its result, when a new connection can fix the failure.
     ///
     /// `graphql-ws` and most other clients reconnect and resubscribe their operations after
-    /// these codes, but take an `error` message, or a `next` message carrying the failure, as
-    /// final. Enabling this makes such failures recoverable without client code:
+    /// these codes, but take an `error` message, or a `next` followed by `complete`, as final.
+    /// Enabling this makes such failures recoverable without client code:
     ///
     /// - `4503` when a subscription's upstream connection drops or its subgraph is unreachable,
     ///   a supergraph reload ends a subscription, or no usable supergraph is loaded.

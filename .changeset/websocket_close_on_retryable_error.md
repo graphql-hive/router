@@ -4,7 +4,7 @@ hive-router: major
 
 # Close WebSocket clients with a retryable code when reconnecting can help
 
-When a WebSocket subscription failed because a subgraph connection dropped, a subgraph refused the client's credentials, or a supergraph reload ended a subscription, the router sent the failure as the operation's result. `graphql-ws` and most other clients take that as final, so the subscription stayed down until the application subscribed again.
+When a WebSocket subscription failed because a subgraph connection dropped, a subgraph refused the client's credentials, or a supergraph reload ended a subscription, the router sent an `error` message, or a `next` followed by `complete`. `graphql-ws` and most other clients take either sequence as final, so the subscription stayed down until the application subscribed again.
 
 With the new `close_on_retryable_error` option, the router closes the connection instead, with a code clients reconnect and resubscribe after. The option is off by default, so an operation that fails still gets its error as the result.
 
