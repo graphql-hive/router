@@ -184,7 +184,8 @@ pub enum SubgraphSubscription<'exec> {
     /// The events of the subscription.
     Stream(BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>),
     /// A plugin's `on_subgraph_execute` answered instead of the subgraph. It's the
-    /// subscription's only event, and nothing subscribed.
+    /// subscription's only event, and nothing subscribed. The response can borrow the request,
+    /// so the plan resolves it before returning.
     Response(SubgraphResponse<'exec>),
 }
 

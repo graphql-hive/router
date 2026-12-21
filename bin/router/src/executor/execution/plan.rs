@@ -493,7 +493,7 @@ pub async fn execute_query_plan<'exec>(
                     jwt_auth_forwarding: opts.jwt_auth_forwarding.clone(),
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
-                    // TODO: plugins for subscriptions are not yet supported
+                    // TODO: support per-event execution hooks
                     plugin_req_state: None,
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),

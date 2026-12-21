@@ -332,18 +332,15 @@ pub struct SharedRouterStreamResponse {
 
 /// The events shared by clients of the same subscription.
 pub enum SharedRouterStreamBody {
-    /// Clients receive events from a shared upstream subscription.
+    /// Clients receive events from a shared upstream subscription. The leader's receiver
+    /// subscribes before the pump starts so it can't miss the first event. Clones omit the
+    /// receiver, and each joiner subscribes separately. Never store a deduplicated response
+    /// with a receiver: it would keep the upstream alive after every client leaves.
     Live {
         sender: broadcast::Sender<SubscriptionEvent>,
-        // the leader gets the receiver that was subscribed before the pump was spawned, so
-        // there is no window where the channel has zero receivers and events can be lost.
-        // the cached clone gets None and joiners subscribe via sender.subscribe() when joining.
-        // a deduplicated response must never be stored with a receiver: the dedupe entry lives
-        // as long as the upstream, and a receiver in it would keep the upstream alive after
-        // every client is gone.
         receiver: Option<broadcast::Receiver<SubscriptionEvent>>,
     },
-    /// Each client receives the plugin's answer once, even if it joins after setup.
+    /// The leader and each client that joined during setup receive the plugin's answer once.
     Resolved(bytes::Bytes),
 }
 
