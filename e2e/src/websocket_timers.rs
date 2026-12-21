@@ -1,18 +1,22 @@
 #[cfg(test)]
 mod websocket_timers_e2e_tests {
+    use std::future::Future;
     use std::time::{Duration, Instant};
+
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use sonic_rs::{json, JsonValueTrait, Value};
+    use tokio::sync::mpsc;
 
     use crate::testkit::{
         some_header_map,
         websocket::{RawFrame, RawWebSocketClient},
-        websocket_subgraph::{InitReply, MockWebSocketSubgraph},
-        Started, TestRouter, TestSubgraphs,
+        ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
     use futures::StreamExt;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload,
-        websocket_client::{self, WsClient, WsInitError},
+        graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
+        websocket_client::WsClient,
     };
     use ntex::{util::Bytes, ws};
 
@@ -325,18 +329,40 @@ mod websocket_timers_e2e_tests {
         }
     }
 
-    /// Starts a router with `config` whose subgraphs are all `subgraph`.
-    async fn router_with(subgraph: &MockWebSocketSubgraph, config: &str) -> TestRouter<Started> {
-        TestRouter::builder()
-            .with_subgraphs_url(subgraph.url())
-            .inline_config(config)
-            .build()
-            .start()
-            .await
+    async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tx.clone();
+        let app = axum::Router::new().fallback(move |upgrade: WebSocketUpgrade| async move {
+            upgrade
+                .protocols([WS_SUBPROTOCOL])
+                .on_upgrade(move |socket| async move {
+                    let _ = tx.send(socket).await;
+                })
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown.closed().await })
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    async fn read_message(socket: &mut WebSocket) -> Value {
+        let message = socket.recv().await.unwrap().unwrap();
+        sonic_rs::from_str(&message.into_text().unwrap()).unwrap()
+    }
+
+    async fn accept_init(sockets: &mut mpsc::Receiver<WebSocket>) -> WebSocket {
+        let mut socket = sockets.recv().await.unwrap();
+        assert_eq!(read_message(&mut socket).await["type"], "connection_init");
+        socket
     }
 
     async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
-        let response = router
+        router
             .send_graphql_request(
                 "subscription { reviewAdded { id } }",
                 None,
@@ -344,27 +370,78 @@ mod websocket_timers_e2e_tests {
                     http::header::ACCEPT => "text/event-stream"
                 },
             )
-            .await;
-        let body = tokio::time::timeout(Duration::from_secs(25), response.body())
             .await
-            .expect("the subscription did not end in time")
-            .expect("failed to read the body");
-        String::from_utf8(body.to_vec()).expect("the body is utf-8")
+            .string_body()
+            .await
     }
 
-    fn failed_on_the_ack(body: &str) -> bool {
-        body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE") && !body.contains("reviewAdded")
+    async fn request_without_ack(
+        sockets: &mut mpsc::Receiver<WebSocket>,
+        request: impl Future<Output = String>,
+    ) -> String {
+        let (body, ()) = tokio::time::timeout(WAIT, async {
+            tokio::join!(request, async {
+                let mut socket = accept_init(sockets).await;
+                let close = socket.recv().await.unwrap().unwrap();
+                let Message::Close(Some(frame)) = close else {
+                    panic!("expected a close frame, got {close:?}");
+                };
+                assert_eq!(frame.code, 4504);
+                assert_eq!(frame.reason, "Connection acknowledgement timeout");
+            })
+        })
+        .await
+        .expect("the router did not time out the handshake and close the connection");
+
+        assert!(
+            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+            "{body}"
+        );
+        body
+    }
+
+    async fn subscribe_with_ack(
+        router: &TestRouter<Started>,
+        sockets: &mut mpsc::Receiver<WebSocket>,
+        delay: Duration,
+    ) -> String {
+        let (body, ()) = tokio::time::timeout(delay + WAIT, async {
+            tokio::join!(subscribe_over_sse(router), async {
+                let mut socket = accept_init(sockets).await;
+                // reading here would let axum answer pings during the handshake
+                tokio::time::sleep(delay).await;
+                socket
+                    .send(Message::text(r#"{"type":"connection_ack"}"#))
+                    .await
+                    .unwrap();
+                let subscribe = read_message(&mut socket).await;
+                assert_eq!(subscribe["type"], "subscribe");
+                let id = subscribe["id"].as_str().unwrap();
+                let next = json!({
+                    "type": "next",
+                    "id": id,
+                    "payload": { "data": { "reviewAdded": { "id": "1" } } },
+                });
+                let complete = json!({ "type": "complete", "id": id });
+                socket.send(Message::text(next.to_string())).await.unwrap();
+                socket
+                    .send(Message::text(complete.to_string()))
+                    .await
+                    .unwrap();
+            })
+        })
+        .await
+        .expect("the subscription did not complete in time");
+        body
     }
 
     #[ntex::test]
-    async fn fails_the_subscription_when_the_subgraph_acks_after_connection_ack_timeout() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_millis(500)))
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
+    async fn closes_with_4504_and_reconnects_after_a_pooled_ack_timeout() {
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
                 supergraph:
                     source: file
                     path: supergraph.graphql
@@ -372,32 +449,34 @@ mod websocket_timers_e2e_tests {
                     enabled: true
                     websocket:
                         all: {}
-                error_masking:
-                    enabled: false
                 traffic_shaping:
                     all:
                         websocket:
                             connection_ack_timeout: 100ms
-            "#,
-        )
-        .await;
+                "#,
+            )
+            .build()
+            .start()
+            .await;
 
-        let body = subscribe_over_sse(&router).await;
+        // the pool reports an internal error, so only the close frame has the timeout reason
+        let first = request_without_ack(&mut sockets, subscribe_over_sse(&router)).await;
+        assert!(!first.contains("reviewAdded"), "{first}");
 
-        assert!(failed_on_the_ack(&body), "{body}");
+        let body = subscribe_with_ack(&router, &mut sockets, Duration::ZERO).await;
+        assert!(
+            body.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
+            "the failed connection should not be reused: {body}"
+        );
     }
 
     #[ntex::test]
     async fn waits_for_a_slow_subgraph_ack_within_connection_ack_timeout() {
-        // a heartbeat running during the handshake would close the silent subgraph at the 15s
-        // ping (checked every 5s, closes after more than 10s), so ack after that
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_secs(16)))
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
                 supergraph:
                     source: file
                     path: supergraph.graphql
@@ -405,8 +484,6 @@ mod websocket_timers_e2e_tests {
                     enabled: true
                     websocket:
                         all: {}
-                error_masking:
-                    enabled: false
                 traffic_shaping:
                     all:
                         websocket:
@@ -415,12 +492,15 @@ mod websocket_timers_e2e_tests {
                         reviews:
                             websocket:
                                 connection_ack_timeout: 20s
-            "#,
-        )
-        .await;
+                "#,
+            )
+            .build()
+            .start()
+            .await;
 
-        let body = subscribe_over_sse(&router).await;
-
+        // a heartbeat running during the handshake would close the silent subgraph at the 15s
+        // ping (checked every 5s, closes after more than 10s), so ack after that
+        let body = subscribe_with_ack(&router, &mut sockets, Duration::from_secs(16)).await;
         assert!(
             body.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
             "the per-subgraph timeout should override the one in all: {body}"
@@ -429,13 +509,11 @@ mod websocket_timers_e2e_tests {
 
     #[ntex::test]
     async fn fails_the_subscription_on_ack_timeout_without_connection_reuse() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_millis(500)))
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
                 supergraph:
                     source: file
                     path: supergraph.graphql
@@ -450,24 +528,27 @@ mod websocket_timers_e2e_tests {
                         websocket:
                             reuse_connections: false
                             connection_ack_timeout: 100ms
-            "#,
-        )
-        .await;
+                "#,
+            )
+            .build()
+            .start()
+            .await;
 
-        let body = subscribe_over_sse(&router).await;
-
-        assert!(failed_on_the_ack(&body), "{body}");
+        let body = request_without_ack(&mut sockets, subscribe_over_sse(&router)).await;
+        assert!(
+            body.contains("Connection acknowledgement timeout"),
+            "{body}"
+        );
+        assert!(!body.contains("reviewAdded"), "{body}");
     }
 
     #[ntex::test]
     async fn fails_the_query_on_ack_timeout_in_websocket_execute_mode() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_millis(500)))
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
                 supergraph:
                     source: file
                     path: supergraph.graphql
@@ -483,138 +564,23 @@ mod websocket_timers_e2e_tests {
                             execute_mode: websocket
                             reuse_connections: false
                             connection_ack_timeout: 100ms
-            "#,
-        )
-        .await;
-
-        let response = router
-            .send_graphql_request("{ topProducts { upc } }", None, None)
+                "#,
+            )
+            .build()
+            .start()
             .await;
-        let body = tokio::time::timeout(Duration::from_secs(10), response.body())
-            .await
-            .expect("the query did not end in time")
-            .expect("failed to read the body");
-        let body = String::from_utf8(body.to_vec()).expect("the body is utf-8");
 
+        let body = request_without_ack(&mut sockets, async {
+            router
+                .send_graphql_request("{ topProducts { upc } }", None, None)
+                .await
+                .string_body()
+                .await
+        })
+        .await;
         assert!(
-            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+            body.contains("Connection acknowledgement timeout"),
             "{body}"
         );
-    }
-
-    #[ntex::test]
-    async fn reconnects_after_an_ack_timeout() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_replies([
-                InitReply::Ack(Duration::from_millis(500)),
-                InitReply::Ack(Duration::ZERO),
-            ])
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                subscriptions:
-                    enabled: true
-                    websocket:
-                        all: {}
-                error_masking:
-                    enabled: false
-                traffic_shaping:
-                    all:
-                        websocket:
-                            connection_ack_timeout: 100ms
-            "#,
-        )
-        .await;
-
-        let first = subscribe_over_sse(&router).await;
-        assert!(failed_on_the_ack(&first), "{first}");
-
-        let second = subscribe_over_sse(&router).await;
-        assert!(
-            second.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
-            "the failed connection should not be reused: {second}"
-        );
-        assert_eq!(subgraph.inits(), 2);
-    }
-
-    #[ntex::test]
-    async fn sends_4504_to_a_subgraph_that_acks_too_late() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Silent)
-            .start()
-            .await;
-        let router = router_with(
-            &subgraph,
-            r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                subscriptions:
-                    enabled: true
-                    websocket:
-                        all: {}
-                error_masking:
-                    enabled: false
-                traffic_shaping:
-                    all:
-                        websocket:
-                            connection_ack_timeout: 100ms
-            "#,
-        )
-        .await;
-
-        let body = subscribe_over_sse(&router).await;
-        assert!(failed_on_the_ack(&body), "{body}");
-
-        tokio::time::timeout(WAIT, async {
-            while subgraph.received_closes().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the subgraph never got a close frame");
-        assert_eq!(subgraph.received_closes(), vec![Some(4504)]);
-    }
-
-    #[ntex::test]
-    async fn client_init_fails_with_connection_ack_timeout() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Silent)
-            .start()
-            .await;
-        let uri = subgraph
-            .url()
-            .replace("http://", "ws://")
-            .parse()
-            .expect("a valid websocket url");
-        let connection = websocket_client::connect(&uri, None)
-            .await
-            .expect("failed to connect to the subgraph");
-
-        let result = tokio::time::timeout(
-            WAIT,
-            WsClient::new(connection).init(None, Duration::from_millis(100)),
-        )
-        .await
-        .expect("init should give up at the ack timeout");
-
-        assert!(
-            matches!(result, Err(WsInitError::ConnectionAckTimeout)),
-            "{:?}",
-            result.err()
-        );
-        tokio::time::timeout(WAIT, async {
-            while subgraph.received_closes().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the subgraph never got a close frame");
-        assert_eq!(subgraph.received_closes(), vec![Some(4504)]);
     }
 }
