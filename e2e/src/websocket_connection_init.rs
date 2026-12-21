@@ -605,6 +605,17 @@ headers:
         assert_eq!(denied(&event), ["reviewAdded.body"], "{event}");
     }
 
+    const DEDUPE_CONFIG: &str = r#"
+subscriptions:
+    enabled: true
+traffic_shaping:
+    router:
+        dedupe:
+            enabled: true
+"#;
+    const SUBSCRIPTION: &str =
+        "subscription { reviewAdded(intervalInMs: 300) { id product { upc price } } }";
+
     #[ntex::test]
     async fn dedupe_does_not_share_subscription_events_across_scopes() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -612,18 +623,9 @@ headers:
             Some(&subgraphs),
             "supergraph-authz.graphql",
             &["test_token_auth"],
-            r#"
-subscriptions:
-    enabled: true
-traffic_shaping:
-    router:
-        dedupe:
-            enabled: true
-"#,
+            DEDUPE_CONFIG,
         )
         .await;
-        const SUBSCRIPTION: &str =
-            "subscription { reviewAdded(intervalInMs: 300) { id product { upc price } } }";
 
         // the explicit headers object keeps both operations' headers identical
         let mut reader = connect(&router).await;
@@ -645,6 +647,50 @@ traffic_shaping:
         assert!(
             event["data"]["reviewAdded"]["product"]["price"].is_null(),
             "{event}"
+        );
+    }
+
+    #[ntex::test]
+    async fn a_previous_jwt_operation_does_not_partition_subscription_dedupe() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(
+            Some(&subgraphs),
+            "supergraph-authz.graphql",
+            &["test_token_auth"],
+            &format!("{DEDUPE_CONFIG}{}", jwt_config(true)),
+        )
+        .await;
+
+        let authorization = format!("Bearer {}", jwt_with_scopes("read:price"));
+        let init = |token: &str| {
+            json!({ "token": token, "headers": { "authorization": authorization } }).to_string()
+        };
+        let mut returning = connect(&router).await;
+        returning.init_with(Some(&init("anonymous"))).await;
+        let me = result(&mut returning, "1", "{ me { id } }").await;
+        assert_eq!(me["data"]["me"]["id"].as_str(), Some("1"), "{me}");
+
+        let mut fresh = connect(&router).await;
+        fresh.init_with(Some(&init("anonymous"))).await;
+        for client in [&mut returning, &mut fresh] {
+            let event = first_result(client, "2", SUBSCRIPTION).await;
+            assert!(
+                event["data"]["reviewAdded"]["product"]["price"].is_number(),
+                "{event}"
+            );
+        }
+
+        let mut shipping = connect(&router).await;
+        shipping.init_with(Some(&init("shipping"))).await;
+        let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
+        assert_eq!(denied(&event), ["reviewAdded.product.price"], "{event}");
+        assert_eq!(
+            subgraphs
+                .get_requests_log("reviews")
+                .unwrap_or_default()
+                .len(),
+            2,
+            "only the two JWT subscribers should share a stream"
         );
     }
 

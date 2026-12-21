@@ -38,7 +38,7 @@ Previously, plugins could only refuse operations after the router acknowledged t
 
 A plugin can close the connection with a `CloseCode`. `end_with_graphql_error` maps HTTP status `401` to `4401` "Unauthorized", `403` to `4403`, any other `4xx` or `5xx` to `4000` plus the status, and anything else to `4500`. Except for `401`, the reason is the error message. For other codes, use `CloseCode::Custom(CloseFrame)`. `CloseFrame::new(code, reason)` rejects codes a server cannot send. Reusing a client-only close code from an end callback sends `4500` instead. The router now truncates close reasons longer than 123 bytes at a UTF-8 character boundary.
 
-Every operation on the connection sees the authentication state the hook set for `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still applies to each operation. Inbound deduplication now separates requests by authentication status and scopes available before GraphQL analysis, even when their headers match.
+Every operation on the connection sees the authentication state the hook set for `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still applies to each operation. Inbound deduplication now separates requests by the authentication status and scopes a plugin or coprocessor set before the deduplication check, even when their headers match.
 
 The hook can read plugin context entries from `on_http_request` for the upgrade request. Operations can use `get_ref` to read entries inserted by either hook. Treat these entries as read-only connection state. When a plugin sets `connection_ack_payload`, the acknowledgement carries it as its `payload`.
 
@@ -48,4 +48,4 @@ Hooks don't run on a connection whose subprotocol the router refused. Without a 
 
 ## Breaking change
 
-`CloseCode`, the public enum of the close frames the router sends to GraphQL over WebSocket peers, has a new `Custom(CloseFrame)` variant. Code that matches on `CloseCode` exhaustively needs an arm for it. `DynRouterPlugin` gets the new hook as a method with a default, so code that implements that trait directly keeps compiling. Direct callers of `pipeline::inbound_request_fingerprint` must now pass the request context as the final argument.
+`CloseCode`, the public enum of the close frames the router sends to GraphQL over WebSocket peers, has a new `Custom(CloseFrame)` variant. Code that matches on `CloseCode` exhaustively needs an arm for it. `DynRouterPlugin` gets the new hook as a method with a default, so code that implements that trait directly keeps compiling.

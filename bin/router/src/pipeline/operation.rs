@@ -20,7 +20,7 @@ use crate::{
         request_context::SharedRequestContext,
     },
     pipeline::{
-        connection_fingerprint,
+        authentication_partition, connection_fingerprint,
         error::{ClientPipelineError, PipelineError},
         execute_planned_request, hash_graphql_extensions, hash_graphql_variables,
         header::ResponseMode,
@@ -363,8 +363,7 @@ pub(crate) async fn execute_operation<'exec>(
             normalize_payload.normalized_operation_hash,
             variables_hash,
             extensions_hash,
-            partition,
-            &context,
+            authentication_partition(partition, &context),
         ))
     } else {
         None
