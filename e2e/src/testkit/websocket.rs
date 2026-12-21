@@ -7,7 +7,14 @@
 
 use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
-use hive_router::executor::executors::websocket_client;
+use futures::StreamExt;
+use hive_router::{
+    executor::executors::{
+        graphql_transport_ws::SubscribePayload,
+        websocket_client::{self, Initialized, WsClient, WsClientError},
+    },
+    GraphQLError,
+};
 use ntex::{
     io::{Io, Sealed},
     util::Either,
@@ -16,6 +23,29 @@ use ntex::{
 use tokio::time::timeout;
 
 use super::{Started, TestRouter};
+
+/// Subscribes and expects a single operation error followed by the end of the stream.
+pub async fn subscribe_expect_error(
+    client: &mut WsClient<Initialized>,
+    payload: SubscribePayload,
+) -> Vec<GraphQLError> {
+    timeout(Duration::from_secs(5), async {
+        let mut stream = client
+            .subscribe(payload, None)
+            .await
+            .expect("failed to subscribe");
+        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
+            panic!("expected a WebSocket operation error");
+        };
+        assert!(
+            stream.next().await.is_none(),
+            "expected the stream to complete"
+        );
+        errors
+    })
+    .await
+    .expect("the rejected operation did not end in time")
+}
 
 /// A frame the router sent to a [`RawWebSocketClient`].
 #[derive(Debug, PartialEq, Eq)]

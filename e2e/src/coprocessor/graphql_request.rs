@@ -646,11 +646,13 @@ mod websocket {
     use futures::StreamExt;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload,
-        websocket_client::{WsClient, WsClientError},
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
 
-    use crate::testkit::{get_available_port, websocket::RawWebSocketClient};
+    use crate::testkit::{
+        get_available_port,
+        websocket::{subscribe_expect_error, RawWebSocketClient},
+    };
 
     use super::*;
 
@@ -870,20 +872,14 @@ mod websocket {
 
         // the second operation only gets an answer if the first one left the connection open
         for _ in 0..2 {
-            let mut stream = client
-                .subscribe(
-                    SubscribePayload {
-                        query: "{ topProducts { name } }".into(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .expect("Failed to subscribe");
-
-            let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
-                panic!("expected a WebSocket operation error");
-            };
+            let errors = subscribe_expect_error(
+                &mut client,
+                SubscribePayload {
+                    query: "{ topProducts { name } }".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
             assert_eq!(errors[0].extensions.code.as_deref(), Some("UNAUTHORIZED"));
             assert_eq!(
                 errors[0].message,

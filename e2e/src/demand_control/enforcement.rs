@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod enforcement_tests {
     use super::super::common::*;
+    use crate::testkit::websocket::subscribe_expect_error;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
-    use hive_router::executor::executors::websocket_client::WsClientError;
 
     #[ntex::test]
     async fn rejects_request_when_estimated_cost_exceeds_max() {
@@ -200,14 +200,7 @@ mod enforcement_tests {
             ..Default::default()
         };
 
-        let mut stream = client
-            .subscribe(subscribe_payload, None)
-            .await
-            .expect("Failed to subscribe");
-        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
-            panic!("expected an operation error for the over-budget subscription");
-        };
-
+        let errors = subscribe_expect_error(&mut client, subscribe_payload).await;
         assert_eq!(
             errors[0].extensions.code.as_deref(),
             Some("COST_ESTIMATED_TOO_EXPENSIVE")
@@ -216,12 +209,6 @@ mod enforcement_tests {
             errors[0].message.contains("Operation estimated cost"),
             "unexpected demand-control error message: {}",
             errors[0].message
-        );
-
-        let next = stream.next().await;
-        assert!(
-            next.is_none(),
-            "Expected subscription stream to complete after demand-control rejection"
         );
     }
 }

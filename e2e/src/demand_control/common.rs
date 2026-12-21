@@ -1,4 +1,3 @@
-pub use futures::StreamExt;
 pub use std::time::Duration;
 
 pub use sonic_rs::{json, JsonContainerTrait, JsonValueTrait};

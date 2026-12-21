@@ -2,11 +2,10 @@
 
 #[cfg(test)]
 mod variables_coercion_e2e_tests {
-    use futures::StreamExt;
+    use crate::testkit::websocket::subscribe_expect_error;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload,
-        websocket_client::{WsClient, WsClientError},
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
     use ntex::http;
     use reqwest::StatusCode;
@@ -298,26 +297,16 @@ mod variables_coercion_e2e_tests {
             .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("failed to init WsClient");
-        let mut stream = client
-            .subscribe(
-                SubscribePayload {
-                    query: "query ($v: Int!) { int(input: $v) }".to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .expect("failed to subscribe");
-
-        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
-            panic!("expected a WebSocket operation error");
-        };
+        let errors = subscribe_expect_error(
+            &mut client,
+            SubscribePayload {
+                query: "query ($v: Int!) { int(input: $v) }".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(errors[0].message, MISSING_INT_MESSAGE);
         assert_eq!(errors[0].extensions.code.as_deref(), Some("BAD_USER_INPUT"));
-        assert!(
-            stream.next().await.is_none(),
-            "expected the stream to complete"
-        );
         assert_no_subgraph_request(&subgraphs);
     }
 
@@ -332,31 +321,21 @@ mod variables_coercion_e2e_tests {
             .expect("failed to init WsClient");
         let mut variables = std::collections::HashMap::new();
         variables.insert("color".to_string(), json!("PURPLE"));
-        let mut stream = client
-            .subscribe(
-                SubscribePayload {
-                    query: "subscription ($color: Color!) { subscribeToEnum(color: $color) }"
-                        .to_string(),
-                    variables: Some(variables),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .expect("failed to subscribe");
-
-        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
-            panic!("expected a WebSocket operation error");
-        };
+        let errors = subscribe_expect_error(
+            &mut client,
+            SubscribePayload {
+                query: "subscription ($color: Color!) { subscribeToEnum(color: $color) }"
+                    .to_string(),
+                variables: Some(variables),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(
             errors[0].message,
             r#"Variable "$color" has invalid value: Value "PURPLE" does not exist in "Color" enum."#
         );
         assert_eq!(errors[0].extensions.code.as_deref(), Some("BAD_USER_INPUT"));
-        assert!(
-            stream.next().await.is_none(),
-            "expected the stream to complete"
-        );
         assert_no_subgraph_request(&subgraphs);
     }
 
