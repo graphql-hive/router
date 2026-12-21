@@ -892,7 +892,7 @@ scratch! {
     enum_ids: FxMap<TypeId, u32>,
     type_set_ids: FxMap<TypeId, u32>,
     path_steps: Vec<Option<(Step, u32)>>,
-    class_kids: Vec<Box<[(u32, u16)]>>,
+    class_roots: Vec<u32>,
     named: Vec<u32>,
     chain: Vec<u32>,
     key_stack: Vec<u32>;
@@ -982,8 +982,8 @@ pub(crate) struct Builder<'a, 's, 'o> {
     positions: Vec<Option<Positions<'a>>>,
     /// per path node, its store step and the class under it, found once
     path_steps: Vec<Option<(Step, u32)>>,
-    /// per final class, (key id, field) sorted by key id
-    class_kids: Vec<Box<[(u32, u16)]>>,
+    /// Final class id to the builder root that already indexes its keys.
+    class_roots: Vec<u32>,
     pub(crate) named: Vec<u32>,
     chain: Vec<u32>,
     /// `replay_keys`' class stack
@@ -1109,7 +1109,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             last_described: None,
             positions: Vec::new(),
             path_steps: sc.path_steps,
-            class_kids: sc.class_kids,
+            class_roots: sc.class_roots,
             named: sc.named,
             chain: sc.chain,
             key_stack: sc.key_stack,

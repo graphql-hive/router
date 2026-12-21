@@ -70,8 +70,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
     }
 
-    /// The child class of `c` at key `k`, made when there's none. `object`: the value is an
-    /// object (a leaf kid becomes one).
     /// Where key `k` is in class `c`'s `children_by_key`
     fn kid_pos(&self, c: u32, k: u32) -> Option<usize> {
         let kids = &self.classes[c as usize].children_by_key;
@@ -95,6 +93,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
     }
 
+    /// Create a child class if an object field doesn't have one yet.
     pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
         let c = self.find(c);
         if let Some(i) = self.kid_pos(c, k) {
@@ -376,24 +375,23 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn finish_classes(&mut self) {
         let n = self.classes.len();
         self.final_ids = vec![NO_CLASS; n];
-        let mut next = 0u32;
         for c in 0..n as u32 {
             if self.find(c) == c {
-                self.final_ids[c as usize] = next;
-                next += 1;
+                self.final_ids[c as usize] = self.class_roots.len() as u32;
+                self.class_roots.push(c);
             }
         }
         // the planner's own `__typename`: under an alias when the operation uses the name
         // for another field
         let typename = self.intern_key(&self.p.added_key(self.s.typename, ""));
-        for c in 0..n as u32 {
-            if self.find(c) != c {
-                continue;
-            }
-            let kids = std::mem::take(&mut self.classes[c as usize].children_by_key);
-            let mut keys = Vec::with_capacity(kids.len());
+        for id in 0..self.class_roots.len() {
+            let c = self.class_roots[id];
+            let class = &self.classes[c as usize];
+            let count = class.children_by_key.len();
+            let mut keys = Vec::with_capacity(count + class.aliases.len());
             let mut tn = NO_FIELD;
-            for &(k, child) in &kids {
+            for i in 0..count {
+                let (k, child) = self.classes[c as usize].children_by_key[i];
                 if k == typename {
                     tn = keys.len() as u16;
                 }
@@ -406,20 +404,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             // after every key of its own, so a key's position stays its cell
             for &(k, alias) in &self.classes[c as usize].aliases {
-                let Some(at) = kids.iter().position(|x| x.0 == k) else {
+                let Some(at) = self.kid_pos(c, k) else {
                     continue;
                 };
                 let key = Key::new(&self.key_names[alias as usize], keys[at].child, at);
                 keys.push(key);
             }
-            let mut by_key: Vec<(u32, u16)> = kids
-                .iter()
-                .enumerate()
-                .map(|(i, k)| (k.0, i as u16))
-                .collect();
-            by_key.sort_unstable();
-            self.class_kids.push(by_key.into());
-            self.classes[c as usize].children_by_key = kids;
             self.classes_out.push(StoreClass {
                 keys: keys.into(),
                 typename: tn,
@@ -461,9 +451,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The field of key id `k` in final class `class`
     pub(crate) fn field_of(&self, class: u32, k: u32) -> u16 {
-        let kids = &self.class_kids[class as usize];
-        kids.binary_search_by_key(&k, |e| e.0)
-            .map_or(NO_FIELD, |i| kids[i].1)
+        self.kid_pos(self.class_roots[class as usize], k)
+            .map_or(NO_FIELD, |i| i as u16)
     }
 
     pub(super) fn final_class(&mut self, c: u32) -> u32 {
