@@ -77,10 +77,12 @@ impl<'p, 's> OperationRun<'p, 's> {
         if !self.program.blocks.is_empty() {
             return self.resolve_defer_blocks();
         }
+        // Without `@defer` blocks there are no `Deferred` atoms.
         for (i, atoms) in self.program.conds.iter().enumerate() {
-            s.cond_ok[i] = atoms
-                .iter()
-                .all(|&(v, want)| s.var_flags[v as usize] == want);
+            s.cond_ok[i] = atoms.iter().all(|&atom| match atom {
+                Atom::Var { id, want } => s.var_flags[id as usize] == want,
+                Atom::Deferred(_) => true,
+            });
         }
     }
 
@@ -112,11 +114,12 @@ impl<'p, 's> OperationRun<'p, 's> {
         for (i, atoms) in self.program.conds.iter().enumerate() {
             let mut vars = true;
             let mut primary = true;
-            for &(v, want) in atoms.iter() {
-                if v >= DEFER_ATOM {
-                    primary &= s.effective_blocks[(v - DEFER_ATOM) as usize] == NONE;
-                } else {
-                    vars &= s.var_flags[v as usize] == want;
+            for &atom in atoms.iter() {
+                match atom {
+                    Atom::Var { id, want } => vars &= s.var_flags[id as usize] == want,
+                    Atom::Deferred(block) => {
+                        primary &= s.effective_blocks[block as usize] == NONE;
+                    }
                 }
             }
             s.cond_vars[i] = vars;

@@ -34,6 +34,7 @@ use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::projection::response::Patch;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response_data::ResponseData;
+use crate::fast_exec::program::Atom;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::limiter::Permit;
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
@@ -210,8 +211,11 @@ fn has_deferred_fragment(planned: &PlannedRequest<'_>) -> bool {
     program.blocks.iter().any(|b| {
         b.deferred(value)
             && b.conds.iter().any(|&c| {
-                program.conds[c as usize].iter().all(|&(v, want)| {
-                    v >= crate::fast_exec::program::DEFER_ATOM || value(v).unwrap_or(false) == want
+                // A block doesn't stop its fields from going out, it only moves them to a
+                // later part.
+                program.conds[c as usize].iter().all(|&atom| match atom {
+                    Atom::Var { id, want } => value(id).unwrap_or(false) == want,
+                    Atom::Deferred(_) => true,
                 })
             })
     })

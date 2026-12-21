@@ -6,7 +6,7 @@ use hive_router::schemas::LoadedSchemas;
 use hive_router::{
     executor::projection::plan::layout::EntryKind,
     fast_exec::{
-        program::{Key, NO_CLASS, NO_FIELD},
+        program::{Atom, Key, NO_CLASS, NO_FIELD},
         ExecutionProgram,
     },
     pipeline::progressive_override::RequestOverrideContext,
@@ -206,18 +206,31 @@ fn computed_variables(program: &ExecutionProgram) -> BTreeMap<String, JsComputed
         .iter()
         .filter_map(|var| {
             let atoms = var.none_of.as_deref()?;
-            let not_all = condition(program, atoms);
+            let not_all = condition(program, atoms.iter().copied());
             Some((var.name.to_string(), JsComputedVariable { not_all }))
         })
         .collect()
 }
 
-/// (variable name, wanted value) of each atom
-fn condition(program: &ExecutionProgram, atoms: &[(u16, bool)]) -> BTreeMap<String, bool> {
+/// (variable name, wanted value) of each (variable id, wanted value)
+fn condition(
+    program: &ExecutionProgram,
+    atoms: impl Iterator<Item = (u16, bool)>,
+) -> BTreeMap<String, bool> {
     atoms
-        .iter()
-        .map(|&(var, want)| (program.vars[var as usize].name.to_string(), want))
+        .map(|(var, want)| (program.vars[var as usize].name.to_string(), want))
         .collect()
+}
+
+/// The variable atoms of condition `cond`. Plans shown here are built without `@defer`, so
+/// it has no block atoms.
+fn condition_vars(program: &ExecutionProgram, cond: u32) -> impl Iterator<Item = (u16, bool)> + '_ {
+    program.conds[cond as usize]
+        .iter()
+        .filter_map(|&atom| match atom {
+            Atom::Var { id, want } => Some((id, want)),
+            Atom::Deferred(_) => None,
+        })
 }
 
 #[derive(Serialize)]
@@ -313,7 +326,7 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
                 from,
                 non_null: (0..=e.list_depth).map(|l| e.non_null(l)).collect(),
                 condition: (e.cond != 0)
-                    .then(|| condition(program, &program.conds[e.cond as usize])),
+                    .then(|| condition(program, condition_vars(program, e.cond))),
                 parent_types: (e.type_guard != 0).then(|| {
                     program.guards[e.type_guard as usize]
                         .iter()

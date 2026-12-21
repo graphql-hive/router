@@ -34,14 +34,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// When entities of `types` are asked anything: the `... on T` parts of the fetches
     /// that match them.
     pub(super) fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> RunConditions {
-        let parts = self.rep_parts(fetches, types)?;
+        // A fetch that isn't split by type runs under its own condition, which covers it.
+        let Some(parts) = self.rep_parts(fetches, types) else {
+            return RunConditions::ALWAYS;
+        };
         self.when_of(parts)
     }
 
     /// `rep_when` for entities of one object type: escaped fields asked for only on other
     /// object types don't count.
     pub(super) fn obj_when(&mut self, fetches: &[u32], obj: TypeId) -> RunConditions {
-        let parts = self.rep_parts(fetches, &[obj])?;
+        // A fetch that isn't split by type runs under its own condition, which covers it.
+        let Some(parts) = self.rep_parts(fetches, &[obj]) else {
+            return RunConditions::ALWAYS;
+        };
         let w = cond::any_of_for(self.p, parts, &[obj]);
         self.when_from(w)
     }
@@ -71,23 +77,35 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     pub(super) fn when_from(&mut self, w: cond::RunsWhen) -> RunConditions {
-        let w = w?;
-        let mut ids: Vec<u32> = Vec::with_capacity(w.len());
-        for chain in w {
+        let chains = match w {
+            RunWhen::Always => return RunConditions::ALWAYS,
+            RunWhen::Never => return RunConditions::new(RunWhen::Never),
+            RunWhen::AnyOf(chains) => chains,
+        };
+        let mut ids: Vec<u32> = Vec::with_capacity(chains.len());
+        for chain in chains {
             let id = self.cond_of(&chain);
             if id == 0 {
-                return None;
+                return RunConditions::ALWAYS;
             }
             if id != NEVER && !ids.contains(&id) {
                 ids.push(id);
             }
         }
-        Some(ids.into())
+        if ids.is_empty() {
+            return RunConditions::new(RunWhen::Never);
+        }
+        RunConditions::new(RunWhen::AnyOf(ids))
     }
 
-    pub(super) fn cond_of(&mut self, chain: &[Atom]) -> u32 {
-        let mut atoms: Vec<(u16, bool)> =
-            chain.iter().map(|a| (self.var_id(a.var), a.want)).collect();
+    pub(super) fn cond_of(&mut self, chain: &[cond::Atom]) -> u32 {
+        let mut atoms: Vec<Atom> = chain
+            .iter()
+            .map(|a| Atom::Var {
+                id: self.var_id(a.var),
+                want: a.want,
+            })
+            .collect();
         self.intern_cond(&mut atoms)
     }
 
@@ -106,10 +124,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         (self.vars.len() - 1) as u16
     }
 
-    pub(super) fn intern_cond(&mut self, atoms: &mut Vec<(u16, bool)>) -> u32 {
+    pub(super) fn intern_cond(&mut self, atoms: &mut Vec<Atom>) -> u32 {
         atoms.sort_unstable();
         atoms.dedup();
-        if atoms.windows(2).any(|w| w[0].0 == w[1].0) {
+        // `$a` and `!$a` never both hold
+        let contradicts = |w: &[Atom]| matches!((w[0], w[1]), (Atom::Var { id: a, .. }, Atom::Var { id: b, .. }) if a == b);
+        if atoms.windows(2).any(contradicts) {
             return NEVER;
         }
         if let Some(&id) = self.cond_ids.get(atoms) {
@@ -132,7 +152,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if b == 0 || a == b {
             return a;
         }
-        let mut atoms: Vec<(u16, bool)> = self.conds[a as usize]
+        let mut atoms: Vec<Atom> = self.conds[a as usize]
             .iter()
             .chain(self.conds[b as usize].iter())
             .copied()
@@ -172,7 +192,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         self.anchors
             .push(crate::executor::projection::plan::layout::DeferAnchor { block, cond, types });
-        let atom = self.intern_cond(&mut vec![(DEFER_ATOM.wrapping_add(block as u16), true)]);
+        let atom = self.intern_cond(&mut vec![Atom::Deferred(block as u16)]);
         self.and(cond, atom)
     }
 
@@ -185,7 +205,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut atoms = Vec::new();
         for span in crate::query_planner::planner::plan::cond_dirs(self.op, dirs) {
             match parse_dir(self.op.text(span)) {
-                Some((include, Value::Var(var))) => atoms.push((self.var_id(var), include)),
+                Some((include, Value::Var(var))) => atoms.push(Atom::Var {
+                    id: self.var_id(var),
+                    want: include,
+                }),
                 Some((include, Value::Lit(v))) if v != include => return NEVER,
                 _ => {}
             }

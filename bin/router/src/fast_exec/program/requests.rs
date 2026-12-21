@@ -154,7 +154,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     typename: NO_FIELD,
                     guesses: 0,
                 });
-                (None, class, RequestKind::Entities(aliases.into()))
+                (
+                    RunConditions::ALWAYS,
+                    class,
+                    RequestKind::Entities(aliases.into()),
+                )
             };
             // a request carrying fetches at several paths names none of them
             let one_path = r
@@ -529,7 +533,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         types: &[TypeId],
         when: &RunConditions,
     ) -> Option<Vec<(Vec<TypeId>, RunConditions)>> {
-        if !self.objs_narrowed || when.is_none() {
+        if !self.objs_narrowed || when.is_always() {
             return None;
         }
         let s = self.s;

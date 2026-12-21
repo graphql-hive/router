@@ -51,18 +51,23 @@ pub struct Atom<'o> {
 /// All of its atoms hold. Sorted, no duplicates, never `$a` and `!$a`.
 pub type Chain<'o> = Vec<Atom<'o>>;
 
-/// When something runs: `None` always, otherwise when any chain holds (an
-/// empty list is never).
-pub type RunsWhen<'o> = Option<Vec<Chain<'o>>>;
+/// When something runs: always, never, or when any of `T` holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunWhen<T> {
+    Always,
+    Never,
+    AnyOf(T),
+}
 
-/// When any field under the selection node `n` is asked for.
-pub fn runs_when<'o>(p: &Plan<'_, 'o>, n: u32) -> RunsWhen<'o> {
-    let mut out = Vec::new();
-    let mut chain = Vec::new();
-    if walk(p, n, &mut chain, &mut out, &all) {
-        return None;
+/// When a fetch runs, as chains of variable atoms. `AnyOf` is never empty.
+pub type RunsWhen<'o> = RunWhen<Vec<Chain<'o>>>;
+
+/// `AnyOf(chains)`, or `Never` when there are none.
+fn any_chain(chains: Vec<Chain<'_>>) -> RunsWhen<'_> {
+    if chains.is_empty() {
+        return RunWhen::Never;
     }
-    Some(tidy(out))
+    RunWhen::AnyOf(tidy(chains))
 }
 
 /// When any of `nodes` runs.
@@ -71,10 +76,10 @@ pub fn any_of<'o>(p: &Plan<'_, 'o>, nodes: impl IntoIterator<Item = u32>) -> Run
     for n in nodes {
         let mut chain = Vec::new();
         if walk(p, n, &mut chain, &mut out, &all) {
-            return None;
+            return RunWhen::Always;
         }
     }
-    Some(tidy(out))
+    any_chain(out)
 }
 
 /// When any of `nodes` runs for an entity of one of `objs`: an escaped field asked for only
@@ -92,10 +97,10 @@ pub fn any_of_for<'o>(
     for n in nodes {
         let mut chain = Vec::new();
         if walk(p, n, &mut chain, &mut out, &keep) {
-            return None;
+            return RunWhen::Always;
         }
     }
-    Some(tidy(out))
+    any_chain(out)
 }
 
 /// Is everything under `n` a field added for another fetch (a key, nothing the client asked
@@ -317,14 +322,4 @@ fn tidy(mut chains: Vec<Chain<'_>>) -> Vec<Chain<'_>> {
     }
     kept.sort_unstable();
     kept
-}
-
-/// Whether `when` holds for these variable values.
-pub fn holds(when: &RunsWhen, is_true: impl Fn(&str) -> bool) -> bool {
-    match when {
-        None => true,
-        Some(chains) => chains
-            .iter()
-            .any(|c| c.iter().all(|a| is_true(a.var) == a.want)),
-    }
 }

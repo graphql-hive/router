@@ -8,6 +8,7 @@ use crate::fast_exec::program::{defer_dir, SPREAD};
 use crate::query_planner::ast::defer::{
     DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
 };
+use crate::query_planner::planner::cond::RunWhen;
 use crate::query_planner::planner::doc;
 use crate::query_planner::planner::lex::{push_min, FxMap};
 use crate::query_planner::planner::{cond, display, op, plan, print, schema};

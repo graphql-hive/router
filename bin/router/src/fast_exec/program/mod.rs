@@ -11,7 +11,7 @@
 //! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
 
 use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};
-use crate::query_planner::planner::cond::{self, Atom};
+use crate::query_planner::planner::cond::{self, RunWhen};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
 use crate::query_planner::planner::plan::{typed_alias, Plan, SelectionKind};
@@ -51,8 +51,9 @@ pub struct ExecutionProgram {
     pub root_ty: TypeId,
     /// The operation's variables, by id
     pub vars: Vec<Var>,
-    /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
-    pub conds: Vec<Box<[(u16, bool)]>>,
+    /// Conditions, each a list of atoms that all have to hold. Condition 0 has none, so it
+    /// always holds.
+    pub conds: Vec<Box<[Atom]>>,
     /// Enum values, by the id of an enum leaf's `EntryKind::Enum`
     pub enums: Vec<Box<[Box<[u8]>]>>,
     pub mutation: bool,
@@ -77,9 +78,21 @@ pub struct ExecutionProgram {
     pub masked: Box<[u32]>,
 }
 
-/// Condition atoms from this variable id up are `@defer` blocks (`id - DEFER_ATOM`): the
-/// block's fields hold in the primary part only when the block isn't deferred
-pub const DEFER_ATOM: u16 = 0x8000;
+/// One part of a condition.
+///
+/// Atoms sort variables first and blocks by id, and blocks are made after their parents, so
+/// a condition's innermost block is its last atom (see `innermost`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Atom {
+    /// Variable `id` (an index into `ExecutionProgram::vars`) has to be `want`.
+    Var { id: u16, want: bool },
+    /// The fields of `@defer` block `id` (an index into `ExecutionProgram::blocks`) are only
+    /// in the primary part when that block isn't deferred.
+    Deferred(u16),
+}
+
+// The run checks every atom of every condition per request, and plans keep a few hundred.
+const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
 /// A spread's id among `@defer` fragments, next to inline fragment ids (same as the planner's)
 pub const SPREAD: u32 = 1 << 29;
@@ -113,6 +126,9 @@ pub fn defers_when(value: Option<bool>) -> bool {
     value != Some(false)
 }
 
+/// The most variables a program can have, and the most `@defer` blocks.
+const MAX_ATOMS: usize = 32767;
+
 impl ExecutionProgram {
     /// What doesn't fit the program's u16 ids and lengths (cells, key positions, key
     /// lengths, variables, layout entries), `None` when everything does. Built with `as u16`,
@@ -127,11 +143,11 @@ impl ExecutionProgram {
         if self.classes.iter().any(|c| c.keys.iter().any(long)) {
             return Some("a field or alias longer than 65533 characters");
         }
-        // variable ids and `@defer` blocks share the condition atoms, blocks from `DEFER_ATOM`
-        if self.vars.len() >= DEFER_ATOM as usize {
+        // Variables and `@defer` blocks are each capped at 32767.
+        if self.vars.len() > MAX_ATOMS {
             return Some("more than 32767 variables");
         }
-        if self.blocks.len() > (NO_FIELD - DEFER_ATOM) as usize {
+        if self.blocks.len() > MAX_ATOMS {
             return Some("more than 32767 @defer fragments");
         }
         if self.layouts.iter().any(|l| l.entries.len() > max) {
@@ -227,8 +243,40 @@ impl Key {
     }
 }
 
-/// Any of these conditions (ids into `ExecutionProgram::conds`); `None` always.
-pub type RunConditions = Option<Box<[u32]>>;
+/// When a request, an alias or a representation runs: when any of these conditions (ids into
+/// `ExecutionProgram::conds`) holds. Read it with `get`.
+///
+/// It's stored as an `Option`, `None` for always and an empty list for never, because a
+/// `RunWhen` of a boxed slice takes 24 bytes instead of 16, in every template of a cached plan.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RunConditions(Option<Box<[u32]>>);
+
+const _: () = assert!(std::mem::size_of::<RunConditions>() == 16);
+
+impl RunConditions {
+    pub const ALWAYS: RunConditions = RunConditions(None);
+
+    pub fn new(when: RunWhen<Vec<u32>>) -> Self {
+        match when {
+            RunWhen::Always => RunConditions(None),
+            RunWhen::Never => RunConditions(Some(Box::new([]))),
+            RunWhen::AnyOf(ids) => RunConditions(Some(ids.into())),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self) -> RunWhen<&[u32]> {
+        match self.0.as_deref() {
+            None => RunWhen::Always,
+            Some([]) => RunWhen::Never,
+            Some(ids) => RunWhen::AnyOf(ids),
+        }
+    }
+
+    pub fn is_always(&self) -> bool {
+        self.0.is_none()
+    }
+}
 
 pub struct RequestTemplate {
     pub sg: u16,
@@ -899,7 +947,7 @@ scratch! {
     path_class: Vec<u32>,
     walked: FxMap<(u32, u32), ()>,
     final_ids: Vec<u32>,
-    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    cond_ids: FxMap<Vec<Atom>, u32>,
     groups: FxMap<Vec<(u32, u32)>, u32>,
     group_list: Vec<Vec<(u32, u32)>>,
     canon_sets: Vec<u32>,
@@ -955,8 +1003,8 @@ pub(crate) struct Builder<'a, 's, 'o> {
     final_ids: Vec<u32>,
     pub(crate) classes_out: Vec<StoreClass>,
     vars: Vec<Var>,
-    conds: Vec<Box<[(u16, bool)]>>,
-    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    conds: Vec<Box<[Atom]>>,
+    cond_ids: FxMap<Vec<Atom>, u32>,
     pub(crate) groups: FxMap<Vec<(u32, u32)>, u32>,
     pub(crate) group_list: Vec<Vec<(u32, u32)>>,
     /// per selection set, the first set written the same way (`canon`)
@@ -1170,13 +1218,11 @@ fn map<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())
 }
 
-/// Whether object type `o` is in `possible` (sorted by type)
-/// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
 /// The innermost block among a condition's atoms, `NONE` for none. Blocks are made after their
 /// parents and atoms are sorted, so it's the last atom.
-pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
+pub fn innermost(atoms: &[Atom]) -> u32 {
     match atoms.last() {
-        Some(&(v, _)) if v >= DEFER_ATOM => (v - DEFER_ATOM) as u32,
+        Some(&Atom::Deferred(block)) => block as u32,
         _ => NONE,
     }
 }
@@ -1233,8 +1279,8 @@ mod tests {
         let when = |sg: &str| {
             let r = program.requests.iter().find(|r| &*r.sg_name == sg).unwrap();
             match &r.kind {
-                super::RequestKind::Entities(aliases) => aliases[0].when.is_some(),
-                _ => r.when.is_some(),
+                super::RequestKind::Entities(aliases) => !aliases[0].when.is_always(),
+                _ => !r.when.is_always(),
             }
         };
         assert!(!when("store"));

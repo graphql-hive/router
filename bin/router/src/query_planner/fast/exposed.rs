@@ -122,7 +122,7 @@ pub(super) fn plan_nodes(
     for (i, r) in requests.iter().enumerate() {
         runs[i] = r.aliases.iter().flat_map(|a| &a.fetches).any(|&f| {
             let parent = p.fetches[f as usize].parent;
-            run_if(p, &[f]).is_some()
+            run_if(p, &[f]) != RunWhen::Never
                 && (parent == schema::NONE
                     || owner[parent as usize] as usize == i
                     || runs[owner[parent as usize] as usize])
@@ -179,7 +179,7 @@ pub(super) fn plan_nodes(
                 supergraph,
             )
             .ok_or(UNREADABLE)?;
-            fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
+            fetch.run_if = fetch_run_if(p, &r.aliases[0].fetches);
             if at_root && p.op.subscription {
                 // first in the plan: the executor runs what follows it on each event
                 PlanNode::Subscription(Box::new(SubscriptionNode { primary: fetch }))
@@ -205,7 +205,7 @@ pub(super) fn plan_nodes(
             )
             .ok_or(UNREADABLE)?;
             fetch.requires = Some(requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?);
-            fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
+            fetch.run_if = fetch_run_if(p, &r.aliases[0].fetches);
             fetch.input_rewrites = input_rewrites(p, &r.aliases[0].fetches);
             fetch.context = context(p, &r.aliases[0].fetches);
             PlanNode::Flatten(FlattenNode {
@@ -242,7 +242,11 @@ pub(super) fn plan_nodes(
                 let name = format!("_e{a}");
                 // an alias that never runs stays in the operation: no group holds for it, so
                 // it sends no representations
-                let run_if = run_if(p, &alias.fetches).unwrap_or(Some(Vec::new()));
+                let run_if = match run_if(p, &alias.fetches) {
+                    RunWhen::Always => None,
+                    RunWhen::Never => Some(Vec::new()),
+                    RunWhen::AnyOf(groups) => Some(groups),
+                };
                 aliases.push(EntityBatchAlias {
                     alias: name,
                     representations_variable_name: p.batch_reps_name(a),
@@ -559,12 +563,12 @@ pub(super) fn depth(p: &plan::Plan, mut at: u32) -> usize {
     n
 }
 
-/// When the fetches run, from the planner's conditions. `None` (no plan) when they never would,
-/// the router leaves such fetches out and we don't yet.
-pub(super) fn run_if(p: &plan::Plan, fetches: &[u32]) -> Option<Option<Vec<ConditionGroup>>> {
-    let when = cond::any_of(p, fetches.iter().map(|&f| p.fetches[f as usize].root));
-    let Some(chains) = when else {
-        return Some(None);
+/// When the fetches run, from the planner's conditions.
+pub(super) fn run_if(p: &plan::Plan, fetches: &[u32]) -> RunWhen<Vec<ConditionGroup>> {
+    let chains = match cond::any_of(p, fetches.iter().map(|&f| p.fetches[f as usize].root)) {
+        RunWhen::Always => return RunWhen::Always,
+        RunWhen::Never => Vec::new(),
+        RunWhen::AnyOf(chains) => chains,
     };
     let groups = chains
         .iter()
@@ -579,8 +583,18 @@ pub(super) fn run_if(p: &plan::Plan, fetches: &[u32]) -> Option<Option<Vec<Condi
         })
         .collect();
     match any_of(groups) {
-        Some(groups) if groups.is_empty() => None,
-        run_if => Some(run_if),
+        None => RunWhen::Always,
+        Some(groups) if groups.is_empty() => RunWhen::Never,
+        Some(groups) => RunWhen::AnyOf(groups),
+    }
+}
+
+/// `FetchNode::run_if` of a request, from its first alias. A request in the plan runs because
+/// one of its fetches does, so `Never` for the first alias leaves the node without a condition.
+fn fetch_run_if(p: &plan::Plan, fetches: &[u32]) -> Option<Vec<ConditionGroup>> {
+    match run_if(p, fetches) {
+        RunWhen::AnyOf(groups) => Some(groups),
+        RunWhen::Always | RunWhen::Never => None,
     }
 }
 

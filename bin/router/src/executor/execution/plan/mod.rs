@@ -49,11 +49,12 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
 use crate::fast_exec::program::{
-    Alias, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit, DEFER_ATOM,
+    Alias, Atom, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit,
     GROUP_WAVES, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::PlannerSchemas;
+use crate::query_planner::planner::cond::RunWhen;
 use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;

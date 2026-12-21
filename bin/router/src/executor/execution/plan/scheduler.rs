@@ -20,9 +20,10 @@ impl<'p, 's> OperationRun<'p, 's> {
     }
 
     pub(crate) fn conditions_met(&self, when: &RunConditions) -> bool {
-        match when {
-            None => true,
-            Some(ids) => ids.iter().any(|&c| self.buffers.cond_ok[c as usize]),
+        match when.get() {
+            RunWhen::Always => true,
+            RunWhen::Never => false,
+            RunWhen::AnyOf(ids) => ids.iter().any(|&c| self.buffers.cond_ok[c as usize]),
         }
     }
 

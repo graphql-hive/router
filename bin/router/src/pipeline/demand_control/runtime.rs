@@ -15,8 +15,9 @@ use crate::executor::execution::demand_control::{
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::fast_exec::program::{RequestKind, RequestTemplate, RunConditions};
+use crate::fast_exec::program::{Atom, RequestKind, RequestTemplate, RunConditions};
 use crate::fast_exec::ExecutionProgram;
+use crate::query_planner::planner::cond::RunWhen;
 use crate::query_planner::planner::doc::{self, Doc, OpKind};
 use crate::query_planner::planner::plan_nodes::ConditionGroup;
 use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
@@ -344,7 +345,7 @@ impl DemandControlRuntime {
         // An alias that's off costs nothing, so each one is priced on its own. The text has the
         // aliases in order, one `_entities` field each.
         if let RequestKind::Entities(aliases) = &request.kind {
-            if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
+            if aliases.iter().any(|a| !a.when.is_always()) && aliases.len() == items.len() {
                 let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
                     let expr = cost(std::slice::from_ref(item));
                     when_cost(program, &alias.when, expr)
@@ -482,15 +483,21 @@ fn path_groups<'d>(
 
 /// `expr` only when one of the program's conditions in `when` holds
 fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -> CostExpr {
-    let Some(ids) = when else {
-        return expr;
+    let ids = match when.get() {
+        RunWhen::Always => return expr,
+        RunWhen::Never => &[][..],
+        RunWhen::AnyOf(ids) => ids,
     };
+    // A `@defer` block only moves fields to a later part, it doesn't stop a request.
     let groups = ids
         .iter()
         .map(|&id| {
             program.conds[id as usize]
                 .iter()
-                .map(|&(var, wanted)| (CostVariable::from_program(program, var), wanted))
+                .filter_map(|&atom| match atom {
+                    Atom::Var { id, want } => Some((CostVariable::from_program(program, id), want)),
+                    Atom::Deferred(_) => None,
+                })
                 .collect()
         })
         .collect();
