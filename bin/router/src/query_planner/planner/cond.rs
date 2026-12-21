@@ -6,8 +6,7 @@ use super::plan::{cond_dirs, Plan, SelectionKind};
 use super::schema::{TypeId, NONE};
 
 /// The variable the router fills in for `SelectionKind::NoneOf(k)`
-// ponytail: names are leaked once per index and kept for good, as many as the biggest plan
-// ever needed
+// Each index retains one name for the lifetime of the process.
 pub fn none_name(k: u32) -> &'static str {
     static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());

@@ -64,8 +64,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
             return c;
         };
-        // ponytail: a nested `@defer` in it would share its deferred copy's fetches, which
-        // wait on that copy's fetch: then only the deferred copy, as for a root one
+        // with a nested `@defer` inside, its fetches would be shared with the deferred copy's and
+        // wait on that copy's fetch: so only the deferred copy is planned, as for a root one
         let set = match id & SPREAD {
             0 => self.op.inlines[id as usize].set,
             _ => self.op.frags[self.op.spreads[(id & !SPREAD) as usize].frag as usize].set,
@@ -73,12 +73,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.defers_inside(set) {
             return c;
         }
-        self.plan.defer_ifs = true;
-        let atom = |want| cond::Atom { var: v, want };
-        let (off, on) = (
-            self.none_of(vec![atom(true)], true),
-            self.none_of(vec![atom(false)], true),
-        );
+        let (off, on) = self.defer_off_on(v);
         let prev = std::mem::replace(&mut self.defer_walk.off, id);
         let node = self.get_or_append_child(c.node, SelectionKind::NoneOf(off));
         let conds = self.push_cond((NONE, off), c.conds);
@@ -86,6 +81,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.defer_walk.off = prev;
         let conds = self.push_cond((NONE, on), c.conds);
         SelectionContext { conds, ..c }
+    }
+
+    /// The conditions of `@defer(if: $v)`: (the copy kept in place, when `$v` is off; the
+    /// deferred copy, when it is on)
+    pub(super) fn defer_off_on(&mut self, v: &'o str) -> (u32, u32) {
+        self.plan.defer_ifs = true;
+        let atom = |want| cond::Atom { var: v, want };
+        (
+            self.none_of(vec![atom(true)], true),
+            self.none_of(vec![atom(false)], true),
+        )
     }
 
     /// The first `... @defer` written like `d` (labels aside): one list replayed

@@ -2,9 +2,8 @@
 
 use super::*;
 
-// What makes a root field's owner worse, most first (`root_cost`): an issue planning below it,
-// a field it can't key from there, each subgraph the tree goes to (a request each), an owner
-// that resolves nothing below (a request only to get in), then each deep escape
+// Lower scores win. Penalties accumulate across the tree: for example,
+// 1,000 deep escapes cost as much as an owner that resolves no child fields.
 const ROOT_ISSUE: usize = 1_000_000_000;
 const ROOT_KEYLESS: usize = 1_000_000;
 const ROOT_SUBGRAPH: usize = 10_000;
@@ -139,15 +138,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 // doesn't take this copy's fetch for its own): the same requests either way
                 let mut off = None;
                 let if_var = crate::fast_exec::program::defer_dir(op.text(dirs)).and_then(|d| d.1);
-                // ponytail: a nested `@defer` in it would share its deferred copy's fetches,
-                // which wait on that copy's root fetch: those keep their own root fetches
+                // with a nested `@defer` inside, its fetches would be shared with the deferred
+                // copy's and wait on its root fetch: those keep their own root fetches
                 if let Some(v) = if_var.filter(|_| !self.defers_inside(inner)) {
-                    self.plan.defer_ifs = true;
-                    let atom = |want| cond::Atom { var: v, want };
-                    let (k_off, k_on) = (
-                        self.none_of(vec![atom(true)], true),
-                        self.none_of(vec![atom(false)], true),
-                    );
+                    let (k_off, k_on) = self.defer_off_on(v);
                     let mut off_wraps = wraps.clone();
                     off_wraps.push((NONE, k_off));
                     off = Some(DeferredRoot {
@@ -205,10 +199,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         }
         // a mutation root key runs once, where it's first included
+        let key = op.fields[fid as usize].key;
         let seen = if op.mutation {
-            self.mut_keys
-                .iter()
-                .position(|m| m.key == op.fields[fid as usize].key)
+            self.mut_keys.iter().position(|field| field.key == key)
         } else {
             None
         };
@@ -273,16 +266,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             // after that request: a field's whole value is done before the next
             // field starts, and a later fetch under the earlier field would run
             // after this one (deferred ones run after every field anyway)
-            let last = (*last_root != NONE
-                && self.plan.fetches[*last_root as usize + 1..]
-                    .iter()
-                    .all(|x| x.defer != NONE))
-            .then(|| self.plan.fetches[*last_root as usize].sg)
-            .filter(|g| owners.contains(g));
-            let pref = match last {
-                Some(g) => g,
-                None => self.next_root_pick(fid, owners).unwrap_or(owners[0]),
-            };
+            let last = self.plan.fetches.get(*last_root as usize).and_then(|root| {
+                let later = &self.plan.fetches[*last_root as usize + 1..];
+                (owners.contains(&root.sg) && later.iter().all(|fetch| fetch.defer != NONE))
+                    .then_some(root.sg)
+            });
+            let pref =
+                last.unwrap_or_else(|| self.next_root_pick(fid, owners).unwrap_or(owners[0]));
             let g = self.root_owner(fid, fd, pref);
             if last != Some(g) {
                 *last_root = self.new_fetch(g, NONE, 0, false);

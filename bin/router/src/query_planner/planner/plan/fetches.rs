@@ -838,8 +838,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let Some(w) = to else { continue };
             self.plan.fetches[f as usize].wave = w;
         }
-        // ponytail: group moves don't know mutation order, so they stay off with more than one
-        // mutation field; pass the next field's wave to `push_to` if it matters
+        // Moving groups across mutation fields could reorder their side effects.
         if roots.len() > 1 {
             return;
         }

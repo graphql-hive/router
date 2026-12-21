@@ -1172,6 +1172,8 @@ pub struct Plan<'s, 'o> {
     pub op: &'o Op<'o>,
     pub nodes: Vec<SelectionNode>,
     pub fetches: Vec<Fetch>,
+    /// per fetch, the variable of each `Fetch::ctx` value (`name_contexts`); empty without any
+    ctx_names: Vec<Vec<String>>,
     pub variants: Vec<FragmentVariant>,
     pub paths: Paths,
     pub spots: Vec<PlanningIssue>,
@@ -1380,6 +1382,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             defer_reads: Vec::new(),
             nodes: Vec::with_capacity(op.fields.len() * 16),
             fetches: Vec::new(),
+            ctx_names: Vec::new(),
             variants: Vec::new(),
             paths: Paths::new(op.fields.len() * 2),
             spots: Vec::new(),
@@ -1545,6 +1548,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.join_same_place();
         if deadline && !self.plan.fetches.is_empty() && self.past_deadline() {
             return self.timed_out();
+        }
+        if !self.ctx_sels.is_empty() {
+            self.plan.name_contexts();
         }
         self.plan
     }
@@ -1810,47 +1816,64 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`.
-    /// One number per (field, argument, ancestor, depth of the fetch), counted over the
-    /// fetches in order and skipping names the operation already declares. Copies at other
-    /// depths below the same ancestor are other entities, their values can differ.
+    /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`
+    /// (worked out once by `name_contexts`; empty if there is none)
     #[cold]
     pub fn ctx_name(&self, f: u32, k: usize) -> String {
-        let depth = |mut n: u32| {
-            let mut d = 0u32;
-            while n != 0 {
-                d += 1;
-                n = self.paths.nodes[n as usize].0;
-            }
-            d
-        };
-        let key_of = |x: &Fetch, c: (u32, u32, u32)| (c.0, c.1, c.2, depth(x.path));
-        let mut keys: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for x in &self.fetches {
-            for &c in &x.ctx {
-                let key = key_of(x, c);
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
+        self.ctx_names
+            .get(f as usize)
+            .and_then(|names| names.get(k))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Names the @fromContext values of every fetch, once the fetches are final. One number
+    /// per (field, argument, ancestor, depth of the fetch), counted over the fetches in order
+    /// and skipping names the operation already declares. Copies at other depths below the
+    /// same ancestor are other entities, their values can differ.
+    #[cold]
+    fn name_contexts(&mut self) {
+        #[derive(Hash, PartialEq, Eq)]
+        struct ContextKey {
+            field: u32,
+            argument: u32,
+            ancestor: u32,
+            depth: u32,
         }
-        let x = &self.fetches[f as usize];
-        let wanted = key_of(x, x.ctx[k]);
-        let Some(at) = keys.iter().position(|key| *key == wanted) else {
-            return String::new();
-        };
-        let mut c = 0usize;
-        let mut name = String::new();
-        for _ in 0..=at {
-            loop {
-                name = format!("__context_{c}");
-                c += 1;
-                if !self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
-                    break;
-                }
+        let mut names = FxMap::default();
+        let mut next = 0usize;
+        self.ctx_names.reserve(self.fetches.len());
+        for fetch in &self.fetches {
+            let mut depth = 0;
+            let mut path = fetch.path;
+            while path != 0 {
+                depth += 1;
+                path = self.paths.nodes[path as usize].0;
             }
+            let mut variables = Vec::with_capacity(fetch.ctx.len());
+            for &(field, argument, ancestor) in &fetch.ctx {
+                let key = ContextKey {
+                    field,
+                    argument,
+                    ancestor,
+                    depth,
+                };
+                let name = names.entry(key).or_insert_with(|| loop {
+                    let candidate = format!("__context_{next}");
+                    next += 1;
+                    if !self
+                        .op
+                        .vars
+                        .iter()
+                        .any(|(v, _)| self.op.text(*v) == candidate)
+                    {
+                        break candidate;
+                    }
+                });
+                variables.push(name.clone());
+            }
+            self.ctx_names.push(variables);
         }
-        name
     }
 
     /// Whether the operation declares a `__batch_reps_*` variable of its own, so the batch

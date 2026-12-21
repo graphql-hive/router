@@ -67,9 +67,8 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
         let x = &p.fetches[f as usize];
         // same content id = same body
         let body = cls.id[x.root as usize];
-        // ponytail: a fetch with @fromContext values goes alone, so the executor can send one
-        // request per group of values. Batch them (an alias per group) if it shows up.
-        // fetches with @fromContext values batch only with each other
+        // fetches with @fromContext values batch only with each other, and never share an
+        // alias (each has its own variables), so the executor sends one request per group of values
         let batch = |r: &Request| {
             x.is_entity()
                 && r.entity
@@ -506,18 +505,15 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
                 break;
             };
             i += offset;
-            match bytes[i] {
-                b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
-                b'$' => {
-                    // `$ x` is legal too
-                    let rest =
-                        t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',', '\u{feff}']);
-                    let end = rest
-                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .unwrap_or(rest.len());
-                    v.push(&rest[..end]);
-                }
-                _ => {}
+            if bytes[i] == b'"' {
+                i = crate::fast_exec::program::skip_string(bytes, i);
+            } else {
+                // `$ x` is legal too
+                let rest = t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',', '\u{feff}']);
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                v.push(&rest[..end]);
             }
             i += 1;
         }

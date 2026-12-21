@@ -367,8 +367,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// inline fragment or spread with another condition, here or nested, or
     /// a field some object returns a narrower type for)? Only then can a
     /// spread site's type cut something out of it.
-    // ponytail: fields that split per object at the top level still keep keys
-    // for objects the site rules out; narrow on those too if that shows up
+    // Top-level per-object splits retain keys even for objects excluded at this site.
     fn branches(&mut self, frag: u32) -> bool {
         if let Some(&b) = self.branch_memo.get(&frag) {
             return b;

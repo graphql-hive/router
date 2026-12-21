@@ -103,7 +103,7 @@ impl<'s> PlannerSchemas<'s> {
         let mut schema = schema::load_with(self.sdl, labels).ok()?;
         schema.fold = self.schema.fold;
         let mut variants = self.variants.lock().ok()?;
-        // ponytail: forgets every set at the cap, an LRU if requests cycle through more sets
+        // Evict all variants together to avoid tracking recency on every lookup.
         if variants.len() >= VARIANTS {
             variants.clear();
         }
@@ -5612,6 +5612,21 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         }
         values.sort();
         assert_eq!(values, ["EUR", "USD"], "{sent:#?}");
+    }
+
+    #[test]
+    fn context_names_skip_client_variables() {
+        let sdl = include_str!("../../../fixture/tests/context-with-directives.supergraph.graphql");
+        let requests = request_texts(
+            sdl,
+            "query Q($__context_0: Boolean!) { plan { discount @include(if: $__context_0) } }",
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|text| text.contains("tier:$__context_1")),
+            "{requests:#?}"
+        );
     }
 
     // the client takes the response key of a required contextual field: the aliased copy the

@@ -584,7 +584,7 @@ fn plan_dir(lx: &Lex<'_>) -> bool {
 /// that always pass at either end (`... @defer @include(if: true)` plans as `... @defer`).
 /// If all the guards always pass and there's no defer, it's a bare selection.
 /// `push_tokens` skips router-only directives inside this span too.
-// ponytail: an always-passing guard between two kept directives stays in the span
+// A single span must keep any redundant guards between retained directives.
 fn plan_dirs(src: &str, dirs: Span) -> Span {
     use super::cond::{parse_dir, Value};
     if dirs.0 == dirs.1 {
