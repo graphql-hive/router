@@ -213,7 +213,8 @@ struct CompiledSelectionSetActualCostPlan {
 }
 
 impl CompiledSubgraphActualCostPlan {
-    /// Resolve router-generated conditions against the client's variables.
+    /// Swap the conditions on the router's own variables, which the compile step read as the
+    /// client's, for what the program defines them as.
     pub(crate) fn resolve_variables(&mut self, program: &ExecutionProgram) {
         match &mut self.root {
             CompiledActualCostRootPlan::SelectionSet(set) => set.resolve_variables(program),
@@ -238,7 +239,7 @@ impl CompiledSelectionSetActualCostPlan {
                         let CostVariable::Client(name) = var else {
                             continue;
                         };
-                        if let Some(resolved) = CostVariable::synthetic(program, name) {
+                        if let Some(resolved) = CostVariable::router_variable(program, name) {
                             *var = resolved;
                         }
                     }

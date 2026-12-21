@@ -8,7 +8,7 @@ use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
     planner::doc::{Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue},
-    planner::plan_nodes::{display_run_if, ConditionGroup},
+    planner::plan_nodes::ConditionGroup,
     state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
 };
 use crate::sdl::Kind;
@@ -227,25 +227,14 @@ impl fmt::Display for CostExpr {
                 if_true,
                 if_false,
             } => {
-                write!(f, "(if ${variable} then {if_true} else {if_false})")
+                f.write_str("(if ")?;
+                write_atom(f, variable, true)?;
+                write!(f, " then {if_true} else {if_false})")
             }
             Self::AnyOf { groups, expr } => {
-                let groups: Vec<_> = groups
-                    .iter()
-                    .map(|atoms| {
-                        let mut group = ConditionGroup::default();
-                        for (var, wanted) in atoms {
-                            let names = if *wanted {
-                                &mut group.include_if
-                            } else {
-                                &mut group.skip_if
-                            };
-                            names.push(var.to_string());
-                        }
-                        group
-                    })
-                    .collect();
-                write!(f, "(if {} then {expr} else 0)", display_run_if(&groups))
+                f.write_str("(if ")?;
+                write_any_of(f, groups)?;
+                write!(f, " then {expr} else 0)")
             }
             Self::ListSize {
                 field_name: _,
@@ -276,6 +265,46 @@ impl fmt::Display for CostExpr {
             },
         }
     }
+}
+
+/// A condition as `ConditionGroup` prints it: `$a`, `!$a`. `Always` is a literal, not a variable.
+fn write_atom(f: &mut fmt::Formatter<'_>, var: &CostVariable, wanted: bool) -> fmt::Result {
+    match (var, wanted) {
+        (CostVariable::Always, wanted) => write!(f, "{wanted}"),
+        (var, true) => write!(f, "${var}"),
+        (var, false) => write!(f, "!${var}"),
+    }
+}
+
+/// `groups` the way `display_run_if` prints them: `$a || ($b && !$c)`, `false` for none. A
+/// group lists what has to be on before what has to be off.
+fn write_any_of(f: &mut fmt::Formatter<'_>, groups: &[CostGroup]) -> fmt::Result {
+    if groups.is_empty() {
+        return f.write_str("false");
+    }
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            f.write_str(" || ")?;
+        }
+        let parenthesize = groups.len() > 1 && group.len() > 1;
+        if parenthesize {
+            f.write_str("(")?;
+        }
+        let mut first = true;
+        for wanted in [true, false] {
+            for (var, _) in group.iter().filter(|(_, w)| *w == wanted) {
+                if !first {
+                    f.write_str(" && ")?;
+                }
+                first = false;
+                write_atom(f, var, wanted)?;
+            }
+        }
+        if parenthesize {
+            f.write_str(")")?;
+        }
+    }
+    Ok(())
 }
 
 pub struct DemandControlFormulaPlan {
@@ -352,24 +381,36 @@ fn evaluate_formula_plan_node(
     Ok(())
 }
 
-/// Compile the meaning of each variable once, including the router's synthetic
-/// conditions. Only diagnostic output uses the compact prefix notation.
+/// The meaning of a condition variable, worked out once at compile time. That includes the
+/// router's own variables, which the client never sends. Only diagnostics print the compact
+/// prefixes.
 #[derive(Clone, Debug)]
 pub(crate) enum CostVariable {
+    /// A variable of the client's operation: on when it's `true`.
     Client(Box<str>),
+    /// A client variable with a default of `true`: on unless it's sent as something else.
     DefaultTrue(Box<str>),
+    /// A deferred block's variable: on unless it's sent as `false`, `null` counts as on.
     Defer(Box<str>),
+    /// A router variable that's on unless all the atoms hold.
     NoneOf(Box<[(CostVariable, bool)]>),
+    /// Holds whatever the variables are.
     Always,
 }
 
 impl CostVariable {
-    pub(crate) fn synthetic(program: &ExecutionProgram, name: &str) -> Option<Self> {
+    /// The router's own variable called `name` (`None` for a client's), as the program defines it.
+    pub(crate) fn router_variable(program: &ExecutionProgram, name: &str) -> Option<Self> {
         let id = program
             .vars
             .iter()
             .position(|v| v.none_of.is_some() && &*v.name == name)?;
         Some(Self::from_program(program, id as u16, false))
+    }
+
+    /// What `name` means in a condition: the router's variable of that name, else the client's.
+    fn named(program: &ExecutionProgram, name: &str) -> Self {
+        Self::router_variable(program, name).unwrap_or_else(|| Self::Client(name.into()))
     }
 
     pub(super) fn from_program(program: &ExecutionProgram, id: u16, defer_none: bool) -> Self {
@@ -426,6 +467,46 @@ fn defer_conditions_distinguish_null_from_missing_defaults() {
             "{json}"
         );
     }
+}
+
+#[test]
+fn conditions_display_without_a_condition_group() {
+    use CostVariable::{Always, Client, DefaultTrue, Defer, NoneOf};
+    let expr = |groups: Vec<CostGroup>| CostExpr::AnyOf {
+        groups,
+        expr: Box::new(CostExpr::Const(7)),
+    };
+    // `Always` is a literal, not a variable named `true`
+    let cond = CostExpr::Cond {
+        variable: Always,
+        if_true: Box::new(CostExpr::Const(1)),
+        if_false: Box::new(CostExpr::Const(0)),
+    };
+    assert_eq!(cond.to_string(), "(if true then 1 else 0)");
+    assert_eq!(expr(vec![]).to_string(), "(if false then 7 else 0)");
+    assert_eq!(
+        expr(vec![vec![(Always, true)], vec![(Always, false)]]).to_string(),
+        "(if true || false then 7 else 0)"
+    );
+    // includes before skips, a group is parenthesized only next to another one
+    let group = vec![
+        (Client("s".into()), false),
+        (DefaultTrue("d".into()), true),
+        (Defer("f".into()), true),
+    ];
+    assert_eq!(
+        expr(vec![group.clone()]).to_string(),
+        "(if $?d && $??f && !$s then 7 else 0)"
+    );
+    assert_eq!(
+        expr(vec![group, vec![(Client("a".into()), true)]]).to_string(),
+        "(if ($?d && $??f && !$s) || $a then 7 else 0)"
+    );
+    let none_of = NoneOf(vec![(Client("a".into()), true), (Client("b".into()), false)].into());
+    assert_eq!(
+        expr(vec![vec![(none_of, false)]]).to_string(),
+        "(if !$~+a,-b then 7 else 0)"
+    );
 }
 
 impl fmt::Display for CostVariable {
@@ -766,25 +847,22 @@ fn by_conditions<T: Copy>(items: &[(ConditionGroup, T)]) -> Vec<(&ConditionGroup
     out
 }
 
-/// Resolve synthetic variables while compiling the merged selection's conditions.
+/// `expr` under `when`, its variables read as the program defines them.
 fn apply_conditions(
     program: &ExecutionProgram,
     when: &ConditionGroup,
     mut expr: CostExpr,
 ) -> CostExpr {
-    let resolve = |name: &str| {
-        CostVariable::synthetic(program, name).unwrap_or_else(|| CostVariable::Client(name.into()))
-    };
     for variable in &when.include_if {
         expr = CostExpr::Cond {
-            variable: resolve(variable),
+            variable: CostVariable::named(program, variable),
             if_true: Box::new(expr),
             if_false: Box::new(CostExpr::Const(0)),
         };
     }
     for variable in &when.skip_if {
         expr = CostExpr::Cond {
-            variable: resolve(variable),
+            variable: CostVariable::named(program, variable),
             if_true: Box::new(CostExpr::Const(0)),
             if_false: Box::new(expr),
         };
