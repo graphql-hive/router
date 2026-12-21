@@ -38,7 +38,7 @@ pub enum CloseCode {
 }
 
 impl CloseCode {
-    /// The close code sent on the wire.
+    /// The requested close code, before any fallback for a client-only code.
     pub fn code(&self) -> u16 {
         match self {
             Self::SubprotocolNotAcceptable => 4406,
@@ -77,6 +77,12 @@ impl CloseCode {
 
 impl From<CloseCode> for ws::Message {
     fn from(close: CloseCode) -> Self {
+        let close = match close {
+            CloseCode::Custom(frame) if !is_sendable_close_code(frame.code) => {
+                CloseCode::InternalServerError(None)
+            }
+            close => close,
+        };
         let code = close.code();
         let mut reason = close.into_reason();
         // a longer reason makes the close frame invalid, so cut it on a character boundary
@@ -541,9 +547,9 @@ struct ConnectionAckWithPayload<'a> {
 
 /// The code and reason of a close frame.
 ///
-/// [`CloseFrame::new`] only builds closes a server can send, so a [`CloseCode::Custom`] always
-/// goes out as built. A frame the router reports after the peer closed the connection carries
-/// the peer's code as it was.
+/// [`CloseFrame::new`] only accepts codes a server can send. A frame received from a peer
+/// keeps its original code. Reusing a client-only code in [`CloseCode::Custom`] sends
+/// `4500` "Internal Server Error" instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseFrame {
     code: u16,
@@ -671,6 +677,16 @@ mod tests {
         for code in [0, 999, 1004, 1005, 1006, 1010, 1015, 1016, 2000, 2999, 5000] {
             assert_eq!(CloseFrame::new(code, ""), None, "{code}");
         }
+    }
+
+    #[test]
+    fn a_client_only_close_code_cannot_be_sent_back_as_a_custom_close() {
+        let frame = CloseFrame::from_close_reason(&ws::CloseCode::Extension.into());
+        assert_eq!(frame.code(), 1010);
+        assert_eq!(
+            close_frame(CloseCode::Custom(frame)),
+            (4500, "Internal Server Error".to_string())
+        );
     }
 
     #[test]
