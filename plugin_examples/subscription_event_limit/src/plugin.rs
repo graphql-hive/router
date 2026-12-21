@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use futures::{stream::BoxStream, StreamExt};
 use hive_router::{
@@ -59,10 +59,11 @@ impl RouterPlugin for SubscriptionEventLimitPlugin {
 
         // `on_subgraph_execute` runs once for a subscription, before the router subscribes to
         // the subgraph. The executor set here is the one the subscription's events come from.
-        payload.executor = Arc::new(Box::new(EventLimitExecutor {
+        payload.executor = EventLimitExecutor {
             inner: payload.executor,
             max_events: self.max_events,
-        }));
+        }
+        .to_boxed_arc();
         payload.proceed()
     }
 }
@@ -86,13 +87,11 @@ impl SubgraphExecutor for EventLimitExecutor {
 
     async fn execute<'a>(
         &self,
-        execution_request: SubgraphExecutionRequest<'a>,
-        timeout: Option<Duration>,
-        plugin_req_state: Option<&'a PluginRequestState<'a>>,
+        _execution_request: SubgraphExecutionRequest<'a>,
+        _timeout: Option<Duration>,
+        _plugin_req_state: Option<&'a PluginRequestState<'a>>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        self.inner
-            .execute(execution_request, timeout, plugin_req_state)
-            .await
+        unreachable!("the plugin only sets this executor for subscriptions")
     }
 
     async fn subscribe<'a>(

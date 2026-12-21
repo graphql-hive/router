@@ -27,10 +27,11 @@ plugins:
 The plugin checks `payload.is_subscription`, which is `true` only when the router is about to call the executor's `subscribe`, and wraps the router's executor:
 
 ```rust
-payload.executor = Arc::new(Box::new(EventLimitExecutor {
+payload.executor = EventLimitExecutor {
     inner: payload.executor,
     max_events: self.max_events,
-}));
+}
+.to_boxed_arc();
 ```
 
 `EventLimitExecutor` subscribes with the router's executor and takes the first `max_events` events:
