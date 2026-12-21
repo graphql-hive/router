@@ -188,8 +188,16 @@ impl DeferExecution {
     }
 }
 
+/// The serialized events of a subscription.
+pub enum PlanSubscriptionBody {
+    /// Events from a running subgraph subscription.
+    Live(BoxStream<'static, Vec<u8>>),
+    /// A plugin answered during setup. Every client gets this single event and then completion.
+    Resolved(Vec<u8>),
+}
+
 pub struct PlanSubscriptionOutput {
-    pub body: BoxStream<'static, Vec<u8>>,
+    pub body: PlanSubscriptionBody,
     pub error_count: usize,
 }
 
@@ -395,7 +403,7 @@ pub async fn execute_query_plan<'exec>(
         let mut response_stream = match subscription {
             SubgraphSubscription::Stream(stream) => stream,
             SubgraphSubscription::Response(response) => {
-                // a plugin response can borrow the request, so finish this event before returning the stream
+                // a plugin response can borrow the request, so finish this event before returning
                 if let Some(errors) = response.errors {
                     opts.initial_errors.extend(errors);
                 }
@@ -408,7 +416,7 @@ pub async fn execute_query_plan<'exec>(
                 };
                 let result = execute_query_plan_with_data(response.data, opts).await?;
                 return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
-                    body: futures::stream::once(ready(result.body)).boxed(),
+                    body: PlanSubscriptionBody::Resolved(result.body),
                     error_count: result.error_count,
                 }));
             }
@@ -508,7 +516,7 @@ pub async fn execute_query_plan<'exec>(
         });
 
         return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
-            body: body_stream,
+            body: PlanSubscriptionBody::Live(body_stream),
             error_count: 0, // NOTE: errors can only happen before streaming started
         }));
     }

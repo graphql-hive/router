@@ -746,6 +746,73 @@ mod subscription_plugin_hooks_e2e_tests {
         );
     }
 
+    static REFUSAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Default)]
+    struct DelayedRespondPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for DelayedRespondPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_delayed_response"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            REFUSAL_CALLS.fetch_add(1, Ordering::SeqCst);
+            // give the other clients time to join before the leader gets its answer
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            RespondPlugin.on_subgraph_execute(payload).await
+        }
+    }
+
+    #[ntex::test]
+    async fn inbound_dedupe_delivers_the_plugin_response_to_every_client() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph: { source: file, path: supergraph.graphql }
+                subscriptions: { enabled: true }
+                traffic_shaping: { router: { dedupe: { enabled: true } } }
+                plugins:
+                    test_delayed_response: { enabled: true }
+                "#,
+            )
+            .register_plugin::<DelayedRespondPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let subscribe = || async {
+            let res = router.send_graphql_request(SUBSCRIPTION, None, sse()).await;
+            assert_eq!(res.status(), 200, "Expected 200 OK");
+            res.string_body().await
+        };
+        let (first, second, third) = tokio::time::timeout(WAIT, async {
+            tokio::join!(subscribe(), subscribe(), subscribe())
+        })
+        .await
+        .expect("all three subscriptions should complete within 5s");
+
+        for body in [first, second, third] {
+            assert_eq!(body.matches("event: next").count(), 1, "{body}");
+            assert_eq!(body.matches("SUBSCRIBE_REJECTED").count(), 1, "{body}");
+            assert!(body.ends_with("event: complete\n\n"), "{body}");
+        }
+        assert_eq!(REFUSAL_CALLS.load(Ordering::SeqCst), 1);
+        assert!(subgraphs.get_requests_log("reviews").is_none());
+    }
+
     #[ntex::test]
     async fn plugin_response_is_the_only_event_over_multipart() {
         let subgraphs = TestSubgraphs::builder().build().start().await;

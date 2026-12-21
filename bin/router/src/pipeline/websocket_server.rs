@@ -749,9 +749,7 @@ async fn handle_text_frame(
                               own: own.clone(),
                           };
 
-                          let mut receiver = response
-                              .receiver
-                              .unwrap_or_else(|| response.body.subscribe());
+                          let mut receiver = response.body.into_receiver();
 
                           let client_op_guard = shared_state.telemetry_context.metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
                           let metrics = shared_state.telemetry_context.metrics.clone();
