@@ -1248,6 +1248,21 @@ impl TestRouter<Started> {
     }
 }
 
+pub const REVIEW_ADDED_QUERY: &str = "subscription { reviewAdded { id } }";
+
+/// Subscribes to `reviewAdded` over SSE and returns the whole body once the stream ends.
+pub async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
+    let res = router
+        .send_graphql_request(
+            REVIEW_ADDED_QUERY,
+            None,
+            some_header_map! { ntex::http::header::ACCEPT => "text/event-stream" },
+        )
+        .await;
+    assert_eq!(res.status(), ntex::http::StatusCode::OK);
+    res.string_body().await
+}
+
 pub trait ClientResponseExt {
     fn string_body(&self) -> impl Future<Output = String>;
     fn json_body(&self) -> impl Future<Output = sonic_rs::Value>;

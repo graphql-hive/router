@@ -15,7 +15,7 @@ mod circuit_breaker_e2e_tests {
 
     use crate::testkit::{
         otel::{CollectedSpan, OtlpCollector},
-        some_header_map,
+        some_header_map, subscribe_over_sse,
         websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
     };
@@ -2712,23 +2712,6 @@ mod circuit_breaker_e2e_tests {
         );
 
         success_mock.assert_async().await;
-    }
-
-    /// Subscribes to `reviewAdded` over SSE and returns the whole body. Every subscription in
-    /// these tests fails at setup, so the stream ends right after its error.
-    async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
-        let res = router
-            .send_graphql_request(
-                "subscription { reviewAdded { id } }",
-                None,
-                some_header_map! {
-                    ntex::http::header::ACCEPT => "text/event-stream"
-                },
-            )
-            .await;
-        assert_eq!(res.status(), ntex::http::StatusCode::OK);
-        let body = res.body().await.expect("the subscription body is readable");
-        String::from_utf8(body.to_vec()).expect("the subscription body is utf-8")
     }
 
     /// A router whose subgraphs are the WebSocket subgraph at `subgraph_url`, with a breaker that

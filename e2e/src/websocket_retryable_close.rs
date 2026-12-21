@@ -7,10 +7,10 @@ mod websocket_retryable_close_e2e_tests {
     use tempfile::NamedTempFile;
 
     use crate::testkit::{
-        get_available_port, some_header_map, supergraph_with_subgraphs,
+        get_available_port, some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
         websocket::{RawFrame, RawWebSocketClient},
         websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
-        ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
+        ResponseLike, Started, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY as QUERY,
     };
     use hive_router::{
         async_trait,
@@ -26,9 +26,6 @@ mod websocket_retryable_close_e2e_tests {
         },
         GraphQLError,
     };
-
-    const QUERY: &str = "subscription { reviewAdded { id } }";
-    const SUBSCRIBE: &str = r#"{"type":"subscribe","id":"1","payload":{"query":"subscription { reviewAdded { id } }"}}"#;
 
     fn config(close_on_retryable_error: bool, supergraph_path: &str) -> String {
         format!(
@@ -72,7 +69,7 @@ mod websocket_retryable_close_e2e_tests {
     /// the connection. The pings in between are left out.
     async fn subscribe(router: &TestRouter<Started>) -> Vec<RawFrame> {
         let mut client = RawWebSocketClient::connect(router).await;
-        client.send_text(SUBSCRIBE).await;
+        client.subscribe("1", QUERY).await;
         read_until_end(&mut client).await
     }
 
@@ -417,8 +414,8 @@ mod websocket_retryable_close_e2e_tests {
         .await;
         let mut client = RawWebSocketClient::connect(&router).await;
 
-        client.send_text(SUBSCRIBE).await;
-        assert_eq!(client.next_text().await, text_of(next_with_id(1)));
+        client.subscribe("1", QUERY).await;
+        assert_eq!(client.next_text().await, text_of(&next_with_id(1)));
         assert_eq!(subgraph.open_subscriptions(), 1);
 
         // a query a plugin ends with 503 closes the connection, and the subscription with it
@@ -434,7 +431,7 @@ mod websocket_retryable_close_e2e_tests {
         .await;
     }
 
-    fn text_of(frame: RawFrame) -> String {
+    fn text_of(frame: &RawFrame) -> &str {
         let RawFrame::Text(text) = frame else {
             panic!("expected a text frame, got {frame:?}");
         };
@@ -598,7 +595,7 @@ mod websocket_retryable_close_e2e_tests {
             reloadable_router(&subgraph.url(), close_on_retryable_error).await;
 
         let mut client = RawWebSocketClient::connect(&router).await;
-        client.send_text(SUBSCRIBE).await;
+        client.subscribe("1", QUERY).await;
         assert_eq!(client.next_frame().await, Some(next_with_id(1)));
 
         reload(&file, &supergraph);
@@ -629,13 +626,13 @@ mod websocket_retryable_close_e2e_tests {
             reloadable_router(&subgraph.url(), close_on_retryable_error).await;
         let mut retired = RawWebSocketClient::connect(&router).await;
         let mut witness = RawWebSocketClient::connect(&router).await;
-        witness.send_text(SUBSCRIBE).await;
+        witness.subscribe("1", QUERY).await;
         assert_eq!(witness.next_frame().await, Some(next_with_id(1)));
 
         reload(&file, &supergraph);
         read_until_end(&mut witness).await;
 
-        retired.send_text(SUBSCRIBE).await;
+        retired.subscribe("1", QUERY).await;
         read_until_end(&mut retired).await
     }
 
@@ -800,20 +797,6 @@ mod websocket_retryable_close_e2e_tests {
 
     // transports other than WebSocket
 
-    async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
-        let res = router
-            .send_graphql_request(
-                QUERY,
-                None,
-                some_header_map! {
-                    ntex::http::header::ACCEPT => "text/event-stream"
-                },
-            )
-            .await;
-        assert_eq!(res.status(), ntex::http::StatusCode::OK);
-        res.string_body().await
-    }
-
     #[ntex::test]
     async fn sse_client_is_unaffected_by_close_on_retryable_error() {
         let mut bodies = Vec::new();
@@ -858,7 +841,7 @@ mod websocket_retryable_close_e2e_tests {
         client.subscribe("1", QUERY).await;
         let (closed, sse_body) = tokio::join!(client.until_close(), subscribe_over_sse(&router));
 
-        assert_eq!(closed.texts, [text_of(next_with_id(1))]);
+        assert_eq!(closed.texts, [text_of(&next_with_id(1))]);
         assert_eq!(closed.code, Some(4503));
         assert!(
             sse_body.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
@@ -929,7 +912,7 @@ mod websocket_retryable_close_e2e_tests {
         assert_eq!(frames.len(), 2, "{frames:?}");
         // the plugin's body keeps no particular key order, so compare it as JSON
         let next: sonic_rs::Value =
-            sonic_rs::from_str(&text_of_ref(&frames[0])).expect("the next message is JSON");
+            sonic_rs::from_str(text_of(&frames[0])).expect("the next message is JSON");
         assert_eq!(
             next,
             json!({
@@ -944,12 +927,5 @@ mod websocket_retryable_close_e2e_tests {
             })
         );
         assert_eq!(frames[1], text(r#"{"type":"complete","id":"1"}"#));
-    }
-
-    fn text_of_ref(frame: &RawFrame) -> String {
-        let RawFrame::Text(text) = frame else {
-            panic!("expected a text frame, got {frame:?}");
-        };
-        text.clone()
     }
 }
