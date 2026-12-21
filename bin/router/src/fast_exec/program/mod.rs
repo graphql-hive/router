@@ -1031,7 +1031,7 @@ pub(crate) struct Scratch {
     /// type of each type condition, by where it starts in the text
     pub(crate) cond_types: FxMap<u32, TypeId>,
     /// per key id, a scratch index while one class groups its keys, else u32::MAX
-    key_slot: Vec<u32>,
+    key_group_index: Vec<u32>,
     pub(crate) enum_ids: FxMap<TypeId, u32>,
     type_set_ids: FxMap<TypeId, u32>,
     /// per path node, its store step and the class under it, found once
@@ -1069,7 +1069,7 @@ impl Scratch {
             type_masks,
             children_ids,
             cond_types,
-            key_slot,
+            key_group_index,
             enum_ids,
             type_set_ids,
             path_steps,
@@ -1096,7 +1096,7 @@ impl Scratch {
         type_masks.clear();
         children_ids.clear();
         cond_types.clear();
-        key_slot.clear();
+        key_group_index.clear();
         enum_ids.clear();
         type_set_ids.clear();
         path_steps.clear();
@@ -1116,7 +1116,7 @@ struct StoreClassBuilder {
     /// union-find parent (itself for a root)
     parent: u32,
     /// (key, child class or NO_CLASS), in the order seen
-    children_by_key: Vec<(u32, u32)>,
+    keys_and_children: Vec<(u32, u32)>,
     /// (key, alias) of fields the planner aliased per type, see `SelectionKind::Typed`
     aliases: Vec<(u32, u32)>,
 }
@@ -1128,9 +1128,9 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// response key names, by key id
     key_names: Vec<std::borrow::Cow<'a, str>>,
     key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
-    /// (class, key) -> its place in `children_by_key`, for classes with more than
-    /// `KID_SCAN` keys (fewer are scanned)
-    kid_at: FxMap<(u32, u32), u32>,
+    /// (class, key) -> its place in `keys_and_children`, for classes with more than
+    /// `KEY_SCAN` keys (fewer are scanned)
+    key_index: FxMap<(u32, u32), u32>,
     /// Containers that only live while the program is built, see `Scratch`
     pub(crate) scratch: Box<Scratch>,
     pub(crate) classes_out: Vec<StoreClass>,
@@ -1232,7 +1232,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             op,
             key_names: Vec::new(),
             key_ids: map(op.fields.len()),
-            kid_at: FxMap::default(),
+            key_index: FxMap::default(),
             scratch: sc,
             classes_out: Vec::new(),
             vars,

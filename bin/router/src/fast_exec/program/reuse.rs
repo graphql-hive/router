@@ -15,7 +15,7 @@ struct Found<'a> {
     source: Source,
     /// the fetch whose objects carry the representation's fields: the source's own, or for an
     /// own-path source the parent's (the keys came in the representations)
-    keys_from: u32,
+    key_fetch: u32,
     segs: Segs<'a>,
     /// `segs`' list depths, only when describing
     lists: Vec<u8>,
@@ -105,7 +105,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let Some(source) = self.reuse_source(&f, &wanted, &selections, &with_subtypes) else {
                 continue;
             };
-            for x in [f.source.fetch(), f.keys_from] {
+            for x in [f.source.fetch(), f.key_fetch] {
                 if !used.contains(&x) {
                     used.push(x);
                 }
@@ -173,7 +173,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if !holds {
                     continue;
                 }
-                let keys_from = if has_keys(leaves, rep_keys) {
+                let key_fetch = if has_keys(leaves, rep_keys) {
                     source.fetch()
                 } else if let Source::OwnPath(f) = source {
                     // the objects' keys came in the representations, from the parent fetch's
@@ -190,7 +190,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 let pos = self.pos(source);
                 found.push(Found {
                     source,
-                    keys_from,
+                    key_fetch,
                     segs: pos.path(i),
                     lists: if self.describe {
                         pos.lists(i)

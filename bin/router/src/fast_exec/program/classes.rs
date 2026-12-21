@@ -3,7 +3,7 @@
 use super::*;
 
 /// Classes with this many keys or fewer find one by scanning: cheaper than hashing
-const KID_SCAN: usize = 16;
+const KEY_SCAN: usize = 16;
 
 /// What a field holds, see `ensure_child_class`
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let id = self.scratch.classes.len() as u32;
         self.scratch.classes.push(StoreClassBuilder {
             parent: id,
-            children_by_key: Vec::new(),
+            keys_and_children: Vec::new(),
             aliases: Vec::new(),
         });
         id
@@ -60,45 +60,45 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.scratch.classes[a as usize].aliases.push(x);
                 }
             }
-            let kids = std::mem::take(&mut self.scratch.classes[b as usize].children_by_key);
-            for (k, cb) in kids {
-                match self.kid_pos(a, k) {
+            let kids = std::mem::take(&mut self.scratch.classes[b as usize].keys_and_children);
+            for (k, child_b) in kids {
+                match self.key_pos(a, k) {
                     Some(i) => {
-                        let ca = self.scratch.classes[a as usize].children_by_key[i].1;
-                        match (ca == NO_CLASS, cb == NO_CLASS) {
-                            (false, false) => work.push((ca, cb)),
+                        let child_a = self.scratch.classes[a as usize].keys_and_children[i].1;
+                        match (child_a == NO_CLASS, child_b == NO_CLASS) {
+                            (false, false) => work.push((child_a, child_b)),
                             (true, false) => {
-                                self.scratch.classes[a as usize].children_by_key[i].1 = cb
+                                self.scratch.classes[a as usize].keys_and_children[i].1 = child_b
                             }
                             _ => {}
                         }
                     }
-                    None => self.push_kid(a, k, cb),
+                    None => self.push_key(a, k, child_b),
                 }
             }
         }
     }
 
-    /// Where key `k` is in class `c`'s `children_by_key`
-    fn kid_pos(&self, c: u32, k: u32) -> Option<usize> {
-        let kids = &self.scratch.classes[c as usize].children_by_key;
-        if kids.len() <= KID_SCAN {
+    /// Where key `k` is in class `c`'s `keys_and_children`
+    fn key_pos(&self, c: u32, k: u32) -> Option<usize> {
+        let kids = &self.scratch.classes[c as usize].keys_and_children;
+        if kids.len() <= KEY_SCAN {
             return kids.iter().position(|&(ka, _)| ka == k);
         }
-        self.kid_at.get(&(c, k)).map(|&i| i as usize)
+        self.key_index.get(&(c, k)).map(|&i| i as usize)
     }
 
     /// Adds key `k` to class `c`, `child` its class
-    fn push_kid(&mut self, c: u32, k: u32, child: u32) {
-        let kids = &mut self.scratch.classes[c as usize].children_by_key;
+    fn push_key(&mut self, c: u32, k: u32, child: u32) {
+        let kids = &mut self.scratch.classes[c as usize].keys_and_children;
         kids.push((k, child));
         let n = kids.len();
-        if n == KID_SCAN + 1 {
+        if n == KEY_SCAN + 1 {
             for (i, &(k, _)) in kids.iter().enumerate() {
-                self.kid_at.insert((c, k), i as u32);
+                self.key_index.insert((c, k), i as u32);
             }
-        } else if n > KID_SCAN + 1 {
-            self.kid_at.insert((c, k), n as u32 - 1);
+        } else if n > KEY_SCAN + 1 {
+            self.key_index.insert((c, k), n as u32 - 1);
         }
     }
 
@@ -107,13 +107,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, field: FieldValue) -> u32 {
         let is_object = field == FieldValue::Object;
         let c = self.find(c);
-        if let Some(i) = self.kid_pos(c, k) {
-            let child = self.scratch.classes[c as usize].children_by_key[i].1;
+        if let Some(i) = self.key_pos(c, k) {
+            let child = self.scratch.classes[c as usize].keys_and_children[i].1;
             if child != NO_CLASS || !is_object {
                 return child;
             }
             let n = self.new_class();
-            self.scratch.classes[c as usize].children_by_key[i].1 = n;
+            self.scratch.classes[c as usize].keys_and_children[i].1 = n;
             return n;
         }
         let child = if is_object {
@@ -121,7 +121,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         } else {
             NO_CLASS
         };
-        self.push_kid(c, k, child);
+        self.push_key(c, k, child);
         child
     }
 
@@ -149,9 +149,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             // key -> its child sets, in the order seen
             let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-            self.scratch.key_slot.resize(self.key_names.len(), u32::MAX);
+            self.scratch
+                .key_group_index
+                .resize(self.key_names.len(), u32::MAX);
             for &(k, child) in &flat {
-                let slot = &mut self.scratch.key_slot[k as usize];
+                let slot = &mut self.scratch.key_group_index[k as usize];
                 if *slot == u32::MAX {
                     *slot = groups.len() as u32;
                     groups.push((k, Vec::new()));
@@ -162,13 +164,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
             for g in &groups {
-                self.scratch.key_slot[g.0 as usize] = u32::MAX;
+                self.scratch.key_group_index[g.0 as usize] = u32::MAX;
             }
             for (k, mut child_sets) in groups {
                 // introspection is answered by the router as one value: kept whole, like a
                 // custom scalar
                 if child_sets.is_empty() || (c == root && intro.contains(&k)) {
-                    self.push_kid(c, k, NO_CLASS);
+                    self.push_key(c, k, NO_CLASS);
                     continue;
                 }
                 child_sets.sort_unstable();
@@ -181,7 +183,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         id
                     }
                 };
-                self.push_kid(c, k, child);
+                self.push_key(c, k, child);
             }
         }
     }
@@ -405,13 +407,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         for id in 0..self.scratch.class_roots.len() {
             let c = self.scratch.class_roots[id];
             let class = &self.scratch.classes[c as usize];
-            let count = class.children_by_key.len();
+            let count = class.keys_and_children.len();
             let mut keys = Vec::with_capacity(count + class.aliases.len());
-            let mut tn = NO_FIELD;
+            let mut typename_cell = NO_FIELD;
             for i in 0..count {
-                let (k, child) = self.scratch.classes[c as usize].children_by_key[i];
+                let (k, child) = self.scratch.classes[c as usize].keys_and_children[i];
                 if k == typename {
-                    tn = keys.len() as u16;
+                    typename_cell = keys.len() as u16;
                 }
                 let child = if child == NO_CLASS {
                     NO_CLASS
@@ -422,7 +424,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             // after every key of its own, so a key's position stays its cell
             for &(k, alias) in &self.scratch.classes[c as usize].aliases {
-                let Some(at) = self.kid_pos(c, k) else {
+                let Some(at) = self.key_pos(c, k) else {
                     continue;
                 };
                 let key = Key::new(&self.key_names[alias as usize], keys[at].child, at);
@@ -430,7 +432,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             self.classes_out.push(StoreClass {
                 keys: keys.into(),
-                typename: tn,
+                typename: typename_cell,
                 guesses: 0,
             });
         }
@@ -469,7 +471,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The field of key id `k` in final class `class`
     pub(crate) fn field_of(&self, class: u32, k: u32) -> u16 {
-        self.kid_pos(self.scratch.class_roots[class as usize], k)
+        self.key_pos(self.scratch.class_roots[class as usize], k)
             .map_or(NO_FIELD, |i| i as u16)
     }
 

@@ -354,37 +354,37 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let (p, s) = (self.p, self.s);
         let x = &p.fetches[f as usize];
         let mut out = Vec::new();
-        for (k, &(fd, j, anc)) in x.ctx.iter().enumerate() {
-            let a = &s.ctx_args[&(fd, x.sg)][j as usize];
+        for (k, &(field, arg_index, ancestor)) in x.ctx.iter().enumerate() {
+            let arg = &s.ctx_args[&(field, x.sg)][arg_index as usize];
             let mut depth = 0u16;
-            let mut n = anc;
+            let mut n = ancestor;
             while n != 0 {
                 depth += 1;
                 n = p.paths.nodes[n as usize].0;
             }
-            let class = self.path_class(anc);
+            let class = self.path_class(ancestor);
             let class = self.final_class(class);
             // only an ancestor of a type that sets the context gives a value: one above can be
             // of another type, the value then comes from a farther one or is null
             let sets = s
                 .ctx_of
-                .get(&p.path_type(anc))
-                .is_some_and(|c| c.contains(&a.ctx));
+                .get(&p.path_type(ancestor))
+                .is_some_and(|c| c.contains(&arg.ctx));
             let on = if !sets
                 && class != NO_CLASS
                 && self.classes_out[class as usize].typename != NO_FIELD
             {
-                self.ctx_type_set(a.ctx)
+                self.ctx_type_set(arg.ctx)
             } else {
                 NO_SET
             };
             let mut sources = Vec::new();
-            self.ctx_sources(&a.sel, class, on, &mut Vec::new(), &mut sources);
+            self.ctx_sources(&arg.sel, class, on, &mut Vec::new(), &mut sources);
             out.push(CtxVar {
                 json_key: json_key(&p.ctx_name(f, k)),
                 depth,
                 sources: sources.into(),
-                non_null: a.ty.ends_with('!'),
+                non_null: arg.ty.ends_with('!'),
             });
         }
         out.into()
