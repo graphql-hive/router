@@ -801,20 +801,26 @@ traffic_shaping:
         )
         .await;
 
-        let mut client = connect(&router).await;
-        client
-            .send_init(Some(r#"{"id":"early-operation","delayMs":1000}"#))
-            .await;
-        wait_for("pending early-operation").await;
-        client.subscribe("1", "{ __typename }").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = connect(&router).await;
+            client
+                .send_init(Some(
+                    r#"{"id":"early-operation","waitFor":"unauthorized close"}"#,
+                ))
+                .await;
+            wait_for("pending early-operation").await;
+            client.subscribe("1", "{ __typename }").await;
 
-        let close = client.until_close().await;
-        assert!(close.texts.is_empty(), "{close:?}");
-        assert_eq!(close.code, 4401);
+            let close = client.until_close().await;
+            assert!(close.texts.is_empty(), "{close:?}");
+            assert_eq!(close.code, 4401);
 
-        // keep the socket open until the delayed hook returns
-        wait_for("dropped early-operation").await;
-        drop(client);
+            // keep the socket open until the delayed hook returns
+            record("unauthorized close".into());
+            wait_for("dropped early-operation").await;
+        })
+        .await
+        .expect("the router did not reject the early operation in time");
         wait_for(r#"end early-operation acknowledged=false close=Some((4401, "Unauthorized"))"#)
             .await;
     }
