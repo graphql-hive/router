@@ -6,7 +6,7 @@ hive-router: major
 
 When a WebSocket subscription failed because a subgraph connection dropped, a subgraph refused the client's credentials, or a supergraph reload ended a subscription, the router sent an `error` message, or a `next` followed by `complete`. `graphql-ws` and most other clients take either sequence as final, so the subscription stayed down until the application subscribed again.
 
-With the new `close_on_retryable_error` option, the router closes the connection instead, with a code clients reconnect and resubscribe after. The option is off by default, so an operation that fails still gets its error as the result.
+With the new `close_on_retryable_error` option, the router closes the connection instead, with a code clients reconnect and resubscribe after. The option is off by default, so the router still sends these retryable failures as the operation's result.
 
 ```yaml
 websocket:
@@ -20,7 +20,7 @@ When a subgraph refuses a subscription (including the WebSocket upgrade) or a pl
 
 A subgraph's close code from `4400` to `4599` is read as the HTTP status it stands for (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`.
 
-Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the failure's error code, as error masking leaves it, and a debug log records each close.
+Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the error code after masking or the operation's status, and a debug log records each close.
 
 Closing ends every operation on the connection, queries and mutations included, and clients resubscribe all of them. A mutation that was still running when the connection closed may run again if the client retries it.
 

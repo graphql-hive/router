@@ -71,7 +71,7 @@ pub struct WebSocketConfig {
     /// sends `1001` on graceful shutdown regardless of this setting.
     ///
     /// Failures a new connection runs into again, like a `400` or an `error` message from the
-    /// subgraph, are still sent as the result. The close reason names the failure's error code.
+    /// subgraph, are still sent as the result. The close reason names the error code or status.
     ///
     /// Closing ends every operation on the connection, queries and mutations included, and
     /// clients resubscribe all of them. A mutation still running when the connection closes may
@@ -81,7 +81,7 @@ pub struct WebSocketConfig {
     /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
     /// returned, makes clients reconnect every few seconds for as long as it lasts.
     ///
-    /// By default, when an operation fails, the router sends the error as its result and
+    /// By default, the router sends these retryable failures as the operation's result and
     /// keeps the connection open.
     #[serde(default)]
     pub close_on_retryable_error: bool,
