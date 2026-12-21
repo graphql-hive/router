@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::query_planner::connectors::{
     mapping::{
-        has_dot_segments, scalar_string, validate_http_origin, Selection, TemplateMode, Variables,
-        URL_COMPONENT,
+        has_dot_segments, scalar_string, validate_http_origin, Selection, SelectionExt,
+        TemplateExt, TemplateMode, Variables, URL_COMPONENT,
     },
     ConnectHttp, Header, HeaderValue as ConnectorHeader, SourceHttp,
 };

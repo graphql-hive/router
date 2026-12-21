@@ -8,7 +8,7 @@ type RegExp = String;
 
 /// Standard hop-by-hop headers that are never forwarded to subgraphs and are
 /// filtered from client responses, regardless of rules.
-pub const HOP_BY_HOP_HEADERS: &[&str] = hive_connectors::HOP_BY_HOP_HEADERS;
+pub const HOP_BY_HOP_HEADERS: &[&str] = hive_federation_composition::connectors::HOP_BY_HOP_HEADERS;
 
 /// Headers that must never be comma-joined. If multiple values exist, they
 /// are emitted as separate header fields (e.g. multiple `Set-Cookie` lines).

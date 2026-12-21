@@ -28,6 +28,7 @@ pub mod dependencies;
 use crate::query_planner::planner::error::QueryPlanError;
 use crate::query_planner::planner::query_plan::QUERY_PLAN_KIND;
 use dependencies::PlanSchedule;
+use hive_federation_composition::connectors::mapping::Selection;
 
 /// A fetch's number in its plan, from the planner. It names the fetch in `depends_on`, and in the
 /// operation name sent to the subgraph. Not its position in the plan, that's what the schedule
@@ -88,7 +89,7 @@ pub(crate) type ParsedFetches = HashMap<Box<str>, ParsedFetch>;
 pub(crate) struct ParsedFetch {
     pub document: gql::Document,
     // different synthetic services can have identical fetch text
-    pub selections: HashMap<String, hive_connectors::mapping::Selection>,
+    pub selections: HashMap<String, Selection>,
 }
 
 // Only serialized, to show it. A plan read back from JSON wouldn't have its schedule.
@@ -140,7 +141,7 @@ impl QueryPlan {
         &self,
         query: &str,
         service: &str,
-    ) -> Option<(&gql::Document, &hive_connectors::mapping::Selection)> {
+    ) -> Option<(&gql::Document, &Selection)> {
         let fetch = self.parsed_fetches.as_ref()?.get(query)?;
         Some((&fetch.document, fetch.selections.get(service)?))
     }

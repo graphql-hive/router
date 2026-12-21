@@ -43,7 +43,7 @@ use crate::{
     },
     query_planner::connectors::{
         expand::SyntheticSubgraph,
-        mapping::{Selection, Variables},
+        mapping::{Selection, SelectionExt, Variables},
         Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{

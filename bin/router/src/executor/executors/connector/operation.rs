@@ -12,7 +12,7 @@ use crate::executor::{
     introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
     response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
 };
-use crate::query_planner::connectors::mapping::{FieldSet, Selection};
+use crate::query_planner::connectors::mapping::{FieldSet, FieldSetExt, Selection, SelectionExt};
 
 use super::{ConnectorExecutor, ConnectorFailure, InputObjects, Invocation};
 

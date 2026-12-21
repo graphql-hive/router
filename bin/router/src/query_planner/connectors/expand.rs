@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use graphql_tools::parser::schema::{
     Definition, Directive, EnumValue, Type, TypeDefinition, Value,
 };
-pub(crate) use hive_connectors::SyntheticSubgraph;
-use hive_connectors::{
+pub(crate) use hive_federation_composition::connectors::SyntheticSubgraph;
+use hive_federation_composition::connectors::{
     schema::{Argument, Field, Key, TypeKind},
     Expansion, SubgraphSchema,
 };
@@ -269,7 +269,7 @@ fn subgraph_schema(
         if declarations.peek().is_none() {
             continue;
         }
-        let mut local = hive_connectors::schema::TypeDefinition::new(kind);
+        let mut local = hive_federation_composition::connectors::schema::TypeDefinition::new(kind);
         for dir in declarations {
             if bool_arg(dir, "isInterfaceObject") {
                 local.kind = TypeKind::Object;
