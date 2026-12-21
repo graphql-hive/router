@@ -103,8 +103,6 @@ impl Default for WebSocketConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
 pub struct WebSocketHeartbeatConfig {
     /// How often the router pings each client.
     ///
@@ -146,7 +144,6 @@ impl Default for WebSocketHeartbeatConfig {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-#[non_exhaustive]
 pub enum WebSocketHeartbeatTimeoutAction {
     /// Sends a close frame with the `1002` (protocol error) code. This is the default.
     ///
