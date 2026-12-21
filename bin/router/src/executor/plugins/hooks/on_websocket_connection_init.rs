@@ -25,18 +25,15 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 /// remaining plugins don't run:
 ///
 /// - `end_with_response(close)` closes with that code, for example
-///   `CloseCode::Custom(CloseFrame::new(4429, "Too many connections")?)`.
+///   `CloseCode::Custom(CloseFrame::new(4429, "Too many connections").expect("a sendable close code"))`.
 /// - `end_with_graphql_error(error, status)` maps the HTTP status to a close code: `401` closes
 ///   with `4401` "Unauthorized", `403` with `4403` and the error message, any other `4xx` or
 ///   `5xx` status with `4000` plus the status and the error message, and anything else with
 ///   `4500` and the error message.
 ///
-/// The code decides what the client does next. `graphql-ws` reconnects with a growing delay
-/// after `4403`, `4408`, `4504`, `1001`, `1012`, `1013`, `1014` and any other code from `3000`
-/// to `4999` that isn't in its list of terminal codes. It doesn't reconnect after `4400`,
-/// `4401`, `4004`, `4406`, `4409`, `4429`, `4500` and the other `1xxx` codes. It resets its
-/// retry delay when it gets `connection_ack`, so closing here, before the acknowledgement,
-/// keeps the delay growing for a client that keeps being refused.
+/// By default, `graphql-ws` retries `4403`, `4408`, `4504` and `1013` with randomized exponential
+/// backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving
+/// `connection_ack` resets its retry count.
 ///
 /// The hook has until the connection init timeout, counted from when the connection opened, to
 /// finish. When it doesn't, the router drops the hook's future and closes the connection with
@@ -67,8 +64,11 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 ///             StatusCode::FORBIDDEN, // closes with 4403 "Forbidden"
 ///         );
 ///     };
-///     if let Ok(mut write) = payload.request_context.write() {
+///     let written = payload.request_context.write().map(|mut write| {
 ///         write.authentication().set_authenticated(scopes);
+///     });
+///     if written.is_err() {
+///         return payload.end_with_response(CloseCode::InternalServerError(None));
 ///     }
 ///     payload.on_end(|end| {
 ///         tracing::info!(acknowledged = end.acknowledged, code = ?end.close.as_ref().map(CloseFrame::code));
@@ -84,17 +84,15 @@ pub struct OnWebSocketConnectionInitStartHookPayload<'exec> {
     ///  let origin = payload.router_http_request.headers.get("origin");
     /// ```
     pub router_http_request: &'exec RouterHttpRequest<'exec>,
-    /// The context object that can be used to share data across different plugin hooks.
-    /// It is unique per WebSocket connection, so what a plugin inserts here, or in
-    /// `on_http_request` for the upgrade request, is there for every operation of the
-    /// connection.
+    /// Operations on this connection can use `get_ref` to read entries inserted here or in
+    /// `on_http_request` for the upgrade request. Treat these entries as read-only connection
+    /// state.
     ///
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
-    /// The authentication state set here, like
-    /// `request_context.write()?.authentication().set_authenticated(scopes)`, applies to every
-    /// operation of this connection, and `@authenticated` and `@requiresScopes` are checked
-    /// against it. The JWT module's `require_authentication` still applies to every operation.
+    /// Every operation on this connection sees the authentication state set here for
+    /// `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still
+    /// applies to each operation.
     pub request_context: RequestContextApi,
     /// The `payload` of the client's `connection_init` message, `None` when it sent none.
     ///
@@ -143,8 +141,8 @@ pub struct OnWebSocketConnectionInitEndHookPayload {
     pub request_context: RequestContextApi,
     /// Whether the router acknowledged the connection with `connection_ack`.
     pub acknowledged: bool,
-    /// The first close frame the router sent or received, `None` when the connection ended
-    /// without one, like a client that disconnected or stopped answering pings.
+    /// The first close frame with a code sent or received by the router's frame handler.
+    /// This is `None` for heartbeat timeouts and disconnects without a recorded close.
     pub close: Option<CloseFrame>,
 }
 

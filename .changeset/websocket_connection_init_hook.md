@@ -21,8 +21,11 @@ async fn on_websocket_connection_init<'exec>(
             StatusCode::FORBIDDEN, // closes with 4403 "Forbidden", without an acknowledgement
         );
     };
-    if let Ok(mut write) = payload.request_context.write() {
+    let written = payload.request_context.write().map(|mut write| {
         write.authentication().set_authenticated(scopes);
+    });
+    if written.is_err() {
+        return payload.end_with_response(CloseCode::InternalServerError(None));
     }
     payload.on_end(|end| {
         tracing::info!(acknowledged = end.acknowledged, code = ?end.close.as_ref().map(CloseFrame::code));
@@ -31,16 +34,18 @@ async fn on_websocket_connection_init<'exec>(
 }
 ```
 
-Before, the router acknowledged every connection right away, and a plugin could only refuse each operation after the acknowledgement. Clients like `graphql-ws` reset their retry delay when they get `connection_ack`, so connections that were acknowledged and then closed made them reconnect after their shortest delay, again and again. Closed before the acknowledgement, their delay grows with every attempt as usual.
+Previously, plugins could only refuse operations after the router acknowledged the connection. Closing before the acknowledgement lets clients back off between rejected connection attempts. By default, `graphql-ws` retries `4403`, `4408`, `4504` and `1013` with randomized exponential backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving `connection_ack` resets its retry count.
 
-The hook ends with a `CloseCode`. `end_with_graphql_error` maps the HTTP status to a close code: `401` closes with `4401`, `403` with `4403`, any other `4xx` or `5xx` status with `4000` plus the status, and anything else with `4500`, with the error message as the reason. Any other code a server may send goes through the new `CloseCode::Custom(CloseFrame)`, where `CloseFrame::new(code, reason)` refuses codes RFC 6455 doesn't let a server send. `graphql-ws` retries `4403`, `4408`, `4504` and `1013`, and stops for good after `4400`, `4401` and `4500`, so the code is how a plugin tells clients whether to come back.
+A plugin can close the connection with a `CloseCode`. `end_with_graphql_error` maps HTTP status `401` to `4401` "Unauthorized", `403` to `4403`, any other `4xx` or `5xx` to `4000` plus the status, and anything else to `4500`. Except for `401`, the reason is the error message. For other codes, use `CloseCode::Custom(CloseFrame)`. `CloseFrame::new(code, reason)` rejects codes a server cannot send. Reusing a client-only close code from an end callback sends `4500` instead. The router now truncates close reasons longer than 123 bytes at a UTF-8 character boundary.
 
-The authentication state and plugin context the hook sets apply to every operation of this connection, and of no other, so `@authenticated` and `@requiresScopes` are checked against them. The JWT module's `require_authentication` still applies to each operation. The hook also sees what `on_http_request` put in the plugin context for the upgrade request. When a plugin sets `connection_ack_payload`, the acknowledgement carries it as its `payload`.
+Every operation on the connection sees the authentication state the hook set for `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still applies to each operation. Inbound deduplication now separates requests by authentication status and scopes available before GraphQL analysis, even when their headers match.
 
-The hooks have until the connection init timeout, counted from when the connection opened, to finish. When they don't, the router drops their future and closes the connection with `4504` "Connection acknowledgement timeout", which `graphql-ws` retries. `4408` keeps meaning that the client didn't send `connection_init` in time. The router also drops the hooks' future when the client disconnects first, so a slow hook never keeps the connection's resources, like its `max_long_lived_clients` slot, after the client is gone. `on_end` callbacks run in reverse plugin order however the connection ends, with whether it was acknowledged and the first close frame sent or received.
+The hook can read plugin context entries from `on_http_request` for the upgrade request. Operations can use `get_ref` to read entries inserted by either hook. Treat these entries as read-only connection state. When a plugin sets `connection_ack_payload`, the acknowledgement carries it as its `payload`.
+
+The hooks have until the connection init timeout, counted from when the connection opened, to finish. When they don't, the router drops their future and closes the connection with `4504` "Connection acknowledgement timeout", which `graphql-ws` retries. `4408` keeps meaning that the client didn't send `connection_init` in time. The router also drops the hooks' future when the client disconnects first, so a slow hook never keeps the connection's resources, like its `max_long_lived_clients` slot, after the client is gone. `on_end` callbacks run in reverse plugin order and report whether the router acknowledged the connection. `close` is the first close frame with a code sent or received by the router's frame handler. Heartbeat timeouts and disconnects without a recorded close report `None`.
 
 Hooks don't run on a connection whose subprotocol the router refused. Without a plugin that implements the hook, connections are acknowledged as before and `connection_ack` is unchanged.
 
 ## Breaking change
 
-`CloseCode`, the public enum of the close frames the router sends to GraphQL over WebSocket peers, has a new `Custom(CloseFrame)` variant. Code that matches on `CloseCode` exhaustively needs an arm for it. `DynRouterPlugin` gets the new hook as a method with a default, so code that implements that trait directly keeps compiling.
+`CloseCode`, the public enum of the close frames the router sends to GraphQL over WebSocket peers, has a new `Custom(CloseFrame)` variant. Code that matches on `CloseCode` exhaustively needs an arm for it. `DynRouterPlugin` gets the new hook as a method with a default, so code that implements that trait directly keeps compiling. Direct callers of `pipeline::inbound_request_fingerprint` must now pass the request context as the final argument.
