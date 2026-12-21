@@ -149,7 +149,7 @@ impl ConnectionInitHooks {
             _ => None,
         };
         // fails when the connection is closing already, then that close is the one to report
-        if sink.send(message).await.is_ok() {
+        if sink.io().is_active() && sink.send(message).await.is_ok() {
             self.record(frame);
         }
     }
