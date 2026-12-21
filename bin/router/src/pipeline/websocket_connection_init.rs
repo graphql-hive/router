@@ -105,12 +105,15 @@ impl ConnectionInitHooks {
         };
 
         // also when the hooks were cancelled: the plugins that returned get their end callbacks
-        let outcome = tokio::select! {
+        let mut outcome = tokio::select! {
             biased;
             result = run_hooks(&self.plugins, payload, &self.end_callbacks) => HooksOutcome::Done(result),
             _ = tokio::time::sleep_until(self.deadline) => HooksOutcome::TimedOut,
             _ = client_gone(sink) => HooksOutcome::Disconnected,
         };
+        if matches!(outcome, HooksOutcome::Done(_)) && Instant::now() >= self.deadline {
+            outcome = HooksOutcome::TimedOut;
+        }
 
         // another frame may have closed the connection while a hook was running
         if self.close_seen.get() || !sink.io().is_active() {
@@ -476,6 +479,42 @@ mod tests {
             end_callbacks.borrow().len(),
             1,
             "the callback of a plugin before the close is kept"
+        );
+    }
+
+    #[ntex::test]
+    async fn a_hook_ready_at_the_deadline_times_out() {
+        use ntex::web;
+
+        crate::init_rustls_crypto_provider();
+        let server = web::test::server(async |()| {
+            web::App::new().service(web::resource("/").route(web::to(async |req: HttpRequest| {
+                let _ = ws::start(&req, None, async |_: ws::Frame| {
+                    Ok::<_, std::io::Error>(None)
+                })
+                .await;
+            })))
+        });
+        let connection = tokio::time::timeout(Duration::from_secs(5), server.ws())
+            .await
+            .expect("websocket connection timed out")
+            .expect("websocket connection");
+        tokio::time::pause();
+        let (mut hooks, _) = Fixture::new(vec![("ready", Step::Proceed)]).hooks();
+        hooks.deadline = Instant::now();
+        let accepted = hooks
+            .run(
+                &TestRequest::with_uri("/graphql").to_http_request(),
+                &connection.sink(),
+                &SharedRequestContext::default(),
+                init_payload(),
+            )
+            .await;
+
+        assert!(accepted.is_none());
+        assert_eq!(
+            hooks.close.borrow().as_ref().map(CloseFrame::code),
+            Some(4504)
         );
     }
 
