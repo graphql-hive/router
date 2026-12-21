@@ -211,6 +211,16 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
     apq_error.or((!errors.is_empty()).then_some(ApqError::Failed))
 }
 
+/// A plugin response is final. Retrying a mutation requires an explicit APQ
+/// rejection, because a generic failure may follow a successful write.
+fn apq_retry(
+    error: Option<ApqError>,
+    is_query: bool,
+    answered_by_plugin: bool,
+) -> Option<ApqError> {
+    error.filter(|err| !answered_by_plugin && (is_query || *err != ApqError::Failed))
+}
+
 /// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`. One a
 /// plugin put there goes: the router's hash is the one the subgraph checks.
 fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
@@ -1161,14 +1171,8 @@ impl HTTPSubgraphExecutor {
                 Apq::HashOnly(hash),
             )
             .await?;
-        let apq_error = match apq_rejection(&response) {
-            // a plugin's answer is final
-            _ if answered_by_plugin => None,
-            // only an APQ error proves a mutation didn't run
-            Some(ApqError::Failed) if !is_query => None,
-            apq_error => apq_error,
-        };
-        let Some(apq_error) = apq_error else {
+        let Some(apq_error) = apq_retry(apq_rejection(&response), is_query, answered_by_plugin)
+        else {
             return Ok(HashOnlyResult::Done(response));
         };
         let retry = match original {
@@ -1200,7 +1204,6 @@ impl HTTPSubgraphExecutor {
                 .await
                 .map(|(response, ..)| response);
         };
-        // ponytail: hashed per request, a plan's hash could be kept with its request text
         let hash = sha256_hex([query.as_str()]);
         // `{"query":"…",` dropped: what's after the query's comma, or `{}` with nothing else
         let mut hash_only = Vec::with_capacity(body.len() + 100);
@@ -1218,14 +1221,9 @@ impl HTTPSubgraphExecutor {
         let (response, _, answered_by_plugin) = self
             .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
             .await?;
-        let apq_error = match body_apq_rejection(&response) {
-            // a plugin's answer is final
-            _ if answered_by_plugin => None,
-            // only an APQ error proves a mutation didn't run
-            Some(ApqError::Failed) if !is_query => None,
-            apq_error => apq_error,
-        };
-        let Some(apq_error) = apq_error else {
+        let Some(apq_error) =
+            apq_retry(body_apq_rejection(&response), is_query, answered_by_plugin)
+        else {
             return Ok(response);
         };
         if apq_error == ApqError::NotSupported {

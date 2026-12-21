@@ -110,8 +110,8 @@ pub struct SubgraphExecutionRequest<'a> {
     pub headers: HeaderMap,
     pub(crate) raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
     pub(crate) extensions: Option<SubgraphRequestExtensions>,
-    pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// The fields the response has, to read it faster
+    pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// Identifies an existing pooled connection that may execute this request.
     ///
     /// `None` disables pooled lookup and preserves the request's normal transport behavior.

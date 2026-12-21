@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,12 +16,14 @@ use crate::config::{
     },
 };
 use crate::executor::executors::inflight::InFlightMap;
+use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{
     CompileExpression, DurationOrProgram, ExecutableProgram, ExpressionCompileError, ProgramHints,
     ValueOrProgram, VrlFunction, VrlProgram, VrlValue,
 };
+use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
@@ -35,7 +38,10 @@ use crate::executor::{
         client_request_details::ClientRequestDetails, demand_control::DemandControlExecutionContext,
     },
     executors::{
-        common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
+        common::{
+            ConnectionFingerprint, SubgraphExecutionRequest, SubgraphExecutor,
+            SubgraphExecutorBoxedArc,
+        },
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -51,7 +57,7 @@ use crate::executor::{
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
-    response::subgraph_response::SubgraphResponse,
+    response::subgraph_response::{body_has_errors, SubgraphResponse},
 };
 
 type SubgraphName = String;
@@ -139,7 +145,7 @@ type CircuitBreakersBySubgraph = HashMap<SubgraphName, SubgraphCircuitBreaker>;
 /// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
 async fn call_unless_slot_timeout<T>(
     recloser: &AsyncRecloser,
-    fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
+    fut: impl Future<Output = Result<T, SubgraphExecutorError>>,
 ) -> Result<Result<T, recloser::Error<SubgraphExecutorError>>, SubgraphExecutorError> {
     let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
@@ -359,43 +365,12 @@ impl SubgraphExecutorMap {
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
-        if let Some(demand_control_opts) = demand_control_ctx {
-            if let Some(subgraph_max_cost) = demand_control_opts
-                .subgraphs
-                .blocked_subgraphs
-                .get(subgraph_name)
-            {
-                let estimated_cost = demand_control_opts
-                    .evaluation
-                    .estimated_cost_for_subgraph(subgraph_name);
-
-                match demand_control_opts.subgraphs.enforcement_mode {
-                    DemandControlMode::Enforce => {
-                        tracing::warn!(
-                            target: targets::DEMAND_CONTROL,
-                            subgraph = subgraph_name,
-                            estimated_cost,
-                            subgraph_max_cost = *subgraph_max_cost,
-                            "skipping subgraph fetch: estimated cost exceeds subgraph budget"
-                        );
-
-                        return Err(SubgraphExecutorError::CostEstimatedTooExpensive);
-                    }
-                    DemandControlMode::Measure => {
-                        tracing::warn!(
-                            target: targets::DEMAND_CONTROL,
-                            subgraph = subgraph_name,
-                            estimated_cost,
-                            subgraph_max_cost = *subgraph_max_cost,
-                            "subgraph budget exceeded: estimated cost exceeds subgraph budget (not enforced)"
-                        );
-                    }
-                }
-            }
+        if let Some(demand_control_ctx) = demand_control_ctx {
+            check_subgraph_budget(subgraph_name, demand_control_ctx)?;
         }
 
-        // resolve once because both the normal http executor and any websocket pool lookup must
-        // use the same destination, including request-dependent endpoint overrides
+        // Resolved once: the HTTP executor and the WebSocket pool lookup must share one
+        // destination, including a request-dependent endpoint expression.
         let endpoint = self.resolve_endpoint(subgraph_name, client_request)?;
         let mut executor = match &endpoint {
             ResolvedEndpoint::Static(endpoint) => Cow::Borrowed(&endpoint.http),
@@ -403,14 +378,12 @@ impl SubgraphExecutorMap {
                 Cow::Owned(self.get_or_create_http_executor(subgraph_name, url)?)
             }
         };
-        let mut original_executor = true;
-
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
 
         let mut on_end_callbacks = vec![];
-
-        let mut execution_result: Option<SubgraphResponse<'exec>> = None;
-        if let Some(plugin_req_state) = plugin_req_state.as_ref() {
+        let mut plugin_response: Option<SubgraphResponse<'exec>> = None;
+        let mut executor_replaced = false;
+        if let Some(plugin_req_state) = plugin_req_state {
             let mut start_payload = OnSubgraphExecuteStartHookPayload {
                 router_http_request: &plugin_req_state.router_http_request,
                 context: &plugin_req_state.context,
@@ -428,149 +401,53 @@ impl SubgraphExecutorMap {
                     StartControlFlow::Proceed => {}
                     StartControlFlow::EndWithResponse(response) => {
                         debug!(target: targets::EXECUTOR, subgraph = subgraph_name, "execution was skipped due to response override by a plugin");
-                        execution_result = Some(response);
+                        plugin_response = Some(response);
                         break;
                     }
                     StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
                 }
             }
             execution_request = start_payload.execution_request;
-            original_executor = Arc::ptr_eq(&executor, &start_payload.executor);
+            executor_replaced = !Arc::ptr_eq(&executor, &start_payload.executor);
             executor = Cow::Owned(start_payload.executor);
             execution_request.write_plugin_fields_into_body();
         }
 
         // A plugin response or replacement executor takes precedence over WebSocket routing.
-        if execution_result.is_none()
-            && original_executor
-            && self
-                .config
-                .subscriptions
-                .get_protocol_for_subgraph(subgraph_name)
-                == SubscriptionProtocol::WebSocket
-        {
-            let shaping = &self.config.traffic_shaping;
-            match shaping.websocket_execute_mode(subgraph_name) {
-                WebSocketExecuteMode::ReuseExisting
-                    if shaping.websocket_reuse_connections(subgraph_name) =>
-                {
-                    // reusing an existing connection requires the same connection fingerprint
-                    // used when the subscription initialized the pool entry. missing identity,
-                    // missing entries, and entries still connecting are immediate HTTP misses
-                    let pooled = execution_request
-                        .connection_fingerprint
-                        .and_then(|fingerprint| {
-                            let target = self
-                                .websocket_targets_by_subgraph
-                                .get(subgraph_name)?
-                                .get(endpoint.url())?
-                                .clone();
-                            self.websocket_pool
-                                .get_initialized(&WebSocketConnectionId::new(target, fingerprint))
-                        });
-                    self.telemetry_context
-                        .metrics
-                        .websocket_pool
-                        .record_connection_lookup(subgraph_name, pooled.is_some());
-                    if let Some(pooled) = pooled {
-                        executor = Cow::Owned(Arc::new(
-                            Box::new(pooled) as Box<dyn SubgraphExecutor + Send + Sync>
-                        ));
-                    }
-                }
-                WebSocketExecuteMode::Websocket => {
-                    // Requires ntex. Keep the protocol and mode checks in sync
-                    // with `reject_websocket_execution` in `schema_state.rs`.
-                    executor = Cow::Owned(
-                        self.get_or_create_subscription_executor(subgraph_name, endpoint.url())?,
-                    );
-                }
-                WebSocketExecuteMode::Http | WebSocketExecuteMode::ReuseExisting => {}
+        if plugin_response.is_none() && !executor_replaced {
+            if let Some(routed) = self.route_websocket(
+                subgraph_name,
+                endpoint.url(),
+                execution_request.connection_fingerprint,
+            )? {
+                executor = Cow::Owned(routed);
             }
         }
 
-        // the fast pipeline reads bodies only, a response a plugin built or saw is written back
+        // The fast pipeline reads bodies only, so a response that a plugin built or read is
+        // written back into bytes.
         let unparsed = execution_request.unparsed_body;
-        // read with them, the end hooks' changes write custom scalars back as sent
         let scalar_paths = execution_request.custom_scalar_paths;
-        let mut write_back = execution_result
+        // Set when the end hooks read the body: the bytes it came as, and how it reads written.
+        let mut hook_read: Option<(Bytes, Vec<u8>)> = None;
+        let plugin_built_response = plugin_response
             .as_ref()
-            .is_some_and(|result| result.bytes.is_none());
-        // a body read for the end hooks, and how it reads written back
-        let mut original = None;
-        let mut read_as = Vec::new();
-        let mut execution_result = match execution_result {
-            Some(execution_result) => execution_result,
+            .is_some_and(|response| response.bytes.is_none());
+
+        let mut response = match plugin_response {
+            Some(response) => response,
             None => {
                 debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
                 summary::record(|s| s.record_subgraph(subgraph_name));
                 let call_started_at = Instant::now();
 
-                let exec_fut = executor.execute(execution_request, timeout, plugin_req_state);
-                let circuit_breaker = self.circuit_breakers_by_subgraph.get(subgraph_name);
-                let result = match circuit_breaker {
-                    Some(circuit_breaker) => {
-                        let SubgraphCircuitBreaker {
-                            recloser,
-                            error_status_codes,
-                        } = circuit_breaker;
-                        // Treat configured status codes as errors so the
-                        // circuit breaker can track them. Default: 500, 502,
-                        // 503 and 504.
-                        let exec_fut = exec_fut.map(move |exec_res| match exec_res {
-                            Ok(succ_res) => {
-                                // a body read later that isn't a GraphQL response fails, as
-                                // one read here would
-                                let malformed = succ_res.errors.is_none()
-                                    && succ_res.bytes.as_deref().is_some_and(|body| {
-                                        crate::executor::response::subgraph_response::body_has_errors(body)
-                                            .is_none()
-                                    });
-                                if malformed
-                                    || succ_res.status.is_some_and(|status| {
-                                        error_status_codes.iter().any(|m| m.matches(status))
-                                    })
-                                {
-                                    // Save the original response in case the circuit breaker treats it as an error and returns it through the error variant
-                                    Err(SubgraphExecutorError::InternalServerError(succ_res.into()))
-                                } else {
-                                    Ok(succ_res)
-                                }
-                            }
-                            Err(err) => Err(err),
-                        });
-                        let circuit_breaker_metrics =
-                            &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(recloser, exec_fut).await {
-                            Err(slot_timeout) => Err(slot_timeout),
-                            Ok(Err(recloser::Error::Inner(e))) => {
-                                // The call was permitted by the breaker but the
-                                // inner future returned an error. The breaker
-                                // counts it as a failure regardless of whether
-                                // we surface the original response or not.
-                                circuit_breaker_metrics.record_failure(subgraph_name);
-                                match e {
-                                    // If it's an error we wrapped above, unwrap it and return the original successful response instead of treating it as a failure for the caller
-                                    // This allows the circuit breaker to track 5xx responses without impacting the actual response returned to the client,
-                                    // which is important for use cases where clients want to handle 5xx responses differently but still want the circuit breaker to be aware of them.
-                                    SubgraphExecutorError::InternalServerError(succ_ress) => {
-                                        Ok(*succ_ress)
-                                    }
-                                    other_err => Err(other_err),
-                                }
-                            }
-                            Ok(Err(recloser::Error::Rejected)) => {
-                                error!(target: targets::EXECUTOR, subgraph = subgraph_name, executor = executor.executor_name(), "circuit breaker rejected");
-                                circuit_breaker_metrics.record_short_circuit(subgraph_name);
-                                Err(SubgraphExecutorError::CircuitBreakerRejected)
-                            }
-                            Ok(Ok(res)) => {
-                                circuit_breaker_metrics.record_success(subgraph_name);
-                                Ok(res)
-                            }
-                        }
+                let call = executor.execute(execution_request, timeout, plugin_req_state);
+                let result = match self.circuit_breakers_by_subgraph.get(subgraph_name) {
+                    Some(breaker) => {
+                        self.call_through_breaker(subgraph_name, &executor, breaker, call)
+                            .await
                     }
-                    None => exec_fut.await,
+                    None => call.await,
                 };
                 summary::record(|s| {
                     s.record_subgraph_call_duration(subgraph_name, call_started_at.elapsed())
@@ -580,98 +457,144 @@ impl SubgraphExecutorMap {
         };
 
         if !on_end_callbacks.is_empty() {
-            // end hooks read the response, an unread body gets read for them
-            if let Some(bytes) = execution_result.bytes.take_if(|_| unparsed) {
-                let headers = execution_result.headers.take();
-                let status = execution_result.status;
-                original = Some(bytes.clone());
-                execution_result =
-                    match SubgraphResponse::deserialize_from_bytes(bytes, scalar_paths) {
-                        Ok(parsed) => parsed,
-                        // the error keeps the subgraph's headers, like a body read right away
-                        Err(SubgraphExecutorError::ResponseDeserializationFailure(err, _)) => {
-                            return Err(SubgraphExecutorError::ResponseDeserializationFailure(
-                                err, headers,
-                            ));
-                        }
-                        Err(other) => return Err(other),
-                    };
-                execution_result.headers = headers;
-                execution_result.status = status;
-                write_back = true;
-                read_as = execution_result.body();
+            // End hooks read the response, so an unread body is read for them.
+            if let Some(bytes) = response.bytes.take_if(|_| unparsed) {
+                let (parsed, read_as) = read_body_for_hooks(response, bytes.clone(), scalar_paths)?;
+                response = parsed;
+                hook_read = Some((bytes, read_as));
             }
-            if let Some(plugin_req_state) = plugin_req_state.as_ref() {
+            if let Some(plugin_req_state) = plugin_req_state {
                 let mut end_payload = OnSubgraphExecuteEndHookPayload {
                     context: &plugin_req_state.context,
                     request_context: plugin_req_state
                         .request_context
                         .for_plugin::<hooks::OnSubgraphExecute>(),
-                    execution_result,
+                    execution_result: response,
                 };
-
                 for callback in on_end_callbacks {
                     let result = callback(end_payload);
                     end_payload = result.payload;
-                    match result.control_flow {
-                        EndControlFlow::Proceed => {
-                            // continue to next callback
-                        }
-                        EndControlFlow::EndWithResponse(response) => {
-                            end_payload.execution_result = response;
-                        }
+                    if let EndControlFlow::EndWithResponse(replacement) = result.control_flow {
+                        end_payload.execution_result = replacement;
                     }
                 }
-
-                // Give the ownership back to variables
-                execution_result = end_payload.execution_result;
+                response = end_payload.execution_result;
             }
         }
 
+        let written_back = plugin_built_response || hook_read.is_some();
         if tracing::enabled!(target: targets::EXECUTOR, tracing::Level::DEBUG) {
-            // a body read later has its errors and data still in the bytes; one the end hooks
-            // read is in the result, as they left it
-            let unread = execution_result
-                .bytes
-                .as_deref()
-                .filter(|_| unparsed && !write_back && execution_result.errors.is_none());
-            let (error_count, has_data) = match unread {
-                Some(body) => (
-                    sonic_rs::get(body, &["errors"])
-                        .ok()
-                        .and_then(|e| {
-                            sonic_rs::from_str::<Vec<serde::de::IgnoredAny>>(e.as_raw_str()).ok()
-                        })
-                        .map(|e| e.len())
-                        .unwrap_or(0),
-                    sonic_rs::get(body, &["data"]).is_ok_and(|d| !d.is_null()),
-                ),
-                None => (
-                    execution_result.errors.as_ref().map_or(0, |e| e.len()),
-                    !execution_result.data.is_null(),
-                ),
-            };
-            debug!(target: targets::EXECUTOR,
-              subgraph = subgraph_name,
-              executor = executor.executor_name(),
-              error_count,
-              partial_response = error_count > 0 && has_data,
-              http_status = execution_result.status.map(|s| s.as_u16()).unwrap_or(0),
-              "subgraph execution completed"
+            log_completion(
+                subgraph_name,
+                executor.executor_name(),
+                &response,
+                unparsed && !written_back,
             );
         }
 
-        // an executor's own answer may have no body either (a custom one built from `data`)
-        if unparsed && (write_back || execution_result.bytes.is_none()) {
-            // a body the hooks left as read goes on as it came; one they changed is written
-            // back, its custom scalars as sent (read with their paths)
-            let body = execution_result.body();
-            execution_result = match original.filter(|_| body == read_as) {
-                Some(original) => execution_result.with_body(original),
-                None => execution_result.with_body(body.into()),
+        // An executor's own answer may have no body either (a custom one built from `data`).
+        if unparsed && (written_back || response.bytes.is_none()) {
+            // A body the hooks left as read goes on as it came; a changed one is written back,
+            // its custom scalars as sent (they were read with their paths).
+            let body = response.body();
+            response = match hook_read.filter(|(_, read_as)| body == *read_as) {
+                Some((original, _)) => response.with_body(original),
+                None => response.with_body(body.into()),
             };
         }
-        Ok(execution_result)
+        Ok(response)
+    }
+
+    /// Runs `call` through the subgraph's circuit breaker.
+    ///
+    /// Responses with a configured failure status (default 500, 502, 503, 504) or a malformed
+    /// body count as failures for the breaker, but the caller still gets that response: it is
+    /// wrapped in `InternalServerError` on the way in and unwrapped on the way out.
+    async fn call_through_breaker(
+        &self,
+        subgraph_name: &str,
+        executor: &SubgraphExecutorBoxedArc,
+        breaker: &SubgraphCircuitBreaker,
+        call: impl Future<Output = Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        let error_status_codes = &breaker.error_status_codes;
+        let call = call.map(move |result| match result {
+            Ok(response) if is_breaker_failure(&response, error_status_codes) => {
+                Err(SubgraphExecutorError::InternalServerError(response.into()))
+            }
+            other => other,
+        });
+        let metrics = &self.telemetry_context.metrics.circuit_breaker;
+        match call_unless_slot_timeout(&breaker.recloser, call).await {
+            Err(slot_timeout) => Err(slot_timeout),
+            // The breaker counts a permitted call that errored as a failure, whether or not
+            // the caller gets the original response back.
+            Ok(Err(recloser::Error::Inner(err))) => {
+                metrics.record_failure(subgraph_name);
+                match err {
+                    SubgraphExecutorError::InternalServerError(response) => Ok(*response),
+                    other => Err(other),
+                }
+            }
+            Ok(Err(recloser::Error::Rejected)) => {
+                error!(target: targets::EXECUTOR, subgraph = subgraph_name, executor = executor.executor_name(), "circuit breaker rejected");
+                metrics.record_short_circuit(subgraph_name);
+                Err(SubgraphExecutorError::CircuitBreakerRejected)
+            }
+            Ok(Ok(response)) => {
+                metrics.record_success(subgraph_name);
+                Ok(response)
+            }
+        }
+    }
+
+    /// The executor a query or mutation should use instead of HTTP for a WebSocket subgraph,
+    /// if any.
+    fn route_websocket(
+        &self,
+        subgraph_name: &str,
+        endpoint_url: &str,
+        fingerprint: Option<ConnectionFingerprint>,
+    ) -> Result<Option<SubgraphExecutorBoxedArc>, SubgraphExecutorError> {
+        let subscriptions = &self.config.subscriptions;
+        if subscriptions.get_protocol_for_subgraph(subgraph_name) != SubscriptionProtocol::WebSocket
+        {
+            return Ok(None);
+        }
+
+        let shaping = &self.config.traffic_shaping;
+        match shaping.websocket_execute_mode(subgraph_name) {
+            WebSocketExecuteMode::ReuseExisting
+                if shaping.websocket_reuse_connections(subgraph_name) =>
+            {
+                // Reuse needs the fingerprint the subscription used to initialize the pool
+                // entry. No fingerprint, no entry, or an entry still connecting is an
+                // immediate HTTP fallback.
+                let pooled = fingerprint.and_then(|fingerprint| {
+                    let target = self
+                        .websocket_targets_by_subgraph
+                        .get(subgraph_name)?
+                        .get(endpoint_url)?
+                        .clone();
+                    self.websocket_pool
+                        .get_initialized(&WebSocketConnectionId::new(target, fingerprint))
+                });
+                self.telemetry_context
+                    .metrics
+                    .websocket_pool
+                    .record_connection_lookup(subgraph_name, pooled.is_some());
+                Ok(pooled.map(|pooled| {
+                    Arc::new(Box::new(pooled) as Box<dyn SubgraphExecutor + Send + Sync>)
+                }))
+            }
+            WebSocketExecuteMode::Websocket => {
+                // Requires ntex. Keep the protocol and mode checks in sync
+                // with `reject_websocket_execution` in `schema_state.rs`.
+                self.get_or_create_subscription_executor(subgraph_name, endpoint_url)
+                    .map(Some)
+            }
+            WebSocketExecuteMode::Http | WebSocketExecuteMode::ReuseExisting => Ok(None),
+        }
     }
 
     pub async fn subscribe<'exec>(
@@ -1214,6 +1137,123 @@ impl SubgraphExecutorMap {
 
         Ok(())
     }
+}
+
+/// Rejects (in `Enforce` mode) or warns about (in `Measure` mode) a subgraph fetch whose
+/// estimated cost exceeds the subgraph's budget.
+fn check_subgraph_budget(
+    subgraph_name: &str,
+    demand_control: &DemandControlExecutionContext,
+) -> Result<(), SubgraphExecutorError> {
+    let Some(subgraph_max_cost) = demand_control
+        .subgraphs
+        .blocked_subgraphs
+        .get(subgraph_name)
+    else {
+        return Ok(());
+    };
+    let estimated_cost = demand_control
+        .evaluation
+        .estimated_cost_for_subgraph(subgraph_name);
+
+    match demand_control.subgraphs.enforcement_mode {
+        DemandControlMode::Enforce => {
+            tracing::warn!(
+                target: targets::DEMAND_CONTROL,
+                subgraph = subgraph_name,
+                estimated_cost,
+                subgraph_max_cost = *subgraph_max_cost,
+                "skipping subgraph fetch: estimated cost exceeds subgraph budget"
+            );
+            Err(SubgraphExecutorError::CostEstimatedTooExpensive)
+        }
+        DemandControlMode::Measure => {
+            tracing::warn!(
+                target: targets::DEMAND_CONTROL,
+                subgraph = subgraph_name,
+                estimated_cost,
+                subgraph_max_cost = *subgraph_max_cost,
+                "subgraph budget exceeded: estimated cost exceeds subgraph budget (not enforced)"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Whether the circuit breaker should count a successful call as a failure: a configured
+/// error status, or a body that isn't a GraphQL response (reading it later would fail).
+fn is_breaker_failure(
+    response: &SubgraphResponse<'_>,
+    error_status_codes: &[StatusCodeMatcher],
+) -> bool {
+    let malformed = response.errors.is_none()
+        && response
+            .bytes
+            .as_deref()
+            .is_some_and(|body| body_has_errors(body).is_none());
+    malformed
+        || response
+            .status
+            .is_some_and(|status| error_status_codes.iter().any(|m| m.matches(status)))
+}
+
+/// Reads the unread `bytes` of `response` for the end hooks, keeping its headers and status.
+/// Returns the read response and how its body reads when written back, to tell later whether
+/// the hooks changed it. A read failure keeps the subgraph's headers.
+fn read_body_for_hooks(
+    response: SubgraphResponse<'_>,
+    bytes: Bytes,
+    scalar_paths: Option<&CustomScalarPaths>,
+) -> Result<(SubgraphResponse<'static>, Vec<u8>), SubgraphExecutorError> {
+    let SubgraphResponse {
+        headers, status, ..
+    } = response;
+    let mut parsed =
+        SubgraphResponse::deserialize_from_bytes(bytes, scalar_paths).map_err(|err| match err {
+            SubgraphExecutorError::ResponseDeserializationFailure(err, _) => {
+                SubgraphExecutorError::ResponseDeserializationFailure(err, headers.clone())
+            }
+            other => other,
+        })?;
+    parsed.headers = headers;
+    parsed.status = status;
+    let read_as = parsed.body();
+    Ok((parsed, read_as))
+}
+
+/// Logs the outcome of a subgraph call. With `maybe_unread`, a body still unread has its
+/// errors and data counted from the bytes; one the hooks read is counted as they left it.
+fn log_completion(
+    subgraph_name: &str,
+    executor_name: &str,
+    response: &SubgraphResponse<'_>,
+    maybe_unread: bool,
+) {
+    let unread = response
+        .bytes
+        .as_deref()
+        .filter(|_| maybe_unread && response.errors.is_none());
+    let (error_count, has_data) = match unread {
+        Some(body) => (
+            sonic_rs::get(body, &["errors"])
+                .ok()
+                .and_then(|e| sonic_rs::from_str::<Vec<serde::de::IgnoredAny>>(e.as_raw_str()).ok())
+                .map_or(0, |e| e.len()),
+            sonic_rs::get(body, &["data"]).is_ok_and(|d| !d.is_null()),
+        ),
+        None => (
+            response.errors.as_ref().map_or(0, |e| e.len()),
+            !response.data.is_null(),
+        ),
+    };
+    debug!(target: targets::EXECUTOR,
+      subgraph = subgraph_name,
+      executor = executor_name,
+      error_count,
+      partial_response = error_count > 0 && has_data,
+      http_status = response.status.map_or(0, |s| s.as_u16()),
+      "subgraph execution completed"
+    );
 }
 
 /// Resolves a timeout DurationOrProgram to a concrete Duration.

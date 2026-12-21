@@ -67,7 +67,7 @@ impl<'a> SchemaView<'a> {
             })
     }
 
-    // ponytail: a scan over every type, a name map if plugins call it per request
+    /// Looks up a type by scanning the schema.
     pub fn get_type(&self, name: &str) -> Option<TypeRef<'a>> {
         self.types().find(|ty| ty.name() == name)
     }

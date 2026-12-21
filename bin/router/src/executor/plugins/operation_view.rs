@@ -342,7 +342,6 @@ impl<'a> FieldRef<'a> {
 pub struct Fields<'a> {
     ctx: Ctx<'a>,
     /// A level per fragment we're in
-    // ponytail: one small Vec per iterator, a fixed-size stack if a profile shows it
     stack: Vec<Frame<'a>>,
 }
 

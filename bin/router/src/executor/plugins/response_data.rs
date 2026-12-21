@@ -255,7 +255,7 @@ fn build_patch_tree(patches: &Patches) -> Option<Patch> {
 }
 
 /// The last change at `path`
-// ponytail: a scan per read, a map by path if plugins ever make thousands of changes
+// Plugins typically edit only a few paths.
 fn latest_change_at<'a>(patches: &'a Patches, path: &[PatchKey]) -> Option<&'a Change> {
     patches
         .iter()
@@ -765,8 +765,7 @@ impl<'a> ValueMut<'a> {
     /// Sets the value to `value`. Only scalars and enums can be set: a scalar to anything but
     /// an object or a list (a custom scalar to any JSON), an enum to one of its values. `null`
     /// works like [`set_null`](Self::set_null).
-    // ponytail: a scalar's own type (Int, String, ...) isn't checked, the writer's layout
-    // doesn't keep it
+    /// The response layout omits scalar names, so this cannot validate individual scalar types.
     pub fn set<T: Serialize>(&mut self, value: T) -> Result<(), DataEditError> {
         let e = self.val.e;
         if e.kind == EntryKind::Typename || matches!(self.val.cell, Cell::Missing) {

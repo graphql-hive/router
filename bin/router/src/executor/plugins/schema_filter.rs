@@ -151,8 +151,7 @@ fn apply(document: &mut Document<'_>, removed: &Removed<'_>) {
 
 /// Removes references to types that aren't there, and types that end up empty, until
 /// nothing changes
-// ponytail: field sets in `@join__field(requires:/provides:)` and `@key` aren't checked; a
-// filter that removes a field one of them names makes the supergraph fail to build
+// Removing a field referenced by @key, @requires or @provides can invalidate the schema.
 fn prune_dangling(document: &mut Document<'_>) {
     let query = document.root_type("query", "Query");
     loop {
