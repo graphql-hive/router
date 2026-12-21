@@ -68,14 +68,14 @@ where
         + Send
         + 'static,
 {
-    let runtime = &sub.supergraph.runtime;
+    let runtime = &sub.inputs.supergraph.runtime;
     let mut body = sub.request.clone();
-    if let Some(members) = &sub.request_extensions {
+    if let Some(members) = &sub.inputs.request_extensions {
         with_extensions(&mut body, members);
     }
-    let sg: Box<str> = (0..sub.program.requests.len() as u32)
-        .find(|&i| sub.program.is_subscription(i))
-        .map(|i| sub.program.requests[i as usize].sg_name.clone())
+    let sg: Box<str> = (0..sub.inputs.program.requests.len() as u32)
+        .find(|&i| sub.inputs.program.is_subscription(i))
+        .map(|i| sub.inputs.program.requests[i as usize].sg_name.clone())
         .unwrap_or_default();
     let context = || LazyPlanContext {
         subgraph_name: || Some(sg.to_string()),
@@ -85,7 +85,7 @@ where
     modify_subgraph_request_headers(&runtime.headers_plan, &sg, client_request, &mut headers)
         .with_plan_context(context())?;
     // the events' custom scalars keep their JSON as the subgraph wrote it, like a query's
-    let custom_scalar_paths = subscription_scalar_paths(&sub.supergraph, &sub.request);
+    let custom_scalar_paths = subscription_scalar_paths(&sub.inputs.supergraph, &sub.request);
     let request = SubgraphExecutionRequest {
         query: "",
         document_name_write_pos: 0,
@@ -96,7 +96,7 @@ where
         raw_variable_values: None,
         extensions: None,
         custom_scalar_paths: custom_scalar_paths.as_ref(),
-        connection_fingerprint: sub.connection_fingerprint,
+        connection_fingerprint: sub.inputs.connection_fingerprint,
         query_hash: None,
         is_query: false,
         body: Some(body),
@@ -113,7 +113,7 @@ where
     let stream_sg = sg.clone();
 
     let body = Box::pin(async_stream::stream! {
-        let masking = sub.supergraph.runtime.error_masking.as_ref().as_ref();
+        let masking = sub.inputs.supergraph.runtime.error_masking.as_ref().as_ref();
         let failure = |error: GraphQLError| {
             let mut error = error;
             if let Some(masking) = masking {
@@ -121,13 +121,14 @@ where
             }
             FailedExecutionResult { errors: vec![error] }.serialize()
         };
-        let fast = &sub.supergraph.snapshot.schemas().fast_planner;
+        let fast = &sub.inputs.supergraph.snapshot.schemas().fast_planner;
         let recorder = sub
+            .inputs
             .shared_state
             .telemetry_context
             .metrics
             .graphql
-            .error_recorder(Some(sub.supergraph.snapshot.name.clone()));
+            .error_recorder(Some(sub.inputs.supergraph.snapshot.name.clone()));
         let mut recorded = super::RecordedErrors::default();
         while let Some(event) = events.next().await {
             let event = match event.with_plan_context(LazyPlanContext {
@@ -146,8 +147,8 @@ where
                 let mut body = b"{\"data\":null".to_vec();
                 let errors: Vec<GraphQLError> = event.errors.unwrap_or_default();
                 // recorded as the subgraph sent them, masked after
-                record_found_errors(&sub.operation_span, recorder.as_ref(), &sub.errors, &mut recorded);
-                record_found_errors(&sub.operation_span, recorder.as_ref(), &errors, &mut recorded);
+                record_found_errors(&sub.inputs.operation_span, recorder.as_ref(), &sub.errors, &mut recorded);
+                record_found_errors(&sub.inputs.operation_span, recorder.as_ref(), &errors, &mut recorded);
                 if !errors.is_empty() || !sub.errors.is_empty() {
                     body.extend_from_slice(b",\"errors\":[");
                     // the request's own errors first, already masked
@@ -167,38 +168,39 @@ where
                 }
                 body.push(b'}');
                 // its cost too: nothing fetched, the root fields' own by the response shape
-                if let Some(dc) = sub.demand_control.as_deref() {
+                if let Some(dc) = sub.inputs.demand_control.as_deref() {
                     let actual = match dc.actual.cost_plan.as_ref() {
                         CompiledActualCostPlan::ByResponseShape(plan) => {
                             estimate_actual_response_shape_cost_with_compiled_plan(
                                 plan,
                                 &Value::Null,
-                                &sub.variable_payload.variables_map,
+                                &sub.inputs.variable_payload.variables_map,
                                 &dc.actual.supergraph.schemas().supergraph_state,
                             )
                         }
                         _ => 0,
                     };
-                    dc.report_telemetry(actual, owned_request.operation_name(), &sub.operation_span);
+                    dc.report_telemetry(actual, owned_request.operation_name(), &sub.inputs.operation_span);
                 }
                 yield body;
                 continue;
             }
             let client_request = owned_request.view();
             let executed = run_query_plan(
-                &sub.program,
+                &sub.inputs.program,
                 fast,
-                &sub.variables,
-                &sub.supergraph,
-                &sub.shared_state,
+                &sub.inputs.variables,
+                &sub.inputs.supergraph,
+                &sub.inputs.shared_state,
                 &client_request,
                 RunOptions {
-                    connection_fingerprint: sub.connection_fingerprint,
-                    request_extensions: sub.request_extensions.as_deref(),
+                    connection_fingerprint: sub.inputs.connection_fingerprint,
+                    request_extensions: sub.inputs.request_extensions.as_deref(),
                     demand_control: sub
+                        .inputs
                         .demand_control
                         .as_deref()
-                        .map(|dc| (dc, &sub.variable_payload.variables_map)),
+                        .map(|dc| (dc, &sub.inputs.variable_payload.variables_map)),
                     event: Some(&event),
                     ..Default::default()
                 },
@@ -210,14 +212,14 @@ where
                     let paths = crate::pipeline::execution::borrow_rejected_paths(&sub.rejected);
                     let trie =
                         (!paths.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&paths));
-                    if let Some(dc) = sub.demand_control.as_deref() {
+                    if let Some(dc) = sub.inputs.demand_control.as_deref() {
                         executed.run.buffers.effective_blocks.fill(NONE);
-                        let vars = &sub.variable_payload.variables_map;
+                        let vars = &sub.inputs.variable_payload.variables_map;
                         let actual = executed.actual_cost(dc, vars, trie.as_ref());
-                        dc.report_telemetry(actual, owned_request.operation_name(), &sub.operation_span);
+                        dc.report_telemetry(actual, owned_request.operation_name(), &sub.inputs.operation_span);
                     }
                     // the run's errors are recorded as found, then masked
-                    let span = &sub.operation_span;
+                    let span = &sub.inputs.operation_span;
                     record_found_errors(span, recorder.as_ref(), &sub.errors, &mut recorded);
                     if executed.run.buffers.error_count > 0 {
                         let mut errors = crate::pipeline::execution::run_errors(&executed.run);

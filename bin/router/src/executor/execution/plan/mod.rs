@@ -537,8 +537,9 @@ pub(crate) type Progress<'a, 'p> = dyn FnMut(
     + Send
     + 'a;
 
-/// What an incremental (`@defer`) response runs with, owned by its stream
-pub(crate) struct DeferRun {
+/// What a run that outlives the request handler starts from: a subscription's events, or the
+/// later parts of a response with `@defer`
+pub(crate) struct RunInputs {
     pub(crate) program: Arc<ExecutionProgram>,
     pub(crate) supergraph: SelectedSupergraph,
     pub(crate) shared_state: Arc<RouterSharedState>,
@@ -546,33 +547,35 @@ pub(crate) struct DeferRun {
     pub(crate) variables: Vec<u8>,
     pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
     pub(crate) request_extensions: Option<Vec<u8>>,
+    /// `graphql.operation`. It stays open until the last part or event, like `graphql.execute`,
+    /// and their errors go on it.
+    pub(crate) operation_span: GraphQLOperationSpan,
+    /// The fetches follow the subgraph budgets, and the actual cost is reported
+    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
+    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
+}
+
+/// What an incremental (`@defer`) response runs with, owned by its stream
+pub(crate) struct DeferRun {
+    pub(crate) inputs: RunInputs,
     pub(crate) query_plan: Option<Vec<u8>>,
     pub(crate) format: IncrementalFormat,
     /// When the request times out: the parts still pending then fail
     pub(crate) deadline: Option<std::time::Instant>,
-    /// Errors from before the run (authorization's), masked
+    /// Errors from before the run (authorization's and the plugins' filters'). They're masked
+    /// as they go out.
     pub(crate) errors: Vec<GraphQLError>,
     /// The fields those errors are for, written as null whatever the run has
     pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedPathSegment>>,
     pub(crate) response_header_sink: ResponseHeaderSink,
     pub(crate) plugins: Option<crate::pipeline::execution::DeferredHookContext>,
-    /// `graphql.operation`, kept open until the last part like `graphql.execute`
-    pub(crate) operation_span: GraphQLOperationSpan,
-    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
-    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
     /// The root fields the router answers itself, see `OperationRun::answer_root`
     pub(crate) local: Option<Bytes>,
 }
 
 /// What a subscription needs to run the plan for each event, owned by the event stream
 pub(crate) struct SubscriptionRun<F> {
-    pub(crate) program: Arc<ExecutionProgram>,
-    pub(crate) supergraph: SelectedSupergraph,
-    pub(crate) shared_state: Arc<RouterSharedState>,
-    /// The coerced variables, as JSON
-    pub(crate) variables: Vec<u8>,
-    pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
-    pub(crate) request_extensions: Option<Vec<u8>>,
+    pub(crate) inputs: RunInputs,
     /// The subscription's request body, from [`subscription_request`]
     pub(crate) request: Vec<u8>,
     /// Writes the response of one event, with the trie of `rejected`
@@ -581,9 +584,4 @@ pub(crate) struct SubscriptionRun<F> {
     pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedPathSegment>>,
     /// What authorization and the plugins' filters left out, masked: every event has them
     pub(crate) errors: Vec<GraphQLError>,
-    /// The events' errors go on it
-    pub(crate) operation_span: GraphQLOperationSpan,
-    /// Each event's fetches follow the subgraph budgets, and its actual cost is reported
-    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
-    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
 }

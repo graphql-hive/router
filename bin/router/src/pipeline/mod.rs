@@ -4,10 +4,7 @@ use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError,
 };
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::query_planner::{
-    fast::PlanningInput, state::supergraph_state::OperationKind,
-    utils::cancellation::CancellationToken,
-};
+use crate::query_planner::{fast::PlanningInput, utils::cancellation::CancellationToken};
 use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
     logging::{summary, targets},
@@ -70,7 +67,7 @@ use crate::{
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
             execute_plan, expose_mode, ClientOperation, DeferDelivery, ExposeQueryPlanMode,
-            ExposedPlan, PlannedRequest, RejectedPathSegment,
+            ExposedPlan, PlannedRequest, Rejected, RejectedPathSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -437,11 +434,7 @@ pub async fn execute_planned_request<'exec>(
         headers,
         operation: OperationDetails {
             name: normalize_payload.op().name,
-            kind: match normalize_payload.operation_kind {
-                OperationKind::Query => "query",
-                OperationKind::Mutation => "mutation",
-                OperationKind::Subscription => "subscription",
-            },
+            kind: normalize_payload.operation_kind.as_str(),
             query: graphql_params.get_query()?,
         },
         jwt: jwt_request_details.into(),
@@ -624,26 +617,6 @@ fn materialize_shared_response_headers(
     Arc::new(response.headers().clone())
 }
 
-type Rejected = (Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>);
-
-/// Authorization's rejections first, then the plugins'
-fn merge_rejected(
-    unauthorized: Option<Rejected>,
-    plugin_filtered: Option<Rejected>,
-) -> Option<Rejected> {
-    match (unauthorized, plugin_filtered) {
-        (None, None) => None,
-        (a, b) => {
-            let (mut paths, mut errors) = a.unwrap_or_default();
-            if let Some((more_paths, more_errors)) = b {
-                paths.extend(more_paths);
-                errors.extend(more_errors);
-            }
-            Some((paths, errors))
-        }
-    }
-}
-
 /// What a coprocessor that ended the operation at the analysis stage answers with
 fn coprocessor_early_output(
     response: &ntex::web::HttpResponse,
@@ -795,28 +768,34 @@ pub async fn execute_pipeline<'exec>(
                 .iter()
                 .map(|path| path.iter().map(RejectedPathSegment::from).collect())
                 .collect();
-            plugin_filtered = Some((paths, filtered.errors));
+            plugin_filtered = Some(Rejected {
+                paths,
+                errors: filtered.errors,
+            });
         }
     }
 
     // after the analysis stage, so the `@policy` decisions and the authentication state a
     // coprocessor or a plugin set are in
-    let unauthorized = authorize(
+    let mut unauthorized = None;
+    if let Some(output) = authorize(
         shared_state.router_config,
         normalize_payload,
         &supergraph.runtime.authorization,
         &supergraph.snapshot.schemas().metadata,
         &variable_payload,
         request_context,
-    )?;
-    let unauthorized = unauthorized.and_then(|(paths, errors, fields)| {
-        rejected_fields.extend(fields);
+    )? {
+        rejected_fields.extend(output.rejected_fields);
         rejected_fields.sort_unstable();
         rejected_fields.dedup();
-        // only skipped fields left out of the plan: nothing for the writer
-        (!errors.is_empty() || !paths.is_empty()).then_some((paths, errors))
-    });
-    let rejected = merge_rejected(unauthorized, plugin_filtered);
+        // When authorization only took out fields this request skips anyway, they're left
+        // out of the plan and the writer has nothing to do.
+        if !output.rejected.is_empty() {
+            unauthorized = Some(output.rejected);
+        }
+    }
+    let rejected = Rejected::merge(unauthorized, plugin_filtered);
 
     let planner_rejected = normalize_payload.remap_rejected_fields(&rejected_fields);
     // what the plan is made from, for the cached program and the plan shown to the client
@@ -919,6 +898,7 @@ pub async fn execute_pipeline<'exec>(
         exposed_plan,
         plugin_req_state,
         client_operation,
+        operation_kind: normalize_payload.operation_kind.clone(),
         rejected,
         demand_control,
         defer,
@@ -985,13 +965,18 @@ pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
     hash_graphql_variables(extensions)
 }
 
-/// The paths this request may not see, with their errors, or the request turned down in reject
-/// mode. `None` when authorization lets all of it through.
-/// The written fields it goes without everywhere (`OperationFilterOutput::rejected_fields`) go
-/// to the planner and the plan cache key: they're all the planner leaves out, so a denied
-/// non-null field takes its nulled parent out of the requests too.
-type AuthorizeOutput = (Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>, Vec<u32>);
+/// What authorization takes out of a request it lets through
+struct AuthorizeOutput {
+    /// The paths the request may not see, with their errors
+    rejected: Rejected,
+    /// The fields the request goes without everywhere (`OperationFilterOutput::rejected_fields`).
+    /// They go to the planner and the plan cache key. The planner leaves out exactly these, so a
+    /// denied non-null field takes its nulled parent out of the subgraph requests too.
+    rejected_fields: Vec<u32>,
+}
 
+/// What authorization takes out of the request. It's `None` when authorization lets all of it
+/// through, and an error when it turns the request down in reject mode.
 fn authorize(
     router_config: &crate::config::HiveRouterConfig,
     normalize_payload: &GraphQLNormalizationPayload,
@@ -1055,7 +1040,13 @@ fn authorize(
         .iter()
         .map(|path| path.iter().map(RejectedPathSegment::from).collect())
         .collect();
-    Ok(Some((paths, output.errors, output.rejected_fields)))
+    Ok(Some(AuthorizeOutput {
+        rejected: Rejected {
+            paths,
+            errors: output.errors,
+        },
+        rejected_fields: output.rejected_fields,
+    }))
 }
 
 #[cfg(test)]

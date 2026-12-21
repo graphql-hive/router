@@ -15,7 +15,7 @@ pub(crate) async fn defer_query_plan(
     let owned_request = OwnedClientRequest::capture(client_request);
     let error_count = Arc::new(AtomicUsize::new(0));
     let counted = error_count.clone();
-    let d_operation_span = d.operation_span.span.clone();
+    let d_operation_span = d.inputs.operation_span.span.clone();
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Result<PartsHead, PipelineError>>();
     let part = |body| PartsHead {
         body,
@@ -30,8 +30,8 @@ pub(crate) async fn defer_query_plan(
     let run = async move {
         let client_request = owned_request.view();
         let operation_name = owned_request.operation_name();
-        let fast = &d.supergraph.snapshot.schemas().fast_planner;
-        let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
+        let fast = &d.inputs.supergraph.snapshot.schemas().fast_planner;
+        let masking = d.inputs.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
         // the fields to write as null, borrowed by the plugins' views too
         let segments = crate::pipeline::execution::borrow_rejected_paths(&d.rejected);
@@ -41,13 +41,13 @@ pub(crate) async fn defer_query_plan(
         let plugin_state = d.plugins.as_ref().map(|p| p.state.borrow());
         let mut errors = d.errors;
         let mut started = None;
-        let mut dedupe = !d.program.mutation;
+        let mut dedupe = !d.inputs.program.mutation;
         if let (Some(p), Some(state)) = (d.plugins.as_ref(), plugin_state.as_ref()) {
             let start = crate::pipeline::execution::start_payload(
                 state,
                 &p.operation,
                 &p.variables,
-                &d.supergraph,
+                &d.inputs.supergraph,
                 p.estimate,
                 std::mem::take(&mut errors),
             );
@@ -68,24 +68,30 @@ pub(crate) async fn defer_query_plan(
         let mut early = None;
         // Record each batch when it's collected, before plugins edit it.
         let recorder = d
+            .inputs
             .shared_state
             .telemetry_context
             .metrics
             .graphql
-            .error_recorder(Some(d.supergraph.snapshot.name.clone()));
+            .error_recorder(Some(d.inputs.supergraph.snapshot.name.clone()));
         // the errors recorded so far
         let recorded = std::sync::Mutex::new(RecordedErrors::default());
         let record = |errors: &[GraphQLError]| {
             let mut recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
-            record_found_errors(&d.operation_span, recorder.as_ref(), errors, &mut recorded);
+            record_found_errors(
+                &d.inputs.operation_span,
+                recorder.as_ref(),
+                errors,
+                &mut recorded,
+            );
         };
         let rejected = trie.as_ref();
         let errors_before = !errors.is_empty();
-        let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
+        let mut incremental = Incremental::new(d.format, d.inputs.program.blocks.len(), errors);
         incremental.rejected = rejected;
         incremental.masking = masking;
         incremental.record = Some(&record);
-        let extensions_plan = &*d.shared_state.extensions_plan;
+        let extensions_plan = &*d.inputs.shared_state.extensions_plan;
         let query_plan = d.query_plan.as_deref();
         let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
             let mut merged = merged_extensions(extensions_plan, bodies);
@@ -98,7 +104,7 @@ pub(crate) async fn defer_query_plan(
         let mut payloads = Vec::new();
         // the actual cost known so far, for a run the deadline stops: the subgraphs' as they
         // answer, the response shape's when the primary part goes out
-        let by_subgraph = d.demand_control.as_deref().is_some_and(|dc| {
+        let by_subgraph = d.inputs.demand_control.as_deref().is_some_and(|dc| {
             !matches!(
                 dc.actual.cost_plan.as_ref(),
                 CompiledActualCostPlan::ByResponseShape(_)
@@ -123,8 +129,8 @@ pub(crate) async fn defer_query_plan(
                 return Poll::Pending;
             }
             let expose = |run: &OperationRun, headers: &mut ResponseHeaderAggregator| {
-                let dc = d.demand_control.as_deref()?;
-                let vars = &d.variable_payload.variables_map;
+                let dc = d.inputs.demand_control.as_deref()?;
+                let vars = &d.inputs.variable_payload.variables_map;
                 let actual = actual_cost(run, cost, dc, vars, rejected);
                 cost_so_far.store(actual, std::sync::atomic::Ordering::Relaxed);
                 dc.apply_expose_headers(headers, actual);
@@ -209,20 +215,21 @@ pub(crate) async fn defer_query_plan(
             Poll::Ready(done)
         });
         let executed = run_query_plan(
-            &d.program,
+            &d.inputs.program,
             fast,
-            &d.variables,
-            &d.supergraph,
-            &d.shared_state,
+            &d.inputs.variables,
+            &d.inputs.supergraph,
+            &d.inputs.shared_state,
             &client_request,
             RunOptions {
-                connection_fingerprint: d.connection_fingerprint,
-                request_extensions: d.request_extensions.as_deref(),
+                connection_fingerprint: d.inputs.connection_fingerprint,
+                request_extensions: d.inputs.request_extensions.as_deref(),
                 plugin_req_state: plugin_state.as_ref(),
                 demand_control: d
+                    .inputs
                     .demand_control
                     .as_deref()
-                    .map(|dc| (dc, &d.variable_payload.variables_map)),
+                    .map(|dc| (dc, &d.inputs.variable_payload.variables_map)),
                 progress: Some(&mut progress),
                 dedupe,
                 errors_before,
@@ -259,16 +266,15 @@ pub(crate) async fn defer_query_plan(
                     );
                     // `on_graphql_error`, then masking, as for any part's errors
                     let mut on_error = |errors: Vec<GraphQLError>| match plugin_state.as_ref() {
-                        Some(state) => {
-                            crate::pipeline::execution::plugin_errors(state, None, errors).0
-                        }
+                        Some(state) => crate::pipeline::execution::plugin_errors(state, errors).0,
                         None => errors,
                     };
                     // The run was cancelled. Rebuild the selection on demand
                     // to check the paths returned by the hook.
-                    let selection = || OperationRun::new(&d.program, fast.schema(), &d.variables);
+                    let selection =
+                        || OperationRun::new(&d.inputs.program, fast.schema(), &d.inputs.variables);
                     if let Some(body) =
-                        incremental.fail_pending(&d.program, selection, error, &mut on_error)
+                        incremental.fail_pending(&d.inputs.program, selection, error, &mut on_error)
                     {
                         counted.store(
                             incremental.error_count,
@@ -276,11 +282,11 @@ pub(crate) async fn defer_query_plan(
                         );
                         let _ = tx.unbounded_send(Ok(part(body)));
                     }
-                    if let Some(dc) = d.demand_control.as_deref() {
+                    if let Some(dc) = d.inputs.demand_control.as_deref() {
                         dc.report_telemetry(
                             cost_so_far.load(std::sync::atomic::Ordering::Relaxed),
                             operation_name,
-                            &d.operation_span,
+                            &d.inputs.operation_span,
                         );
                     }
                     return;
@@ -297,13 +303,14 @@ pub(crate) async fn defer_query_plan(
             }
         };
         // the cost of every part, for the telemetry
-        if let Some(dc) = d.demand_control.as_deref() {
+        if let Some(dc) = d.inputs.demand_control.as_deref() {
             executed.run.buffers.effective_blocks.fill(NONE);
             // the deferred fields' conditions were false for the primary part
             let buffers = &mut executed.run.buffers;
             buffers.cond_ok.copy_from_slice(&buffers.cond_vars);
-            let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, rejected);
-            dc.report_telemetry(actual, operation_name, &d.operation_span);
+            let actual =
+                executed.actual_cost(dc, &d.inputs.variable_payload.variables_map, rejected);
+            dc.report_telemetry(actual, operation_name, &d.inputs.operation_span);
         }
     };
     // the execute span stays open until the last part's fetches are done
