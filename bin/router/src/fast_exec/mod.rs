@@ -1,4 +1,5 @@
-//! Runs the planner's plans: subgraph bodies to client bytes without value trees.
+//! Builds the execution program, what the executor runs a plan from: subgraph bodies to client
+//! bytes without value trees.
 //! See `docs/design/new-pipeline.md`.
 
 pub mod program;

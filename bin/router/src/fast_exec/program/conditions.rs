@@ -116,7 +116,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         // not declared: never true
         self.vars.push(Var {
             name: name.into(),
-            json_key: format!("\"{name}\":").into_bytes().into(),
+            json_key: json_key(name),
             default_bool: None,
             none_of: None,
             defer_none: false,

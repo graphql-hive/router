@@ -96,21 +96,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
                 let mut used = Vec::new();
                 let mut name = String::new();
-                let mut var_key = Vec::new();
                 for (a, alias) in r.aliases.iter().enumerate() {
                     let class = self.final_class(entity_classes[i][a]);
                     name.clear();
-                    var_key.clear();
-                    if single {
+                    let var_key = if single {
                         name.push_str("_entities");
-                        json_string(&mut var_key, &p.reps_name());
-                        var_key.push(b':');
+                        json_key(&p.reps_name())
                     } else {
                         name.push_str("_e");
                         name.push_str(&a.to_string());
-                        json_string(&mut var_key, &p.batch_reps_name(a));
-                        var_key.push(b':');
-                    }
+                        json_key(&p.batch_reps_name(a))
+                    };
                     let reps = self.reps(&alias.fetches, class);
                     let mut paths: Vec<Path> = Vec::new();
                     for &f in &alias.fetches {
@@ -128,7 +124,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     aliases.push(Alias {
                         ctx,
                         reuse,
-                        var_key: var_key.as_slice().into(),
+                        var_key,
                         field: a as u16,
                         when: self.when(&alias.fetches),
                         affected: (!single && alias.fetches.len() == 1)
@@ -321,11 +317,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             };
             let mut sources = Vec::new();
             self.ctx_sources(&a.sel, class, on, &mut Vec::new(), &mut sources);
-            let mut json_key = Vec::new();
-            json_string(&mut json_key, &p.ctx_name(f, k));
-            json_key.push(b':');
             out.push(CtxVar {
-                json_key: json_key.into(),
+                json_key: json_key(&p.ctx_name(f, k)),
                 depth,
                 sources: sources.into(),
                 non_null: a.ty.ends_with('!'),
@@ -567,7 +560,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         out: &mut Vec<RepresentationField>,
     ) {
         let (p, s) = (self.p, self.s);
-        let fc = class;
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
             let name = s.names.name(*n);
             let args = sel.fargs.get(i).map_or("", |a| a.as_str());
@@ -576,12 +568,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 name.into()
             };
-            let mut field = Key::cell_in(&self.classes_out[fc as usize].keys, &key);
+            let mut field = Key::cell_in(&self.classes_out[class as usize].keys, &key);
             let mut alts: Vec<u16> = Vec::new();
             if args.is_empty() {
                 for &(_, tag) in p.apart_tags.iter().filter(|x| x.0 == *n) {
                     let a = Key::cell_in(
-                        &self.classes_out[fc as usize].keys,
+                        &self.classes_out[class as usize].keys,
                         &p.req_alias(name, "", tag),
                     );
                     if a != NO_FIELD {
@@ -592,28 +584,23 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             if field == NO_FIELD && !alts.is_empty() {
                 field = alts.remove(0);
             }
-            let mut out_key = Vec::new();
-            json_string(&mut out_key, name);
-            out_key.push(b':');
+            let out_key = json_key(name);
             // written already (a key and a @requires under the same field): add what's new
             // below it, `f { a }` + `f { b }` sends `f { a b }`
-            if let Some(i) = out
-                .iter()
-                .position(|f| f.json_key.as_ref() == out_key.as_slice())
-            {
+            if let Some(i) = out.iter().position(|f| f.json_key.as_ref() == &*out_key) {
                 let mut f =
                     std::mem::replace(&mut out[i], rep_field(Box::new([]), NO_FIELD, false, false));
-                self.rep_below(&mut f, sub, fc, nullable);
+                self.rep_below(&mut f, sub, class, nullable);
                 out[i] = f;
                 continue;
             }
             let typename = !sub.on.is_empty();
-            let mut f = rep_field(out_key.clone().into(), field, typename, nullable);
+            let mut f = rep_field(out_key.clone(), field, typename, nullable);
             f.fallbacks = alts
                 .iter()
-                .map(|&a| rep_field(out_key.clone().into(), a, typename, nullable))
+                .map(|&a| rep_field(out_key.clone(), a, typename, nullable))
                 .collect();
-            self.rep_below(&mut f, sub, fc, nullable);
+            self.rep_below(&mut f, sub, class, nullable);
             out.push(f);
         }
     }

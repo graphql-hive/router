@@ -67,7 +67,6 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
     let call = format!("_entities(representations:${reps}){{");
     let at = find_outside_strings(text, &call)? + call.len();
     let close = at + matching(&text[at..], b'{', b'}')?;
-    let quoted = |t: &str| format!("\"{t}\"");
     // `...on T{…}` has a space at the top: put the pieces back together
     let inner = &text[at..close];
     let mut items: Vec<&str> = Vec::new();
@@ -90,8 +89,7 @@ pub(super) fn only_types(text: &str, reps: &str, name: &[u8], all: &[&[u8]]) -> 
                 return true;
             };
             let ty = quoted(&rest[..rest.find(['{', ' ']).unwrap_or(rest.len())]);
-            let ty = ty.as_bytes();
-            name == ty || !all.contains(&ty)
+            name == &*ty || !all.contains(&&*ty)
         })
         .collect();
     let body = format!("{}{}{}", &text[..at], kept.join(" "), &text[close..]);
@@ -424,6 +422,7 @@ pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
     Some((label, var, dirs == 1))
 }
 
+/// `name` in quotes: a GraphQL name, which never needs a JSON escape
 pub(crate) fn quoted(name: &str) -> Box<[u8]> {
     let mut q = Vec::with_capacity(name.len() + 2);
     q.push(b'"');
@@ -432,7 +431,14 @@ pub(crate) fn quoted(name: &str) -> Box<[u8]> {
     q.into()
 }
 
-/// `s` as a JSON string
+/// `"name":`, the key of a JSON object member
+pub(crate) fn json_key(name: &str) -> Box<[u8]> {
+    let mut key = Vec::with_capacity(name.len() + 3);
+    json_string(&mut key, name);
+    key.push(b':');
+    key.into()
+}
+
 /// Where the first byte that needs a JSON escape is: 8 bytes at a time while none of them
 /// can be, then byte by byte.
 pub(super) fn next_escape(b: &[u8]) -> Option<usize> {
@@ -441,8 +447,8 @@ pub(super) fn next_escape(b: &[u8]) -> Option<usize> {
     // a byte of `v` is 0 => its high bit in the result (bytes above it may be false hits)
     let zero = |v: u64| v.wrapping_sub(LO) & !v & HI;
     let mut i = 0;
-    while let Some(chunk) = b.get(i..i + 8) {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap_or_default());
+    for chunk in b.as_chunks::<8>().0 {
+        let v = u64::from_le_bytes(*chunk);
         let control = v.wrapping_sub(LO * 0x20) & !v & HI;
         if control | zero(v ^ (LO * b'"' as u64)) | zero(v ^ (LO * b'\\' as u64)) != 0 {
             break;
@@ -455,6 +461,7 @@ pub(super) fn next_escape(b: &[u8]) -> Option<usize> {
         .map(|p| p + i)
 }
 
+/// Appends `s` as a JSON string
 pub fn json_string(out: &mut Vec<u8>, s: &str) {
     out.reserve(s.len() + 2);
     out.push(b'"');

@@ -225,10 +225,7 @@ pub struct Key {
 
 impl Key {
     pub(crate) fn new(name: &str, child: u32, cell: usize) -> Key {
-        let mut quoted = Vec::with_capacity(name.len() + 2);
-        quoted.push(b'"');
-        quoted.extend_from_slice(name.as_bytes());
-        quoted.push(b'"');
+        let quoted = text::quoted(name);
         let mut prefix = [0u8; 8];
         let n = quoted.len().min(8);
         prefix[..n].copy_from_slice(&quoted[..n]);
@@ -243,7 +240,7 @@ impl Key {
         }
         Key {
             quoted: quoted.len() as u16,
-            quoted_key: quoted.into(),
+            quoted_key: quoted,
             prefix: u64::from_le_bytes(prefix),
             key_colon,
             key_mask,
@@ -254,7 +251,8 @@ impl Key {
 
     /// Response keys are GraphQL names: the quotes are all there is to strip
     pub fn name(&self) -> &str {
-        std::str::from_utf8(&self.quoted_key[1..self.quoted_key.len() - 1]).unwrap_or_default()
+        std::str::from_utf8(&self.quoted_key[1..self.quoted_key.len() - 1])
+            .expect("a key is made from a str")
     }
 
     /// The cell of the key called `name` in `keys`, `NO_FIELD` when there's none. A per-type
@@ -976,7 +974,7 @@ pub(crate) struct Scratch {
     set_lists: FxMap<Vec<u32>, u32>,
     /// class of each path node, NO_CLASS until asked
     path_class: Vec<u32>,
-    walked: FxMap<(u32, u32), ()>,
+    walked: rustc_hash::FxHashSet<(u32, u32)>,
     /// final class id of each root class
     final_ids: Vec<u32>,
     cond_ids: FxMap<Vec<Atom>, u32>,
@@ -1131,7 +1129,7 @@ pub(crate) struct Builder<'a, 's, 'o> {
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     fn new(s: &'a Schema<'s>, p: &'a Plan<'s, 'o>) -> Self {
         let op = p.op;
-        let vars = op
+        let mut vars = op
             .vars
             .iter()
             .map(|&(name, def)| {
@@ -1144,15 +1142,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 });
                 Var {
                     name: name.into(),
-                    json_key: format!("\"{name}\":").into_bytes().into(),
+                    json_key: json_key(name),
                     default_bool,
                     none_of: None,
                     defer_none: false,
                 }
             })
             .collect::<Vec<_>>();
-        // the router's own, right after: the printer numbers them so
-        let mut vars = vars;
         // a `@defer(if: $v)` defers unless `$v` says false: not sent means true
         if p.has_defer_if() {
             let dirs = op.inlines.iter().map(|i| i.dirs);
@@ -1165,6 +1161,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
         }
+        // the router's own variables, right after the client's: the printer numbers them so
         for (k, atoms) in p.nones.iter().enumerate() {
             let id = |name: &str| {
                 let at = op
@@ -1177,7 +1174,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let name = crate::query_planner::planner::cond::none_var(op, k as u32);
             vars.push(Var {
                 name: name.into(),
-                json_key: format!("\"{name}\":").into_bytes().into(),
+                json_key: json_key(name),
                 default_bool: None,
                 none_of: Some(atoms.iter().map(|a| (id(a.var), a.want)).collect()),
                 defer_none: p.defer_nones[k],
@@ -1232,12 +1229,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         b.root_group = b.group(&[(op.root, 0)]);
         b
     }
-
-    // ---- store classes ----------------------------------------------------------------------
-
-    // ---- entity reuse -------------------------------------------------------------------------
-
-    // ---- requests ---------------------------------------------------------------------------
 }
 
 /// A `__schema` or `__type` field, as written

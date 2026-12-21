@@ -120,10 +120,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// class every sub-selection of the fields with that key, fragments included.
     pub(super) fn client_classes(&mut self) {
         let mut intro = Vec::new();
+        self.collect_introspection_keys(
+            self.op.root,
+            &mut intro,
+            &mut vec![false; self.op.frags.len()],
+        );
         // a fragment is walked once per pass: its keys are in already the next time
         let mut seen = vec![0u32; self.op.frags.len()];
-        self.collect_introspection_keys(self.op.root, &mut intro, &mut seen);
-        let mut pass = 1;
+        let mut pass = 0;
         let root = self.new_class();
         self.scratch.set_lists.insert(vec![self.op.root], root);
         let mut work = vec![(root, vec![self.op.root])];
@@ -178,12 +182,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The keys of the root's `__schema` and `__type` fields, fragments opened (each once:
-    /// `seen` 1 when walked)
+    /// `seen` says which were)
     pub(super) fn collect_introspection_keys(
         &self,
         set: u32,
         out: &mut Vec<u32>,
-        seen: &mut [u32],
+        seen: &mut [bool],
     ) {
         let op = self.op;
         for &sel in op.set(set) {
@@ -199,7 +203,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
                 Sel::Spread(sp) => {
                     let frag = op.spreads[sp as usize].frag;
-                    if std::mem::replace(&mut seen[frag as usize], 1) == 0 {
+                    if !std::mem::replace(&mut seen[frag as usize], true) {
                         self.collect_introspection_keys(op.frags[frag as usize].set, out, seen)
                     }
                 }
@@ -208,8 +212,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// Every (key, sub-selection set) of `set`, fragments opened, type conditions ignored.
-    /// A fragment is opened once per `pass` (`seen` has the pass it was last opened in): a
-    /// second time adds pairs `out` has already.
+    /// A fragment is opened once per `pass`, which starts at 1 (`seen` has the pass it was
+    /// last opened in, 0 never): a second time adds pairs `out` has already.
     pub(super) fn flatten(
         &mut self,
         set: u32,
@@ -323,10 +327,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.note_alias(cur, n, k);
                     self.ensure_child_class(cur, k, false);
                 }
-                KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
+                KeyStep::Exit => cur = stack.pop().expect("every exit has its enter"),
                 KeyStep::Piece(root) => {
                     // a fragment once per class it's under
-                    if self.scratch.walked.insert((root, cur), ()).is_some() {
+                    if !self.scratch.walked.insert((root, cur)) {
                         continue;
                     }
                     if let Some((_, sub)) = pieces.iter().find(|p| p.0 == root) {
