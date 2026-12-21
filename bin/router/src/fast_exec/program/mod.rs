@@ -158,7 +158,8 @@ const MAX_ATOMS: usize = 32767;
 impl ExecutionProgram {
     /// What doesn't fit the program's u16 ids and lengths (cells, key positions, key
     /// lengths, variables, layout entries), `None` when everything does. Built with `as u16`,
-    /// so a program this returns `Some` for has wrapped around and can't run.
+    /// so a program this returns `Some` for has wrapped around and can't run: `build_for`
+    /// checks it.
     pub fn too_large(&self) -> Option<&'static str> {
         // `NO_FIELD` (u16::MAX) is taken: one less than that
         let max = NO_FIELD as usize - 1;
@@ -582,12 +583,17 @@ pub struct CompileOptions {
     pub describe_reuse: bool,
 }
 
+/// An operation too large for a program: what doesn't fit its u16 ids and lengths
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramTooLarge(pub &'static str);
+
+/// The program with `@defer`, for tests and benchmarks: panics when it's too large
 pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
     let opts = CompileOptions {
         defer: true,
         ..Default::default()
     };
-    build_for(s, p, requests, opts)
+    build_for(s, p, requests, opts).expect("the operation fits a program")
 }
 
 /// `build`, with entity aliases copying entities the response already has
@@ -598,16 +604,22 @@ pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> Execution
         defer: true,
         ..Default::default()
     };
-    build_for(s, p, requests, opts)
+    build_for(s, p, requests, opts).expect("the operation fits a program")
 }
 
+/// The program of the plan `p` and its printed `requests`. Fails when the operation doesn't
+/// fit one: its ids would have wrapped around.
 pub fn build_for(
     s: &Schema,
     p: &Plan,
     requests: &[Printed],
     opts: CompileOptions,
-) -> ExecutionProgram {
-    build_inner(s, p, requests, opts).0
+) -> Result<ExecutionProgram, ProgramTooLarge> {
+    let (program, _) = build_inner(s, p, requests, opts);
+    match program.too_large() {
+        Some(what) => Err(ProgramTooLarge(what)),
+        None => Ok(program),
+    }
 }
 
 /// `build_with_reuse` without `@defer`, plus the reuse each alias got as response paths, for
@@ -616,13 +628,17 @@ pub fn build_described(
     s: &Schema,
     p: &Plan,
     requests: &[Printed],
-) -> (ExecutionProgram, Vec<DescribedReuse>) {
+) -> Result<(ExecutionProgram, Vec<DescribedReuse>), ProgramTooLarge> {
     let opts = CompileOptions {
         entity_reuse: true,
         defer: false,
         describe_reuse: true,
     };
-    build_inner(s, p, requests, opts)
+    let (program, described) = build_inner(s, p, requests, opts);
+    match program.too_large() {
+        Some(what) => Err(ProgramTooLarge(what)),
+        None => Ok((program, described)),
+    }
 }
 
 /// A step of a reuse source

@@ -171,10 +171,8 @@ impl<'s> PlannerSchemas<'s> {
                     defer: input.defer,
                     describe_reuse: false,
                 };
-                let mut program = crate::fast_exec::build_for(s, p, requests, opts);
-                if let Some(what) = program.too_large() {
-                    return Err(ProgramError::TooLarge(what));
-                }
+                let mut program = crate::fast_exec::build_for(s, p, requests, opts)
+                    .map_err(|too_large| ProgramError::TooLarge(too_large.0))?;
                 let mut masked: Vec<u32> = (p.op.fields.iter().zip(&p.op.masked))
                     .filter(|(_, &out)| out)
                     .map(|(f, _)| f.name_span.0)
@@ -277,17 +275,14 @@ impl<'s> PlannerSchemas<'s> {
         };
         self.with_plan(supergraph, &input, max_aliases, |s, p, requests, plan| {
             if !entity_reuse {
-                let mut program = crate::fast_exec::build_for(s, p, requests, Default::default());
-                if let Some(what) = program.too_large() {
-                    return Err(format!("Operation too large: {what}"));
-                }
+                let mut program =
+                    crate::fast_exec::build_for(s, p, requests, Default::default())
+                        .map_err(|too_large| format!("Operation too large: {}", too_large.0))?;
                 cap_waves(&mut program, max_aliases);
                 return Ok((plan, program));
             }
-            let (mut program, described) = crate::fast_exec::build_described(s, p, requests);
-            if let Some(what) = program.too_large() {
-                return Err(format!("Operation too large: {what}"));
-            }
+            let (mut program, described) = crate::fast_exec::build_described(s, p, requests)
+                .map_err(|too_large| format!("Operation too large: {}", too_large.0))?;
             cap_waves(&mut program, max_aliases);
             let mut node = plan.into_node();
             if let Some(node) = node.as_mut() {
