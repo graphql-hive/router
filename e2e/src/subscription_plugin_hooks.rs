@@ -1041,7 +1041,7 @@ mod subscription_plugin_hooks_e2e_tests {
     }
 
     #[ntex::test]
-    async fn query_and_subscription_on_one_websocket_each_see_their_kind() {
+    async fn query_mutation_and_subscription_on_one_websocket_each_see_their_kind() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with::<RecordCallsPlugin>(&subgraphs).await;
         let mut client = WsClient::new(router.ws().await)
@@ -1064,31 +1064,40 @@ mod subscription_plugin_hooks_e2e_tests {
             .expect("the subscription should not end")
             .expect("the event should be a response");
 
-        // a query on the same connection while the subscription runs
-        let query = client
-            .subscribe(
-                SubscribePayload {
-                    query: "{ topProducts(first: 1) { upc } }".to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .expect("Failed to send the query");
-        let responses: Vec<_> = tokio::time::timeout(WAIT, query.collect())
-            .await
-            .expect("the query should complete within 5s");
-        let response = responses[0].as_ref().expect("the query should succeed");
-        assert_eq!(
-            sonic_rs::to_string(&response.data).unwrap(),
-            r#"{"topProducts":[{"upc":"1"}]}"#
-        );
+        // a query and a mutation on the same connection while the subscription runs
+        for (query, expected) in [
+            (
+                "{ topProducts(first: 1) { upc } }",
+                r#"{"topProducts":[{"upc":"1"}]}"#,
+            ),
+            (
+                "mutation { reentryTest { ok } }",
+                r#"{"reentryTest":{"ok":true}}"#,
+            ),
+        ] {
+            let operation = client
+                .subscribe(
+                    SubscribePayload {
+                        query: query.to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("Failed to send the operation");
+            let responses: Vec<_> = tokio::time::timeout(WAIT, operation.collect())
+                .await
+                .expect("the operation should complete within 5s");
+            let response = responses[0].as_ref().expect("the operation should succeed");
+            assert_eq!(sonic_rs::to_string(&response.data).unwrap(), expected);
+        }
         drop(subscription);
 
         assert_eq!(
             *HOOK_CALLS.lock().unwrap(),
             [
                 ("reviews".to_string(), true),
+                ("products".to_string(), false),
                 ("products".to_string(), false)
             ]
         );
