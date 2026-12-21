@@ -1250,7 +1250,12 @@ impl TestRouter<Started> {
         );
         let ws_url = url.as_str().replace("http://", "ws://");
         let ws_uri = ws_url.parse::<http::Uri>().expect("Failed to parse ws url");
-        websocket_client::connect(&ws_uri, None).await
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            websocket_client::connect(&ws_uri, None),
+        )
+        .await
+        .expect("the router did not accept the websocket connection in time")
     }
 }
 

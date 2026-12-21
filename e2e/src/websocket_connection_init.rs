@@ -1033,13 +1033,13 @@ traffic_shaping:
         let cfg = ws::WsClientConfig::new()
             .set_protocols(["graphql-ws"])
             .expect("failed to set protocols");
-        let conn = ws::WsClient::new(ws_url.as_str(), cfg)
-            .connect()
-            .await
-            .expect("failed to connect")
-            .seal();
-        let (io, codec, _) = conn.into_inner();
         tokio::time::timeout(Duration::from_secs(5), async {
+            let conn = ws::WsClient::new(ws_url.as_str(), cfg)
+                .connect()
+                .await
+                .expect("failed to connect")
+                .seal();
+            let (io, codec, _) = conn.into_inner();
             let close = io.recv(&codec).await.expect("failed to read close");
             assert!(matches!(
                 close,
