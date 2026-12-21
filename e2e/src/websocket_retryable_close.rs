@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod websocket_retryable_close_e2e_tests {
-    use std::{fs, time::Duration};
+    use std::{fs, sync::Arc, time::Duration};
 
     use serde::Deserialize;
     use sonic_rs::json;
@@ -10,7 +10,8 @@ mod websocket_retryable_close_e2e_tests {
         non_listening_socket, some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
         websocket::{RawFrame, RawWebSocketClient},
         websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
-        ResponseLike, Started, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY as QUERY,
+        ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
+        REVIEW_ADDED_QUERY as QUERY,
     };
     use hive_router::{
         async_trait,
@@ -379,7 +380,7 @@ mod websocket_retryable_close_e2e_tests {
     #[ntex::test]
     async fn client_resubscribes_after_4503() {
         let subgraph = MockWebSocketSubgraph::builder()
-            .init_replies([InitReply::Close(4503), InitReply::Ack(Duration::ZERO)])
+            .init_replies([InitReply::Close(4503), InitReply::Ack])
             .events(1, StreamEnd::Complete)
             .start()
             .await;
@@ -842,9 +843,9 @@ mod websocket_retryable_close_e2e_tests {
 
     #[ntex::test]
     async fn websocket_and_sse_share_a_failing_upstream() {
-        // the slow ack keeps the upstream setting up until both clients joined it
+        let emit = Arc::new(tokio::sync::Notify::new());
         let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_millis(500)))
+            .wait_before_events(emit.clone())
             .events(1, StreamEnd::Close(1011))
             .start()
             .await;
@@ -861,8 +862,27 @@ mod websocket_retryable_close_e2e_tests {
         let router = router_with_config(subgraph.url(), config).await;
         let mut client = RawWebSocketClient::connect(&router).await;
 
-        client.subscribe("1", QUERY).await;
-        let (closed, sse_body) = tokio::join!(client.until_close(), subscribe_over_sse(&router));
+        let (closed, sse_body) = tokio::time::timeout(Duration::from_secs(10), async {
+            client.subscribe("1", QUERY).await;
+            wait_until("the WebSocket subscription reached the subgraph", || {
+                subgraph.subscribes() == 1
+            })
+            .await;
+
+            // the router subscribes the sse receiver before sending response headers
+            let response = router
+                .send_graphql_request(
+                    QUERY,
+                    None,
+                    some_header_map! { ntex::http::header::ACCEPT => "text/event-stream" },
+                )
+                .await;
+            assert_eq!(response.status(), 200);
+            emit.notify_one();
+            tokio::join!(client.until_close(), response.string_body())
+        })
+        .await
+        .expect("the shared subscription did not end in time");
 
         assert_eq!(closed.texts, [text_of(&next_with_id(1))]);
         assert_eq!(closed.code, Some(4503));
@@ -875,7 +895,7 @@ mod websocket_retryable_close_e2e_tests {
             "{sse_body}"
         );
         assert_eq!(
-            subgraph.inits(),
+            subgraph.subscribes(),
             1,
             "the two clients should share the upstream"
         );

@@ -1,5 +1,5 @@
 //! A GraphQL over WebSocket (`graphql-transport-ws`) subgraph whose handshake and streams the
-//! test scripts: a slow or refused `connection_ack`, and subscriptions that complete,
+//! test scripts: an accepted or refused `connection_init`, and subscriptions that complete,
 //! stay open or lose their connection after a number of events.
 //!
 //! Every subscription gets the same events, `{"reviewAdded":{"id":"1"}}`,
@@ -17,7 +17,7 @@ use std::{
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use hive_router::executor::executors::graphql_transport_ws::WS_SUBPROTOCOL;
 use sonic_rs::{JsonValueTrait, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// Starts a subgraph and hands each upgraded connection to the receiver.
 /// Dropping the receiver stops the listener.
@@ -45,8 +45,8 @@ pub async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
 /// How the mock answers a connection's `connection_init`.
 #[derive(Clone, Copy, Debug)]
 pub enum InitReply {
-    /// Sends `connection_ack` after this delay.
-    Ack(Duration),
+    /// Sends `connection_ack`.
+    Ack,
     /// Closes the connection with this close code.
     Close(u16),
 }
@@ -68,13 +68,15 @@ pub enum StreamEnd {
 pub struct MockWebSocketSubgraphBuilder {
     init_replies: Vec<InitReply>,
     events: usize,
+    before_events: Option<Arc<Notify>>,
     end: StreamEnd,
 }
 
 impl Default for MockWebSocketSubgraphBuilder {
     fn default() -> Self {
         Self {
-            init_replies: vec![InitReply::Ack(Duration::ZERO)],
+            init_replies: vec![InitReply::Ack],
+            before_events: None,
             events: 1,
             end: StreamEnd::Complete,
         }
@@ -102,6 +104,12 @@ impl MockWebSocketSubgraphBuilder {
     pub fn events(mut self, events: usize, end: StreamEnd) -> Self {
         self.events = events;
         self.end = end;
+        self
+    }
+
+    /// Waits for a notification after receiving `subscribe` and before sending the first event.
+    pub fn wait_before_events(mut self, signal: Arc<Notify>) -> Self {
+        self.before_events = Some(signal);
         self
     }
 
@@ -147,6 +155,11 @@ impl MockWebSocketSubgraph {
         self.record.inits.load(Ordering::SeqCst)
     }
 
+    /// How many `subscribe` messages the mock received across all connections.
+    pub fn subscribes(&self) -> usize {
+        self.record.subscribes.load(Ordering::SeqCst)
+    }
+
     /// How many subscriptions are open: subscribed, not completed by either side, and on a
     /// connection that is still open.
     pub fn open_subscriptions(&self) -> usize {
@@ -164,6 +177,7 @@ impl Drop for MockWebSocketSubgraph {
 struct Record {
     connections: AtomicUsize,
     inits: AtomicUsize,
+    subscribes: AtomicUsize,
     open_subscriptions: AtomicUsize,
 }
 
@@ -189,8 +203,7 @@ async fn serve(mut socket: WebSocket, state: MockState) {
             Some("connection_init") => {
                 state.record.inits.fetch_add(1, Ordering::SeqCst);
                 match init_reply {
-                    InitReply::Ack(delay) => {
-                        tokio::time::sleep(delay).await;
+                    InitReply::Ack => {
                         send(&mut socket, r#"{"type":"connection_ack"}"#.to_string()).await;
                     }
                     InitReply::Close(code) => {
@@ -207,6 +220,12 @@ async fn serve(mut socket: WebSocket, state: MockState) {
                     .expect("subscribe has an id")
                     .to_string();
                 open.add();
+                state.record.subscribes.fetch_add(1, Ordering::SeqCst);
+                if let Some(signal) = &state.behavior.before_events {
+                    tokio::time::timeout(Duration::from_secs(10), signal.notified())
+                        .await
+                        .expect("the test never released the subgraph");
+                }
                 for event in 1..=state.behavior.events {
                     send(
                         &mut socket,
