@@ -19,8 +19,8 @@ pub const WS_SUBPROTOCOL: &str = "graphql-transport-ws";
 /// two of which are the close code (RFC 6455, section 5.5).
 pub const MAX_CLOSE_REASON_BYTES: usize = 123;
 
-/// A close frame the router sends to a GraphQL over WebSocket peer. Every close the router
-/// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
+/// An application-level close frame the router sends to a GraphQL over WebSocket peer.
+/// Standard WebSocket closes, such as a normal closure, use the WebSocket code directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
     SubprotocolNotAcceptable,
@@ -121,8 +121,8 @@ impl RetryableClose {
         match status.as_u16() {
             // not 4401: graphql-ws treats 4401 as fatal and retries 4403
             401 | 403 => Some(Self::Forbidden),
-            // 429 included: clients reconnect into the rate limit, but graphql-ws waits longer
-            // before every retry, and the operation would fail as its result otherwise
+            // graphql-ws resets retries on every connection_ack, so a persistent 429
+            // can keep clients reconnecting every few seconds without increasing the delay
             408 | 429 | 500..=599 => Some(Self::ServiceUnavailable),
             _ => None,
         }

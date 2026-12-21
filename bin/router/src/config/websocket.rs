@@ -47,13 +47,15 @@ pub struct WebSocketConfig {
     /// these codes, but take an `error` message, or a `next` message carrying the failure, as
     /// final. Enabling this makes such failures recoverable without client code:
     ///
-    /// - `4503` when a subgraph connection drops, can't be established or the subgraph can't be
-    ///   reached, when a supergraph reload ends a subscription or no usable supergraph is loaded,
-    ///   or when a subgraph, plugin or coprocessor answers `408`, `429` or a `5xx` status.
-    /// - `4403` when a subgraph answers `401` or `403`, including when it refuses the WebSocket
-    ///   upgrade with one, or a plugin or coprocessor ends the operation with one, so the client
+    /// - `4503` when a subscription's upstream connection drops or its subgraph is unreachable,
+    ///   a supergraph reload ends a subscription, or no usable supergraph is loaded.
+    /// - `4503` for `408`, `429` or a `5xx` status, and `4403` for `401` or `403` so the client
     ///   can reconnect with new credentials. `graphql-ws` gives up after `4401`, but retries
     ///   `4403`.
+    ///
+    /// These status rules apply when a subgraph refuses a subscription (including the WebSocket
+    /// upgrade) or a plugin or coprocessor ends any operation with that status. Subgraph failures
+    /// in queries and mutations stay in the GraphQL result.
     ///
     /// A subgraph's own close code is read as the status it stands for (`4403` is `403`), except
     /// `4401`, which means the router broke the protocol and gives `4503`. Failures a new

@@ -20,4 +20,5 @@ When a subscription fails after it started, the router now records it as ended w
 
 ## Breaking changes for Rust API users
 
+- `subscription_buffer::drain_into` and `subscription_buffer::buffered` now stop at the first `Err` and wait for room to forward it instead of dropping it when the buffer is full.
 - The stream returned by `WsClient::subscribe` ends with `Err(WsClientError::Operation(errors))` when the server sends an `error` message, instead of a response carrying the errors. `WsClientError` has the new `Operation` variant.
