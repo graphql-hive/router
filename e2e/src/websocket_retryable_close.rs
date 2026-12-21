@@ -68,16 +68,10 @@ mod websocket_retryable_close_e2e_tests {
             .await
     }
 
-    async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
-        client.init().await;
-        client
-    }
-
     /// Subscribes to `reviewAdded` and reads the router's frames until it ends the operation or
     /// the connection. The pings in between are left out.
     async fn subscribe(router: &TestRouter<Started>) -> Vec<RawFrame> {
-        let mut client = connect(router).await;
+        let mut client = RawWebSocketClient::connect(router).await;
         client.send_text(SUBSCRIBE).await;
         read_until_end(&mut client).await
     }
@@ -421,7 +415,7 @@ mod websocket_retryable_close_e2e_tests {
             r#"{ status: 503, only_operations_containing: "__typename" }"#,
         )
         .await;
-        let mut client = connect(&router).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
 
         client.send_text(SUBSCRIBE).await;
         assert_eq!(client.next_text().await, text_of(next_with_id(1)));
@@ -543,7 +537,7 @@ mod websocket_retryable_close_e2e_tests {
             .build()
             .start()
             .await;
-        let mut client = connect(&router).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
 
         client
             .subscribe(
@@ -603,7 +597,7 @@ mod websocket_retryable_close_e2e_tests {
         let (router, file, supergraph) =
             reloadable_router(&subgraph.url(), close_on_retryable_error).await;
 
-        let mut client = connect(&router).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
         client.send_text(SUBSCRIBE).await;
         assert_eq!(client.next_frame().await, Some(next_with_id(1)));
 
@@ -633,8 +627,8 @@ mod websocket_retryable_close_e2e_tests {
             .await;
         let (router, file, supergraph) =
             reloadable_router(&subgraph.url(), close_on_retryable_error).await;
-        let mut retired = connect(&router).await;
-        let mut witness = connect(&router).await;
+        let mut retired = RawWebSocketClient::connect(&router).await;
+        let mut witness = RawWebSocketClient::connect(&router).await;
         witness.send_text(SUBSCRIBE).await;
         assert_eq!(witness.next_frame().await, Some(next_with_id(1)));
 
@@ -797,7 +791,7 @@ mod websocket_retryable_close_e2e_tests {
         // the option covers queries and mutations too, every operation on the connection ends
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with_plugin(&subgraphs.url(), true, "{ status: 503 }").await;
-        let mut client = connect(&router).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
 
         client.subscribe("1", "{ __typename }").await;
 
@@ -859,7 +853,7 @@ mod websocket_retryable_close_e2e_tests {
             config(true, "supergraph.graphql").trim_end()
         );
         let router = router_with_config(subgraph.url(), config).await;
-        let mut client = connect(&router).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
 
         client.subscribe("1", QUERY).await;
         let (closed, sse_body) = tokio::join!(client.until_close(), subscribe_over_sse(&router));

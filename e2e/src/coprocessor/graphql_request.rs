@@ -939,8 +939,7 @@ mod websocket {
             router_closing_on_retryable_errors(&subgraphs, &format!("http://{host}/coprocessor"))
                 .await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
-        client.init().await;
+        let mut client = RawWebSocketClient::connect(&router).await;
         client.subscribe("1", "{ topProducts { name } }").await;
         let code = client.close_code().await;
 
@@ -964,8 +963,7 @@ mod websocket {
         let unreachable = format!("http://127.0.0.1:{}/coprocessor", get_available_port());
         let router = router_closing_on_retryable_errors(&subgraphs, &unreachable).await;
 
-        let mut client = RawWebSocketClient::connect(router.serv().addr(), "/graphql").await;
-        client.init().await;
+        let mut client = RawWebSocketClient::connect(&router).await;
         client.subscribe("1", "{ topProducts { name } }").await;
         let closed = client.until_close().await;
 
