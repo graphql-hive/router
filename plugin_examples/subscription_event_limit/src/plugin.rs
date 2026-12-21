@@ -24,12 +24,14 @@ use hive_router::{
 };
 use serde::Deserialize;
 
+/// Configures the event limit for each subscription.
 #[derive(Deserialize)]
 pub struct SubscriptionEventLimitConfig {
     /// How many events a subscription gets before it completes.
     pub max_events: usize,
 }
 
+/// Completes each subscription after the configured number of events.
 pub struct SubscriptionEventLimitPlugin {
     max_events: usize,
 }
@@ -52,13 +54,12 @@ impl RouterPlugin for SubscriptionEventLimitPlugin {
         &'exec self,
         mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
     ) -> OnSubgraphExecuteStartHookResult<'exec> {
-        // queries, mutations and entity fetches keep the router's executor
+        // only wrap subscription executors
         if !payload.is_subscription {
             return payload.proceed();
         }
 
-        // `on_subgraph_execute` runs once for a subscription, before the router subscribes to
-        // the subgraph. The executor set here is the one the subscription's events come from.
+        // the hook runs once, so limit the stream in the executor
         payload.executor = EventLimitExecutor {
             inner: payload.executor,
             max_events: self.max_events,

@@ -3,7 +3,7 @@ mod tests {
     use e2e::testkit::{ClientResponseExt, Started, TestRouter, TestSubgraphs};
     use hive_router::{
         http::{header::ACCEPT, HeaderMap, HeaderValue},
-        ntex,
+        ntex, tokio,
     };
 
     async fn router() -> (TestSubgraphs<Started>, TestRouter<Started>) {
@@ -22,21 +22,35 @@ mod tests {
     async fn completes_a_subscription_after_max_events() {
         let (_subgraphs, router) = router().await;
 
-        let res = router
-            .send_graphql_request(
-                "subscription { reviewAdded(intervalInMs: 0) { product { upc } } }",
-                None,
-                Some(HeaderMap::from_iter([(
-                    ACCEPT,
-                    HeaderValue::from_static("text/event-stream"),
-                )])),
-            )
-            .await;
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let res = router
+                .send_graphql_request(
+                    "subscription { reviewAdded(intervalInMs: 0) { id } }",
+                    None,
+                    Some(HeaderMap::from_iter([(
+                        ACCEPT,
+                        HeaderValue::from_static("text/event-stream"),
+                    )])),
+                )
+                .await;
+            assert!(res.status().is_success(), "Expected 200 OK");
+            res.string_body().await
+        })
+        .await
+        .expect("the subscription should complete within 5s");
 
-        assert!(res.status().is_success(), "Expected 200 OK");
-        let body = res.string_body().await;
-        assert_eq!(body.matches("event: next").count(), 2, "{body}");
-        assert!(body.ends_with("event: complete\n\n"), "{body}");
+        assert_eq!(
+            body,
+            r#"event: next
+data: {"data":{"reviewAdded":{"id":"1"}}}
+
+event: next
+data: {"data":{"reviewAdded":{"id":"2"}}}
+
+event: complete
+
+"#
+        );
     }
 
     #[ntex::test]
