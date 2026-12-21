@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// What `children_through_on` does with a node that wraps fields in anything but a type
+/// condition
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OtherWrappers {
+    Fail,
+    LeaveOut,
+}
+
 /// An object position that passed the checks as a source, with where its keys came from
 struct Found<'a> {
     source: Source,
@@ -239,7 +247,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         for &f in fetches {
             nodes.clear();
             let first = p.nodes[p.fetches[f as usize].root as usize].first_child;
-            self.children_through_on(first, None, true, &mut nodes)?;
+            self.children_through_on(first, None, OtherWrappers::Fail, &mut nodes)?;
             for &n in &nodes {
                 let leaf = self.leaf(n, NONE, 0)?;
                 if leaf.key != "__typename" && !wanted.iter().any(|w| w.key == leaf.key) {
@@ -294,7 +302,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             None => {
                 let (first, ret, sg, possible) = (at.first, at.ret, at.sg, at.possible);
                 let mut nodes = Vec::new();
-                let _ = self.children_through_on(first, Some(possible), false, &mut nodes);
+                let _ = self.children_through_on(
+                    first,
+                    Some(possible),
+                    OtherWrappers::LeaveOut,
+                    &mut nodes,
+                );
                 let start = positions.leaves.len() as u32;
                 positions
                     .leaves
@@ -353,15 +366,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The nodes from `n` on, with `... on T` wrappers and selections planned once opened.
-    /// Anything else that wraps fields (conditions): `None` when `strict`, else left out (a
-    /// source may hold less than it shows, never more). With `objs` (the objects the position
+    /// Anything else that wraps fields (conditions) is `other`'s to decide: it fails the walk
+    /// with `None`, or it's left out (a source may hold less than it shows, never more). With `objs` (the objects the position
     /// can hold), a type condition that doesn't take all of them is left out too: its fields
     /// are there for some of the objects only, so they can't count for the position.
     pub(super) fn children_through_on(
         &self,
         mut n: u32,
         objs: Option<&[TypeId]>,
-        strict: bool,
+        other: OtherWrappers,
         out: &mut Vec<u32>,
     ) -> Option<()> {
         let (p, s) = (self.p, self.s);
@@ -372,20 +385,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let node = &p.nodes[n as usize];
             match node.kind {
                 SelectionKind::On(t) if covers(t) => {
-                    self.children_through_on(node.first_child, objs, strict, out)?
+                    self.children_through_on(node.first_child, objs, other, out)?
                 }
                 // a selection planned once, printed as a fragment
                 SelectionKind::Unit(root, _) | SelectionKind::Shared(root, _) => {
                     let first = p.nodes[root as usize].first_child;
-                    self.children_through_on(first, objs, strict, out)?
+                    self.children_through_on(first, objs, other, out)?
                 }
                 // a fragment's body, planned once per subgraph
                 SelectionKind::Spread(variant, _) if covers(p.variants[variant as usize].ty) => {
                     let root = p.variants[variant as usize].root;
-                    self.children_through_on(p.nodes[root as usize].first_child, objs, strict, out)?
+                    self.children_through_on(p.nodes[root as usize].first_child, objs, other, out)?
                 }
                 SelectionKind::Field(_) | SelectionKind::Added(_) => out.push(n),
-                _ if strict => return None,
+                _ if other == OtherWrappers::Fail => return None,
                 _ => {}
             }
             n = node.next_sibling;

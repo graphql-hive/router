@@ -5,6 +5,13 @@ use super::*;
 /// Classes with this many keys or fewer find one by scanning: cheaper than hashing
 const KID_SCAN: usize = 16;
 
+/// What a field holds, see `ensure_child_class`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldValue {
+    Object,
+    Leaf,
+}
+
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn intern_key(&mut self, name: &str) -> u32 {
         if let Some(&k) = self.key_ids.get(name) {
@@ -95,8 +102,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
     }
 
-    /// Create a child class if an object field doesn't have one yet.
-    pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
+    /// The child class of key `k` in class `c`, added when the key is new. An object field
+    /// gets a class if it doesn't have one yet, a leaf gets `NO_CLASS`.
+    pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, field: FieldValue) -> u32 {
+        let is_object = field == FieldValue::Object;
         let c = self.find(c);
         if let Some(i) = self.kid_pos(c, k) {
             let child = self.scratch.classes[c as usize].children_by_key[i].1;
@@ -262,7 +271,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         } else {
             key
         };
-        let c = self.ensure_child_class(pc, k, true);
+        let c = self.ensure_child_class(pc, k, FieldValue::Object);
         self.scratch.path_class[path as usize] = c;
         c
     }
@@ -318,14 +327,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 KeyStep::Enter(n) => {
                     let k = self.node_key(n);
                     self.note_alias(cur, n, k);
-                    let kid = self.ensure_child_class(cur, k, true);
+                    let kid = self.ensure_child_class(cur, k, FieldValue::Object);
                     stack.push(cur);
                     cur = self.find(kid);
                 }
                 KeyStep::Leaf(n) => {
                     let k = self.node_key(n);
                     self.note_alias(cur, n, k);
-                    self.ensure_child_class(cur, k, false);
+                    self.ensure_child_class(cur, k, FieldValue::Leaf);
                 }
                 KeyStep::Exit => cur = stack.pop().expect("every exit has its enter"),
                 KeyStep::Piece(root) => {
