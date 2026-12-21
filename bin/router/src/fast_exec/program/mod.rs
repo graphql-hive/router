@@ -649,24 +649,24 @@ fn build_inner(
     b.reuse = opts.entity_reuse && !p.op.mutation;
     b.client_classes();
     let entity_classes = b.request_classes(requests);
-    // each fetch's keys as its alias printed them, fetches in plan order
-    let mut printed = vec![FetchAt::default(); p.fetches.len()];
+    // the request and alias each fetch went to, fetches in plan order
+    let mut fetch_owner = vec![FetchAt::default(); p.fetches.len()];
     for (ri, r) in requests.iter().enumerate() {
         for (ai, a) in r.aliases.iter().enumerate() {
             for &f in &a.fetches {
-                printed[f as usize] = FetchAt {
+                fetch_owner[f as usize] = FetchAt {
                     request: ri as u32,
                     alias: ai as u32,
                 };
             }
         }
     }
-    for (f, at) in printed.iter().enumerate() {
+    for (f, at) in fetch_owner.iter().enumerate() {
         let r = &requests[at.request as usize];
         b.fetch_keys(f as u32, &r.aliases[at.alias as usize].keys, &r.pieces);
     }
     b.finish_classes();
-    let mut reqs = b.requests(requests, &printed, &entity_classes);
+    let mut reqs = b.requests(requests, &fetch_owner, &entity_classes);
     let has_ctx = reqs.iter().any(|r| r.ctx.is_some());
     requests::mark_copy_shared(&mut reqs, has_ctx);
     let root_type = p.root_ty();
@@ -1115,8 +1115,6 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// Record each alias's reuse in response terms too (`build_described`)
     describe: bool,
     described: Vec<DescribedReuse>,
-    /// What `reuse` found last, for the caller to put in `described` with its alias
-    last_described: Option<DescribedReuse>,
     /// per `Builder::slot`, the object positions a source fills (entity reuse), found when
     /// first asked
     positions: Vec<Option<Positions<'a>>>,
@@ -1214,7 +1212,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             reuse: false,
             describe: false,
             described: Vec::new(),
-            last_described: None,
             positions: Vec::new(),
             has_defer: crate::query_planner::planner::print::has_defer(op.src),
             blocks: Vec::new(),

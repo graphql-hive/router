@@ -28,17 +28,28 @@ fn has_keys(leaves: &[Leaf], rep_keys: &[&str]) -> bool {
         .all(|k| *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty()))
 }
 
+/// What `reuse` found for one alias
+pub(super) struct AliasReuse {
+    pub(super) reuse: Box<Reuse>,
+    /// The same in response terms, when the builder describes reuse
+    pub(super) described: Option<DescribedReuse>,
+}
+
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
-    /// Reuse unconditional leaf fields with one representation type. Record both
-    /// the provider of the data and the provider of its keys as dependencies.
+    /// Reuse unconditional leaf fields with one representation type, for the alias `at` asking
+    /// for `fetches`. Adds both the provider of the data and the provider of its keys to
+    /// `used`, the request has to wait for them.
+    // the alias's parts as arguments, as `requests` has them
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reuse(
         &mut self,
+        at: FetchAt,
         fetches: &[u32],
         class: u32,
         reps: &[RepresentationTemplate],
         from: &[Source],
         used: &mut Vec<u32>,
-    ) -> Option<Box<Reuse>> {
+    ) -> Option<AliasReuse> {
         let (p, s) = (self.p, self.s);
         // a @fromContext fetch asks with values from where it sits, copied ones could be wrong
         if reps.len() != 1
@@ -59,7 +70,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .requiring_fields
             .iter()
             .map(|field| (&s.requires[&(*field, fetch.sg)], true));
-        let selections = std::iter::once((key, false)).chain(required);
+        let selections: Vec<(&KeySel, bool)> =
+            std::iter::once((key, false)).chain(required).collect();
         // leaves only
         let flat = |sel: &KeySel| {
             sel.on.is_empty()
@@ -68,14 +80,69 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     .iter()
                     .all(|(_, sub)| sub.fields.is_empty() && sub.on.is_empty())
         };
-        if !selections.clone().all(|(sel, _)| flat(sel)) {
+        if !selections.iter().all(|(sel, _)| flat(sel)) {
             return None;
         }
         let rep_keys: Vec<&str> = selections
-            .clone()
+            .iter()
             .flat_map(|(sel, _)| sel.fields.iter().map(|(n, _)| s.names.name(*n)))
             .collect();
-        let types = &reps[0].types;
+        let found = self.matching_positions(from, &reps[0].types, &wanted, &rep_keys);
+        // the representation's fields can also be read below a source's own types
+        let mut with_subtypes = s.possible_all(rep.ty).to_vec();
+        with_subtypes.push(rep.ty);
+        let mut sources = Vec::new();
+        let mut described_sources = Vec::new();
+        for f in found {
+            let Some(source) = self.reuse_source(&f, &wanted, &selections, &with_subtypes) else {
+                continue;
+            };
+            for x in [f.source.fetch(), f.keys_from] {
+                if !used.contains(&x) {
+                    used.push(x);
+                }
+            }
+            sources.push(source);
+            if self.describe {
+                let steps = (f.segs.iter()).zip(&f.lists).map(|(&(key, on), &list)| {
+                    let on = (on != NONE).then(|| s.type_name(on).into());
+                    (key.into(), on, list)
+                });
+                described_sources.push(steps.collect());
+            }
+        }
+        if sources.is_empty() {
+            return None;
+        }
+        let described = self.describe.then(|| DescribedReuse {
+            request: at.request,
+            alias: at.alias,
+            ty: s.type_name(rep.ty).into(),
+            sources: described_sources,
+            copy: wanted
+                .iter()
+                .map(|w| (w.key.into(), s.names.name(w.name).into()))
+                .collect(),
+        });
+        Some(AliasReuse {
+            reuse: Box::new(Reuse {
+                copy,
+                sources: sources.into(),
+            }),
+            described,
+        })
+    }
+
+    /// The object positions of `from` that have every one of `types` and hold the `wanted`
+    /// leaves, with where the representation's keys (`rep_keys`) can be read for them
+    fn matching_positions(
+        &mut self,
+        from: &[Source],
+        types: &[TypeId],
+        wanted: &[Leaf<'a>],
+        rep_keys: &[&str],
+    ) -> Vec<Found<'a>> {
+        let p = self.p;
         let mut found: Vec<Found<'a>> = Vec::new();
         for &source in from {
             self.positions_of(source);
@@ -95,14 +162,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if !holds {
                     continue;
                 }
-                let keys_from = if has_keys(leaves, &rep_keys) {
+                let keys_from = if has_keys(leaves, rep_keys) {
                     source.fetch()
                 } else if let Source::OwnPath(f) = source {
                     // the objects' keys came in the representations, from the parent fetch's
                     // objects at the same path
                     let Some(j) = self.parent_at(f) else { continue };
                     let parent = p.fetches[f as usize].parent;
-                    if !has_keys(self.leaves_at(Source::Whole(parent), j), &rep_keys) {
+                    if !has_keys(self.leaves_at(Source::Whole(parent), j), rep_keys) {
                         continue;
                     }
                     parent
@@ -122,72 +189,42 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 });
             }
         }
-        // the representation's fields can also be read below a source's own types
-        let mut with_subtypes = s.possible_all(rep.ty).to_vec();
-        with_subtypes.push(rep.ty);
-        let mut sources = Vec::new();
-        let mut described_sources = Vec::new();
-        for f in found {
-            let Some((path, c)) = self.path_of(&f.segs) else {
-                continue;
-            };
-            let Some(src_copy) = copy_cells(&self.classes_out[c as usize].keys, &wanted) else {
-                continue;
-            };
-            let typename = self.classes_out[c as usize].typename;
-            // the representation's fields as found under the source: only the fields of
-            // `reps` matter here, and the alias has a single one
-            let mut src_fields = Vec::new();
-            for (sel, requires) in selections.clone() {
-                self.rep_fields(sel, c, requires, &mut src_fields);
-                if requires {
-                    self.rep_top_on(sel, &with_subtypes, c, &mut src_fields);
-                }
-            }
-            if src_fields
-                .iter()
-                .any(|f| f.field == NO_FIELD || !f.fallbacks.is_empty())
-            {
-                continue;
-            }
-            for x in [f.source.fetch(), f.keys_from] {
-                if !used.contains(&x) {
-                    used.push(x);
-                }
-            }
-            sources.push(ReuseSource {
-                path,
-                typename,
-                reps: Box::new([src_fields.into()]),
-                copy: src_copy,
-            });
-            if self.describe {
-                let steps = (f.segs.iter()).zip(&f.lists).map(|(&(key, on), &list)| {
-                    let on = (on != NONE).then(|| s.type_name(on).into());
-                    (key.into(), on, list)
-                });
-                described_sources.push(steps.collect());
+        found
+    }
+
+    /// Where the store has the objects of `f`, and how to copy the `wanted` leaves and read
+    /// the representation (`selections`) there. `None` when the store doesn't keep one of them.
+    fn reuse_source(
+        &mut self,
+        f: &Found<'a>,
+        wanted: &[Leaf<'a>],
+        selections: &[(&KeySel, bool)],
+        with_subtypes: &[TypeId],
+    ) -> Option<ReuseSource> {
+        let (path, c) = self.path_of(&f.segs)?;
+        let copy = copy_cells(&self.classes_out[c as usize].keys, wanted)?;
+        let typename = self.classes_out[c as usize].typename;
+        // the representation's fields as found under the source: only the fields of `reps`
+        // matter here, and the alias has a single one
+        let mut src_fields = Vec::new();
+        for &(sel, requires) in selections {
+            self.rep_fields(sel, c, requires, &mut src_fields);
+            if requires {
+                self.rep_top_on(sel, with_subtypes, c, &mut src_fields);
             }
         }
-        if sources.is_empty() {
+        if src_fields
+            .iter()
+            .any(|f| f.field == NO_FIELD || !f.fallbacks.is_empty())
+        {
             return None;
         }
-        if self.describe {
-            self.last_described = Some(DescribedReuse {
-                request: 0,
-                alias: 0,
-                ty: s.type_name(rep.ty).into(),
-                sources: described_sources,
-                copy: wanted
-                    .iter()
-                    .map(|w| (w.key.into(), s.names.name(w.name).into()))
-                    .collect(),
-            });
-        }
-        Some(Box::new(Reuse {
+        Some(ReuseSource {
+            path,
+            typename,
+            reps: Box::new([src_fields.into()]),
             copy,
-            sources: sources.into(),
-        }))
+        })
     }
 
     /// The leaves the fetches ask for, by key (`__typename` aside). `None` when one asks for

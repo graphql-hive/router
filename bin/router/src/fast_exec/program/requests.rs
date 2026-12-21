@@ -2,49 +2,119 @@
 
 use super::*;
 
+/// The start of a request's JSON body, up to where its variables go
+fn body_head(text: &str) -> Vec<u8> {
+    let mut head = Vec::with_capacity(text.len() + 32);
+    head.extend_from_slice(b"{\"query\":");
+    json_string(&mut head, text);
+    head.extend_from_slice(b",\"variables\":{");
+    head
+}
+
+/// The requests request `i` waits for directly: the owners of its fetches' parents and extra
+/// dependencies, and for a root mutation field every request of an earlier wave
+fn direct_deps(
+    p: &Plan,
+    requests: &[Printed],
+    fetch_owner: &[FetchAt],
+    i: usize,
+    at_root: bool,
+) -> Vec<u32> {
+    let r = &requests[i];
+    let owner = |f: u32| fetch_owner[f as usize].request;
+    let mut deps: Vec<u32> = Vec::new();
+    for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+        let x = &p.fetches[f as usize];
+        for &d in std::iter::once(&x.parent).chain(&x.extra_dependencies) {
+            if d == NONE || owner(d) == i as u32 {
+                continue;
+            }
+            if !deps.contains(&owner(d)) {
+                deps.push(owner(d));
+            }
+        }
+    }
+    // a mutation field starts once everything before it is done
+    if at_root && p.op.mutation {
+        for (j, earlier) in requests[..i].iter().enumerate() {
+            if earlier.wave < r.wave && !deps.contains(&(j as u32)) {
+                deps.push(j as u32);
+            }
+        }
+    }
+    deps
+}
+
+/// The fetches entity request `r` may copy from: what its dependencies (`waits_for`) fetch,
+/// the same for every alias, and some fetches of earlier-wave requests. Copying from one of
+/// those makes the request wait for it too, which can't make it later than its wave. A
+/// @fromContext fetch's values depend on where it was asked from, so they're never copied.
+fn reuse_sources(
+    p: &Plan,
+    requests: &[Printed],
+    fetch_owner: &[FetchAt],
+    r: &Printed,
+    waits_for: &[bool],
+) -> Vec<Source> {
+    let first = &p.fetches[r.aliases[0].fetches[0] as usize];
+    let mut sources: Vec<Source> = (0..p.fetches.len() as u32)
+        .filter(|&f| waits_for[fetch_owner[f as usize].request as usize])
+        .filter(|&f| p.fetches[f as usize].ctx.is_empty())
+        .map(Source::Whole)
+        .collect();
+    for (j, e) in requests.iter().enumerate() {
+        if waits_for[j] || e.wave >= r.wave {
+            continue;
+        }
+        // root fetches whole, from any subgraph; entity fetches to the same subgraph right
+        // below one (as the planner counts sources), only the objects at their own path: see
+        // `reuse`
+        for &f in e.aliases.iter().flat_map(|a| &a.fetches) {
+            let x = &p.fetches[f as usize];
+            if !x.ctx.is_empty() {
+                continue;
+            }
+            if !x.is_entity() {
+                sources.push(Source::Whole(f));
+            } else if x.sg == first.sg && !p.fetches[x.parent as usize].is_entity() {
+                sources.push(Source::OwnPath(f));
+            }
+        }
+    }
+    sources
+}
+
+/// An entity request as `entity_request` builds it
+struct EntityRequest {
+    aliases: Box<[Alias]>,
+    /// the class of its `data`: one key per alias
+    class: u32,
+    ctx: Option<Box<CtxReq>>,
+    /// the fetches it copies from
+    used: Vec<u32>,
+}
+
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
+    /// The request templates, one per printed request. `fetch_owner`: the request and alias
+    /// each fetch went to. `entity_classes`: per request, the class of each alias.
     pub(super) fn requests(
         &mut self,
         requests: &[Printed],
-        printed: &[FetchAt],
+        fetch_owner: &[FetchAt],
         entity_classes: &[Vec<u32>],
     ) -> Vec<RequestTemplate> {
         let p = self.p;
-        let owner = |f: u32| printed[f as usize].request;
         let mut out = Vec::with_capacity(requests.len());
         // per request, the requests it waits for, directly or through others
-        let mut closures: Vec<Vec<bool>> = Vec::with_capacity(requests.len());
+        let mut waits_for: Vec<Vec<bool>> = Vec::with_capacity(requests.len());
         for (i, r) in requests.iter().enumerate() {
             let first = &p.fetches[r.aliases[0].fetches[0] as usize];
-            let mut deps: Vec<u32> = Vec::new();
-            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
-                let x = &p.fetches[f as usize];
-                for &d in std::iter::once(&x.parent).chain(&x.extra_dependencies) {
-                    if d == NONE || owner(d) == i as u32 {
-                        continue;
-                    }
-                    if !deps.contains(&owner(d)) {
-                        deps.push(owner(d));
-                    }
-                }
-            }
             let at_root = !r.entity && !first.is_nested_query;
-            // a mutation field starts once everything before it is done
-            if at_root && p.op.mutation {
-                for (j, earlier) in requests[..i].iter().enumerate() {
-                    if earlier.wave < r.wave && !deps.contains(&(j as u32)) {
-                        deps.push(j as u32);
-                    }
-                }
-            }
+            let mut deps = direct_deps(p, requests, fetch_owner, i, at_root);
             let mut closure = vec![false; requests.len()];
             for &d in &deps {
-                merge_closure(&mut closure, d, &closures);
+                merge_closure(&mut closure, d, &waits_for);
             }
-            let mut head = Vec::with_capacity(r.text.len() + 32);
-            head.extend_from_slice(b"{\"query\":");
-            json_string(&mut head, &r.text);
-            head.extend_from_slice(b",\"variables\":{");
             // declared ones only, as the printer listed them: `vars` starts with them, in order
             let vars: Box<[u16]> = r.vars.as_slice().into();
             let root_cells = if at_root {
@@ -52,109 +122,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 Box::default()
             };
-            let mut ctx = None;
-            let (when, class, kind) = if !r.entity {
-                let when = self.when(&r.aliases[0].fetches);
-                if at_root {
-                    (when, self.final_class(0), RequestKind::Root)
+            let (when, class, kind, ctx) = if r.entity {
+                let sources = if self.reuse {
+                    reuse_sources(p, requests, fetch_owner, r, &closure)
                 } else {
-                    let c = self.path_class(first.path);
-                    let path = self.path(first.path);
-                    (when, self.final_class(c), RequestKind::Query(path))
-                }
-            } else {
-                let mut aliases = Vec::with_capacity(r.aliases.len());
-                let single = r.aliases.len() == 1;
-                let mut data_keys = Vec::with_capacity(r.aliases.len());
-                // what the request's dependencies fetch, the same for every alias, and some
-                // fetches of earlier-wave requests (below): copying from one of those makes the
-                // request wait for it too, which can't make it later than its wave
-                // a @fromContext fetch's values depend on where it was asked from, never copy them
-                let mut sources: Vec<Source> = (0..p.fetches.len() as u32)
-                    .filter(|&f| self.reuse && closure[owner(f) as usize])
-                    .filter(|&f| p.fetches[f as usize].ctx.is_empty())
-                    .map(Source::Whole)
-                    .collect();
-                for (j, e) in requests.iter().enumerate().filter(|_| self.reuse) {
-                    if closure[j] || e.wave >= r.wave {
-                        continue;
-                    }
-                    // root fetches whole, from any subgraph; entity fetches to the same
-                    // subgraph right below one (as the planner counts sources), only the
-                    // objects at their own path: see `reuse`
-                    for &f in e.aliases.iter().flat_map(|a| &a.fetches) {
-                        let x = &p.fetches[f as usize];
-                        if !x.ctx.is_empty() {
-                            continue;
-                        }
-                        if !x.is_entity() {
-                            sources.push(Source::Whole(f));
-                        } else if x.sg == first.sg && !p.fetches[x.parent as usize].is_entity() {
-                            sources.push(Source::OwnPath(f));
-                        }
-                    }
-                }
-                let mut used = Vec::new();
-                let mut name = String::new();
-                for (a, alias) in r.aliases.iter().enumerate() {
-                    let class = self.final_class(entity_classes[i][a]);
-                    name.clear();
-                    let var_key = if single {
-                        name.push_str("_entities");
-                        json_key(&p.reps_name())
-                    } else {
-                        name.push_str("_e");
-                        name.push_str(&a.to_string());
-                        json_key(&p.batch_reps_name(a))
-                    };
-                    let reps = self.reps(&alias.fetches, class);
-                    let mut paths: Vec<Path> = Vec::new();
-                    for &f in &alias.fetches {
-                        paths.push(self.path(p.fetches[f as usize].path));
-                    }
-                    // no sources without `self.reuse`
-                    let reuse = self.reuse(&alias.fetches, class, &reps, &sources, &mut used);
-                    if let Some(mut d) = self.last_described.take() {
-                        d.request = i as u32;
-                        d.alias = a as u32;
-                        self.described.push(d);
-                    }
-                    data_keys.push(Key::new(&name, class, data_keys.len()));
-                    let ctx = self.ctx_vars(&alias.fetches);
-                    aliases.push(Alias {
-                        ctx,
-                        reuse,
-                        var_key,
-                        field: a as u16,
-                        when: self.when(&alias.fetches),
-                        affected: (!single && alias.fetches.len() == 1)
-                            .then(|| self.affected_path(p.fetches[alias.fetches[0] as usize].path)),
-                        paths: paths.into(),
-                        class,
-                        reps: reps.into(),
-                        copy_shared: false,
-                    });
-                }
-                for f in used {
-                    let o = owner(f);
+                    Vec::new()
+                };
+                let entities = self.entity_request(i, r, &entity_classes[i], &sources);
+                for f in entities.used {
+                    let o = fetch_owner[f as usize].request;
                     if !closure[o as usize] {
                         deps.push(o);
-                        merge_closure(&mut closure, o, &closures);
+                        merge_closure(&mut closure, o, &waits_for);
                     }
                 }
-                ctx = self.ctx_req(&r.text, &aliases, &data_keys);
-                // `data` of an entity request: one key per alias
-                let class = self.classes_out.len() as u32;
-                self.classes_out.push(StoreClass {
-                    keys: data_keys.into(),
-                    typename: NO_FIELD,
-                    guesses: 0,
-                });
-                (
-                    RunConditions::ALWAYS,
-                    class,
-                    RequestKind::Entities(aliases.into()),
-                )
+                let kind = RequestKind::Entities(entities.aliases);
+                (RunConditions::ALWAYS, entities.class, kind, entities.ctx)
+            } else if at_root {
+                let when = self.when(&r.aliases[0].fetches);
+                (when, self.final_class(0), RequestKind::Root, None)
+            } else {
+                let when = self.when(&r.aliases[0].fetches);
+                let c = self.path_class(first.path);
+                let path = self.path(first.path);
+                (when, self.final_class(c), RequestKind::Query(path), None)
             };
             // a request carrying fetches at several paths names none of them
             let one_path = r
@@ -171,7 +162,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 scalar_paths: Default::default(),
                 sg: r.sg,
                 sg_name: self.s.sg_names[r.sg as usize].into(),
-                body_prefix: head.into(),
+                body_prefix: body_head(&r.text).into(),
                 vars,
                 deps: deps.into(),
                 when,
@@ -179,7 +170,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 kind,
                 ctx,
             });
-            closures.push(closure);
+            waits_for.push(closure);
         }
         for i in 0..out.len() {
             let dependents: Vec<u32> = (0..out.len() as u32)
@@ -188,6 +179,72 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             out[i].dependents = dependents.into();
         }
         out
+    }
+
+    /// The aliases of entity request `i`, each read into its class of `alias_classes`, and
+    /// their `data` class. `sources`: the fetches an alias may copy from.
+    fn entity_request(
+        &mut self,
+        i: usize,
+        r: &Printed,
+        alias_classes: &[u32],
+        sources: &[Source],
+    ) -> EntityRequest {
+        let p = self.p;
+        let mut aliases = Vec::with_capacity(r.aliases.len());
+        let single = r.aliases.len() == 1;
+        let mut data_keys = Vec::with_capacity(r.aliases.len());
+        let mut used = Vec::new();
+        for (a, alias) in r.aliases.iter().enumerate() {
+            let class = self.final_class(alias_classes[a]);
+            let (name, var_key) = if single {
+                ("_entities".to_string(), json_key(&p.reps_name()))
+            } else {
+                (format!("_e{a}"), json_key(&p.batch_reps_name(a)))
+            };
+            let reps = self.reps(&alias.fetches, class);
+            let paths: Box<[Path]> = (alias.fetches.iter())
+                .map(|&f| self.path(p.fetches[f as usize].path))
+                .collect();
+            let at = FetchAt {
+                request: i as u32,
+                alias: a as u32,
+            };
+            let reuse = self
+                .reuse(at, &alias.fetches, class, &reps, sources, &mut used)
+                .map(|found| {
+                    self.described.extend(found.described);
+                    found.reuse
+                });
+            data_keys.push(Key::new(&name, class, data_keys.len()));
+            let ctx = self.ctx_vars(&alias.fetches);
+            aliases.push(Alias {
+                ctx,
+                reuse,
+                var_key,
+                field: a as u16,
+                when: self.when(&alias.fetches),
+                affected: (!single && alias.fetches.len() == 1)
+                    .then(|| self.affected_path(p.fetches[alias.fetches[0] as usize].path)),
+                paths,
+                class,
+                reps: reps.into(),
+                copy_shared: false,
+            });
+        }
+        let ctx = self.ctx_req(&r.text, &aliases, &data_keys);
+        let class = self.classes_out.len() as u32;
+        self.classes_out.push(StoreClass {
+            keys: data_keys.into(),
+            typename: NO_FIELD,
+            guesses: 0,
+        });
+        EntityRequest {
+            aliases: aliases.into(),
+            class,
+            ctx,
+            used,
+        }
     }
 
     /// How an entity request with @fromContext values goes out, `None` without any
@@ -249,9 +306,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     by_type.clear();
                     break;
                 };
-                let mut head = b"{\"query\":".to_vec();
-                json_string(&mut head, &text);
-                head.extend_from_slice(b",\"variables\":{");
+                let head = body_head(&text);
                 let vars: Vec<u16> = alias.ctx[0]
                     .iter()
                     .enumerate()
