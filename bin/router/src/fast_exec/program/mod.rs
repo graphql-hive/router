@@ -257,11 +257,12 @@ pub struct RequestTemplate {
     pub ctx: Option<Box<CtxReq>>,
 }
 
-/// (quoted type name, request head, the variables it declares), see `CtxReq::by_type`
+/// One entry of `CtxReq::by_type`: (quoted type name, request head with only that type's
+/// parts, indexes of the alias's variables it declares)
 pub type TypeSplit = (Box<[u8]>, Box<[u8]>, Box<[u16]>);
 
 /// Most waves of @fromContext groups one request carries.
-/// ponytail: a fixed cap so `CtxReq::class` is static; more waves go in more requests
+/// Limit each batch so its response class can be compiled ahead of time.
 pub const GROUP_WAVES: usize = 64;
 
 /// How an entity request with @fromContext values goes out. Each alias's entities are
@@ -590,7 +591,9 @@ fn build_inner(
         b.fetch_keys(f as u32, &r.aliases[at.alias as usize].keys, &r.pieces);
     }
     b.finish_classes();
-    let reqs = b.requests(requests, &printed, &entity_classes);
+    let mut reqs = b.requests(requests, &printed, &entity_classes);
+    let has_ctx = reqs.iter().any(|r| r.ctx.is_some());
+    requests::mark_copy_shared(&mut reqs, has_ctx);
     let root_type = p.root_ty();
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
@@ -613,7 +616,7 @@ fn build_inner(
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
         classes,
         root_class,
-        has_ctx: reqs.iter().any(|r| r.ctx.is_some()),
+        has_ctx,
         requests: reqs,
         layouts: b.layouts,
         children: b.children,
@@ -739,8 +742,6 @@ fn on_path(p: &Plan, frag: u32, fetches: &[u32]) -> bool {
 }
 
 /// Is `frag` in `set`, or below it by response keys `keys`, through fragments
-// ponytail: a fragment spread many times on the way is walked each time; fine for paths a
-// request has, memo by (set, depth) if it ever shows
 fn along(op: &Op, set: u32, keys: &[u32], frag: u32) -> bool {
     op.set(set).iter().any(|&sel| match sel {
         Sel::Field(fid) => {
@@ -779,6 +780,24 @@ struct Position<'a> {
     sg: u16,
     /// range into `Positions::leaves`, once asked
     leaves: Option<(u32, u32)>,
+}
+
+/// Where entity reuse copies objects from: everything a fetch fills, or only the objects at
+/// an entity fetch's own path (the planner keeps apart only entity fetches a later one copies
+/// from)
+#[derive(Clone, Copy)]
+enum Source {
+    Whole(u32),
+    OwnPath(u32),
+}
+
+impl Source {
+    /// The fetch it reads
+    fn fetch(self) -> u32 {
+        match self {
+            Source::Whole(f) | Source::OwnPath(f) => f,
+        }
+    }
 }
 
 /// A response path: response keys and type conditions
@@ -978,7 +997,8 @@ pub(crate) struct Builder<'a, 's, 'o> {
     described: Vec<DescribedReuse>,
     /// What `reuse` found last, for the caller to put in `described` with its alias
     last_described: Option<DescribedReuse>,
-    /// per fetch, the object positions it fills (entity reuse), found when first asked
+    /// per `Builder::slot`, the object positions a source fills (entity reuse), found when
+    /// first asked
     positions: Vec<Option<Positions<'a>>>,
     /// per path node, its store step and the class under it, found once
     path_steps: Vec<Option<(Step, u32)>>,

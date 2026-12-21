@@ -39,12 +39,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             let mut closure = vec![false; requests.len()];
             for &d in &deps {
-                closure[d as usize] = true;
-                if let Some(c) = closures.get(d as usize) {
-                    for (j, &on) in c.iter().enumerate() {
-                        closure[j] |= on;
-                    }
-                }
+                merge_closure(&mut closure, d, &closures);
             }
             let mut head = Vec::with_capacity(r.text.len() + 32);
             head.extend_from_slice(b"{\"query\":");
@@ -75,13 +70,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // fetches of earlier-wave requests (below): copying from one of those makes the
                 // request wait for it too, which can't make it later than its wave
                 // a @fromContext fetch's values depend on where it was asked from, never copy them
-                let sources: Vec<u32> = (0..p.fetches.len() as u32)
+                let mut sources: Vec<Source> = (0..p.fetches.len() as u32)
                     .filter(|&f| self.reuse && closure[owner(f) as usize])
                     .filter(|&f| p.fetches[f as usize].ctx.is_empty())
+                    .map(Source::Whole)
                     .collect();
-                // as `reuse` takes them: a fetch, or `n + fetch` for an entity fetch's own path
-                let n = p.fetches.len() as u32;
-                let mut earlier = Vec::new();
                 for (j, e) in requests.iter().enumerate().filter(|_| self.reuse) {
                     if closure[j] || e.wave >= r.wave {
                         continue;
@@ -95,9 +88,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                             continue;
                         }
                         if !x.is_entity() {
-                            earlier.push(f);
+                            sources.push(Source::Whole(f));
                         } else if x.sg == first.sg && !p.fetches[x.parent as usize].is_entity() {
-                            earlier.push(n + f);
+                            sources.push(Source::OwnPath(f));
                         }
                     }
                 }
@@ -123,11 +116,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     for &f in &alias.fetches {
                         paths.push(self.path(p.fetches[f as usize].path));
                     }
-                    let reuse = if self.reuse {
-                        self.reuse(&alias.fetches, class, &reps, &sources, &earlier, &mut used)
-                    } else {
-                        None
-                    };
+                    // no sources without `self.reuse`
+                    let reuse = self.reuse(&alias.fetches, class, &reps, &sources, &mut used);
                     if let Some(mut d) = self.last_described.take() {
                         d.request = i as u32;
                         d.alias = a as u32;
@@ -151,13 +141,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
                 for f in used {
                     let o = owner(f);
-                    if closure[o as usize] {
-                        continue;
-                    }
-                    deps.push(o);
-                    closure[o as usize] = true;
-                    for (j, &on) in closures[o as usize].iter().enumerate() {
-                        closure[j] |= on;
+                    if !closure[o as usize] {
+                        deps.push(o);
+                        merge_closure(&mut closure, o, &closures);
                     }
                 }
                 ctx = self.ctx_req(&r.text, &aliases, &data_keys);
@@ -201,7 +187,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 .collect();
             out[i].dependents = dependents.into();
         }
-        mark_copy_shared(&mut out);
         out
     }
 
@@ -227,6 +212,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         let tpl = ctx_template(text, &grouped);
+        // a text that can't be copied per wave (no template): empty parts, so one request per
+        // wave (`one_per_wave` below)
         let (shared, defs, fields, frags) = tpl.unwrap_or_default();
         let mut keys = Vec::with_capacity(GROUP_WAVES * aliases.len());
         for k in 0..GROUP_WAVES {
@@ -667,8 +654,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let Some(&ty) = s.type_of_name.get(t) else {
                 continue;
             };
-            // ponytail: a part that applies to only some of the types is left out; per-type
-            // fields at the top of a representation if an entity interface ever needs it
+            // Only include fields common to every type in this representation.
             if !types
                 .iter()
                 .all(|&o| o == ty || s.possible_all(ty).contains(&o))
@@ -714,51 +700,51 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 /// (or nested root queries): `a.profile` by one, `b.profile` by another. They can put different
 /// values under one response key, and an entity both `a` and `b` got would share `profile`.
 /// When each writer writes under all of them, every place gets the same, no copy needed.
-fn mark_copy_shared(out: &mut [RequestTemplate]) {
-    let has_ctx = out.iter().any(|r| r.ctx.is_some());
+pub(super) fn mark_copy_shared(out: &mut [RequestTemplate], has_ctx: bool) {
     // only the cells count here, type filters aside: paths with the same cells get the same
     // writers, so each is kept once
     let cells = |path: &Path| -> Vec<u16> { path.iter().map(|s| s.field).collect() };
     // every writer: (request, alias or `u32::MAX` for a nested root query, its path's cells)
     let mut writers: Vec<(u32, u32, Vec<u16>)> = Vec::new();
-    for (j, r) in out.iter().enumerate() {
-        match &r.kind {
-            RequestKind::Root => {}
-            RequestKind::Query(path) => writers.push((j as u32, u32::MAX, cells(path))),
-            RequestKind::Entities(aliases) => {
-                for (a, alias) in aliases.iter().enumerate() {
-                    for path in alias.paths.iter() {
-                        writers.push((j as u32, a as u32, cells(path)));
+    if !has_ctx {
+        for (j, r) in out.iter().enumerate() {
+            match &r.kind {
+                RequestKind::Root => {}
+                RequestKind::Query(path) => writers.push((j as u32, u32::MAX, cells(path))),
+                RequestKind::Entities(aliases) => {
+                    for (a, alias) in aliases.iter().enumerate() {
+                        for path in alias.paths.iter() {
+                            writers.push((j as u32, a as u32, cells(path)));
+                        }
                     }
                 }
             }
         }
+        writers.sort_unstable();
+        writers.dedup();
     }
-    writers.sort_unstable();
-    writers.dedup();
-    let mut flags: Vec<(usize, usize)> = Vec::new();
-    for (i, r) in out.iter().enumerate() {
-        let RequestKind::Entities(aliases) = &r.kind else {
+    for (i, r) in out.iter_mut().enumerate() {
+        let RequestKind::Entities(aliases) = &mut r.kind else {
             continue;
         };
-        for (a, alias) in aliases.iter().enumerate() {
-            if has_ctx {
-                flags.push((i, a));
-                continue;
-            }
-            let mut paths: Vec<Vec<u16>> = alias.paths.iter().map(cells).collect();
-            paths.sort_unstable();
-            paths.dedup();
-            if shared_spot(&writers, (i as u32, a as u32), &paths) {
-                flags.push((i, a));
-            }
+        for (a, alias) in aliases.iter_mut().enumerate() {
+            alias.copy_shared = has_ctx || {
+                let mut paths: Vec<Vec<u16>> = alias.paths.iter().map(cells).collect();
+                paths.sort_unstable();
+                paths.dedup();
+                shared_spot(&writers, (i as u32, a as u32), &paths)
+            };
         }
     }
-    for (i, a) in flags {
-        let RequestKind::Entities(aliases) = &mut out[i].kind else {
-            continue;
-        };
-        aliases[a].copy_shared = true;
+}
+
+/// `closure` plus request `d` and everything `d` waits for
+fn merge_closure(closure: &mut [bool], d: u32, closures: &[Vec<bool>]) {
+    closure[d as usize] = true;
+    if let Some(c) = closures.get(d as usize) {
+        for (j, &on) in c.iter().enumerate() {
+            closure[j] |= on;
+        }
     }
 }
 

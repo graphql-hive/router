@@ -2,31 +2,198 @@
 
 use super::*;
 
+/// An object position that passed the checks as a source, with where its keys came from
+struct Found<'a> {
+    source: Source,
+    /// the fetch whose objects carry the representation's fields: the source's own, or for an
+    /// own-path source the parent's (the keys came in the representations)
+    keys_from: u32,
+    segs: Segs<'a>,
+    /// `segs`' list depths, only when describing
+    lists: Vec<u8>,
+}
+
+/// The cells of `keys` holding each wanted leaf, `None` when one is missing
+fn copy_cells(keys: &[Key], wanted: &[Leaf]) -> Option<Box<[u16]>> {
+    wanted
+        .iter()
+        .map(|w| Some(Key::index_in(keys, w.key)).filter(|&c| c != NO_FIELD))
+        .collect()
+}
+
+/// Whether `leaves` hold every key the representation reads (`__typename` is always known)
+fn has_keys(leaves: &[Leaf], rep_keys: &[&str]) -> bool {
+    rep_keys
+        .iter()
+        .all(|k| *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty()))
+}
+
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
-    /// Where an alias can copy its entities from, among what the fetches in `from` put in the
-    /// response. The fetches it copies from go in `used`. ponytail: leaf fields only, one
-    /// representation type, no conditional selections on the way; anything else asks the
-    /// subgraph as before.
+    /// Reuse unconditional leaf fields with one representation type. Record both
+    /// the provider of the data and the provider of its keys as dependencies.
     pub(super) fn reuse(
         &mut self,
         fetches: &[u32],
         class: u32,
         reps: &[RepresentationTemplate],
-        from: &[u32],
-        earlier: &[u32],
+        from: &[Source],
         used: &mut Vec<u32>,
     ) -> Option<Box<Reuse>> {
         let (p, s) = (self.p, self.s);
-        if reps.len() != 1 || (from.is_empty() && earlier.is_empty()) {
-            return None;
-        }
         // a @fromContext fetch asks with values from where it sits, copied ones could be wrong
-        if fetches
-            .iter()
-            .any(|&f| !p.fetches[f as usize].ctx.is_empty())
+        if reps.len() != 1
+            || from.is_empty()
+            || fetches
+                .iter()
+                .any(|&f| !p.fetches[f as usize].ctx.is_empty())
         {
             return None;
         }
+        let wanted = self.wanted_leaves(fetches)?;
+        let copy = copy_cells(&self.classes_out[class as usize].keys, &wanted)?;
+        let fetch = &p.fetches[fetches[0] as usize];
+        let rep = &fetch.reps[0];
+        // what the representation reads: the key's fields, then each @requires' (nullable)
+        let key = &s.ty(rep.ty).keys[rep.key as usize].sel;
+        let required = rep
+            .requiring_fields
+            .iter()
+            .map(|field| (&s.requires[&(*field, fetch.sg)], true));
+        let selections = std::iter::once((key, false)).chain(required);
+        // leaves only
+        let flat = |sel: &KeySel| {
+            sel.on.is_empty()
+                && sel
+                    .fields
+                    .iter()
+                    .all(|(_, sub)| sub.fields.is_empty() && sub.on.is_empty())
+        };
+        if !selections.clone().all(|(sel, _)| flat(sel)) {
+            return None;
+        }
+        let rep_keys: Vec<&str> = selections
+            .clone()
+            .flat_map(|(sel, _)| sel.fields.iter().map(|(n, _)| s.names.name(*n)))
+            .collect();
+        let types = &reps[0].types;
+        let mut found: Vec<Found<'a>> = Vec::new();
+        for &source in from {
+            self.positions_of(source);
+            for i in 0..self.pos(source).at.len() {
+                if !types
+                    .iter()
+                    .all(|t| self.pos(source).at[i].possible.contains(t))
+                {
+                    continue;
+                }
+                let leaves = self.leaves_at(source, i);
+                let holds = wanted.iter().all(|w| {
+                    leaves
+                        .iter()
+                        .any(|l| l.owned && l.key == w.key && l.name == w.name && l.args == w.args)
+                });
+                if !holds {
+                    continue;
+                }
+                let keys_from = if has_keys(leaves, &rep_keys) {
+                    source.fetch()
+                } else if let Source::OwnPath(f) = source {
+                    // the objects' keys came in the representations, from the parent fetch's
+                    // objects at the same path
+                    let Some(j) = self.parent_at(f) else { continue };
+                    let parent = p.fetches[f as usize].parent;
+                    if !has_keys(self.leaves_at(Source::Whole(parent), j), &rep_keys) {
+                        continue;
+                    }
+                    parent
+                } else {
+                    continue;
+                };
+                let pos = self.pos(source);
+                found.push(Found {
+                    source,
+                    keys_from,
+                    segs: pos.path(i),
+                    lists: if self.describe {
+                        pos.lists(i)
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+        // the representation's fields can also be read below a source's own types
+        let mut with_subtypes = s.possible_all(rep.ty).to_vec();
+        with_subtypes.push(rep.ty);
+        let mut sources = Vec::new();
+        let mut described_sources = Vec::new();
+        for f in found {
+            let Some((path, c)) = self.path_of(&f.segs) else {
+                continue;
+            };
+            let Some(src_copy) = copy_cells(&self.classes_out[c as usize].keys, &wanted) else {
+                continue;
+            };
+            let typename = self.classes_out[c as usize].typename;
+            // the representation's fields as found under the source: only the fields of
+            // `reps` matter here, and the alias has a single one
+            let mut src_fields = Vec::new();
+            for (sel, requires) in selections.clone() {
+                self.rep_fields(sel, c, requires, &mut src_fields);
+                if requires {
+                    self.rep_top_on(sel, &with_subtypes, c, &mut src_fields);
+                }
+            }
+            if src_fields
+                .iter()
+                .any(|f| f.field == NO_FIELD || !f.fallbacks.is_empty())
+            {
+                continue;
+            }
+            for x in [f.source.fetch(), f.keys_from] {
+                if !used.contains(&x) {
+                    used.push(x);
+                }
+            }
+            sources.push(ReuseSource {
+                path,
+                typename,
+                reps: Box::new([src_fields.into()]),
+                copy: src_copy,
+            });
+            if self.describe {
+                let steps = (f.segs.iter()).zip(&f.lists).map(|(&(key, on), &list)| {
+                    let on = (on != NONE).then(|| s.type_name(on).into());
+                    (key.into(), on, list)
+                });
+                described_sources.push(steps.collect());
+            }
+        }
+        if sources.is_empty() {
+            return None;
+        }
+        if self.describe {
+            self.last_described = Some(DescribedReuse {
+                request: 0,
+                alias: 0,
+                ty: s.type_name(rep.ty).into(),
+                sources: described_sources,
+                copy: wanted
+                    .iter()
+                    .map(|w| (w.key.into(), s.names.name(w.name).into()))
+                    .collect(),
+            });
+        }
+        Some(Box::new(Reuse {
+            copy,
+            sources: sources.into(),
+        }))
+    }
+
+    /// The leaves the fetches ask for, by key (`__typename` aside). `None` when one asks for
+    /// anything but plain fields, or for nothing.
+    fn wanted_leaves(&self, fetches: &[u32]) -> Option<Vec<Leaf<'a>>> {
+        let p = self.p;
         let mut wanted: Vec<Leaf<'a>> = Vec::new();
         let mut nodes = Vec::new();
         for &f in fetches {
@@ -40,201 +207,44 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
         }
-        if wanted.is_empty() {
-            return None;
-        }
-        let target_keys = &self.classes_out[class as usize].keys;
-        let copy: Vec<u16> = wanted
-            .iter()
-            .map(|w| Key::index_in(target_keys, w.key))
-            .collect();
-        if copy.contains(&NO_FIELD) {
-            return None;
-        }
-        // the representation's fields, by key: leaves only
-        let fetch = &p.fetches[fetches[0] as usize];
-        let rep = &fetch.reps[0];
-        let flat = |sel: &KeySel| {
-            sel.on.is_empty()
-                && sel
-                    .fields
-                    .iter()
-                    .all(|(_, sub)| sub.fields.is_empty() && sub.on.is_empty())
-        };
-        let key_sel = &s.ty(rep.ty).keys[rep.key as usize].sel;
-        if !flat(key_sel) {
-            return None;
-        }
-        let mut rep_keys: Vec<&str> = key_sel
-            .fields
-            .iter()
-            .map(|(n, _)| s.names.name(*n))
-            .collect();
-        for q in &rep.requiring_fields {
-            let sel = &s.requires[&(*q, fetch.sg)];
-            if !flat(sel) {
-                return None;
-            }
-            rep_keys.extend(sel.fields.iter().map(|(n, _)| s.names.name(*n)));
-        }
-        let types = &reps[0].types;
-        // (fetch with the wanted fields, its position, fetch with the representation's fields
-        // there); paths get built only for the ones that make it
-        let mut found: Vec<(u32, usize, u32)> = Vec::new();
-        // `earlier`: root fetches whole, and `n + f` for just the objects at entity fetch
-        // `f`'s own path (the planner keeps apart only entity fetches a later one copies from)
-        let n = p.fetches.len() as u32;
-        let all = from.iter().copied();
-        for slot in all.chain(earlier.iter().copied()) {
-            self.positions_of(slot);
-            let Some(len) = self.positions[slot as usize].as_ref().map(|x| x.at.len()) else {
-                continue;
-            };
-            for i in 0..len {
-                let at = &self.positions[slot as usize].as_ref().unwrap().at[i];
-                if !types.iter().all(|t| at.possible.contains(t)) {
-                    continue;
-                }
-                let leaves = self.leaves_at(slot, i);
-                let holds = wanted.iter().all(|w| {
-                    leaves
-                        .iter()
-                        .any(|l| l.owned && l.key == w.key && l.name == w.name && l.args == w.args)
-                });
-                if !holds {
-                    continue;
-                }
-                let has_keys = rep_keys.iter().all(|k| {
-                    *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty())
-                });
-                if has_keys {
-                    found.push((slot, i, slot));
-                    continue;
-                }
-                // objects at an entity fetch's own path: their keys came in the
-                // representations, from the parent fetch's objects at the same path
-                if slot < n {
-                    continue;
-                }
-                let parent = p.fetches[(slot - n) as usize].parent;
-                let j = self.parent_at(slot, parent);
-                if j == NONE {
-                    continue;
-                }
-                let leaves = self.leaves_at(parent, j as usize);
-                let has_keys = rep_keys.iter().all(|k| {
-                    *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty())
-                });
-                if has_keys {
-                    found.push((slot, i, parent));
-                }
-            }
-        }
-        let pos = |f: u32| self.positions[f as usize].as_ref().unwrap();
-        let describe = self.describe;
-        let found: Vec<(u32, Segs<'a>, Vec<u8>, u32)> = found
-            .into_iter()
-            .map(|(f, i, k)| {
-                let lists = if describe {
-                    pos(f).lists(i)
-                } else {
-                    Vec::new()
-                };
-                (f, pos(f).path(i), lists, k)
-            })
-            .collect();
-        let mut sources = Vec::new();
-        let mut described_sources = Vec::new();
-        for (f, segs, lists, k) in found {
-            let Some((path, c)) = self.path_of(&segs) else {
-                continue;
-            };
-            let keys = &self.classes_out[c as usize].keys;
-            let src_copy: Vec<u16> = wanted.iter().map(|w| Key::index_in(keys, w.key)).collect();
-            if src_copy.contains(&NO_FIELD) {
-                continue;
-            }
-            let typename = self.classes_out[c as usize].typename;
-            // the representation's fields as found under the source: only the fields of
-            // `reps` matter here, and the alias has a single one
-            let mut src_fields = Vec::new();
-            self.rep_fields(key_sel, c, false, &mut src_fields);
-            for q in &rep.requiring_fields {
-                let sel = &s.requires[&(*q, fetch.sg)];
-                self.rep_fields(sel, c, true, &mut src_fields);
-                let mut types = s.possible_all(rep.ty).to_vec();
-                types.push(rep.ty);
-                self.rep_top_on(sel, &types, c, &mut src_fields);
-            }
-            if src_fields
-                .iter()
-                .any(|f| f.field == NO_FIELD || !f.fallbacks.is_empty())
-            {
-                continue;
-            }
-            // slots past the fetches stand for the fetch `slot - n`
-            for x in [f % n, k % n] {
-                if !used.contains(&x) {
-                    used.push(x);
-                }
-            }
-            sources.push(ReuseSource {
-                path,
-                typename,
-                reps: Box::new([src_fields.into()]),
-                copy: src_copy.into(),
-            });
-            if describe {
-                let steps = segs.iter().zip(&lists).map(|(&(key, on), &list)| {
-                    let on = (on != NONE).then(|| s.type_name(on).into());
-                    (key.into(), on, list)
-                });
-                described_sources.push(steps.collect());
-            }
-        }
-        if sources.is_empty() {
-            return None;
-        }
-        if describe {
-            self.last_described = Some(DescribedReuse {
-                request: 0,
-                alias: 0,
-                ty: s.type_name(rep.ty).into(),
-                sources: described_sources,
-                copy: wanted
-                    .iter()
-                    .map(|w| (w.key.into(), s.names.name(w.name).into()))
-                    .collect(),
-            });
-        }
-        Some(Box::new(Reuse {
-            copy: copy.into(),
-            sources: sources.into(),
-        }))
+        (!wanted.is_empty()).then_some(wanted)
     }
 
-    pub(super) fn pos(&self, slot: u32) -> &Positions<'a> {
-        self.positions[slot as usize].as_ref().unwrap()
+    /// Index of `source` in `positions`: the fetches first, then the own-path ones
+    fn slot(&self, source: Source) -> usize {
+        match source {
+            Source::Whole(f) => f as usize,
+            Source::OwnPath(f) => self.p.fetches.len() + f as usize,
+        }
     }
 
-    /// Where the parent fetch's objects sit at an own-path slot's path, found once
-    pub(super) fn parent_at(&mut self, slot: u32, parent: u32) -> u32 {
-        if let Some(j) = self.pos(slot).parent_at {
-            return j;
+    /// The positions found for `source`, see `positions_of`
+    pub(super) fn pos(&self, source: Source) -> &Positions<'a> {
+        self.positions[self.slot(source)].as_ref().unwrap()
+    }
+
+    /// Where the parent fetch's objects sit at entity fetch `f`'s own path, found once
+    pub(super) fn parent_at(&mut self, f: u32) -> Option<usize> {
+        let own = Source::OwnPath(f);
+        if let Some(j) = self.pos(own).parent_at {
+            return (j != NONE).then_some(j as usize);
         }
+        let parent = Source::Whole(self.p.fetches[f as usize].parent);
         self.positions_of(parent);
-        let (own, par) = (self.pos(slot), self.pos(parent));
+        let (own_pos, par) = (self.pos(own), self.pos(parent));
         let j = (0..par.at.len())
-            .find(|&j| Positions::same_path(own, 0, par, j))
+            .find(|&j| Positions::same_path(own_pos, 0, par, j))
             .map_or(NONE, |j| j as u32);
-        self.positions[slot as usize].as_mut().unwrap().parent_at = Some(j);
-        j
+        let slot = self.slot(own);
+        self.positions[slot].as_mut().unwrap().parent_at = Some(j);
+        (j != NONE).then_some(j as usize)
     }
 
-    /// The leaf fields at position `i` of `slot`, found once
-    pub(super) fn leaves_at(&mut self, slot: u32, i: usize) -> &[Leaf<'a>] {
+    /// The leaf fields at position `i` of `source`, found once
+    pub(super) fn leaves_at(&mut self, source: Source, i: usize) -> &[Leaf<'a>] {
+        let slot = self.slot(source);
         // taken out while its leaves fill in, put back below
-        let mut positions = self.positions[slot as usize].take().unwrap();
+        let mut positions = self.positions[slot].take().unwrap();
         let at = &positions.at[i];
         let (start, end) = match at.leaves {
             Some(r) => r,
@@ -251,59 +261,50 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 r
             }
         };
-        let positions = self.positions[slot as usize].insert(positions);
+        let positions = self.positions[slot].insert(positions);
         &positions.leaves[start as usize..end as usize]
     }
 
-    /// The object positions fetch `f` fills, found once
-    pub(super) fn positions_of(&mut self, f: u32) {
+    /// The object positions `source` fills, found once
+    pub(super) fn positions_of(&mut self, source: Source) {
         let n = self.p.fetches.len();
         if self.positions.len() < 2 * n {
             self.positions.resize_with(2 * n, || None);
         }
-        if self.positions[f as usize].is_some() {
+        let slot = self.slot(source);
+        if self.positions[slot].is_some() {
             return;
         }
         let p = self.p;
-        // slots past the fetches: an entity fetch's own path only, see `reuse`
-        if f as usize >= n {
-            let x = &p.fetches[f as usize - n];
-            let mut out = Positions::default();
-            for (k, list, on) in p.paths.segments(x.path) {
-                out.segs.push((p.key_name(k), on));
-                out.seg_lists.push(list);
-            }
-            if let (true, Some(seg)) = (x.reps.len() == 1, out.segs.pop()) {
-                out.at.push(Position {
-                    parent: NONE,
-                    seg,
-                    list: out.seg_lists.pop().unwrap_or(0),
-                    possible: x.reps[0].types(),
-                    first: p.nodes[x.root as usize].first_child,
-                    ret: x.reps[0].ty,
-                    sg: x.sg,
-                    leaves: None,
-                });
-            }
-            self.positions[f as usize] = Some(out);
-            return;
-        }
-        let x = &p.fetches[f as usize];
-        let ty = if x.parent == NONE { p.root_ty() } else { NONE };
+        let x = &p.fetches[source.fetch() as usize];
         let mut out = Positions::default();
         for (k, list, on) in p.paths.segments(x.path) {
             out.segs.push((p.key_name(k), on));
             out.seg_lists.push(list);
         }
-        self.find_positions(
-            p.nodes[x.root as usize].first_child,
-            ty,
-            NONE,
-            x.sg,
-            NONE,
-            &mut out,
-        );
-        self.positions[f as usize] = Some(out);
+        let first = p.nodes[x.root as usize].first_child;
+        match source {
+            // the objects at the fetch's own path only: its last step is the one position
+            Source::OwnPath(_) => {
+                if let (true, Some(seg)) = (x.reps.len() == 1, out.segs.pop()) {
+                    out.at.push(Position {
+                        parent: NONE,
+                        seg,
+                        list: out.seg_lists.pop().unwrap_or(0),
+                        possible: x.reps[0].types(),
+                        first,
+                        ret: x.reps[0].ty,
+                        sg: x.sg,
+                        leaves: None,
+                    });
+                }
+            }
+            Source::Whole(_) => {
+                let ty = if x.parent == NONE { p.root_ty() } else { NONE };
+                self.find_positions(first, ty, NONE, x.sg, NONE, &mut out);
+            }
+        }
+        self.positions[slot] = Some(out);
     }
 
     /// The nodes from `n` on, with `... on T` wrappers and selections planned once opened.
