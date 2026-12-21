@@ -539,14 +539,29 @@ pub enum FragRef {
     Spread(u32),
 }
 
-/// The planner keeps a `FragRef` in one `u32`: an inline fragment's index as it is, a spread's
-/// with this bit set. `FragRef::from_packed` reads it.
-pub const SPREAD: u32 = 1 << 29;
-
 impl FragRef {
-    pub fn from_packed(id: u32) -> Self {
-        if id & SPREAD != 0 {
-            FragRef::Spread(id & !SPREAD)
+    /// The bit that marks a spread in a packed id
+    const SPREAD: u32 = 1 << 29;
+
+    /// The planner keeps a fragment in one `u32`, in its walk state and in `Defer::inline`: an
+    /// inline fragment's index as it is, a spread's with a tag bit set.
+    pub fn pack(self) -> u32 {
+        match self {
+            FragRef::Inline(i) => {
+                debug_assert!(i < Self::SPREAD);
+                i
+            }
+            FragRef::Spread(i) => {
+                debug_assert!(i < Self::SPREAD);
+                i | Self::SPREAD
+            }
+        }
+    }
+
+    /// Reads an id `pack` made
+    pub fn unpack(id: u32) -> Self {
+        if id & Self::SPREAD != 0 {
+            FragRef::Spread(id & !Self::SPREAD)
         } else {
             FragRef::Inline(id)
         }
@@ -571,7 +586,7 @@ impl FragRef {
 
 /// A `... @defer` fragment placed at a path.
 pub struct Defer {
-    /// The fragment, packed (see `SPREAD`)
+    /// The fragment, packed (see `FragRef::pack`)
     pub inline: u32,
     pub path: u32,
     /// the block it's nested in (NONE: primary)

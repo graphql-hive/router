@@ -774,7 +774,7 @@ fn block_matches(
 ) -> bool {
     let planned = &p.defers[planned_defer as usize];
     let frag = blocks[block as usize].frag;
-    let planned_frag = FragRef::from_packed(planned.inline);
+    let planned_frag = FragRef::unpack(planned.inline);
     if frag != planned_frag && !(same_written(p, frag, planned_frag) && on_path(p, frag, fetches)) {
         return false;
     }
@@ -793,9 +793,7 @@ fn block_matches(
 
 /// A written fragment with no block of its own that's written like `planned`'s
 fn same_written(p: &Plan, frag: FragRef, planned: FragRef) -> bool {
-    !p.defers
-        .iter()
-        .any(|d| FragRef::from_packed(d.inline) == frag)
+    !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
         && written_alike(p.op, frag, planned)
 }
 

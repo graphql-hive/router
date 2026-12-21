@@ -346,11 +346,11 @@ pub(super) fn defer_layout(p: &plan::Plan) -> DeferLayout {
 
 /// The directives of a deferred fragment, packed as the planner keeps it
 pub(super) fn frag_dirs(op: &op::Op, frag: u32) -> op::Span {
-    plan::FragRef::from_packed(frag).dirs(op)
+    plan::FragRef::unpack(frag).dirs(op)
 }
 
 pub(super) fn frag_set(op: &op::Op, frag: u32) -> u32 {
-    plan::FragRef::from_packed(frag).set(op)
+    plan::FragRef::unpack(frag).set(op)
 }
 
 /// The client's selection `set` as written, `{ a b { c } }`, without the deferred fragments
@@ -382,7 +382,9 @@ pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut Strin
                     body.truncate(at);
                 }
             }
-            op::Sel::Inline(i) if deferred.contains(&i) => body.truncate(at),
+            op::Sel::Inline(i) if deferred.contains(&plan::FragRef::Inline(i).pack()) => {
+                body.truncate(at)
+            }
             op::Sel::Inline(i) => {
                 let inline = &op.inlines[i as usize];
                 body.push_str("...");
@@ -395,7 +397,9 @@ pub(super) fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut Strin
                     body.truncate(at);
                 }
             }
-            op::Sel::Spread(i) if deferred.contains(&(i + SPREAD)) => body.truncate(at),
+            op::Sel::Spread(i) if deferred.contains(&plan::FragRef::Spread(i).pack()) => {
+                body.truncate(at)
+            }
             op::Sel::Spread(i) => {
                 let spread = &op.spreads[i as usize];
                 let frag = &op.frags[spread.frag as usize];

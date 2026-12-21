@@ -120,11 +120,12 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     pub(super) fn walk_inline(&mut self, c: SelectionContext, iid: u32) {
         let inl = &self.op.inlines[iid as usize];
+        let frag = FragRef::Inline(iid).pack();
         let deferred =
-            inl.dirs.0 != inl.dirs.1 && self.defer_walk.off != iid && self.deferrable(c, inl.dirs);
+            inl.dirs.0 != inl.dirs.1 && self.defer_walk.off != frag && self.deferrable(c, inl.dirs);
         let c = if deferred {
-            let c = self.defer_if(c, iid, inl.dirs, |p, c| p.walk_inline(c, iid));
-            SelectionContext { defer: iid, ..c }
+            let c = self.defer_if(c, frag, inl.dirs, |p, c| p.walk_inline(c, iid));
+            SelectionContext { defer: frag, ..c }
         } else {
             c
         };
@@ -311,15 +312,12 @@ impl<'s, 'o> Planner<'s, 'o> {
         if t != c.ty && s.is_iobj(c.ty, c.sg) {
             return self.fetch_real(c, Item::spread(sid));
         }
-        let deferred = sp.dirs.0 != sp.dirs.1
-            && self.defer_walk.off != sid | SPREAD
-            && self.deferrable(c, sp.dirs);
+        let frag = FragRef::Spread(sid).pack();
+        let deferred =
+            sp.dirs.0 != sp.dirs.1 && self.defer_walk.off != frag && self.deferrable(c, sp.dirs);
         let c = if deferred {
-            let c = self.defer_if(c, sid | SPREAD, sp.dirs, |p, c| p.walk_spread(c, sid));
-            SelectionContext {
-                defer: sid | SPREAD,
-                ..c
-            }
+            let c = self.defer_if(c, frag, sp.dirs, |p, c| p.walk_spread(c, sid));
+            SelectionContext { defer: frag, ..c }
         } else {
             c
         };

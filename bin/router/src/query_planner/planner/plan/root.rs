@@ -122,8 +122,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             // the fragment's other directives
             if !op.mutation && !op.subscription && self.is_defer(dirs) {
                 let id = match sel {
-                    Sel::Spread(sid) => sid | SPREAD,
-                    Sel::Inline(i) => i,
+                    Sel::Spread(sid) => FragRef::Spread(sid).pack(),
+                    Sel::Inline(i) => FragRef::Inline(i).pack(),
                     Sel::Field(_) => unreachable!(),
                 };
                 let mut wraps = wraps.clone();
