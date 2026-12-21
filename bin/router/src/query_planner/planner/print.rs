@@ -3,6 +3,7 @@
 use super::lex::{push_min, FxMap, Lex, Tk};
 use super::plan::{cond_dir_ranges, Plan, SelectionKind};
 use super::schema::{KeySel, Kind, SubgraphId, TypeId, LIST_SHIFT, NONE};
+use std::fmt::Write as _;
 
 pub struct Alias {
     pub fetches: Vec<u32>,
@@ -56,7 +57,7 @@ pub fn requests(p: &Plan) -> Vec<Request> {
 /// that would have more goes in more requests.
 pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> Vec<Request> {
     let mut order: Vec<u32> = (0..p.fetches.len() as u32).collect();
-    order.sort_by_key(|&f| {
+    order.sort_unstable_by_key(|&f| {
         let x = &p.fetches[f as usize];
         (x.wave, x.defer, x.is_entity(), x.sg, f)
     });
@@ -198,14 +199,14 @@ fn print_request(
                 body.push_str(&p.reps_name());
                 body.push(')');
             } else if !taken {
-                body.push_str(&format!(
-                    "_e{i}:_entities(representations:$__batch_reps_{i})"
-                ));
+                write!(body, "_e{i}:_entities(representations:$__batch_reps_{i})").unwrap();
             } else {
-                body.push_str(&format!(
+                write!(
+                    body,
                     "_e{i}:_entities(representations:${})",
                     p.batch_reps_name(i)
-                ));
+                )
+                .unwrap();
             }
             body.push_str(&pr.out);
         }
@@ -223,15 +224,15 @@ fn print_request(
     );
     let mut i = 0;
     while i < pr.defs.len() {
-        let (root, ty, ref name) = pr.defs[i].clone();
+        let (root, ty, _) = pr.defs[i];
         pr.out.clear();
         pr.set(root, ty);
         pieces.push((root, std::mem::take(&mut pr.keys)));
-        frag_text.push_str(&format!(
-            " fragment {name} on {}{}",
-            p.s.type_name(ty),
-            pr.out
-        ));
+        frag_text.push_str(" fragment ");
+        frag_text.push_str(&pr.defs[i].2);
+        frag_text.push_str(" on ");
+        frag_text.push_str(p.s.type_name(ty));
+        frag_text.push_str(&pr.out);
         i += 1;
     }
     let mut vars: Vec<String> = Vec::new();
@@ -246,7 +247,11 @@ fn print_request(
             vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
         }
     }
-    let used = used_vars(&body, &frag_text);
+    let used = if p.op.vars.is_empty() && p.nones.is_empty() && p.s.ctx_args.is_empty() {
+        Vec::new()
+    } else {
+        used_vars(&body, &frag_text)
+    };
     let mut var_ids = Vec::new();
     for (i, (name, def)) in p.op.vars.iter().enumerate() {
         if used.iter().any(|u| *u == p.op.text(*name)) {
@@ -279,13 +284,23 @@ fn print_request(
         _ if p.op.subscription => "subscription",
         _ => "query",
     };
-    let head = if vars.is_empty() {
-        // an anonymous query goes as `{…}`
-        if kind == "query" { "" } else { kind }.to_string()
+    let mut text = if vars.is_empty() && kind == "query" {
+        body
     } else {
-        format!("{kind}({})", vars.join(","))
+        let definitions = vars.join(",");
+        let mut text = String::with_capacity(
+            kind.len() + definitions.len() + 2 + body.len() + frag_text.len(),
+        );
+        text.push_str(kind);
+        if !vars.is_empty() {
+            text.push('(');
+            text.push_str(&definitions);
+            text.push(')');
+        }
+        text.push_str(&body);
+        text
     };
-    let text = format!("{head}{body}{frag_text}");
+    text.push_str(&frag_text);
     (text, keys, pieces, var_ids, pr.unlinked)
 }
 
@@ -487,6 +502,10 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
         let bytes = t.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            let Some(offset) = memchr::memchr2(b'"', b'$', &bytes[i..]) else {
+                break;
+            };
+            i += offset;
             match bytes[i] {
                 b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
                 b'$' => {
