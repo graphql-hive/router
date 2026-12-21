@@ -227,6 +227,9 @@ pub(crate) struct EntityTarget {
     pub(crate) entity: u32,
 }
 
+// one per entity sent, kept between requests
+const _: () = assert!(std::mem::size_of::<EntityTarget>() == 8);
+
 /// A subgraph request to send
 pub struct PreparedRequest {
     pub ticket: Ticket,

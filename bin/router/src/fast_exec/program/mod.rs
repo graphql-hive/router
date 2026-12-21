@@ -343,6 +343,9 @@ pub struct TypeSplit {
     pub vars: Box<[u16]>,
 }
 
+// the program is cached: the same size as the tuple it replaced
+const _: () = assert!(std::mem::size_of::<TypeSplit>() == 48);
+
 /// Most waves of @fromContext groups one request carries.
 /// Limit each batch so its response class can be compiled ahead of time.
 pub const GROUP_WAVES: usize = 64;
@@ -552,6 +555,9 @@ pub struct OnType {
     pub types: Box<[TypeId]>,
     pub fields: Box<[RepresentationField]>,
 }
+
+// the program is cached: the same size as the tuple it replaced
+const _: () = assert!(std::mem::size_of::<OnType>() == 32);
 
 #[derive(Clone)]
 pub struct RepresentationField {
