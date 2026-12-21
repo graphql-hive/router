@@ -4,7 +4,7 @@ use crate::config::traffic_shaping::{
 };
 use crate::config::HiveRouterConfig;
 use crate::executor::coprocessor::{CoprocessorError, CoprocessorRuntime};
-use crate::executor::execution::plan::{FailedExecutionResult, SubscriptionFailure};
+use crate::executor::execution::plan::FailedExecutionResult;
 use crate::executor::executors::common::InboundRequestFingerprint;
 use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
@@ -351,11 +351,11 @@ impl SharedRouterStreamResponse {
             let _long_lived_client_guard = long_lived_client_guard;
             loop {
                 match receiver.recv().await {
-                    // the failure payload is the last event, and the stream ends after it
-                    Ok(SubscriptionEvent::Raw(data) | SubscriptionEvent::Failed(SubscriptionFailure { payload: data, .. })) => {
+                    Ok(SubscriptionEvent::Raw(data)) => {
                         yield data.to_vec();
                         metrics.subscriptions.record_client_sent(transport);
                     }
+                    // the failure payload is the last event, and the stream ends after it
                     Ok(SubscriptionEvent::Error { errors, .. }) => {
                         client_op_guard.set_end_reason(SubscriptionEndReason::Error);
                         yield FailedExecutionResult { errors }.serialize();

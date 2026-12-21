@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::executor::execution::plan::{SubscriptionFailure, SubscriptionItem};
+use crate::executor::execution::plan::SubscriptionItem;
 use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::telemetry::logging::targets;
@@ -19,7 +19,7 @@ pub enum SubscriptionEvent {
     /// A normal subscription event from the upstream, already serialized.
     /// Uses Bytes for zero-copy cloning across broadcast receivers.
     Raw(Bytes),
-    /// An error pushed externally (e.g. supergraph reload, shutdown).
+    /// An upstream failure or an error pushed externally (e.g. supergraph reload, shutdown).
     /// Consumers should yield this as the final event and then stop.
     Error {
         errors: Vec<GraphQLError>,
@@ -28,15 +28,16 @@ pub enum SubscriptionEvent {
         /// like on shutdown.
         retryable_close: Option<RetryableClose>,
     },
-    /// The upstream failed. The last event of the subscription.
-    Failed(SubscriptionFailure),
 }
 
 impl From<SubscriptionItem> for SubscriptionEvent {
     fn from(item: SubscriptionItem) -> Self {
         match item {
             SubscriptionItem::Event(data) => Self::Raw(data.into()),
-            SubscriptionItem::Failure(failure) => Self::Failed(failure),
+            SubscriptionItem::Failure(failure) => Self::Error {
+                errors: vec![failure.error],
+                retryable_close: failure.retryable_close,
+            },
         }
     }
 }
@@ -125,24 +126,23 @@ impl Drop for ProducerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::execution::plan::SubscriptionFailure;
 
     #[test]
     fn a_failure_keeps_its_retryable_close() {
         let event = SubscriptionEvent::from(SubscriptionItem::Failure(SubscriptionFailure {
-            payload: Bytes::from_static(b"failure"),
             error: GraphQLError::from_message_and_code("failure", "SUBGRAPH_REQUEST_FAILURE"),
             retryable_close: Some(RetryableClose::ServiceUnavailable),
         }));
-        let SubscriptionEvent::Failed(failure) = event else {
-            panic!("expected a failed event, got {event:?}");
+        let SubscriptionEvent::Error {
+            errors,
+            retryable_close,
+        } = event else {
+            panic!("expected a terminal error, got {event:?}");
         };
-        assert_eq!(failure.payload, Bytes::from_static(b"failure"));
+        assert_eq!(retryable_close, Some(RetryableClose::ServiceUnavailable));
         assert_eq!(
-            failure.retryable_close,
-            Some(RetryableClose::ServiceUnavailable)
-        );
-        assert_eq!(
-            failure.error.extensions.code.as_deref(),
+            errors[0].extensions.code.as_deref(),
             Some("SUBGRAPH_REQUEST_FAILURE")
         );
     }

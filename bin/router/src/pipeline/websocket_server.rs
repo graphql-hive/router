@@ -711,21 +711,12 @@ async fn handle_text_frame(
                                               let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
                                               metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
                                           }
-                                          Ok(SubscriptionEvent::Failed(failure)) => {
-                                              client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let close = retryable_close_frame(close_on_retryable_error, failure.retryable_close, &id_for_loop, failure.error.extensions.code.as_deref());
-                                              // the protocol sends no `complete` after an `error`
-                                              let _ = sink.send(close.unwrap_or_else(|| ServerMessage::error(&id_for_loop, &[failure.error]))).await;
-                                              return;
-                                          }
                                           Ok(SubscriptionEvent::Error { errors, retryable_close }) => {
                                               client_op_guard.set_end_reason(SubscriptionEndReason::Error);
                                               let cause = errors.first().and_then(|error| error.extensions.code.as_deref());
-                                              if let Some(close) = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause) {
-                                                  let _ = sink.send(close).await;
-                                                  return;
-                                              }
-                                              let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
+                                              let close = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause);
+                                              // the protocol sends no `complete` after an `error`
+                                              let _ = sink.send(close.unwrap_or_else(|| ServerMessage::error(&id_for_loop, &errors))).await;
                                               return;
                                           }
                                           Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

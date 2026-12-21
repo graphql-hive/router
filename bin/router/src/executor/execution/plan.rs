@@ -98,7 +98,6 @@ use crate::executor::{
     utils::traverse::traverse_and_callback_mut,
 };
 use crate::query_planner::state::entity_keys::KeysByType;
-use bytes::Bytes;
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
 
@@ -201,14 +200,9 @@ pub enum SubscriptionItem {
     Failure(SubscriptionFailure),
 }
 
-/// The failure that ended a subscription, serialized and masked like an event, so HTTP
-/// transports can send it as the subscription's last event. A WebSocket client gets the
-/// masked `error` as the operation's `error` message instead, or a close when
-/// `websocket.close_on_retryable_error` is on and `retryable_close` says so.
+/// The masked failure that ends a subscription. The transport chooses how to send it.
 #[derive(Clone, Debug)]
 pub struct SubscriptionFailure {
-    /// The failure, serialized like an event.
-    pub payload: Bytes,
     /// The failure as the client sees it, after error masking.
     pub error: GraphQLError,
     /// How to close a WebSocket client instead, when a new connection can fix the failure.
@@ -217,14 +211,8 @@ pub struct SubscriptionFailure {
 
 impl SubscriptionFailure {
     fn new(err: &PlanExecutionError, error_masking_runtime: &Option<ErrorMaskingRuntime>) -> Self {
-        let error = masked_error(err.into(), error_masking_runtime);
         Self {
-            payload: FailedExecutionResult {
-                errors: vec![error.clone()],
-            }
-            .serialize()
-            .into(),
-            error,
+            error: masked_error(err.into(), error_masking_runtime),
             retryable_close: err.retryable_close(),
         }
     }
@@ -466,7 +454,7 @@ pub async fn execute_query_plan<'exec>(
                     // furthermore, we want to always act on those errors the same way (stream and stop,
                     // read below) and not allow the caller to decide and potentially decide wrong.
                     // that still holds: the body never hands out the error itself. the failure
-                    // is serialized and masked here and is always the last item, so the caller
+                    // is masked here and is always the last item, so the caller
                     // can't keep the stream going or act on the error. `SubscriptionItem::Failure`
                     // only lets it pick the framing of that last item: a WebSocket client gets
                     // an `error` message, or with `close_on_retryable_error` a close it
