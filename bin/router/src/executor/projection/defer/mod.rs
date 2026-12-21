@@ -138,7 +138,8 @@ struct OpenNull<'p> {
     found: Found<'p>,
     /// The depth of the last object that added to it
     depth: u16,
-    /// `found.field` is final: it's set, or this is an enum value, which names no field
+    /// `found.field` won't change any more: it has been set, or the null is an invalid enum
+    /// value, which has no field
     settled: bool,
 }
 

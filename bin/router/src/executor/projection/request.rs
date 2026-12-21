@@ -18,8 +18,9 @@ enum Action<'a> {
 }
 
 /// The cells of an entity that decide its representation: `__typename` and up to three scalar
-/// key fields (repeating `__typename` when there are fewer). Repeated parsed subtrees share
-/// immutable scalar spans, so equal inputs skip hashing and lookup.
+/// key fields (repeating `__typename` when there are fewer). The parser copies a repeated
+/// object instead of reading it again, so equal entities often have the very same spans:
+/// comparing the spans then finds them without hashing their values.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EntityKeyCells([Span; 4]);
 

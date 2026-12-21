@@ -119,8 +119,10 @@ impl Found<'_> {
 struct Open<'p> {
     /// From the null up
     rev: Vec<Step<'p>>,
+    /// The field the null is in, set on the way up. `None` for an invalid enum value.
     field: Option<(TypeId, &'p str)>,
-    /// `field` is set, or it's an enum value, which names no field
+    /// `field` won't change any more: it has been set, or the null is an invalid enum value,
+    /// which has no field
     named: bool,
     /// The depth of the last place that added to the path
     at: u16,
@@ -456,8 +458,8 @@ pub(crate) fn entry_cell(run: &OperationRun, e: &FieldLayout, first: u32) -> Cel
     }
 }
 
-/// How a value at the field's own level that's neither null nor an object of an object
-/// field went
+/// How writing a leaf went: a scalar or enum value, or anything at a leaf's place that
+/// isn't null, a list level or an object
 pub(crate) enum Leaf {
     Written,
     /// An enum value the schema doesn't have: null, with an error of its own

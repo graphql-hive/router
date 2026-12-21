@@ -22,8 +22,8 @@ pub struct ObjectLayout {
     pub duplicate_slot_count: u16,
     /// The `@defer` fragments written right in this object
     pub anchors: Box<[DeferAnchor]>,
-    /// (entry, field name) for the entries whose key is an alias, by entry: null errors name
-    /// the field
+    /// The field names of the entries whose response key is an alias, as (entry index, field
+    /// name) sorted by entry index. A null error names the field, not the alias.
     pub aliased: Box<[(u16, Box<str>)]>,
 }
 

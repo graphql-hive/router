@@ -172,7 +172,8 @@ impl<'a, 'de> Visitor<'de> for SubgraphResponseVisitor<'a> {
     }
 }
 
-/// A response's top-level key, escaped or not, as the run reads it
+/// A top-level key of a subgraph response. A key written with escapes counts as the key it
+/// spells, the same way the run reads it.
 enum TopKey {
     Data,
     Errors,
@@ -391,8 +392,8 @@ fn escaped_key(keys: &[Key], quoted: &[u8]) -> Option<usize> {
     })
 }
 
-/// A top-level key written with escapes (`"err\u006frs"`) read as what it says, when it's one
-/// of the three that matter
+/// The top-level key that `quoted`, a key written with escapes (`"err\u006frs"`), spells, when
+/// it's `data`, `errors` or `extensions`. `None` for any other key.
 #[cold]
 #[inline(never)]
 fn top_level_key(quoted: &[u8]) -> Option<&'static [u8]> {
@@ -784,8 +785,9 @@ impl<'a, 'p> Parser<'a, 'p> {
         }
         self.enter().ok_or(Malformed)?;
         let keys = &c.keys[..];
-        // subgraphs answer in the order asked: try the key that came after the last one the
-        // last time (a class mixes selections, so it's not always the next one in the class)
+        // Subgraphs answer fields in the order they were asked, so the key read after this
+        // one last time is the likely next one. A class mixes the selections of several
+        // requests, so that isn't always the next key in the class.
         let base = c.guesses as usize;
         let mut slot = base;
         loop {
