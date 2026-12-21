@@ -20,4 +20,3 @@ serde = { workspace = true }
 
 [dev-dependencies]
 e2e = { version = "*", path = "../../e2e" }
-futures = { workspace = true }

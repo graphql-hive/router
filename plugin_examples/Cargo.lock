@@ -9485,7 +9485,6 @@ name = "websocket-connection-init-plugin-example"
 version = "0.0.1"
 dependencies = [
  "e2e",
- "futures",
  "hive-router",
  "serde",
 ]
