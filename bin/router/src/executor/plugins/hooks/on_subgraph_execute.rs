@@ -24,13 +24,15 @@ type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 ///   not when it completes.
 /// - the fetches to other subgraphs that resolve each event (or a plugin's response) don't run
 ///   this hook.
-/// - over a pooled subgraph WebSocket (`reuse_connections`, the default), only the subscription
-///   that opens a connection sends its headers in `connection_init`. The pool key is
-///   `execution_request.connection_fingerprint`, which a plugin can set with
+/// - over a pooled subgraph WebSocket (`reuse_connections`, the default), only the operation
+///   that opens a connection sends its headers in `connection_init`. For a given subgraph
+///   endpoint, the pool shares connections by `execution_request.connection_fingerprint`, which
+///   the router computes from the client request before this hook runs. A plugin can set it with
 ///   [`ConnectionFingerprint::from_hash`](crate::executor::executors::common::ConnectionFingerprint::from_hash)
 ///   to give each identity its own connections.
 /// - with inbound request deduplication on, identical subscriptions share one leader, and the
-///   hook only runs for it.
+///   hook only runs for it. Every client that joins shares what the hook decided, including a
+///   response, which each of them receives as its only event.
 /// - when the router can't resolve the subgraph's endpoint or build its subscription executor,
 ///   the subscription fails before the hook runs, so a plugin can't stand in for that executor.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
