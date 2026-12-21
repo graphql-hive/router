@@ -150,3 +150,67 @@ The throughput difference changed sign with run order. Mean p95 was slightly
 higher in both orders, by 0.013 ms overall. These runs show no material
 throughput or CPU regression on this host. They cannot establish equivalence
 for other workloads or isolate the effect of any single commit.
+
+## 2026-12-21 — Integration with `kamil-fast-port`
+
+The previous sections describe the original performance branch. To preserve
+the three fixes through `60ad21d6`, the 14 commits were replayed on that tip
+in a separate branch. The demand-control conflict required keeping the newer
+merged-field and fragment handling while resolving typed variables for both
+estimated and actual costs. The original branch remains available at `b71415d1`.
+
+The rebased source at `6a454ecb` passed 1,938 tests (64 GraphQL tools, 1,837
+router unit and 37 integration tests), the Node addon check and 27 byte-for-byte
+response comparisons. This included the newer tests for merged fields, skipped
+roots with `@requires` and actual subgraph costs using router variables.
+The HTTP performance numbers above were collected before the rebase.
+
+### Measuring planning separately
+
+The comparison uses `60ad21d6` as the reference. The same release example
+ran on CPU 4 against both revisions with entity reuse enabled. For each of
+six operations it timed `plan_with` on a prepared operation, `print::requests`
+on its plan, `build_with_reuse` on the printed requests, and `PlannerSchemas::program`
+on a parsed document without a cache lookup. The last measurement includes
+operation conversion and finishing checks. Timings stop before dropping the
+result. Each stage had 10 warmups followed by at least 40 samples and at
+least 220 ms of measurement. We compare the median of four run medians
+per version, alternating order ABBA then BAAB, and report geometric means
+of the six candidate/reference ratios. Lower times are better.
+
+The first rebased build (`ff2`) increased program build time by 7.10% overall
+and 24.39% on `wfg/query-2`. Filling single-word masks directly and moving
+owned values instead of cloning them reduced the overall increase to 2.18%
+(`ff3`). Reusing known type guards and bypassing masks for unambiguous fields
+reduced it to 0.69% (`ff4`), with `wfg/query-2` now 1.06% faster.
+
+Reusing the builder's existing key index eliminated a per-class allocation
+and sort (`ff5`), bringing program building to 0.39% faster overall. Printing
+was 2.57% slower in that binary, despite no printer source changes so far.
+The next comparison measures direct string appends, fewer fragment copies,
+and scanning only for quotes and variable markers. Fetch order remains
+deterministic because the sort key ends with the unique fetch index.
+
+### Final release comparison against `60ad21d6` (`ff6`)
+
+| Fixture | Planning | Printing | Building | Uncached total |
+|---|---:|---:|---:|---:|
+| wfg/query-1 | −1.09% | −3.73% | +0.85% | −4.97% |
+| wfg/query-2 | +1.38% | −7.38% | −2.56% | −2.05% |
+| wfg/mutation-1 | −0.73% | −0.35% | +1.50% | −0.06% |
+| bfg/operation-1 | +0.31% | −6.03% | +0.38% | −1.05% |
+| bfg/operation-2 | +0.64% | −8.12% | −4.26% | −2.68% |
+| bench/operation | −1.02% | −10.74% | +0.68% | −2.62% |
+| **Geometric mean** | **−0.09%** | **−6.11%** | **−0.59%** | **−2.25%** |
+
+All six uncached totals were at or below baseline, with the mutation nearly
+unchanged. Individual stages varied: planning `wfg/query-2` took 1.55 µs
+longer and building `wfg/mutation-1` took 26.72 µs longer. Both differences
+appeared in both run orders. The complete dump of printed requests, annotated
+with fixture, subgraph and wave, matched byte for byte (159,672 bytes).
+The local harness and run data are `ff_stages.rs`, `ff_compare.py`, and
+`ff6-*.txt` under `/tmp/opencode/hive-study`.
+
+The final source (`790a9c72`) matched the `ffPrinted.patch` snapshot. All
+1,938 tests passed again, the Node addon compiled, and the release router
+matched all 27 reference responses.
