@@ -11,7 +11,7 @@
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{
-    EntryKind, FieldLayout, ObjectLayout, KEY_WINDOW, NO_DUP,
+    Direct, EntryKind, FieldLayout, ObjectLayout, NO_DUP,
 };
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
@@ -381,16 +381,17 @@ pub(crate) fn visible_entries<'p>(
         .collect()
 }
 
-/// The layout and concrete type of the object `e` holds, `None` when it's written as null
+/// The layout and concrete type of the object an `EntryKind::Object(children)` entry holds,
+/// `None` when it's written as null
 #[inline(always)]
 pub(crate) fn object_type(
     run: &OperationRun,
-    e: &FieldLayout,
+    children: u32,
     class: u32,
     first: u32,
 ) -> Option<(u32, TypeId)> {
     let program = run.program;
-    let children = &program.children[e.child as usize];
+    let children = &program.children[children as usize];
     if children.ty == NONE {
         return None;
     }
@@ -434,13 +435,59 @@ pub(crate) fn object_type(
     }
 }
 
-/// Whether the enum value in `cell` is one `e`'s enum has; others are written as null
+/// Whether the enum value in `cell` is one of `ExecutionProgram::enums[values]` (an
+/// `EntryKind::Enum(values)` entry); others are written as null
 #[inline(always)]
-pub(crate) fn valid_enum(run: &OperationRun, e: &FieldLayout, cell: Cell) -> bool {
-    let values = &run.program.enums[e.child as usize];
+pub(crate) fn valid_enum(run: &OperationRun, values: u32, cell: Cell) -> bool {
+    let values = &run.program.enums[values as usize];
     run.arena
         .raw(cell)
         .is_some_and(|v| values.iter().any(|a| &**a == v))
+}
+
+/// The cell entry `e` reads in the object whose cells start at `first`, `Missing` when no
+/// cell holds it
+#[inline(always)]
+pub(crate) fn entry_cell(run: &OperationRun, e: &FieldLayout, first: u32) -> Cell {
+    if e.cell_index == NO_FIELD {
+        Cell::Missing
+    } else {
+        run.arena.cells[(first + e.cell_index as u32) as usize]
+    }
+}
+
+/// How a value at the field's own level that's neither null nor an object of an object
+/// field went
+pub(crate) enum Leaf {
+    Written,
+    /// An enum value the schema doesn't have: null, with an error of its own
+    BadEnum,
+    /// Not a value of the field's type (an object or list for a leaf, a leaf for an object):
+    /// null, a null that starts here
+    Mismatch,
+}
+
+/// Writes a leaf value: the writers' shared last step, after nulls, lists and objects
+#[inline(always)]
+pub(crate) fn write_leaf(
+    run: &OperationRun,
+    e: &FieldLayout,
+    cell: Cell,
+    out: &mut Vec<u8>,
+) -> Leaf {
+    match (e.kind, cell) {
+        (EntryKind::Enum(values), Cell::Raw(_)) if !valid_enum(run, values, cell) => {
+            return Leaf::BadEnum
+        }
+        // a custom scalar that's an array
+        (EntryKind::Scalar | EntryKind::CustomScalar, Cell::List { .. }) => {}
+        (_, Cell::Object { .. } | Cell::List { .. }) | (EntryKind::Object(_), _) => {
+            return Leaf::Mismatch
+        }
+        _ => {}
+    }
+    write_cell_raw(&run.arena, cell, out);
+    Leaf::Written
 }
 
 /// Whether the root's fields `done` picks make `data` null. Only for mutations, between their
@@ -467,10 +514,10 @@ pub(crate) fn root_is_null(
         };
         // a root field authorization nulled, or one with nulled fields under it
         let found = rejected.and_then(|trie| {
-            trie.find_segment_at_position(PathIndex::root(), PathSegment::Field(entry_key(e)))
+            trie.find_segment_at_position(PathIndex::root(), PathSegment::Field(e.response_key()))
         });
         let at = match found {
-            Some((_, true)) if e.non_null_mask & 1 != 0 => return true,
+            Some((_, true)) if e.non_null(0) => return true,
             Some((_, true)) => continue,
             Some((child, false)) => Some(child),
             None => None,
@@ -488,25 +535,17 @@ pub(crate) fn root_is_null(
 fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) -> Option<()> {
     let mark = out.len();
     for e in &run.program.layouts[layout as usize].entries {
-        put_window(out, &e.key, e.key_len);
+        e.write_key(out);
         let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
-        match cell {
-            Cell::Raw(span) if e.direct_scalar => put(out, run.arena.json(span)),
-            Cell::True if e.direct_scalar => out.extend_from_slice(b"true"),
-            Cell::False if e.direct_scalar => out.extend_from_slice(b"false"),
-            Cell::Missing | Cell::Null if e.non_null_mask & 1 == 0 => {
-                out.extend_from_slice(b"null")
+        match (e.direct, cell) {
+            (Direct::Scalar, Cell::Raw(span)) => put(out, run.arena.json(span)),
+            (Direct::Scalar, Cell::True) => out.extend_from_slice(b"true"),
+            (Direct::Scalar, Cell::False) => out.extend_from_slice(b"false"),
+            (_, Cell::Missing | Cell::Null) if !e.non_null(0) => out.extend_from_slice(b"null"),
+            (Direct::Object(child), Cell::Object { first, .. }) => {
+                fixed_object(run, child, first, out)?
             }
-            Cell::Object { first, .. } if !e.direct_scalar && e.list_depth == 0 => {
-                fixed_object(
-                    run,
-                    run.program.children[e.child as usize].layout,
-                    first,
-                    out,
-                )?;
-            }
-            Cell::List { start, len } if e.list_depth == 1 => {
-                let child = run.program.children[e.child as usize].layout;
+            (Direct::ObjectList(child), Cell::List { start, len }) => {
                 out.push(b'[');
                 for (i, &item) in run.arena.list(start, len).iter().enumerate() {
                     if i != 0 {
@@ -514,7 +553,7 @@ fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) 
                     }
                     match item {
                         Cell::Object { first, .. } => fixed_object(run, child, first, out)?,
-                        Cell::Null if e.non_null_mask & 2 == 0 => out.extend_from_slice(b"null"),
+                        Cell::Null if !e.non_null(1) => out.extend_from_slice(b"null"),
                         _ => return None,
                     }
                 }
@@ -675,10 +714,10 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         for (n, e) in l.entries.iter().enumerate() {
             // The plan has already checked the guards and duplicate rules.
             // Preserve the full path for masks, patches and null propagation.
-            if !PATCHED && self.rejected.is_none() && e.direct_scalar {
+            if !PATCHED && self.rejected.is_none() && e.direct == Direct::Scalar {
                 let cell = &self.run.arena.cells[(first + e.cell_index as u32) as usize];
                 if let Cell::Raw(span) = cell {
-                    put_window(out, &e.key, e.key_len);
+                    e.write_key(out);
                     put(out, self.run.arena.json(*span));
                     continue;
                 }
@@ -705,26 +744,17 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
                 *word |= bit;
             }
-            match &e.long_key {
-                Some(k) => out.extend_from_slice(k),
-                None => put_window(out, &e.key, e.key_len),
-            }
+            e.write_key(out);
             if e.kind == EntryKind::Typename {
-                out.push(b'"');
-                out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
-                out.push(b'"');
+                put_typename(self.run, ty, out);
                 continue;
             }
-            let cell = if e.cell_index == NO_FIELD {
-                Cell::Missing
-            } else {
-                self.run.arena.cells[(first + e.cell_index as u32) as usize]
-            };
+            let cell = entry_cell(self.run, e, first);
             let mut below = None;
             // authorization or a plugin nulled it: it has an error, or needs none
             let mut forced = false;
             if let (Some(trie), Some(at)) = (self.rejected, at) {
-                let key = entry_key(e);
+                let key = e.response_key();
                 for pos in [Some(at), typed].into_iter().flatten() {
                     match trie.find_segment_at_position(pos, PathSegment::Field(key)) {
                         Some((_, true)) => forced = true,
@@ -734,7 +764,10 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
             }
             let mut changed = None;
-            if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.key(entry_key(e))) {
+            if let Some(p) = patch
+                .filter(|_| PATCHED)
+                .and_then(|p| p.key(e.response_key()))
+            {
                 match &p.change {
                     Some(Change::Null) => forced = true,
                     Some(Change::Json(json)) => {
@@ -747,16 +780,18 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             if forced {
                 out.extend_from_slice(b"null");
                 // the cost shape keeps the object around it, like any null there
-                if e.non_null_mask & 1 != 0 && !self.cost_shape {
+                if e.non_null(0) && !self.cost_shape {
                     out.truncate(mark);
                     return W::Null;
                 }
                 continue;
             }
             // most entries: a scalar the subgraph sent, copied as it is
-            if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.list_depth, cell) {
-                put(out, self.run.arena.json(span));
-                continue;
+            if let Cell::Raw(span) = cell {
+                if e.kind.is_scalar() && e.list_depth == 0 {
+                    put(out, self.run.arena.json(span));
+                    continue;
+                }
             }
             let written = self.value::<PATCHED>(e, cell, 0, below, changed, depth + 1, out);
             if written != W::Clean {
@@ -795,7 +830,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let non_null = e.non_null_mask & (1 << level) != 0 && !self.cost_shape;
+        let non_null = e.non_null(level) && !self.cost_shape;
         // a null from below stopped here when this is nullable: errors under it may want their
         // path, so it's dirty
         let null = |out: &mut Vec<u8>| {
@@ -816,9 +851,9 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 W::Clean
             }
         };
-        match cell {
-            Cell::Missing | Cell::Null => start(self, out),
-            Cell::List { start: first, len } if level < e.list_depth => {
+        match (cell, e.kind) {
+            (Cell::Missing | Cell::Null, _) => start(self, out),
+            (Cell::List { start: first, len }, _) if level < e.list_depth => {
                 let mark = out.len();
                 let mut dirty = false;
                 out.push(b'[');
@@ -831,7 +866,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.index(i)) {
                         match &p.change {
                             // a plugin nulled it: no error of ours
-                            Some(Change::Null) if e.non_null_mask & (2 << level) != 0 => {
+                            Some(Change::Null) if e.non_null(level + 1) => {
                                 out.truncate(mark);
                                 return null(out);
                             }
@@ -865,8 +900,8 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
             }
             _ if level < e.list_depth => start(self, out),
-            Cell::Object { class, first } if e.kind == EntryKind::Object => {
-                let Some((layout, ty)) = object_type(self.run, e, class, first) else {
+            (Cell::Object { class, first }, EntryKind::Object(children)) => {
+                let Some((layout, ty)) = object_type(self.run, children, class, first) else {
                     return start(self, out);
                 };
                 let mark = out.len();
@@ -878,33 +913,16 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     w => w,
                 }
             }
-            Cell::Raw(_) if e.kind == EntryKind::Enum => {
-                if valid_enum(self.run, e, cell) {
-                    write_cell_raw(&self.run.arena, cell, out);
-                    W::Clean
-                } else {
+            _ => match write_leaf(self.run, e, cell, out) {
+                Leaf::Written => W::Clean,
+                Leaf::BadEnum => {
                     self.origin(true);
                     null(out)
                 }
-            }
-            // a custom scalar that's an array
-            Cell::List { .. } if e.kind == EntryKind::Scalar => {
-                write_cell_raw(&self.run.arena, cell, out);
-                W::Clean
-            }
-            Cell::Object { .. } | Cell::List { .. } => start(self, out),
-            _ if e.kind == EntryKind::Object => start(self, out),
-            _ => {
-                write_cell_raw(&self.run.arena, cell, out);
-                W::Clean
-            }
+                Leaf::Mismatch => start(self, out),
+            },
         }
     }
-}
-
-/// An entry's response key, read back from its `,"key":`
-pub(crate) fn entry_key(e: &FieldLayout) -> &str {
-    e.response_key()
 }
 
 /// Appends a short slice without a memcpy call: two overlapping word copies. Most keys and
@@ -940,14 +958,10 @@ pub(crate) fn put(out: &mut Vec<u8>, src: &[u8]) {
     }
 }
 
-/// Appends the first `len` bytes of a key window: copies the whole window, keeps `len`.
+/// Appends `"Type"`, a `__typename` value
 #[inline(always)]
-fn put_window(out: &mut Vec<u8>, window: &[u8; KEY_WINDOW], len: u8) {
-    out.reserve(KEY_WINDOW);
-    // SAFETY: KEY_WINDOW bytes are reserved past len, and len <= KEY_WINDOW
-    unsafe {
-        let d = out.as_mut_ptr().add(out.len());
-        std::ptr::copy_nonoverlapping(window.as_ptr(), d, KEY_WINDOW);
-        out.set_len(out.len() + len as usize);
-    }
+pub(crate) fn put_typename(run: &OperationRun, ty: TypeId, out: &mut Vec<u8>) {
+    out.push(b'"');
+    out.extend_from_slice(run.schema.type_name(ty).as_bytes());
+    out.push(b'"');
 }

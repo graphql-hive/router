@@ -48,13 +48,32 @@ pub struct DeferAnchor {
 
 pub const NO_DUP: u16 = u16::MAX;
 
+/// What the writer can emit without checking conditions, guards, duplicates or concrete
+/// types, decided when the layout is built. Anything but `General` has a short key, a store
+/// cell, no condition, no type guard and no duplicate slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direct {
+    General,
+    /// A scalar (built-in or custom) that isn't a list
+    Scalar,
+    /// An object of one visible concrete type whose layout (`ExecutionProgram::layouts[id]`)
+    /// is `fixed`
+    Object(u32),
+    /// A list of such objects
+    ObjectList(u32),
+}
+
+/// Encoded `,"key":`. The writer replaces the first comma with `{`.
+#[derive(Clone)]
+pub(crate) enum ResponseKey {
+    Inline([u8; KEY_WINDOW], u8),
+    Long(Box<[u8]>),
+}
+
+#[derive(Clone)]
 pub struct FieldLayout {
-    pub key: [u8; KEY_WINDOW],
-    /// Length of `,"key":`, 0 when it doesn't fit the window (then `long_key` has it). The
-    /// writer writes every key with its comma and turns the first one into the `{`.
-    pub key_len: u8,
-    /// An unconditional scalar with a short key and a known store slot.
-    pub direct_scalar: bool,
+    pub(crate) key: ResponseKey,
+    pub direct: Direct,
     pub kind: EntryKind,
     /// List depth of the field's type
     pub list_depth: u8,
@@ -68,17 +87,40 @@ pub struct FieldLayout {
     pub type_guard: u32,
     /// A key written at its first place that holds: the slot that says it's written
     pub duplicate_slot: u16,
-    /// `Children` index of an object, enum index of an enum, 1 for a custom scalar
-    pub child: u32,
-    pub long_key: Option<Box<[u8]>>,
 }
 
+// the writer walks entries one after another: keep each within a cache line
+const _: () = assert!(std::mem::size_of::<FieldLayout>() <= 64);
+
+/// What kind of value an entry holds, with what the writer needs to write it
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EntryKind {
+    /// `__typename`: the concrete type's name, no store cell
     Typename,
+    /// A built-in scalar, or the root's introspection value written as it was put in
     Scalar,
-    Enum,
-    Object,
+    /// A custom scalar: any JSON, objects and lists too
+    CustomScalar,
+    /// An enum, its values `ExecutionProgram::enums[id]`
+    Enum(u32),
+    /// An object, its layout and type `ExecutionProgram::children[id]`
+    Object(u32),
+}
+
+impl EntryKind {
+    #[inline(always)]
+    pub fn is_scalar(self) -> bool {
+        matches!(self, EntryKind::Scalar | EntryKind::CustomScalar)
+    }
+
+    /// The `ExecutionProgram::children` index of an object entry
+    #[inline(always)]
+    pub fn children(self) -> Option<u32> {
+        match self {
+            EntryKind::Object(c) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 pub struct Children {
@@ -132,15 +174,44 @@ fn clear_after(mask: &mut [u64], b: usize) {
     }
 }
 
+/// The occurrence of the first place in `mask`, which has one
+fn first_place(mask: &[u64], kg: &[(u32, u32)]) -> usize {
+    let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
+    kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize
+}
+
 /// The types a key's places apply to the same way: one entry each
 struct Part {
-    /// the place mask's first word (all of it when the key has 64 places or fewer)
-    first_word: u64,
-    /// where the whole mask starts in `LayoutBufs::words`
+    /// where its place mask starts in `LayoutBufs::words`
     at: u32,
     /// the field definition, when places differ by it
     def: Option<(u32, u32)>,
     types: Vec<TypeId>,
+}
+
+/// Adds `t` to the part with places `mask` and definition `def`, a new one when none has them
+fn add_part(
+    parts: &mut Vec<Part>,
+    words: &mut Vec<u64>,
+    mask: &[u64],
+    def: Option<(u32, u32)>,
+    t: TypeId,
+) {
+    let w = mask.len();
+    let found = parts
+        .iter_mut()
+        .find(|p| p.def == def && words[p.at as usize..p.at as usize + w] == *mask);
+    match found {
+        Some(p) => p.types.push(t),
+        None => {
+            parts.push(Part {
+                at: words.len() as u32,
+                def,
+                types: vec![t],
+            });
+            words.extend_from_slice(mask);
+        }
+    }
 }
 
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
@@ -417,108 +488,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }));
             if !guarded && same_def {
                 parts.push(Part {
-                    first_word: u64::MAX,
                     at: 0,
                     def: None,
                     types: Vec::new(),
                 });
                 words.resize(w, u64::MAX);
-            } else if w == 1 {
-                // places per type: every type gets the unguarded ones, the guarded ones only
-                // their types
-                let n = self.pos_types.len();
-                let mut masks = std::mem::take(&mut self.masks);
-                masks.clear();
-                let mut all = 0u64;
-                for (b, e) in kg.iter().enumerate() {
-                    if occ[e.1 as usize].2 == 0 {
-                        all |= 1 << b;
-                    }
-                }
-                masks.resize(n, all);
-                // the types a guarded place names; without unguarded places, the only ones
-                // that get any
-                let mut named = std::mem::take(&mut self.named);
-                named.clear();
-                for (b, e) in kg.iter().enumerate() {
-                    let ts = occ[e.1 as usize].2;
-                    if ts == 0 {
-                        continue;
-                    }
-                    for &t in self.guards[ts as usize].iter() {
-                        if let Ok(x) = self.pos_types.binary_search(&t) {
-                            if masks[x] == 0 {
-                                named.push(x as u32);
-                            }
-                            masks[x] |= 1 << b;
-                        }
-                    }
-                }
-                if all == 0 {
-                    named.sort_unstable();
-                } else {
-                    named.clear();
-                    named.extend(0..n as u32);
-                }
-                for &x in named.iter() {
-                    let x = x as usize;
-                    let mask = masks[x];
-                    let t = self.pos_types[x];
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        let first = kg[mask.trailing_zeros() as usize].1 as usize;
-                        // same definition = same name, return type, list shape and nullability
-                        let Some(d) =
-                            field_shape_signature(s, t, op.fields[occ[first].0 as usize].name)
-                        else {
-                            continue;
-                        };
-                        Some(d)
-                    };
-                    match parts
-                        .iter_mut()
-                        .find(|p| p.first_word == mask && p.def == dsig)
-                    {
-                        Some(p) => p.types.push(t),
-                        None => parts.push(Part {
-                            first_word: mask,
-                            at: 0,
-                            def: dsig,
-                            types: vec![t],
-                        }),
-                    }
-                }
-                // an object only known as the interface (an interface object subgraph names
-                // it, or no `__typename` came back) gets the unguarded places, with the
-                // interface's own definition
-                if all != 0 && iface {
-                    let first = kg[all.trailing_zeros() as usize].1 as usize;
-                    let name = op.fields[occ[first].0 as usize].name;
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        field_shape_signature(s, ret, name)
-                    };
-                    if same_def || dsig.is_some() {
-                        match parts
-                            .iter_mut()
-                            .find(|p| p.first_word == all && p.def == dsig)
-                        {
-                            Some(p) => p.types.push(ret),
-                            None => parts.push(Part {
-                                first_word: all,
-                                at: 0,
-                                def: dsig,
-                                types: vec![ret],
-                            }),
-                        }
-                    }
-                }
-                self.masks = masks;
-                self.named = named;
             } else {
-                // more than 64 places: the same, with masks of `w` words
+                // places per type, a row of `w` words each, 64 places a word: every type gets
+                // the unguarded ones, the guarded ones only their types. Row `n`: an object
+                // only known as the interface, unguarded places only
                 let n = self.pos_types.len();
                 let mut masks = std::mem::take(&mut self.masks);
                 masks.clear();
@@ -529,7 +507,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
                 let any_all = masks.iter().any(|&v| v != 0);
-                // row `n`: an object only known as the interface, unguarded places only
                 for _ in 0..n {
                     masks.extend_from_within(0..w);
                 }
@@ -554,11 +531,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
                 // a leaf is only written up to its first place that always holds, later places
                 // change nothing: dropping them lets the types that write the same entries
-                // share one part
-                let leaf = kg.iter().all(|e| {
-                    op.set(op.fields[occ[e.1 as usize].0 as usize].set)
-                        .is_empty()
-                });
+                // share one part. Only for keys of more than 64 places: the others' layouts stay
+                // as they were (a part merged to every object type loses its guard, see below)
+                let leaf = w > 1
+                    && kg.iter().all(|e| {
+                        op.set(op.fields[occ[e.1 as usize].0 as usize].set)
+                            .is_empty()
+                    });
                 if leaf {
                     for x in 0..=n {
                         let m = &mut masks[x * w..x * w + w];
@@ -580,77 +559,36 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     let dsig = if same_def {
                         None
                     } else {
-                        let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
-                        let first = kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize;
                         // same definition = same name, return type, list shape and nullability
-                        let Some(d) =
-                            field_shape_signature(s, t, op.fields[occ[first].0 as usize].name)
-                        else {
+                        let name = op.fields[occ[first_place(mask, kg)].0 as usize].name;
+                        let Some(d) = field_shape_signature(s, t, name) else {
                             continue;
                         };
                         Some(d)
                     };
-                    let found = parts.iter_mut().find(|p| {
-                        p.def == dsig && words[p.at as usize..p.at as usize + w] == *mask
-                    });
-                    match found {
-                        Some(p) => p.types.push(t),
-                        None => {
-                            parts.push(Part {
-                                first_word: mask[0],
-                                at: words.len() as u32,
-                                def: dsig,
-                                types: vec![t],
-                            });
-                            words.extend_from_slice(mask);
-                        }
-                    }
+                    add_part(parts, words, mask, dsig, t);
                 }
-                // the interface itself, as in the one word case
+                // an object only known as the interface (an interface object subgraph names
+                // it, or no `__typename` came back) gets the unguarded places, with the
+                // interface's own definition
                 if any_all && iface {
                     let mask = &masks[n * w..n * w + w];
-                    let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
-                    let first = kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize;
-                    let name = op.fields[occ[first].0 as usize].name;
                     let dsig = if same_def {
                         None
                     } else {
+                        let name = op.fields[occ[first_place(mask, kg)].0 as usize].name;
                         field_shape_signature(s, ret, name)
                     };
                     if same_def || dsig.is_some() {
-                        let found = parts.iter_mut().find(|p| {
-                            p.def == dsig && words[p.at as usize..p.at as usize + w] == *mask
-                        });
-                        match found {
-                            Some(p) => p.types.push(ret),
-                            None => {
-                                parts.push(Part {
-                                    first_word: mask[0],
-                                    at: words.len() as u32,
-                                    def: dsig,
-                                    types: vec![ret],
-                                });
-                                words.extend_from_slice(mask);
-                            }
-                        }
+                        add_part(parts, words, mask, dsig, ret);
                     }
                 }
                 self.masks = masks;
                 self.named = named;
             }
             let mut key_dup = NO_DUP;
-            for Part {
-                first_word,
-                at,
-                types,
-                ..
-            } in parts.iter()
-            {
-                let mask = if w == 1 {
-                    std::slice::from_ref(first_word)
-                } else {
-                    &words[*at as usize..*at as usize + w]
-                };
+            for Part { at, types, .. } in parts.iter() {
+                let mask = &words[*at as usize..*at as usize + w];
                 // the interface itself (see above) doesn't count toward "every type"
                 let objs = types.iter().filter(|&&t| t != ret).count();
                 let (guard, rep) = if types.is_empty() || objs == self.pos_types.len() {
@@ -717,17 +655,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     if let Some(a) = alias {
                         aliased.push((ents.len() as u32, a));
                     }
-                    let mut e = template.clone_entry();
+                    let mut e = template.clone();
                     e.cond = occ[i].1;
                     e.type_guard = guard;
                     e.duplicate_slot = dup;
-                    e.direct_scalar = e.kind == EntryKind::Scalar
-                        && e.list_depth == 0
-                        && e.cell_index != NO_FIELD
-                        && e.cond == 0
-                        && guard == 0
-                        && dup == NO_DUP
-                        && e.long_key.is_none();
+                    e.direct = self.direct_write(&e);
                     placed.push((i as u32, ents.len() as u32));
                     ents.push(Some(e));
                 }
@@ -748,28 +680,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .map(|&(_, x)| ents[x as usize].take().unwrap())
             .collect();
-        let fixed = entries.iter().all(|e| {
-            if e.direct_scalar {
-                return true;
-            }
-            if e.kind != EntryKind::Object
-                || e.list_depth > 1
-                || e.cell_index == NO_FIELD
-                || e.cond != 0
-                || e.type_guard != 0
-                || e.duplicate_slot != NO_DUP
-                || e.long_key.is_some()
-            {
-                return false;
-            }
-            let child = &self.children[e.child as usize];
-            child.ty != NONE
-                && s.written_types(child.ty) == [child.ty]
-                && !s.types[child.ty as usize].hidden
-                && self.layouts[child.layout as usize].fixed
-        });
         let l = &mut self.layouts[id as usize];
-        l.fixed = fixed;
+        l.fixed = entries.iter().all(|e| e.direct != Direct::General);
         l.aliased = aliased;
         l.entries = entries;
         l.duplicate_slot_count = dups;
@@ -777,6 +689,34 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.pos_types = saved_types;
         self.pos_ret = saved_ret;
         id
+    }
+
+    /// See `Direct`. Children's layouts are built before their parent's entries are placed.
+    fn direct_write(&self, e: &FieldLayout) -> Direct {
+        if e.cell_index == NO_FIELD
+            || e.cond != 0
+            || e.type_guard != 0
+            || e.duplicate_slot != NO_DUP
+            || matches!(e.key, ResponseKey::Long(_))
+        {
+            return Direct::General;
+        }
+        let child = match (e.kind, e.list_depth) {
+            (EntryKind::Scalar | EntryKind::CustomScalar, 0) => return Direct::Scalar,
+            (EntryKind::Object(child), 0 | 1) => &self.children[child as usize],
+            _ => return Direct::General,
+        };
+        if child.ty == NONE
+            || !self.layouts[child.layout as usize].fixed
+            || self.s.written_types(child.ty) != [child.ty]
+            || self.s.types[child.ty as usize].hidden
+        {
+            Direct::General
+        } else if e.list_depth == 0 {
+            Direct::Object(child.layout)
+        } else {
+            Direct::ObjectList(child.layout)
+        }
     }
 
     /// The entry of a field `name` of `ty` with response key `key`, `None` for a field the
@@ -793,12 +733,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         intro: bool,
     ) -> Option<FieldLayout> {
         let s = self.s;
-        let (mut window, key_len, long_key) = key_window(key);
-        let _ = &mut window;
         let base = FieldLayout {
-            key: window,
-            key_len,
-            direct_scalar: false,
+            key: key_window(key),
+            direct: Direct::General,
             kind: EntryKind::Typename,
             list_depth: 0,
             non_null_mask: 1,
@@ -806,8 +743,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             cond: 0,
             type_guard: 0,
             duplicate_slot: NO_DUP,
-            child: 0,
-            long_key,
         };
         if name == s.typename {
             return Some(base);
@@ -822,85 +757,93 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let fd = &s.fields[s.field(ty, name)? as usize];
         let depth = fd.flags >> crate::query_planner::planner::schema::LIST_SHIFT;
         let ret = fd.ret;
-        let mut e = FieldLayout {
+        let kind = match s.ty(ret).kind {
+            Kind::Object | Kind::Interface | Kind::Union => {
+                EntryKind::Object(self.children_of(sub, child_class, ret))
+            }
+            Kind::Other => match s.enums.get(&ret) {
+                Some(values) => EntryKind::Enum(match self.enum_ids.get(&ret) {
+                    Some(&i) => i,
+                    None => {
+                        let i = self.enums.len() as u32;
+                        self.enums.push(values.iter().map(|v| quoted(v)).collect());
+                        self.enum_ids.insert(ret, i);
+                        i
+                    }
+                }),
+                None => match s.type_name(ret) {
+                    "Int" | "Float" | "String" | "Boolean" | "ID" => EntryKind::Scalar,
+                    _ => EntryKind::CustomScalar,
+                },
+            },
+        };
+        Some(FieldLayout {
+            kind,
             list_depth: depth,
             non_null_mask: fd.non_null,
             ..base
-        };
-        match s.ty(ret).kind {
-            Kind::Object | Kind::Interface | Kind::Union => {
-                e.kind = EntryKind::Object;
-                let group = self.group(sub);
-                if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
-                    e.child = idx;
-                    return Some(e);
-                }
-                let idx = self.children.len() as u32;
-                self.children_ids.insert((group, child_class, ret), idx);
-                self.children.push(Children {
-                    layout: 0,
-                    ty: NONE,
-                });
-                if child_class != NO_CLASS {
-                    let layout = self.layout(group, child_class, ret);
-                    self.children[idx as usize] = Children { layout, ty: ret };
-                }
-                e.child = idx;
-            }
-            Kind::Other => match s.enums.get(&ret) {
-                Some(values) => {
-                    e.kind = EntryKind::Enum;
-                    e.child = match self.enum_ids.get(&ret) {
-                        Some(&i) => i,
-                        None => {
-                            let i = self.enums.len() as u32;
-                            self.enums.push(values.iter().map(|v| quoted(v)).collect());
-                            self.enum_ids.insert(ret, i);
-                            i
-                        }
-                    };
-                }
-                None => {
-                    e.kind = EntryKind::Scalar;
-                    let name = s.type_name(ret);
-                    let builtin = matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID");
-                    e.child = (!builtin) as u32;
-                }
-            },
+        })
+    }
+
+    /// The `Children` index of the objects of type `ret` read from `child_class` with the
+    /// selections `sub`; builds their layout the first time
+    fn children_of(&mut self, sub: &[(u32, u32)], child_class: u32, ret: TypeId) -> u32 {
+        let group = self.group(sub);
+        if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
+            return idx;
         }
-        Some(e)
+        let idx = self.children.len() as u32;
+        self.children_ids.insert((group, child_class, ret), idx);
+        self.children.push(Children {
+            layout: 0,
+            ty: NONE,
+        });
+        if child_class != NO_CLASS {
+            let layout = self.layout(group, child_class, ret);
+            self.children[idx as usize] = Children { layout, ty: ret };
+        }
+        idx
     }
 }
 
 impl FieldLayout {
+    /// Appends `,"key":`: a short key as one fixed-size copy of its window, cut back to its
+    /// length
+    #[inline(always)]
+    pub fn write_key(&self, out: &mut Vec<u8>) {
+        match &self.key {
+            ResponseKey::Inline(window, len) => {
+                let end = out.len() + *len as usize;
+                out.extend_from_slice(window);
+                out.truncate(end);
+            }
+            ResponseKey::Long(key) => out.extend_from_slice(key),
+        }
+    }
+
+    /// `,"key":`
+    #[inline(always)]
+    pub fn quoted_key(&self) -> &[u8] {
+        match &self.key {
+            ResponseKey::Long(key) => key,
+            ResponseKey::Inline(bytes, len) => &bytes[..*len as usize],
+        }
+    }
+
     /// The response key, read back from its `,"key":`
     pub fn response_key(&self) -> &str {
-        let quoted = match &self.long_key {
-            Some(k) => &k[..],
-            None => &self.key[..self.key_len as usize],
-        };
+        let quoted = self.quoted_key();
         std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
     }
 
-    fn clone_entry(&self) -> FieldLayout {
-        FieldLayout {
-            key: self.key,
-            key_len: self.key_len,
-            direct_scalar: self.direct_scalar,
-            kind: self.kind,
-            list_depth: self.list_depth,
-            non_null_mask: self.non_null_mask,
-            cell_index: self.cell_index,
-            cond: self.cond,
-            type_guard: self.type_guard,
-            duplicate_slot: self.duplicate_slot,
-            child: self.child,
-            long_key: self.long_key.clone(),
-        }
+    /// Level `level` is non-null: 0 the field, `list_depth` the items
+    #[inline(always)]
+    pub fn non_null(&self, level: u8) -> bool {
+        self.non_null_mask & (1 << level) != 0
     }
 }
 
-fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
+fn key_window(key: &str) -> ResponseKey {
     let mut window = [0u8; KEY_WINDOW];
     let len = key.len() + 4;
     if len > KEY_WINDOW {
@@ -908,10 +851,10 @@ fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
         quoted.extend_from_slice(b",\"");
         quoted.extend_from_slice(key.as_bytes());
         quoted.extend_from_slice(b"\":");
-        return (window, 0, Some(quoted.into()));
+        return ResponseKey::Long(quoted.into_boxed_slice());
     }
     window[..2].copy_from_slice(b",\"");
     window[2..len - 2].copy_from_slice(key.as_bytes());
     window[len - 2..len].copy_from_slice(b"\":");
-    (window, len as u8, None)
+    ResponseKey::Inline(window, len as u8)
 }

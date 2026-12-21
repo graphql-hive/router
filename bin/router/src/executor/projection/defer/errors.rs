@@ -143,16 +143,18 @@ impl<'a> Incremental<'a> {
         };
         let mut best = n;
         let entries = program.layouts[l as usize].entries.iter().filter(|e| {
-            entry_key(e) == key
+            e.response_key() == key
                 && match w.delivery_part(e.cond) {
                     Some(o) if o == part => true,
-                    Some(o) => w.is_ancestor_part(o) && e.kind == EntryKind::Object,
+                    Some(o) => w.is_ancestor_part(o) && e.kind.children().is_some(),
                     None => false,
                 }
         });
         for e in entries {
-            let child = (e.kind == EntryKind::Object)
-                .then(|| &program.children[e.child as usize])
+            let child = e
+                .kind
+                .children()
+                .map(|c| &program.children[c as usize])
                 .filter(|c| c.ty != NONE)
                 .map(|c| c.layout);
             best = best.max(Self::match_from(w, child, part, path, n + 1));

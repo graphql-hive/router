@@ -31,7 +31,7 @@ use crate::executor::execution::plan::OperationRun;
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout};
 use crate::executor::projection::response::{
-    self, entry_key, object_type, valid_enum, visible_entries, Change, Patch, PatchKey,
+    self, object_type, valid_enum, visible_entries, Change, Patch, PatchKey,
 };
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment,
@@ -353,7 +353,7 @@ fn field<'a>(
             .find_segment_at_position(at, PathSegment::Fragment(run.schema.type_name(obj.ty)))
             .map(|(i, _)| i);
         for pos in [Some(at), typed].into_iter().flatten() {
-            match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
+            match trie.find_segment_at_position(pos, PathSegment::Field(e.response_key())) {
                 Some((_, true)) => cell = Cell::Missing,
                 Some((child, false)) => below = Some((trie, child)),
                 None => {}
@@ -365,7 +365,7 @@ fn field<'a>(
         cell,
         level: 0,
         parent: obj.ty,
-        path: with_key(&obj.path, PatchKey::Key(entry_key(e).into())),
+        path: with_key(&obj.path, PatchKey::Key(e.response_key().into())),
         rejected: below,
     }
 }
@@ -385,29 +385,29 @@ fn resolve<'a>(
     if e.kind == EntryKind::Typename {
         return Resolved::Str(run.schema.type_name(val.parent));
     }
-    match val.cell {
-        Cell::Missing | Cell::Null => Resolved::Null,
-        Cell::List { start, len } if val.level < e.list_depth => Resolved::List(start, len),
+    match (val.cell, e.kind) {
+        (Cell::Missing | Cell::Null, _) => Resolved::Null,
+        (Cell::List { start, len }, _) if val.level < e.list_depth => Resolved::List(start, len),
         _ if val.level < e.list_depth => Resolved::Null,
-        Cell::Object { class, first } if e.kind == EntryKind::Object => {
-            match object_type(run, e, class, first) {
+        (Cell::Object { class, first }, EntryKind::Object(children)) => {
+            match object_type(run, children, class, first) {
                 Some((layout, ty)) => Resolved::Object(layout, ty, first),
                 None => Resolved::Null,
             }
         }
-        Cell::Raw(span) if e.kind == EntryKind::Enum => {
-            if valid_enum(run, e, val.cell) {
+        (Cell::Raw(span), EntryKind::Enum(values)) => {
+            if valid_enum(run, values, val.cell) {
                 Resolved::Json(run.arena.json(span))
             } else {
                 Resolved::Null
             }
         }
-        Cell::List { .. } if e.kind == EntryKind::Scalar => Resolved::ScalarList,
-        Cell::Object { .. } | Cell::List { .. } => Resolved::Null,
-        _ if e.kind == EntryKind::Object => Resolved::Null,
-        Cell::True => Resolved::Bool(true),
-        Cell::False => Resolved::Bool(false),
-        Cell::Raw(span) => Resolved::Json(run.arena.json(span)),
+        (Cell::List { .. }, EntryKind::Scalar | EntryKind::CustomScalar) => Resolved::ScalarList,
+        (Cell::Object { .. } | Cell::List { .. }, _) => Resolved::Null,
+        (_, EntryKind::Object(_)) => Resolved::Null,
+        (Cell::True, _) => Resolved::Bool(true),
+        (Cell::False, _) => Resolved::Bool(false),
+        (Cell::Raw(span), _) => Resolved::Json(run.arena.json(span)),
     }
 }
 
@@ -537,7 +537,7 @@ impl<'a> ValueRef<'a> {
 
     /// The field's response key: its alias, or its name
     pub fn response_key(&self) -> &'a str {
-        entry_key(self.val.e)
+        self.val.e.response_key()
     }
 
     /// Whether the position is Non-Null: a null here bubbles up
@@ -685,7 +685,7 @@ impl<'a> ObjectMut<'a> {
     pub fn field_mut(&mut self, response_key: &str) -> Option<ValueMut<'_>> {
         let e = visible_entries(self.run, self.obj.layout, self.obj.ty)
             .into_iter()
-            .find(|e| entry_key(e) == response_key)?;
+            .find(|e| e.response_key() == response_key)?;
         Some(ValueMut {
             run: self.run,
             val: field(self.run, &self.obj, e),
@@ -772,7 +772,7 @@ impl<'a> ValueMut<'a> {
         if e.kind == EntryKind::Typename || matches!(self.val.cell, Cell::Missing) {
             return Err(DataEditError::RouterOwned);
         }
-        if e.kind == EntryKind::Object || self.val.level < e.list_depth {
+        if e.kind.children().is_some() || self.val.level < e.list_depth {
             return Err(DataEditError::NotAScalar);
         }
         let json = sonic_rs::to_vec(&value).map_err(|_| DataEditError::WrongType)?;
@@ -781,14 +781,14 @@ impl<'a> ValueMut<'a> {
             return Ok(());
         }
         let fits = match e.kind {
-            EntryKind::Enum => self.run.program.enums[e.child as usize]
+            EntryKind::Enum(values) => self.run.program.enums[values as usize]
                 .iter()
                 .any(|v| **v == *json),
-            // a custom scalar takes any JSON, and the root's introspection an object where one
-            // is now
+            // a custom scalar takes any JSON
+            EntryKind::CustomScalar => true,
+            // the root's introspection an object where one is now
             _ => {
                 !matches!(json.first(), Some(b'{' | b'['))
-                    || e.child == 1
                     || matches!(self.val.cell, Cell::Raw(span) if self.run.arena.json(span).first() == Some(&b'{'))
             }
         };

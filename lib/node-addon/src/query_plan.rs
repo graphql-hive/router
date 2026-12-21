@@ -284,17 +284,20 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
                     })
                     .unwrap_or_default()
             });
-            let enum_values = (e.kind == EntryKind::Enum).then(|| {
-                program.enums[e.child as usize]
-                    .iter()
-                    .map(|v| String::from_utf8_lossy(&v[1..v.len() - 1]).into_owned())
-                    .collect()
-            });
+            let enum_values = match e.kind {
+                EntryKind::Enum(id) => Some(
+                    program.enums[id as usize]
+                        .iter()
+                        .map(|v| String::from_utf8_lossy(&v[1..v.len() - 1]).into_owned())
+                        .collect(),
+                ),
+                _ => None,
+            };
             let selection = match e.kind {
-                EntryKind::Object => selection(
+                EntryKind::Object(children) => selection(
                     program,
                     schema,
-                    e.child,
+                    children,
                     stored.map_or(NO_CLASS, |k| k.child),
                 ),
                 _ => None,
@@ -303,14 +306,12 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
                 key: e.response_key().to_string(),
                 kind: match e.kind {
                     EntryKind::Typename => "typename",
-                    EntryKind::Scalar => "scalar",
-                    EntryKind::Enum => "enum",
-                    EntryKind::Object => "object",
+                    EntryKind::Scalar | EntryKind::CustomScalar => "scalar",
+                    EntryKind::Enum(_) => "enum",
+                    EntryKind::Object(_) => "object",
                 },
                 from,
-                non_null: (0..=e.list_depth)
-                    .map(|l| e.non_null_mask & (1 << l) != 0)
-                    .collect(),
+                non_null: (0..=e.list_depth).map(|l| e.non_null(l)).collect(),
                 condition: (e.cond != 0)
                     .then(|| condition(program, &program.conds[e.cond as usize])),
                 parent_types: (e.type_guard != 0).then(|| {

@@ -80,6 +80,32 @@ fn a_key_at_63_64_65_and_128_places_is_written_by_its_type() {
 }
 
 #[test]
+fn a_conditional_key_at_63_64_65_and_128_places_is_written_once() {
+    // places of one type that may not hold, one every type gets, then one more of that type
+    // (after a place that always holds: nothing to write): one word of places up to 64, more
+    // after
+    for n in [63, 64, 65, 128] {
+        let q = format!(
+            "query($c: Boolean!) {{ {}thing {{ w: v v }} thing {{ ... on Left {{ v }} }} }}",
+            "thing { ... on Left { v @include(if: $c) } } ".repeat(n - 2)
+        );
+        for t in ["Left", "Right"] {
+            for c in ["true", "false"] {
+                let body = format!(r#"{{"data":{{"thing":{{"__typename":"{t}","v":1,"w":2}}}}}}"#);
+                let vars = format!(r#"{{"c":{c}}}"#);
+                let out = run(q.clone(), vars.as_bytes(), &body);
+                let want = if t == "Left" && c == "true" {
+                    r#"{"data":{"thing":{"v":1,"w":2}}}"#
+                } else {
+                    r#"{"data":{"thing":{"w":2,"v":1}}}"#
+                };
+                assert_eq!(out, want, "{n} places, {t}, c: {c}");
+            }
+        }
+    }
+}
+
+#[test]
 fn more_than_64_repeated_conditional_keys_are_all_written() {
     // every key twice, the first time maybe off: each one is a repeated conditional key
     let fields: String = (0..70)
@@ -146,14 +172,18 @@ type Query @join__type(graph: A) { groups: [Group] @join__field(graph: A) }
 type Group @join__type(graph: A) { label: String rows: [[Row]] }
 type Row @join__type(graph: A) { n: Int }
 "#;
-    let label = "word ".repeat(110);
+    let label = "word ".repeat(60);
     let groups = [1, 1, 1, 2, 1, 1, 2, 2, 1, 1]
         .map(|n| format!(r#"{{"label":"{label}","rows":[[],null,[{{"n":{n}}},null]]}}"#))
         .join(",");
     let body = format!(r#"{{"data":{{"groups":[{groups}]}}}}"#);
     let query = "{ groups { label rows { n } } }";
-    assert_eq!(run_on(sdl, query.into(), b"{}", &body), body);
-    let invalid = body.replacen(r#""n":2"#, r#""n":2e"#, 1);
+    // The same objects go through the ordinary and cached parsers.
+    for size in [4095, 4096] {
+        let padded = format!("{body:<size$}");
+        assert_eq!(run_on(sdl, query.into(), b"{}", &padded), body);
+    }
+    let invalid = format!("{body:<4096}").replacen(r#""n":2"#, r#""n":2e"#, 1);
     // The driver turns invalid completions into GraphQL errors. This test
     // invokes the execution engine directly, so check the completion itself.
     let s = schema::load(sdl).unwrap();
@@ -981,4 +1011,30 @@ type Y @join__type(graph: A) { z: String }
     let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
     assert!(entities.contains(r#""f":{"k":"k1"}"#), "{entities}");
     assert_eq!(out, r#"{"data":{"items":[{"n":"n1"},{"f":{"z":"z1"}}]}}"#);
+}
+
+#[test]
+fn an_object_known_only_as_the_interface_gets_a_repeated_key_once() {
+    // `v` at a conditional place of one type and at one every type gets: an object with no
+    // `__typename`, or the interface's, takes the unguarded place only, never both
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { things: [Thing] @join__field(graph: A) }
+interface Thing @join__type(graph: A) { v: Int! }
+type Left implements Thing @join__type(graph: A) @join__implements(graph: A, interface: "Thing") { v: Int! }
+type Right implements Thing @join__type(graph: A) @join__implements(graph: A, interface: "Thing") { v: Int! }
+"#;
+    let q = "query($c: Boolean!) { things { ... on Left { v @include(if: $c) } v } }";
+    let body = r#"{"data":{"things":[{"v":1},{"__typename":"Thing","v":2},{"__typename":"Left","v":3},{"__typename":"Right","v":4}]}}"#;
+    for c in ["true", "false"] {
+        let vars = format!(r#"{{"c":{c}}}"#);
+        let out = run_on(SDL, q.into(), vars.as_bytes(), body);
+        assert_eq!(
+            out, r#"{"data":{"things":[{"v":1},{"v":2},{"v":3},{"v":4}]}}"#,
+            "c: {c}"
+        );
+    }
 }

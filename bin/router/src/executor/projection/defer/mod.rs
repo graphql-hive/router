@@ -5,15 +5,16 @@
 //! a fragment applies to (`ObjectLayout::anchors`) is announced as a pending part.
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::{write_cell_raw, OperationRun, PathSeg};
+use crate::executor::execution::plan::{OperationRun, PathSeg};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout, NO_DUP};
 use crate::executor::projection::response::{
-    entry_key, explained, failed_places, object_type, put, valid_enum, Change, Found, Patch, W,
+    entry_cell, explained, failed_places, object_type, put_typename, write_leaf, Change, Found,
+    Leaf, Patch, W,
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, ExecutionProgram, NO_FIELD};
+use crate::fast_exec::program::{json_string, ExecutionProgram};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 use http::StatusCode;

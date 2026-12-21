@@ -328,33 +328,25 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 self.objects.pop();
                 return W::Null;
             }
-            if status == FieldDelivery::Sent && e.kind != EntryKind::Object {
+            // an earlier part wrote it: only an object can have more of this part under it
+            if status == FieldDelivery::Sent && e.kind.children().is_none() {
                 continue;
             }
             let key_mark = out.len();
             let before = self.owned;
             let marks = (self.found.len(), self.nulls.len(), self.open.len());
-            match &e.long_key {
-                Some(k) => out.extend_from_slice(k),
-                None => out.extend_from_slice(&e.key[..e.key_len as usize]),
-            }
+            e.write_key(out);
             if e.kind == EntryKind::Typename {
-                out.push(b'"');
-                out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
-                out.push(b'"');
+                put_typename(self.run, ty, out);
                 self.owned += 1;
                 continue;
             }
-            let mut cell = if e.cell_index == NO_FIELD {
-                Cell::Missing
-            } else {
-                self.run.arena.cells[(first + e.cell_index as u32) as usize]
-            };
+            let mut cell = entry_cell(self.run, e, first);
             let mut below = None;
             let mut forced = false;
             if let (true, Some(trie), Some(at)) = (CHANGED, self.rejected, at) {
                 for pos in [Some(at), typed].into_iter().flatten() {
-                    match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
+                    match trie.find_segment_at_position(pos, PathSegment::Field(e.response_key())) {
                         Some((_, true)) => {
                             cell = Cell::Missing;
                             forced = true;
@@ -365,7 +357,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
             let mut changed = None;
-            if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.key(entry_key(e))) {
+            if let Some(p) = patch
+                .filter(|_| CHANGED)
+                .and_then(|p| p.key(e.response_key()))
+            {
                 match &p.change {
                     Some(Change::Null) => {
                         cell = Cell::Missing;
@@ -382,7 +377,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
             let path_mark = self.path.len();
-            self.path.push(PathSeg::Key(entry_key(e)));
+            self.path.push(PathSeg::Key(e.response_key()));
             self.forced = forced;
             let result = self.value::<CHANGED>(
                 e,
@@ -395,7 +390,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 out,
             );
             self.path.truncate(path_mark);
-            if result == W::Null && self.gone && e.non_null_mask & 1 == 0 {
+            if result == W::Null && self.gone && !e.non_null(0) {
                 // the earlier part's null stopped at this field: nothing of this part under it
                 self.gone = false;
                 out.truncate(key_mark);
@@ -444,10 +439,13 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         first: u32,
         patch: Option<&Patch>,
     ) -> bool {
-        if e.kind == EntryKind::Typename || e.non_null_mask & 1 == 0 {
+        if e.kind == EntryKind::Typename || !e.non_null(0) {
             return false;
         }
-        if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.key(entry_key(e))) {
+        if let Some(p) = patch
+            .filter(|_| CHANGED)
+            .and_then(|p| p.key(e.response_key()))
+        {
             match &p.change {
                 Some(Change::Null) => return true,
                 Some(Change::Json(_)) => return false,
@@ -455,11 +453,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             }
         }
         // ponytail: only a missing or null value, not a bad enum
-        e.cell_index == NO_FIELD
-            || matches!(
-                self.run.arena.cells[(first + e.cell_index as u32) as usize],
-                Cell::Missing | Cell::Null
-            )
+        matches!(entry_cell(self.run, e, first), Cell::Missing | Cell::Null)
     }
 
     /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
@@ -477,7 +471,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let non_null = !sent && e.non_null_mask & (1 << level) != 0;
+        let non_null = !sent && e.non_null(level);
         // a null written here, `below` when it came up from under it: a nullable place still
         // has errors under it then
         let null = |out: &mut Vec<u8>, below: bool| {
@@ -494,15 +488,15 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             w.origin(non_null, false);
             null(out, false)
         };
-        match cell {
+        match (cell, e.kind) {
             // an earlier part's null at a non-null item: it went up from there, to where that
             // part wrote null
-            Cell::Missing | Cell::Null if sent && e.non_null_mask & (1 << level) != 0 => {
+            (Cell::Missing | Cell::Null, _) if sent && e.non_null(level) => {
                 self.gone = true;
                 W::Null
             }
-            Cell::Missing | Cell::Null => start(self, out),
-            Cell::List { start: first, len } if level < e.list_depth => {
+            (Cell::Missing | Cell::Null, _) => start(self, out),
+            (Cell::List { start: first, len }, _) if level < e.list_depth => {
                 let mark = out.len();
                 // the parts the items before a null announced go with it
                 let found_mark = self.found.len();
@@ -539,7 +533,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                         W::Clean => {}
                         W::Dirty => dirty = true,
                         // the earlier part's null stopped at this item: it went out as null
-                        W::Null if self.gone && e.non_null_mask & (2 << level) == 0 => {
+                        W::Null if self.gone && !e.non_null(level + 1) => {
                             self.gone = false;
                             out.truncate(item_mark.0);
                             out.extend_from_slice(b"null");
@@ -564,8 +558,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
             _ if level < e.list_depth => start(self, out),
-            Cell::Object { class, first } if e.kind == EntryKind::Object => {
-                let Some((layout, ty)) = object_type(self.run, e, class, first) else {
+            (Cell::Object { class, first }, EntryKind::Object(children)) => {
+                let Some((layout, ty)) = object_type(self.run, children, class, first) else {
                     return start(self, out);
                 };
                 let mark = out.len();
@@ -577,29 +571,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     written => written,
                 }
             }
-            Cell::Raw(_) if e.kind == EntryKind::Enum => {
-                if valid_enum(self.run, e, cell) {
-                    write_cell_raw(&self.run.arena, cell, out);
-                    W::Clean
-                } else {
+            _ => match write_leaf(self.run, e, cell, out) {
+                Leaf::Written => W::Clean,
+                Leaf::BadEnum => {
                     self.origin(non_null, true);
                     null(out, true)
                 }
-            }
-            Cell::Raw(span) if e.kind == EntryKind::Scalar && level == e.list_depth => {
-                put(out, self.run.arena.json(span));
-                W::Clean
-            }
-            Cell::List { .. } if e.kind == EntryKind::Scalar => {
-                write_cell_raw(&self.run.arena, cell, out);
-                W::Clean
-            }
-            Cell::Object { .. } | Cell::List { .. } => start(self, out),
-            _ if e.kind == EntryKind::Object => start(self, out),
-            _ => {
-                write_cell_raw(&self.run.arena, cell, out);
-                W::Clean
-            }
+                Leaf::Mismatch => start(self, out),
+            },
         }
     }
 }
