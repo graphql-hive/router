@@ -32,9 +32,7 @@ What the hook doesn't cover:
 - `on_subgraph_http_request` still doesn't run when the router subscribes.
 - When the router can't resolve the subgraph's endpoint or build its subscription executor, the subscription fails before the hook runs, so a plugin can't stand in for that executor.
 
-With `reuse_connections` on (the default), operations to the same subgraph WebSocket target (subgraph, resolved WebSocket URL, compression and `connection_ack` timeout) can share a connection when their fingerprints match. Before the hook, the router computes the fingerprint by hashing the method, path, client headers selected by `traffic_shaping.router.dedupe.headers` and the loaded supergraph's instance ID. For client WebSocket operations it uses `POST`, the WebSocket path and headers from `connection_init` by default, plus configured upgrade headers; `websocket.headers.source` can also select operation headers.
-
-Only the operation opening a connection sends its headers in `connection_init`. The pool lookup happens after the hook, so a plugin can keep identities on separate connections. In the hook, hash the initial fingerprint together with the identity and set `execution_request.connection_fingerprint` using `ConnectionFingerprint::from_hash`. Otherwise, turn reuse off for that subgraph:
+With `reuse_connections` on (the default), operations to the same subgraph WebSocket URL share a connection when their connection fingerprints match. The router computes the fingerprint before the hook runs, from the client headers selected by `traffic_shaping.router.dedupe.headers` (for client WebSocket operations, the headers from `connection_init`), so headers the hook sets reach the subgraph only in the `connection_init` of the operation that opens a connection. The pool lookup happens after the hook, so a plugin that sets per-identity headers can keep identities on separate connections by setting `execution_request.connection_fingerprint` to `ConnectionFingerprint::from_hash` of the current fingerprint and the identity. Otherwise, turn reuse off for that subgraph:
 
 ```yaml
 traffic_shaping:
