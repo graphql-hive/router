@@ -747,6 +747,7 @@ mod subscription_plugin_hooks_e2e_tests {
     }
 
     static REFUSAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RELEASE_REFUSAL: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
     #[derive(Default)]
     struct DelayedRespondPlugin;
@@ -769,7 +770,7 @@ mod subscription_plugin_hooks_e2e_tests {
         ) -> OnSubgraphExecuteStartHookResult<'exec> {
             REFUSAL_CALLS.fetch_add(1, Ordering::SeqCst);
             // give the other clients time to join before the leader gets its answer
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            RELEASE_REFUSAL.notified().await;
             RespondPlugin.on_subgraph_execute(payload).await
         }
     }
@@ -783,7 +784,10 @@ mod subscription_plugin_hooks_e2e_tests {
                 r#"
                 supergraph: { source: file, path: supergraph.graphql }
                 subscriptions: { enabled: true }
-                traffic_shaping: { router: { dedupe: { enabled: true } } }
+                traffic_shaping:
+                    router:
+                        max_long_lived_clients: 3
+                        dedupe: { enabled: true }
                 plugins:
                     test_delayed_response: { enabled: true }
                 "#,
@@ -798,8 +802,19 @@ mod subscription_plugin_hooks_e2e_tests {
             assert_eq!(res.status(), 200, "Expected 200 OK");
             res.string_body().await
         };
-        let (first, second, third) = tokio::time::timeout(WAIT, async {
-            tokio::join!(subscribe(), subscribe(), subscribe())
+        let (first, second, third, ()) = tokio::time::timeout(WAIT, async {
+            tokio::join!(subscribe(), subscribe(), subscribe(), async {
+                // the single worker claims the in-flight entry before yielding after reserving a slot
+                while router
+                    .shared_state()
+                    .long_lived_client_count
+                    .load(Ordering::Acquire)
+                    < 3
+                {
+                    tokio::task::yield_now().await;
+                }
+                RELEASE_REFUSAL.notify_one();
+            })
         })
         .await
         .expect("all three subscriptions should complete within 5s");
