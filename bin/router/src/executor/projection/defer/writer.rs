@@ -230,10 +230,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    /// The fragments in `l` that make parts nested right in this one
+    /// The fragments in `object_layout` that make parts nested right in this one
     pub(super) fn announce(
         &mut self,
-        l: &ObjectLayout,
+        object_layout: &ObjectLayout,
         layout: u32,
         ty: TypeId,
         first: u32,
@@ -243,7 +243,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let s = &self.run.buffers;
         // the object's own: an earlier one is at another place, or another object
         let start = self.found.len();
-        for a in l.anchors.iter() {
+        for a in object_layout.anchors.iter() {
             let guards = &program.guards;
             if a.types
                 .is_some_and(|t| guards[t.get() as usize].binary_search(&ty).is_err())
@@ -291,12 +291,12 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         out: &mut Vec<u8>,
     ) -> Written {
         let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
-        let l: &'p ObjectLayout = &program.layouts[layout as usize];
+        let object_layout: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
         self.objects.push(first);
-        if !l.anchors.is_empty() {
-            self.announce(l, layout, ty, first, at);
+        if !object_layout.anchors.is_empty() {
+            self.announce(object_layout, layout, ty, first, at);
         }
         // a fragment segment names the object's own type, same as the plain writer
         let typed = match (self.rejected, at) {
@@ -306,14 +306,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             _ => None,
         };
         // keys an earlier part wrote at some place, and keys written here
-        let mut sent = WrittenKeys::new(l.duplicate_slot_count);
-        let mut written = WrittenKeys::new(l.duplicate_slot_count);
+        let mut sent = WrittenKeys::new(object_layout.duplicate_slot_count);
+        let mut written = WrittenKeys::new(object_layout.duplicate_slot_count);
         let mut dirty = false;
-        if self.part != Part::Primary && l.duplicate_slot_count > 0 {
+        if self.part != Part::Primary && object_layout.duplicate_slot_count > 0 {
             // Every place of a key walks the same child, so the copy an earlier part sent is
             // the one to walk. A null under it then fails the part instead of overwriting what
             // went out.
-            for e in l.entries.iter() {
+            for e in object_layout.entries.iter() {
                 let Some(slot) = e.duplicate_slot() else {
                     continue;
                 };
@@ -322,7 +322,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
         }
-        for (n, e) in l.entries.iter().enumerate() {
+        for (entry_index, e) in object_layout.entries.iter().enumerate() {
             let status = self.field_delivery(e, ty);
             if status == FieldDelivery::Skip {
                 continue;
@@ -406,7 +406,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 continue;
             }
             if result != Written::Clean {
-                self.up(depth, ty, l.field_name(n, e), first);
+                self.up(depth, ty, object_layout.field_name(entry_index, e), first);
                 if matches!(result, Written::Null | Written::SentNull) {
                     out.truncate(mark);
                     self.found.truncate(found_mark);

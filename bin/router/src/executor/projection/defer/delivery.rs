@@ -249,17 +249,17 @@ impl<'a> Incremental<'a> {
         let mut owners = Vec::new();
         let from = self.pending.len();
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
-        let mut datas = std::mem::take(&mut self.datas);
-        datas.clear();
+        let mut part_data = std::mem::take(&mut self.part_data);
+        part_data.clear();
         for mut p in ready {
-            let start = datas.len();
+            let start = part_data.len();
             let (found, data) = match part(
                 run,
                 self.rejected,
                 self.patches.as_ref(),
                 &self.went_out,
                 &p.at,
-                &mut datas,
+                &mut part_data,
             ) {
                 Ok(written) => {
                     // the parts after it in this payload see what it delivered
@@ -276,7 +276,7 @@ impl<'a> Incremental<'a> {
                         }
                     }
                     p.errors = kept;
-                    (written.nulls, Some(start..datas.len()))
+                    (written.nulls, Some(start..part_data.len()))
                 }
                 Err(Failed(found)) => (found, None),
             };
@@ -340,7 +340,7 @@ impl<'a> Incremental<'a> {
                 let mut first = true;
                 for (p, data) in &delivered {
                     let Some(data) = data else { continue };
-                    let data = &datas[data.clone()];
+                    let data = &part_data[data.clone()];
                     if p.errors.is_empty() && data == b"{}" {
                         continue;
                     }
@@ -375,7 +375,9 @@ impl<'a> Incremental<'a> {
                         body.push(b',');
                     }
                     body.extend_from_slice(b"{\"data\":");
-                    let written = data.as_ref().map_or(&b"null"[..], |r| &datas[r.clone()]);
+                    let written = data
+                        .as_ref()
+                        .map_or(&b"null"[..], |r| &part_data[r.clone()]);
                     body.extend_from_slice(written);
                     body.extend_from_slice(b",\"path\":");
                     p.at.write_path_json(&mut body);
@@ -405,7 +407,7 @@ impl<'a> Incremental<'a> {
         }
         write_has_next(&mut body, has_next);
         body.push(b'}');
-        self.datas = datas;
+        self.part_data = part_data;
         body
     }
 

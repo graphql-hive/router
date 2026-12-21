@@ -21,11 +21,11 @@ enum Action<'a> {
 /// key fields (repeating `__typename` when there are fewer). Repeated parsed subtrees share
 /// immutable scalar spans, so equal inputs skip hashing and lookup.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Inputs([Span; 4]);
+struct EntityKeyCells([Span; 4]);
 
-const _: () = assert!(Inputs::CACHE_SIZE.is_power_of_two());
+const _: () = assert!(EntityKeyCells::CACHE_SIZE.is_power_of_two());
 
-impl Inputs {
+impl EntityKeyCells {
     /// Recent inputs kept, by `slot`. A power of two.
     const CACHE_SIZE: usize = 16;
     /// Fewer targets than this aren't worth reading the inputs of
@@ -101,14 +101,14 @@ impl OperationRun<'_, '_> {
         if let Some(reuse) = reuse {
             self.index_sources(alias, reuse);
         }
-        let slots = Inputs::slots(&alias.reps, typename, found.len());
-        let mut recent = [None; Inputs::CACHE_SIZE];
+        let slots = EntityKeyCells::slots(&alias.reps, typename, found.len());
+        let mut recent = [None; EntityKeyCells::CACHE_SIZE];
         for &cell in &found {
             let Cell::Object { first, .. } = cell else {
                 continue;
             };
             let key = slots
-                .and_then(|s| Inputs::read(&self.arena, first, &s))
+                .and_then(|s| EntityKeyCells::read(&self.arena, first, &s))
                 .map(|inputs| (inputs, inputs.slot()));
             let hit = key.and_then(|(inputs, slot)| match recent[slot] {
                 Some((saved, action)) if saved == inputs => Some(action),
@@ -289,15 +289,15 @@ impl OperationRun<'_, '_> {
             Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
                 body.push(b'{');
                 let mut comma = false;
-                let tn_field = self.program.classes[class as usize].typename;
+                let typename_cell = self.program.classes[class as usize].typename;
                 if f.typename {
-                    if tn_field == NO_FIELD {
+                    if typename_cell == NO_FIELD {
                         return false;
                     }
                     body.extend_from_slice(b"\"__typename\":");
                     write_cell_raw(
                         &self.arena,
-                        self.arena.cells[(first + tn_field as u32) as usize],
+                        self.arena.cells[(first + typename_cell as u32) as usize],
                         body,
                     );
                     comma = true;
@@ -306,7 +306,7 @@ impl OperationRun<'_, '_> {
                     return false;
                 }
                 if !f.on.is_empty() {
-                    let ty = self.type_of(first, tn_field);
+                    let ty = self.type_of(first, typename_cell);
                     for on in f.on.iter() {
                         if on.types.binary_search(&ty).is_ok()
                             && !self.write_fields(&on.fields, first, body, true)
@@ -366,18 +366,18 @@ impl OperationRun<'_, '_> {
     ) -> Option<u64> {
         match cell {
             Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
-                let tn_field = self.program.classes[class as usize].typename;
+                let typename_cell = self.program.classes[class as usize].typename;
                 let mut h = mix(h, 1);
                 if f.typename {
-                    if tn_field == NO_FIELD {
+                    if typename_cell == NO_FIELD {
                         return None;
                     }
-                    let tn = self.arena.cells[(first + tn_field as u32) as usize];
-                    h = mix_cell(&self.arena, h, tn);
+                    let typename = self.arena.cells[(first + typename_cell as u32) as usize];
+                    h = mix_cell(&self.arena, h, typename);
                 }
                 h = self.fingerprint(&f.fields, first, h)?;
                 if !f.on.is_empty() {
-                    let ty = self.type_of(first, tn_field);
+                    let ty = self.type_of(first, typename_cell);
                     for on in f.on.iter() {
                         if on.types.binary_search(&ty).is_ok() {
                             h = self.fingerprint(&on.fields, first, h)?;

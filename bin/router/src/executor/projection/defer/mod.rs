@@ -172,7 +172,7 @@ pub(crate) struct Incremental<'a> {
     /// What plugins changed in the primary part's data: later parts follow it too
     patches: Option<Patch>,
     /// Reuse the data buffer between updates.
-    datas: Vec<u8>,
+    part_data: Vec<u8>,
     pub(crate) primary_sent: bool,
     pub(crate) status: StatusCode,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
@@ -231,7 +231,7 @@ impl<'a> Incremental<'a> {
             format,
             rejected: None,
             patches: None,
-            datas: Vec::new(),
+            part_data: Vec::new(),
             merge: None,
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,

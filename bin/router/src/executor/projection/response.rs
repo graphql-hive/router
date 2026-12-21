@@ -365,9 +365,10 @@ pub(crate) fn visible_entries<'p>(
     ty: TypeId,
 ) -> Vec<&'p FieldLayout> {
     let program = run.program;
-    let l: &ObjectLayout = &program.layouts[layout as usize];
-    let mut seen = vec![false; l.duplicate_slot_count as usize];
-    l.entries
+    let object_layout: &ObjectLayout = &program.layouts[layout as usize];
+    let mut seen = vec![false; object_layout.duplicate_slot_count as usize];
+    object_layout
+        .entries
         .iter()
         .filter(|e| {
             if !e.holds(&run.buffers.cond_ok) || !e.applies_to(&program.guards, ty) {
@@ -397,13 +398,13 @@ pub(crate) fn object_type(
     }
     let schema = run.schema;
     let types = schema.written_types(children.ty);
-    let tn = program.classes[class as usize].typename;
+    let typename_cell = program.classes[class as usize].typename;
     let name = || {
-        if tn == NO_FIELD {
+        if typename_cell == NO_FIELD {
             return None;
         }
         run.arena
-            .plain_str(run.arena.cells[(first + tn as u32) as usize])
+            .plain_str(run.arena.cells[(first + typename_cell as u32) as usize])
     };
     // one possible type: it's that one, unless it's @inaccessible or, on an abstract field, the
     // subgraph names another type, which makes the value null
@@ -497,9 +498,9 @@ pub(crate) fn root_is_null(
     done: impl Fn(u16) -> bool,
 ) -> bool {
     let mut w = Writer::new(run, rejected);
-    let l = &run.program.layouts[run.program.root_layout as usize];
+    let object_layout = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
-    for e in l.entries.iter() {
+    for e in object_layout.entries.iter() {
         let Some(cell_index) = e.cell() else {
             continue;
         };
@@ -661,12 +662,19 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         }
     }
 
-    /// The errors under key `n` of an object of type `ty`
+    /// The errors under entry `entry_index` of an object of type `ty`
     #[cold]
     #[inline(never)]
-    fn up_key(&mut self, depth: u16, l: &'p ObjectLayout, n: usize, ty: TypeId, first: u32) {
-        let e = &l.entries[n];
-        let field = Some((ty, l.field_name(n, e)));
+    fn up_key(
+        &mut self,
+        depth: u16,
+        object_layout: &'p ObjectLayout,
+        entry_index: usize,
+        ty: TypeId,
+        first: u32,
+    ) {
+        let e = &object_layout.entries[entry_index];
+        let field = Some((ty, object_layout.field_name(entry_index, e)));
         self.up(depth, Step::Key(e.response_key(), first), field);
     }
 
@@ -700,7 +708,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 .map(|(i, _)| i),
             _ => None,
         };
-        let l: &ObjectLayout = &program.layouts[layout as usize];
+        let object_layout: &ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         if self.cost_shape {
             out.extend_from_slice(b",\"__typename\":\"");
@@ -710,12 +718,12 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         let mut dirty = false;
         let mut dups = 0u64;
         // more than 64 repeated keys: a bit per key in a vector (rare, so it allocates)
-        let mut wide = if l.duplicate_slot_count > 64 {
-            vec![0u64; (l.duplicate_slot_count as usize).div_ceil(64)]
+        let mut wide = if object_layout.duplicate_slot_count > 64 {
+            vec![0u64; (object_layout.duplicate_slot_count as usize).div_ceil(64)]
         } else {
             Vec::new()
         };
-        for (n, e) in l.entries.iter().enumerate() {
+        for (entry_index, e) in object_layout.entries.iter().enumerate() {
             // The plan has already checked the guards and duplicate rules.
             // Preserve the full path for masks, patches and null propagation.
             if !PATCHED && self.rejected.is_none() && e.direct == Direct::Scalar {
@@ -793,7 +801,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             }
             let written = self.value::<PATCHED>(e, cell, 0, below, changed, depth + 1, out);
             if written != Written::Clean {
-                self.up_key(depth, l, n, ty, first);
+                self.up_key(depth, object_layout, entry_index, ty, first);
                 if written == Written::Null {
                     out.truncate(mark);
                     return Written::Null;
