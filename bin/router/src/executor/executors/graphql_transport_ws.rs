@@ -19,10 +19,13 @@ pub const WS_SUBPROTOCOL: &str = "graphql-transport-ws";
 /// two of which are the close code (RFC 6455, section 5.5).
 pub const MAX_CLOSE_REASON_BYTES: usize = 123;
 
-/// A close frame the router sends to a GraphQL over WebSocket peer. Every close the router
-/// sends goes through [`CloseCode`], so the code, the reason and their limits live in one place.
+/// A GraphQL over WebSocket protocol close frame. Its reason is limited to
+/// [`MAX_CLOSE_REASON_BYTES`] bytes. Heartbeat and transport close frames use
+/// [`ws::CloseCode`] directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseCode {
+    /// The router is shutting down (`1001`). Clients can reconnect to another instance.
+    GoingAway,
     SubprotocolNotAcceptable,
     ConnectionInitTimeout,
     ConnectionAcknowledgementTimeout,
@@ -41,6 +44,7 @@ impl CloseCode {
     /// The requested close code, before any fallback for a client-only code.
     pub fn code(&self) -> u16 {
         match self {
+            Self::GoingAway => 1001,
             Self::SubprotocolNotAcceptable => 4406,
             Self::ConnectionInitTimeout => 4408,
             Self::ConnectionAcknowledgementTimeout => 4504,
@@ -58,6 +62,7 @@ impl CloseCode {
     /// The close reason sent on the wire, before it is cut to [`MAX_CLOSE_REASON_BYTES`].
     fn into_reason(self) -> String {
         match self {
+            Self::GoingAway => "Going away".into(),
             Self::SubprotocolNotAcceptable => "Subprotocol not acceptable".into(),
             Self::ConnectionInitTimeout => "Connection initialisation timeout".into(),
             Self::ConnectionAcknowledgementTimeout => "Connection acknowledgement timeout".into(),

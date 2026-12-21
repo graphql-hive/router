@@ -1046,6 +1046,11 @@ impl TestRouter<Built> {
             .listen(serv_listener, srv_cfg)
             .expect("failed to bind real http server for test router")
             .run();
+            // like the production server, open websockets close with `1001` once it stops
+            ntex::rt::spawn(hive_router::cancel_on_server_stop(
+                server.clone(),
+                shared_state.server_shutdown.clone(),
+            ));
 
             ntex::util::Either::Right(RealHttpServer {
                 addr: serv_local_addr,

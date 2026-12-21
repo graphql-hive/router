@@ -32,51 +32,51 @@ actual_cost_mode: by_subgraph
     }
 
     #[ntex::test]
-    async fn basic_fragments_eq() {
-        run_eq(basic_fragments(), 12, 12.0, 2.0).await
+    async fn radio_highlights_eq() {
+        run_eq(radio_highlights(), 13, 13.0, 5.0).await
     }
     #[ntex::test]
-    async fn basic_fragments_lt() {
-        run_eq(basic_fragments(), 15, 12.0, 2.0).await
-    }
-
-    // basic_mutation: estimated=10, actual=0;
-    #[ntex::test]
-    async fn basic_mutation_eq() {
-        run_eq(basic_mutation(), 10, 10.0, 0.0).await
-    }
-    #[ntex::test]
-    async fn basic_mutation_lt() {
-        run_eq(basic_mutation(), 15, 10.0, 0.0).await
+    async fn radio_highlights_lt() {
+        run_eq(radio_highlights(), 15, 13.0, 5.0).await
     }
 
-    // federated_ships_required: estimated=140, actual=15;
+    // archive_episode: estimated=10, actual=0
     #[ntex::test]
-    async fn federated_ships_required_eq() {
-        run_eq(federated_ships_required(), 140, 140.0, 15.0).await
+    async fn archive_episode_eq() {
+        run_eq(archive_episode(), 10, 10.0, 0.0).await
     }
     #[ntex::test]
-    async fn federated_ships_required_lt() {
-        run_eq(federated_ships_required(), 150, 140.0, 15.0).await
-    }
-
-    // federated_ships_fragment: estimated=40, actual=15;
-    #[ntex::test]
-    async fn federated_ships_fragment_eq() {
-        run_eq(federated_ships_fragment(), 40, 40.0, 15.0).await
-    }
-    #[ntex::test]
-    async fn federated_ships_fragment_lt() {
-        run_eq(federated_ships_fragment(), 50, 40.0, 15.0).await
+    async fn archive_episode_lt() {
+        run_eq(archive_episode(), 15, 10.0, 0.0).await
     }
 
-    // custom_costs: estimated=127, actual=124;
+    // hike_effort: estimated=150, actual=13
     #[ntex::test]
-    async fn custom_costs_eq() {
-        run_eq(custom_costs(), 127, 127.0, 124.0).await
+    async fn hike_effort_eq() {
+        run_eq(hike_effort(), 150, 150.0, 13.0).await
     }
     #[ntex::test]
-    async fn custom_costs_lt() {
-        run_eq(custom_costs(), 130, 127.0, 124.0).await
+    async fn hike_effort_lt() {
+        run_eq(hike_effort(), 160, 150.0, 13.0).await
+    }
+
+    // trail_maps: estimated=60, actual=12
+    #[ntex::test]
+    async fn trail_maps_eq() {
+        run_eq(trail_maps(), 60, 60.0, 12.0).await
+    }
+    #[ntex::test]
+    async fn trail_maps_lt() {
+        run_eq(trail_maps(), 70, 60.0, 12.0).await
+    }
+
+    // print_preview: estimated=58, actual=53
+    #[ntex::test]
+    async fn print_preview_eq() {
+        run_eq(print_preview(), 58, 58.0, 53.0).await
+    }
+    #[ntex::test]
+    async fn print_preview_lt() {
+        run_eq(print_preview(), 60, 58.0, 53.0).await
     }
 }

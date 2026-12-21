@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "hive-console-sdk"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "ahash",
  "anyhow",
@@ -8649,9 +8649,6 @@ dependencies = [
  "rand 0.9.3",
  "regex",
  "relative-path",
- "reqwest",
- "reqwest-middleware",
- "reqwest-retry",
  "roxmltree",
  "rust_decimal",
  "rustyline",

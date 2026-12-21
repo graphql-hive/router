@@ -75,12 +75,17 @@ ntex-service = { version = "=5.10.1" }
 ntex-tls = { version = "=4.9.0" }
 ntex-util = { version = "=4.11.1" }
 tonic = { version = "0.14.6" }
-reqwest = { version = "0.12.23", default-features = false, features = ["http2", "rustls-tls"] }
+# its rustls TLS with both root stores, without the crypto backend: `rustls-tls` would compile
+# `ring` in as a fallback, also into a build that uses AWS-LC. It uses the provider the process
+# installed, and panics when there's none
+reqwest = { version = "0.12.23", default-features = false, features = ["http2", "rustls-tls-webpki-roots-no-provider", "rustls-tls-native-roots-no-provider"] }
 reqwest-retry = "0.8.0"
 reqwest-middleware = "0.4.2"
 rustls = { version = "0.23.40", default-features = false }
 retry-policies = "0.5.2"
-vrl = { version = "0.33.1", features = ["compiler", "parser", "value", "diagnostic", "stdlib", "core"] }
+# its defaults, without `stdlib`'s network functions (`http_request`, `dns_lookup`, `reverse_dns`):
+# they ask for a reqwest that compiles `ring` in, also into a build that uses AWS-LC
+vrl = { version = "0.33.1", default-features = false, features = ["compiler", "parser", "value", "diagnostic", "path", "datadog", "core", "cli", "stdlib-base", "enable_crypto_functions", "enable_env_functions", "enable_system_functions"] }
 regex-automata = "0.4.10"
 bytes = "1.11.1"
 ahash = "0.8.12"

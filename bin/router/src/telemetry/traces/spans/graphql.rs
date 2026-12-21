@@ -324,7 +324,20 @@ impl Default for GraphQLOperationSpan {
 }
 
 impl GraphQLOperationSpan {
+    /// The span of an operation the router received over HTTP or a WebSocket: the router is
+    /// the server of that request.
     pub fn new() -> Self {
+        Self::with_otel_kind("Server")
+    }
+
+    /// The span of an operation run in-process, with `Router::execute`. No request crosses a
+    /// process boundary there: the application that embeds the router owns the server span,
+    /// when there is one, and the operation is a step inside it.
+    pub(crate) fn in_process() -> Self {
+        Self::with_otel_kind("Internal")
+    }
+
+    fn with_otel_kind(otel_kind: &'static str) -> Self {
         if !is_level_enabled(Level::INFO) {
             return Self {
                 span: disabled_span(),
@@ -337,7 +350,7 @@ impl GraphQLOperationSpan {
             "graphql.operation",
             "hive.kind" = kind,
             "otel.status_code" = Empty,
-            "otel.kind" = "Server",
+            "otel.kind" = otel_kind,
             "error.type" = Empty,
             "graphql.operation.name" = Empty,
             "graphql.operation.type" = Empty,

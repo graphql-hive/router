@@ -337,7 +337,7 @@ mod websocket_connection_init_e2e_tests {
     }
 
     async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        RawWebSocketClient::new(router.ws().await)
+        RawWebSocketClient::new(router.ws().await, Duration::from_secs(5))
     }
 
     /// The `payload` of the operation's first `next`.
@@ -425,7 +425,7 @@ mod websocket_connection_init_e2e_tests {
             client.send_init(Some(payload)).await;
             let close = client.until_close().await;
             assert!(close.texts.is_empty(), "no ack for {payload}: {close:?}");
-            assert_eq!(close.code, Some(code), "{payload}");
+            assert_eq!(close.code, code, "{payload}");
             assert_eq!(close.reason.as_deref(), Some(reason), "{payload}");
         }
     }
@@ -460,7 +460,7 @@ mod websocket_connection_init_e2e_tests {
         client
             .send_init(Some(r#"{"id":"refused","token":"wrong"}"#))
             .await;
-        assert_eq!(client.close_code().await, Some(4403));
+        assert_eq!(client.until_close().await.code, 4403);
         drop(client);
         wait_for(r#"end refused acknowledged=false close=Some((4403, "Forbidden token"))"#).await;
     }
@@ -781,7 +781,7 @@ traffic_shaping:
         let close = client.until_close().await;
         assert_eq!(close.texts.len(), 1, "{close:?}");
         assert!(close.texts[0].contains(r#""type":"error""#), "{close:?}");
-        assert_eq!(close.code, Some(4403), "{close:?}");
+        assert_eq!(close.code, 4403, "{close:?}");
     }
 
     #[ntex::test]
@@ -803,7 +803,7 @@ traffic_shaping:
 
         let close = client.until_close().await;
         assert!(close.texts.is_empty(), "{close:?}");
-        assert_eq!(close.code, Some(4401));
+        assert_eq!(close.code, 4401);
 
         // keep the socket open until the delayed hook returns
         wait_for("dropped early-operation").await;
@@ -851,7 +851,7 @@ traffic_shaping:
 
         let close = client.until_close().await;
         assert!(close.texts.is_empty(), "never acknowledged: {close:?}");
-        assert_eq!(close.code, Some(4429));
+        assert_eq!(close.code, 4429);
         assert!(!recorded("hook twice-again"), "the hooks run once");
 
         drop(client);
@@ -865,7 +865,7 @@ traffic_shaping:
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(connection) = router.try_ws().await {
-                    return RawWebSocketClient::new(connection);
+                    return RawWebSocketClient::new(connection, Duration::from_secs(5));
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -907,8 +907,8 @@ traffic_shaping:
         // the fixed 10 seconds connection init timeout, and some
         let wait = Duration::from_secs(15);
 
-        let mut silent_client = connect(&router).await.with_wait(wait);
-        let mut late_client = connect(&router).await.with_wait(wait);
+        let mut silent_client = RawWebSocketClient::new(router.ws().await, wait);
+        let mut late_client = RawWebSocketClient::new(router.ws().await, wait);
         late_client.send_init(Some(r#"{"id":"late"}"#)).await;
         wait_for("pending late").await;
 
@@ -919,9 +919,9 @@ traffic_shaping:
         .expect("the router did not close both connections after the init timeout");
         drop((silent_client, late_client));
         assert!(silent.texts.is_empty(), "{silent:?}");
-        assert_eq!(silent.code, Some(4408), "{silent:?}");
+        assert_eq!(silent.code, 4408, "{silent:?}");
         assert!(late.texts.is_empty(), "never acknowledged: {late:?}");
-        assert_eq!(late.code, Some(4504), "{late:?}");
+        assert_eq!(late.code, 4504, "{late:?}");
         assert_eq!(
             late.reason.as_deref(),
             Some("Connection acknowledgement timeout")

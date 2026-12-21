@@ -74,6 +74,19 @@ mod embedded_router_e2e_tests {
     #[derive(Deserialize)]
     struct ProbeConfig {
         name: String,
+        /// See [`NtexSpawningTask::run`]. In milliseconds.
+        #[serde(default)]
+        holds_the_thread_ms: u64,
+        /// The same, while the router starts: in the plugin's init.
+        #[serde(default)]
+        holds_the_start_ms: u64,
+    }
+
+    /// A timer of the application's runtime for the router thread to poll, later in the turn
+    /// it's in. It panics when that runtime's timers are gone by then.
+    fn poll_a_timer_later_in_this_turn() {
+        let never = Duration::from_secs(3600);
+        drop(ntex::rt::spawn(tokio::time::sleep(never)));
     }
 
     /// Registers a background task that spawns on ntex, and records its shutdown. For each
@@ -84,6 +97,7 @@ mod embedded_router_e2e_tests {
 
     struct NtexSpawningTask {
         name: String,
+        holds_the_thread: Duration,
     }
 
     #[async_trait]
@@ -96,6 +110,14 @@ mod embedded_router_e2e_tests {
             // needs the ntex runtime the router thread provides, and panics without it
             let name = self.name.clone();
             drop(ntex::rt::spawn(async move { record(&name, "ntex_spawn") }));
+            if !self.holds_the_thread.is_zero() {
+                // A turn of the router thread that's still running when the test stops the
+                // runtime, with a timer of that runtime left to poll in it.
+                poll_a_timer_later_in_this_turn();
+                record(&self.name, "holds_the_thread");
+                std::thread::sleep(self.holds_the_thread);
+                record(&self.name, "held_the_thread");
+            }
             token.cancelled().await;
         }
     }
@@ -116,8 +138,14 @@ mod embedded_router_e2e_tests {
 
         fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
             let config = payload.config()?;
+            if config.holds_the_start_ms > 0 {
+                poll_a_timer_later_in_this_turn();
+                record(&config.name, "holds_the_start");
+                std::thread::sleep(Duration::from_millis(config.holds_the_start_ms));
+            }
             payload.register_background_task(NtexSpawningTask {
                 name: config.name.clone(),
+                holds_the_thread: Duration::from_millis(config.holds_the_thread_ms),
             });
             payload.initialize_plugin(Self { name: config.name })
         }
@@ -145,6 +173,14 @@ mod embedded_router_e2e_tests {
     }
 
     fn config_with_probe(name: &str) -> hive_router::config::HiveRouterConfig {
+        config_with_probe_options(name, "")
+    }
+
+    /// `options`: more of the probe plugin's config, as YAML keys.
+    fn config_with_probe_options(
+        name: &str,
+        options: &str,
+    ) -> hive_router::config::HiveRouterConfig {
         let supergraph =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
         parse_yaml_config(format!(
@@ -157,6 +193,7 @@ mod embedded_router_e2e_tests {
                 enabled: true
                 config:
                   name: {name}
+                  {options}
             "#,
             supergraph.display()
         ))
@@ -379,6 +416,301 @@ mod embedded_router_e2e_tests {
         );
 
         assert!(matches!(result, Err(RouterBuildError::NoTokioRuntime)));
+    }
+
+    /// The panics of router threads. One fails no test by itself: it stays on its thread.
+    static ROUTER_THREAD_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_router_thread_panics() {
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if std::thread::current().name() == Some("hive-router") {
+                    ROUTER_THREAD_PANICS.lock().unwrap().push(info.to_string());
+                }
+                previous(info);
+            }));
+        });
+    }
+
+    fn assert_no_router_thread_panicked() {
+        let panics = ROUTER_THREAD_PANICS.lock().unwrap().join("\n");
+        assert_eq!(panics, "", "the router thread panicked");
+    }
+
+    fn wait_for_blocking(name: &str, event: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !happened(name, event) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {name}:{event}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// The router isn't ready and runs nothing anymore, also from a runtime that's alive.
+    fn assert_shut_down(router: &Router) {
+        assert!(!router.is_ready());
+        let result = current_thread_runtime()
+            .block_on(router.execute(ExecutionRequest::new("{ __typename }")));
+        assert!(
+            matches!(result, Err(ExecuteError::ShutDown)),
+            "the operation ran: {:?}",
+            result.map(|response| response.status)
+        );
+    }
+
+    /// Stops an application's runtime with a router in it, as when `main` returns without a
+    /// call to `Router::shutdown`, once the probe plugin has recorded `started`.
+    ///
+    /// `keep_the_router`: the `Router` outlives the runtime. Otherwise it's dropped right
+    /// before, so the runtime stops while the router thread shuts the router down.
+    fn stops_quietly_with_its_runtime(
+        runtime: tokio::runtime::Runtime,
+        config: hive_router::config::HiveRouterConfig,
+        name: &str,
+        started: &str,
+        keep_the_router: bool,
+    ) {
+        record_router_thread_panics();
+        let router = runtime.block_on(async {
+            let router = router_builder(config)
+                .plugins(probe_plugins())
+                .build()
+                .await
+                .expect("router starts");
+            wait_for(name, started).await;
+            router
+        });
+
+        let router = keep_the_router.then_some(router);
+        drop(runtime);
+
+        if let Some(router) = router {
+            // the router thread went with the runtime, without the graceful shutdown
+            assert!(!happened(name, "shutdown"));
+            // and the router went with its thread
+            assert_shut_down(&router);
+            drop(router);
+        }
+        // nothing holds the router's state anymore: its thread is gone
+        wait_for_blocking(name, "dropped");
+        assert_no_router_thread_panicked();
+    }
+
+    #[test]
+    fn stops_quietly_when_a_multi_thread_runtime_stops_under_it() {
+        let name = "runtime_stops_multi_thread";
+        stops_quietly_with_its_runtime(
+            multi_thread_runtime(),
+            config_with_probe(name),
+            name,
+            "ntex_spawn",
+            true,
+        );
+    }
+
+    #[test]
+    fn stops_quietly_when_a_current_thread_runtime_stops_under_it() {
+        let name = "runtime_stops_current_thread";
+        stops_quietly_with_its_runtime(
+            current_thread_runtime(),
+            config_with_probe(name),
+            name,
+            "ntex_spawn",
+            true,
+        );
+    }
+
+    #[test]
+    fn stops_quietly_when_the_runtime_stops_right_after_the_router_is_dropped() {
+        let name = "runtime_stops_after_drop";
+        stops_quietly_with_its_runtime(
+            multi_thread_runtime(),
+            config_with_probe(name),
+            name,
+            "ntex_spawn",
+            false,
+        );
+    }
+
+    // The router thread is in the middle of a turn when the runtime stops, and polls a timer
+    // of that runtime later in the same turn: the runtime's shutdown has to wait for it.
+    #[test]
+    fn stops_quietly_when_the_runtime_stops_while_the_router_thread_is_busy() {
+        let name = "runtime_stops_busy_thread";
+        stops_quietly_with_its_runtime(
+            multi_thread_runtime(),
+            config_with_probe_options(name, "holds_the_thread_ms: 500"),
+            name,
+            "holds_the_thread",
+            true,
+        );
+    }
+
+    // The runtime's shutdown waits for a busy router thread for `http.shutdown_timeout`, and
+    // this one is busy for longer.
+    #[test]
+    fn its_runtime_stops_without_a_router_thread_that_stays_busy() {
+        let name = "runtime_stops_past_the_timeout";
+        record_router_thread_panics();
+        let mut config = config_with_probe_options(name, "holds_the_thread_ms: 3000");
+        config.http.shutdown_timeout = Duration::from_millis(500);
+        // ready from the start, so only the runtime's stop makes it not ready
+        config.supergraph = hive_router::config::supergraph::SupergraphSource::Plugin;
+        let runtime = multi_thread_runtime();
+        let router = runtime.block_on(async {
+            let router = router_builder(config)
+                .plugins(probe_plugins())
+                .build()
+                .await
+                .expect("router starts");
+            wait_for(name, "holds_the_thread").await;
+            router
+        });
+        assert!(router.is_ready());
+
+        let stopping = Instant::now();
+        drop(runtime);
+        let waited = stopping.elapsed();
+
+        // the runtime is gone, and the router thread is still at it
+        assert!(
+            !happened(name, "held_the_thread"),
+            "the runtime waited for the router thread, for {waited:?}"
+        );
+        // the router is shut down all the same, ahead of its thread
+        assert_shut_down(&router);
+        drop(router);
+
+        // The thread ends when it's done. It gets back to its tasks after the runtime's timers
+        // are gone, so it may end with the panic the wait is there to prevent, and no other.
+        // The panics are recorded per process: each test runs in a process of its own, or
+        // these would fail the tests that expect none.
+        wait_for_blocking(name, "dropped");
+        for panic in ROUTER_THREAD_PANICS.lock().unwrap().iter() {
+            assert!(
+                panic.contains("it is being shutdown"),
+                "the router thread panicked: {panic}"
+            );
+        }
+    }
+
+    /// Two routers on one runtime, each in the middle of a turn when the runtime stops. They've
+    /// no supergraph to load, so the turn is as long as the probe holds it.
+    fn two_routers_stop_quietly_with_their_runtime(runtime: tokio::runtime::Runtime, name: &str) {
+        record_router_thread_panics();
+        let names = [format!("{name}_a"), format!("{name}_b")];
+        let routers = runtime.block_on(async {
+            let mut routers = Vec::new();
+            for name in &names {
+                let mut config = config_with_probe_options(name, "holds_the_thread_ms: 500");
+                config.supergraph = hive_router::config::supergraph::SupergraphSource::Plugin;
+                let router = router_builder(config)
+                    .plugins(probe_plugins())
+                    .build()
+                    .await
+                    .expect("router starts");
+                wait_for(name, "holds_the_thread").await;
+                routers.push(router);
+            }
+            routers
+        });
+
+        drop(runtime);
+
+        for router in &routers {
+            assert_shut_down(router);
+        }
+        drop(routers);
+        for name in &names {
+            wait_for_blocking(name, "dropped");
+        }
+        assert_no_router_thread_panicked();
+    }
+
+    #[test]
+    fn two_routers_stop_quietly_when_their_multi_thread_runtime_stops() {
+        two_routers_stop_quietly_with_their_runtime(multi_thread_runtime(), "two_routers_mt");
+    }
+
+    #[test]
+    fn two_routers_stop_quietly_when_their_current_thread_runtime_stops() {
+        two_routers_stop_quietly_with_their_runtime(current_thread_runtime(), "two_routers_ct");
+    }
+
+    // `build` is still waiting for the router to start, and the router thread is in the middle
+    // of starting it.
+    #[test]
+    fn stops_quietly_when_the_runtime_stops_while_the_router_starts() {
+        let name = "runtime_stops_during_build";
+        record_router_thread_panics();
+        let runtime = multi_thread_runtime();
+        let building = runtime.spawn(
+            router_builder(config_with_probe_options(name, "holds_the_start_ms: 500"))
+                .plugins(probe_plugins())
+                .build(),
+        );
+        wait_for_blocking(name, "holds_the_start");
+        assert!(!building.is_finished());
+
+        drop(runtime);
+
+        // `build` went with the runtime, and returned no router
+        let built = current_thread_runtime().block_on(building);
+        assert!(built.is_err_and(|err| err.is_cancelled()));
+        // the router thread stopped starting the router, and let go of what it had so far
+        wait_for_blocking(name, "dropped");
+        assert_no_router_thread_panicked();
+    }
+
+    // The other tests stop the runtime while the supergraph loads. Here the router is ready and
+    // serving, and a clone of it outlives the runtime.
+    #[test]
+    fn is_shut_down_once_its_runtime_stopped() {
+        let name = "shut_down_with_its_runtime";
+        let runtime = multi_thread_runtime();
+        let router = runtime.block_on(async {
+            let router = router_builder(config_with_probe(name))
+                .plugins(probe_plugins())
+                .build()
+                .await
+                .expect("router starts");
+            wait_until_ready(&router).await;
+            let response = router
+                .execute(ExecutionRequest::new("{ __typename }"))
+                .await
+                .expect("executes");
+            assert_eq!(response.status, StatusCode::OK);
+            router
+        });
+        let clone = router.clone();
+        assert!(clone.is_ready());
+
+        drop(runtime);
+
+        assert_shut_down(&router);
+        assert_shut_down(&clone);
+        // nothing is left to stop
+        current_thread_runtime().block_on(router.shutdown());
+        assert!(!happened(name, "shutdown"));
     }
 
     /// Ends an operation from `on_graphql_params` when the request has an `x-block` header.
@@ -1329,6 +1661,21 @@ mod embedded_router_e2e_tests {
     struct RecordedSpan {
         name: &'static str,
         parent: Option<&'static str>,
+        /// its `otel.kind` field, which an OpenTelemetry layer turns into the span's kind
+        kind: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct OtelKind(Option<String>);
+
+    impl tracing::field::Visit for OtelKind {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "otel.kind" {
+                self.0 = Some(value.to_string());
+            }
+        }
+
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
     }
 
     /// Records the spans the router creates, as an application's subscriber sees them.
@@ -1348,6 +1695,11 @@ mod embedded_router_e2e_tests {
         fn parent_of(&self, name: &str) -> Option<&'static str> {
             let spans = self.0.lock().unwrap();
             spans.iter().find(|span| span.name == name)?.parent
+        }
+
+        fn kind_of(&self, name: &str) -> Option<String> {
+            let spans = self.0.lock().unwrap();
+            spans.iter().find(|span| span.name == name)?.kind.clone()
         }
     }
 
@@ -1369,9 +1721,12 @@ mod embedded_router_e2e_tests {
             } else {
                 attrs.parent().and_then(|id| ctx.span(id))
             };
+            let mut kind = OtelKind::default();
+            attrs.record(&mut kind);
             self.0.lock().unwrap().push(RecordedSpan {
                 name: attrs.metadata().name(),
                 parent: parent.map(|parent| parent.name()),
+                kind: kind.0,
             });
         }
     }
@@ -1470,6 +1825,16 @@ mod embedded_router_e2e_tests {
             Some("application request")
         );
         assert_eq!(spans.parent_of("graphql.plan"), Some("graphql.operation"));
+        // the application owns the server span of the request, when there is one: the
+        // operation runs inside it, and the subgraph request is still an outgoing call
+        assert_eq!(
+            spans.kind_of("graphql.operation").as_deref(),
+            Some("Internal")
+        );
+        assert_eq!(
+            spans.kind_of("graphql.subgraph.operation").as_deref(),
+            Some("Client")
+        );
         for expected in [
             "graphql.parse",
             "graphql.validate",

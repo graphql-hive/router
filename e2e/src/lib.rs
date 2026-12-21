@@ -107,6 +107,8 @@ mod subgraph_apq;
 #[cfg(test)]
 mod subgraph_compression;
 #[cfg(test)]
+mod subscription_dedupe_teardown;
+#[cfg(test)]
 mod subscriptions;
 #[cfg(test)]
 mod supergraph;
@@ -126,6 +128,8 @@ mod websocket;
 mod websocket_connection_init;
 #[cfg(test)]
 mod websocket_pool;
+#[cfg(test)]
+mod websocket_timers;
 
 pub use insta;
 pub use mockito;
