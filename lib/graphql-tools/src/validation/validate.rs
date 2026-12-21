@@ -289,6 +289,21 @@ enum ArgParent<'x> {
 /// (variable, type expected there, whether the spot has a default, the OneOf input around it)
 type Usage<'x> = (&'x str, &'x Ty<'x>, bool, Option<&'x str>);
 
+#[derive(Clone, Copy, Default)]
+struct OutputType<'x> {
+    id: Option<u32>,
+    /// The field's type as the schema writes it, lists and non-nulls included
+    written: Option<&'x Ty<'x>>,
+}
+
+struct InputPosition<'x> {
+    /// The type expected there, as the schema writes it
+    ty: Option<&'x Ty<'x>>,
+    /// Its named type
+    type_id: Option<u32>,
+    has_default: bool,
+}
+
 enum Visited {
     Counted(usize),
     Visiting,
@@ -309,12 +324,12 @@ pub(crate) struct V<'x, 'a> {
     pub frags: FxMap<&'a str, u32>,
     pub errors: Vec<E>,
 
-    type_stack: Vec<Option<u32>>,
-    lit_stack: Vec<Option<&'x Ty<'x>>>,
+    /// The type of each field, fragment and operation the walk is in, innermost last
+    output_types: Vec<OutputType<'x>>,
+    /// The type each selection set the walk is in selects from
     parent_stack: Vec<Option<u32>>,
-    in_type: Vec<Option<u32>>,
-    in_lit: Vec<Option<&'x Ty<'x>>>,
-    in_default: Vec<bool>,
+    /// Where each argument, variable default and value the walk is in goes, innermost last
+    input_positions: Vec<InputPosition<'x>>,
 
     // UniqueOperationNames, UniqueFragmentNames
     op_names: Names<'a, u32>,
@@ -362,12 +377,9 @@ impl<'x, 'a> V<'x, 'a> {
             opts,
             frags,
             errors: Vec::new(),
-            type_stack: Vec::new(),
-            lit_stack: Vec::new(),
+            output_types: Vec::new(),
             parent_stack: Vec::new(),
-            in_type: Vec::new(),
-            in_lit: Vec::new(),
-            in_default: Vec::new(),
+            input_positions: Vec::new(),
             op_names: Names::default(),
             frag_names: Names::default(),
             frags_in_use: Vec::new(),
@@ -396,26 +408,39 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     fn cur_type(&self) -> Option<&'x TypeDef<'x>> {
-        self.s.ty(self.type_stack.last().copied().flatten())
+        self.s.ty(self.output_types.last().and_then(|t| t.id))
+    }
+    /// The type as written on the field the walk is in, nothing in a fragment
+    fn cur_written_type(&self) -> Option<&'x Ty<'x>> {
+        self.output_types.last().and_then(|t| t.written)
+    }
+    fn push_output(&mut self, id: Option<u32>, written: Option<&'x Ty<'x>>) {
+        self.output_types.push(OutputType { id, written });
     }
     fn parent_type(&self) -> Option<&'x TypeDef<'x>> {
         self.s.ty(self.parent_stack.last().copied().flatten())
     }
     fn cur_in_lit(&self) -> Option<&'x Ty<'x>> {
-        *self.in_lit.last().unwrap_or(&None)
+        self.input_positions.last().and_then(|p| p.ty)
     }
     fn cur_in_type(&self) -> Option<&'x TypeDef<'x>> {
-        self.s.ty(self.in_type.last().copied().flatten())
+        self.s
+            .ty(self.input_positions.last().and_then(|p| p.type_id))
     }
-    fn push_in(&mut self, t: Option<&'x Ty<'x>>, has_default: bool) {
-        self.in_type.push(t.and_then(|t| self.s.type_id(t.inner())));
-        self.in_lit.push(t);
-        self.in_default.push(has_default);
+    /// The position around the current one. Inside a list that's the list itself, so it names
+    /// the list's item type, the same as graphql-tools' `parent_input_type`.
+    fn parent_input(&self) -> Option<&InputPosition<'x>> {
+        self.input_positions.iter().rev().nth(1)
+    }
+    fn push_in(&mut self, ty: Option<&'x Ty<'x>>, has_default: bool) {
+        self.input_positions.push(InputPosition {
+            ty,
+            type_id: ty.and_then(|t| self.s.type_id(t.inner())),
+            has_default,
+        });
     }
     fn pop_in(&mut self) {
-        self.in_type.pop();
-        self.in_lit.pop();
-        self.in_default.pop();
+        self.input_positions.pop();
     }
 
     // ---- the walk, graphql-tools' visit_document ----
@@ -432,8 +457,7 @@ impl<'x, 'a> V<'x, 'a> {
                         OpKind::Mutation => self.s.mutation,
                         OpKind::Subscription => self.s.subscription,
                     };
-                    self.type_stack.push(root);
-                    self.lit_stack.push(None);
+                    self.push_output(root, None);
                     self.enter_op(i);
                     self.directives(op.dirs);
                     for vi in op.vars.0..op.vars.1 {
@@ -450,16 +474,14 @@ impl<'x, 'a> V<'x, 'a> {
                 }
                 Def::Frag(i) => {
                     let f = &d.frags[i as usize];
-                    self.type_stack.push(self.s.type_id(f.cond));
-                    self.lit_stack.push(None);
+                    self.push_output(self.s.type_id(f.cond), None);
                     self.enter_frag(i);
                     self.directives(f.dirs);
                     self.selection_set(f.set);
                     self.leave_frag();
                 }
             }
-            self.type_stack.pop();
-            self.lit_stack.pop();
+            self.output_types.pop();
         }
         self.leave_document();
     }
@@ -526,7 +548,7 @@ impl<'x, 'a> V<'x, 'a> {
     }
 
     fn selection_set(&mut self, r: Range) {
-        let parent = self.type_stack.last().copied().flatten();
+        let parent = self.output_types.last().and_then(|t| t.id);
         self.parent_stack.push(parent);
         self.enter_selection_set(r);
         let d = self.d;
@@ -542,17 +564,17 @@ impl<'x, 'a> V<'x, 'a> {
             Sel::Field(i) => {
                 let f = &d.fields[i as usize];
                 let def = self.parent_type().and_then(|t| t.field(f.name));
-                self.type_stack
-                    .push(def.and_then(|def| self.s.type_id(def.ty.inner())));
-                self.lit_stack.push(def.map(|def| &def.ty));
+                self.push_output(
+                    def.and_then(|def| self.s.type_id(def.ty.inner())),
+                    def.map(|def| &def.ty),
+                );
                 self.enter_field(i, def);
                 self.arguments(def.map(|def| def.args.as_slice()), f.args);
                 self.directives(f.dirs);
                 self.selection_set(f.set);
                 self.known_args = None;
                 self.location = None;
-                self.type_stack.pop();
-                self.lit_stack.pop();
+                self.output_types.pop();
             }
             Sel::Spread(i) => {
                 self.enter_spread(i);
@@ -561,18 +583,20 @@ impl<'x, 'a> V<'x, 'a> {
             }
             Sel::Inline(i) => {
                 let fr = &d.inlines[i as usize];
-                if let Some(c) = fr.cond {
-                    self.type_stack.push(self.s.type_id(c));
-                    self.lit_stack.push(None);
-                }
+                // without a condition the fragment stays on the type around it
+                let output = match fr.cond {
+                    Some(c) => OutputType {
+                        id: self.s.type_id(c),
+                        written: None,
+                    },
+                    None => self.output_types.last().copied().unwrap_or_default(),
+                };
+                self.output_types.push(output);
                 self.enter_inline(i);
                 self.directives(fr.dirs);
                 self.selection_set(fr.set);
                 self.location = None;
-                if fr.cond.is_some() {
-                    self.type_stack.pop();
-                    self.lit_stack.pop();
-                }
+                self.output_types.pop();
             }
         }
     }
@@ -835,7 +859,7 @@ impl<'x, 'a> V<'x, 'a> {
         let d = self.d;
         let f = &d.fields[i as usize];
         // LeafFieldSelections
-        if let (Some(t), Some(lit)) = (self.cur_type(), *self.lit_stack.last().unwrap_or(&None)) {
+        if let (Some(t), Some(lit)) = (self.cur_type(), self.cur_written_type()) {
             let n = f.set.1 - f.set.0;
             if t.is_leaf() && n > 0 {
                 let msg = format!(
@@ -1092,12 +1116,10 @@ impl<'x, 'a> V<'x, 'a> {
         let (Some(scope), Some(t)) = (self.scope, self.cur_in_lit()) else {
             return;
         };
-        let has_default = *self.in_default.last().unwrap_or(&false);
+        let has_default = self.input_positions.last().is_some_and(|p| p.has_default);
         let one_of = self
-            .in_type
-            .len()
-            .checked_sub(2)
-            .and_then(|i| self.s.ty(self.in_type[i]))
+            .s
+            .ty(self.parent_input().and_then(|p| p.type_id))
             .filter(|t| t.one_of)
             .map(|t| t.name);
         self.var_usages
