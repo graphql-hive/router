@@ -667,8 +667,14 @@ pub struct DescribedReuse {
     pub ty: Box<str>,
     /// Per source, its steps
     pub sources: Vec<Vec<SourceStep>>,
-    /// (response key, field name) of each copied field
-    pub copy: Vec<(Box<str>, Box<str>)>,
+    /// The copied fields
+    pub copy: Vec<CopiedField>,
+}
+
+/// A field entity reuse copies
+pub struct CopiedField {
+    pub response_key: Box<str>,
+    pub field_name: Box<str>,
 }
 
 /// The request and alias a fetch went to

@@ -132,7 +132,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             sources: described_sources,
             copy: wanted
                 .iter()
-                .map(|w| (w.key.into(), s.names.name(w.name).into()))
+                .map(|w| CopiedField {
+                    response_key: w.key.into(),
+                    field_name: s.names.name(w.name).into(),
+                })
                 .collect(),
         });
         Some(AliasReuse {

@@ -82,15 +82,15 @@ pub(super) fn entity_reuse(
         })
         .collect();
     let mut text = format!("{{...on {}{{", d.ty);
-    for (i, (key, name)) in d.copy.iter().enumerate() {
+    for (i, field) in d.copy.iter().enumerate() {
         if i > 0 {
             text.push(' ');
         }
-        if key != name {
-            text.push_str(key);
+        if field.response_key != field.field_name {
+            text.push_str(&field.response_key);
             text.push(':');
         }
-        text.push_str(name);
+        text.push_str(&field.field_name);
     }
     text.push_str("}}");
     let bad = || format!("entity reuse copies an unreadable selection: {text}");
