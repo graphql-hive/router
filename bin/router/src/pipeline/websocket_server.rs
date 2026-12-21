@@ -397,14 +397,16 @@ async fn handle_text_frame(
             // `None`: a plugin closed the connection, the hooks timed out or the client is gone
             let accepted = accepted?;
 
-            sink.send(ServerMessage::ack_with_payload(
-                accepted.ack_payload.as_ref(),
-            ))
-            .await
-            .ok()?;
-
             state.borrow_mut().init_payload = accepted.init_payload;
+            // before sending the ack: the send can yield on backpressure, and a subscribe the
+            // client sends right after the ack must find the connection acknowledged
             state.borrow_mut().complete_handshake();
+
+            let _ = sink
+                .send(ServerMessage::ack_with_payload(
+                    accepted.ack_payload.as_ref(),
+                ))
+                .await;
 
             debug!(target: targets::WEBSOCKET_SERVER, "websocket connection acknowledged");
 
