@@ -785,9 +785,10 @@ fn mark_same(s: &mut Schema) {
         };
         let objs = s.possible_all(t);
         let first = objs.first().map(|&o| sig(o));
-        let same = objs
-            .iter()
-            .all(|&o| Some(sig(o)) == first && sig(o).is_some());
+        let same = objs.iter().all(|&o| {
+            let sg = sig(o);
+            sg.is_some() && Some(sg) == first
+        });
         if same {
             s.fields[f as usize].flags |= F_SAME;
         }
@@ -927,7 +928,7 @@ fn parse_fields<'a>(
         let fid = s.fields.len() as u32;
         let name = s.names.intern(fname);
         let own_start = s.owners.len() as u32;
-        let mut flags = if list { F_LIST } else { 0 } | depth.min(15) << LIST_SHIFT;
+        let mut flags = if list { F_LIST } else { 0 } | depth << LIST_SHIFT;
         let mut any_join = false;
         for d in dirs.iter().filter(|d| d.name == "join__field") {
             // a bare `@join__field`: no subgraph that has the type resolves

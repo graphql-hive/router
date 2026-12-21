@@ -4,7 +4,7 @@
 
 use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD, SPREAD};
 use crate::query_planner::planner::op::{Sel, Span};
-use crate::query_planner::planner::schema::{Kind, Schema, TypeId, NONE};
+use crate::query_planner::planner::schema::{Kind, Schema, TypeId, F_SAME, LIST_SHIFT, NONE};
 
 /// `"key":` padded to a fixed window, written with one fixed-size copy
 pub const KEY_WINDOW: usize = 24;
@@ -131,36 +131,36 @@ pub struct Children {
     pub ty: TypeId,
 }
 
-/// One part of a key's places: (places mask, field definition, its types)
-/// A field's definition on `t`: name, and return type mixed with list shape and nullability.
-/// `None` when `t` has no such field
+/// A field's definition on a type: (return type, name, list depth, non-null levels). Compared
+/// as a whole, so two definitions are equal only when every part is.
+type Shape = (TypeId, u32, u8, u16);
+
+/// Stands for "the same definition on every type"
+const SAME_SHAPE: Shape = (NONE, NONE, 0, 0);
+
+/// The definition of field `name` on `t`, `None` when `t` has no such field
 #[inline]
-fn field_shape_signature(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
-    if nm == s.typename {
-        return Some((nm, NONE));
+fn field_shape_signature(s: &Schema, t: TypeId, name: u32) -> Option<Shape> {
+    if name == s.typename {
+        return Some((NONE, name, 0, 1));
     }
-    let f = &s.fields[s.field(t, nm)? as usize];
-    Some((
-        nm,
-        f.ret
-            ^ ((f.flags >> crate::query_planner::planner::schema::LIST_SHIFT) as u32) << 24
-            ^ (f.non_null as u32) << 16,
-    ))
+    let f = &s.fields[s.field(t, name)? as usize];
+    Some((f.ret, name, f.flags >> LIST_SHIFT, f.non_null))
 }
 
-/// The first place in `mask` whose condition always holds
-fn first_always(mask: &[u64], kg: &[(u32, u32)], occ: &[(u32, u32, u32)]) -> Option<usize> {
-    for (wi, &word) in mask.iter().enumerate() {
+/// The indices of the bits set in `mask`, ascending
+fn set_bits(mask: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    mask.iter().enumerate().flat_map(|(wi, &word)| {
         let mut bits = word;
-        while bits != 0 {
-            let b = wi * 64 + bits.trailing_zeros() as usize;
-            if occ[kg[b].1 as usize].1 == 0 {
-                return Some(b);
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
             }
+            let b = wi * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-        }
-    }
-    None
+            Some(b)
+        })
+    })
 }
 
 /// Clears every bit of `mask` after bit `b`
@@ -174,34 +174,28 @@ fn clear_after(mask: &mut [u64], b: usize) {
     }
 }
 
-/// The occurrence of the first place in `mask`, which has one
-fn first_place(mask: &[u64], kg: &[(u32, u32)]) -> usize {
-    let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
-    kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize
+/// The occurrence of the first place in `mask`. A mask always has one: types only get a part
+/// for the places they have.
+fn first_place(mask: &[u64], key_places: &[(u32, u32)]) -> usize {
+    let b = set_bits(mask).next().expect("a part has a place");
+    key_places[b].1 as usize
 }
 
 /// The types a key's places apply to the same way: one entry each
 struct Part {
     /// where its place mask starts in `LayoutBufs::words`
     at: u32,
-    /// the field definition, when places differ by it
-    def: Option<(u32, u32)>,
+    def: Shape,
     types: Vec<TypeId>,
 }
 
 /// Adds `t` to the part with places `mask` and definition `def`, a new one when none has them
-fn add_part(
-    parts: &mut Vec<Part>,
-    words: &mut Vec<u64>,
-    mask: &[u64],
-    def: Option<(u32, u32)>,
-    t: TypeId,
-) {
+fn add_part(parts: &mut Vec<Part>, words: &mut Vec<u64>, mask: &[u64], def: Shape, t: TypeId) {
     let w = mask.len();
-    let found = parts
+    match parts
         .iter_mut()
-        .find(|p| p.def == def && words[p.at as usize..p.at as usize + w] == *mask);
-    match found {
+        .find(|p| p.def == def && words[p.at as usize..][..w] == *mask)
+    {
         Some(p) => p.types.push(t),
         None => {
             parts.push(Part {
@@ -214,16 +208,37 @@ fn add_part(
     }
 }
 
+/// A key as the layout's entries get it
+struct LayoutKey<'k> {
+    name: &'k str,
+    /// the store cell, `NO_FIELD` when nothing writes it
+    cell: u16,
+    child_class: u32,
+}
+
+/// What `layout` has emitted so far
+struct Emit<'b, 'n> {
+    /// entries in the order they were made, and (place, entry) to put them in place order
+    pending_entries: &'b mut Vec<Option<FieldLayout>>,
+    placed: &'b mut Vec<(u32, u32)>,
+    sub: &'b mut Vec<(u32, u32)>,
+    /// (entry, field name) of the aliased entries
+    aliased: Vec<(u32, &'n str)>,
+    dups: u16,
+    /// the duplicate slot of the key being emitted, once one is needed
+    key_dup: u16,
+}
+
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
 /// in the middle of its own)
 #[derive(Default)]
 pub(crate) struct LayoutBufs {
     /// (field, condition, type set) per place
-    occ: Vec<(u32, u32, u32)>,
+    occurrences: Vec<(u32, u32, u32)>,
     /// (fragment, condition, type set) of the spreads walked so far
     spreads: graphql_tools::lex::FxMap<(u32, u32, u32), ()>,
     /// entries, and (place, entry) to put them in place order
-    ents: Vec<Option<FieldLayout>>,
+    pending_entries: Vec<Option<FieldLayout>>,
     placed: Vec<(u32, u32)>,
     places: Vec<usize>,
     sub: Vec<(u32, u32)>,
@@ -400,27 +415,26 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return id;
         }
         let op = self.op;
-        let s = self.s;
-        let types = s.written_types(ret);
+        let types = self.s.written_types(ret);
         let saved_types = std::mem::replace(&mut self.pos_types, types);
         let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
-        let mut lb = self.layout_bufs.pop().unwrap_or_default();
+        let mut buffers = self.layout_bufs.pop().unwrap_or_default();
         let LayoutBufs {
-            occ,
+            occurrences,
             spreads,
-            ents,
+            pending_entries,
             placed,
             places,
             sub,
             by_key,
             parts,
             words,
-        } = &mut *lb;
-        occ.clear();
+        } = &mut *buffers;
+        occurrences.clear();
         spreads.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
-            self.collect(set, cond, 0, occ, spreads);
+            self.collect(set, cond, 0, occurrences, spreads);
         }
         let anchors = std::mem::take(&mut self.anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;
@@ -432,285 +446,329 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             anchors,
             aliased: Box::new([]),
         });
-        ents.clear();
+        pending_entries.clear();
         placed.clear();
-        let mut aliased: Vec<(u32, &str)> = Vec::new();
         // each key once, with all its places in document order: (key, place) sorted. Entries
-        // are put back in place order at the end, so the keys' order here doesn't matter.
+        // are put back in place order at the end, so the keys' order here doesn't matter. An
+        // abstract type nothing implements has no objects: nothing to write.
         by_key.clear();
-        by_key.extend(
-            occ.iter()
-                .enumerate()
-                .map(|(i, o)| (op.fields[o.0 as usize].key, i as u32)),
-        );
-        by_key.sort_unstable();
-        // an abstract type nothing implements: no object can show up, so nothing to write
-        if self.pos_types.is_empty() {
-            by_key.clear();
+        if !self.pos_types.is_empty() {
+            by_key.extend(
+                occurrences
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| (op.fields[o.0 as usize].key, i as u32)),
+            );
+            by_key.sort_unstable();
         }
-        // `ret` isn't one of the types: an abstract type, its objects may come back as the
-        // type itself
-        let iface = self.pos_types.binary_search(&ret).is_err();
-        let mut dups = 0u16;
+        let mut out = Emit {
+            pending_entries,
+            placed,
+            sub,
+            aliased: Vec::new(),
+            dups: 0,
+            key_dup: NO_DUP,
+        };
         let mut g = 0;
-        // per key: groups of types that get the same places and the same field definition
         while g < by_key.len() {
             let k = by_key[g].0;
             let end = g + by_key[g..].iter().take_while(|e| e.0 == k).count();
-            let kg = &by_key[g..end];
+            let key_places = &by_key[g..end];
             g = end;
-            let name = op.keys.name(k);
-            let fname = op.fields[occ[kg[0].1 as usize].0 as usize].name;
-            let sc = self.field_of(class, k);
-            let child_class = if sc == NO_FIELD {
-                NO_CLASS
-            } else {
-                self.classes_out[class as usize].keys[sc as usize].child
+            let cell = self.field_of(class, k);
+            let key = LayoutKey {
+                name: op.keys.name(k),
+                cell,
+                child_class: if cell == NO_FIELD {
+                    NO_CLASS
+                } else {
+                    self.classes_out[class as usize].keys[cell as usize].child
+                },
             };
-            parts.clear();
-            words.clear();
-            // place masks are `w` words long
-            let w = kg.len().div_ceil(64);
-            let guarded = kg.iter().any(|e| occ[e.1 as usize].2 != 0);
-            // one key may be different fields on different types (`... on A { v: a } ... on B
-            // { v: b }`)
-            let one_name = kg
-                .iter()
-                .all(|e| op.fields[occ[e.1 as usize].0 as usize].name == fname);
-            // same definition on every type: the field is the type's own (an object type),
-            // or the schema says every implementation agrees
-            let same_def = one_name
-                && (fname == s.typename
-                    || self.pos_types.len() == 1
-                    || s.field(ret, fname).is_some_and(|f| {
-                        s.fields[f as usize].flags & crate::query_planner::planner::schema::F_SAME
-                            != 0
-                    }));
-            // A single type guard already identifies the exact set on which to
-            // write a unique field, provided its definition is unambiguous.
+            out.key_dup = NO_DUP;
+            let same_def = self.same_def(key_places, occurrences);
+            let guarded = key_places.iter().any(|e| occurrences[e.1 as usize].2 != 0);
+            // Fast paths, one entry for the whole key: no guards on a definition every type
+            // agrees on, or a single guard that names exactly where to write it
             let direct = if !guarded && same_def {
                 Some((0, self.pos_types[0]))
-            } else if guarded && kg.len() == 1 {
-                let guard = occ[kg[0].1 as usize].2;
+            } else if guarded && key_places.len() == 1 {
+                let guard = occurrences[key_places[0].1 as usize].2;
                 let types = &self.guards[guard as usize];
                 (same_def || types.len() == 1).then(|| (guard, types[0]))
             } else {
                 None
             };
-            if direct.is_none() {
-                // places per type, a row of `w` words each, 64 places a word: every type gets
-                // the unguarded ones, the guarded ones only their types. Row `n`: an object
-                // only known as the interface, unguarded places only
-                let n = self.pos_types.len();
-                let mut masks = std::mem::take(&mut self.masks);
-                masks.clear();
-                masks.resize(w, 0);
-                for (b, e) in kg.iter().enumerate() {
-                    if occ[e.1 as usize].2 == 0 {
-                        masks[b / 64] |= 1 << (b % 64);
-                    }
-                }
-                let any_all = masks.iter().any(|&v| v != 0);
-                if w == 1 {
-                    masks.resize(n + 1, masks[0]);
-                } else {
-                    for _ in 0..n {
-                        masks.extend_from_within(0..w);
-                    }
-                }
-                // the types a guarded place names; without unguarded places, the only ones
-                // that get any
-                let mut named = std::mem::take(&mut self.named);
-                named.clear();
-                for (b, e) in kg.iter().enumerate() {
-                    let ts = occ[e.1 as usize].2;
-                    if ts == 0 {
-                        continue;
-                    }
-                    for &t in self.guards[ts as usize].iter() {
-                        if let Ok(x) = self.pos_types.binary_search(&t) {
-                            let m = &mut masks[x * w..x * w + w];
-                            if m.iter().all(|&v| v == 0) {
-                                named.push(x as u32);
-                            }
-                            m[b / 64] |= 1 << (b % 64);
-                        }
-                    }
-                }
-                // a leaf is only written up to its first place that always holds, later places
-                // change nothing: dropping them lets the types that write the same entries
-                // share one part. Only for keys of more than 64 places: the others' layouts stay
-                // as they were (a part merged to every object type loses its guard, see below)
-                let leaf = w > 1
-                    && kg.iter().all(|e| {
-                        op.set(op.fields[occ[e.1 as usize].0 as usize].set)
-                            .is_empty()
-                    });
-                if leaf {
-                    for x in 0..=n {
-                        let m = &mut masks[x * w..x * w + w];
-                        if let Some(b) = first_always(m, kg, occ) {
-                            clear_after(m, b);
-                        }
-                    }
-                }
-                if !any_all {
-                    named.sort_unstable();
-                } else {
-                    named.clear();
-                    named.extend(0..n as u32);
-                }
-                for &x in named.iter() {
-                    let x = x as usize;
-                    let mask = &masks[x * w..x * w + w];
-                    let t = self.pos_types[x];
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        // same definition = same name, return type, list shape and nullability
-                        let name = op.fields[occ[first_place(mask, kg)].0 as usize].name;
-                        let Some(d) = field_shape_signature(s, t, name) else {
-                            continue;
-                        };
-                        Some(d)
-                    };
-                    add_part(parts, words, mask, dsig, t);
-                }
-                // an object only known as the interface (an interface object subgraph names
-                // it, or no `__typename` came back) gets the unguarded places, with the
-                // interface's own definition
-                if any_all && iface {
-                    let mask = &masks[n * w..n * w + w];
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        let name = op.fields[occ[first_place(mask, kg)].0 as usize].name;
-                        field_shape_signature(s, ret, name)
-                    };
-                    if same_def || dsig.is_some() {
-                        add_part(parts, words, mask, dsig, ret);
-                    }
-                }
-                self.masks = masks;
-                self.named = named;
+            places.clear();
+            if let Some((guard, representative)) = direct {
+                places.extend(key_places.iter().map(|e| e.1 as usize));
+                self.emit(&mut out, occurrences, &key, places, guard, representative);
+                continue;
             }
-            let mut key_dup = NO_DUP;
-            enum Placement {
-                All(u32, TypeId),
-                Selected(Part),
-            }
-            let all = direct.map(|(guard, ty)| Placement::All(guard, ty));
-            for part in all
-                .into_iter()
-                .chain(parts.drain(..).map(Placement::Selected))
-            {
+            parts.clear();
+            words.clear();
+            self.select_parts(key_places, occurrences, same_def, parts, words);
+            let w = key_places.len().div_ceil(64);
+            for part in parts.drain(..) {
                 places.clear();
-                let (guard, rep) = match part {
-                    Placement::All(guard, ty) => {
-                        places.extend(kg.iter().map(|&(_, i)| i as usize));
-                        (guard, ty)
-                    }
-                    Placement::Selected(Part { at, mut types, .. }) => {
-                        let mask = &words[at as usize..at as usize + w];
-                        for (wi, &word) in mask.iter().enumerate() {
-                            let mut bits = word;
-                            while bits != 0 {
-                                let b = wi * 64 + bits.trailing_zeros() as usize;
-                                places.push(kg[b].1 as usize);
-                                bits &= bits - 1;
-                            }
-                        }
-                        // Objects come first. The interface itself doesn't count toward every type.
-                        let rep = types[0];
-                        if types.iter().filter(|&&t| t != ret).count() == self.pos_types.len() {
-                            (0, self.pos_types[0])
-                        } else {
-                            types.sort_unstable();
-                            (self.guard(types.into_boxed_slice()), rep)
-                        }
-                    }
-                };
-                let f = &op.fields[occ[places[0]].0 as usize];
-                // the sub-selections of every place, each under its own condition
-                sub.clear();
-                sub.extend(
-                    places
-                        .iter()
-                        .map(|&i| (op.fields[occ[i].0 as usize].set, occ[i].1))
-                        .filter(|&(set, _)| !op.set(set).is_empty()),
-                );
-                sub.dedup();
-                // a key whose first place may not hold is written at each place until one that
-                // always does, at the first that holds
-                let written = places
-                    .iter()
-                    .position(|&i| occ[i].1 == 0)
-                    .map_or(usize::MAX, |p| p + 1);
-                let dup = if written > 1 && places.len() > 1 {
-                    if key_dup == NO_DUP {
-                        dups += 1;
-                        key_dup = dups - 1;
-                    }
-                    key_dup
-                } else {
-                    NO_DUP
-                };
-                // the root's introspection: one value the router puts in the root object
-                let intro = ret == self.root_ty()
-                    && crate::fast_exec::program::is_introspection(op, occ[places[0]].0);
-                let Some(template) = self.entry(rep, f.name, name, sc, child_class, sub, intro)
-                else {
-                    continue;
-                };
-                // the root's introspection fields have no name in the schema
-                let alias = s
-                    .names
-                    .names
-                    .get(f.name as usize)
-                    .copied()
-                    .filter(|&n| n != name);
-                let entries = std::iter::repeat_n(template, written.min(places.len()));
-                for (&i, mut e) in places.iter().zip(entries) {
-                    if let Some(a) = alias {
-                        aliased.push((ents.len() as u32, a));
-                    }
-                    e.cond = occ[i].1;
-                    e.type_guard = guard;
-                    e.duplicate_slot = dup;
-                    e.direct = self.direct_write(&e);
-                    placed.push((i as u32, ents.len() as u32));
-                    ents.push(Some(e));
-                }
+                let mask = &words[part.at as usize..][..w];
+                places.extend(set_bits(mask).map(|b| key_places[b].1 as usize));
+                let (guard, representative) = self.part_guard(part.types);
+                self.emit(&mut out, occurrences, &key, places, guard, representative);
             }
         }
+        let Emit {
+            pending_entries,
+            placed,
+            aliased,
+            dups,
+            ..
+        } = out;
         placed.sort_unstable();
         // entries move to place order: their aliases go with them
-        let aliased: Box<[(u16, Box<str>)]> = if aliased.is_empty() {
-            Box::default()
-        } else {
-            placed
-                .iter()
-                .enumerate()
-                .filter_map(|(at, &(_, x))| {
-                    // pushed as the entries were: sorted by entry
-                    let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
-                    Some((at as u16, aliased[a].1.into()))
-                })
-                .collect()
-        };
+        let aliased: Box<[(u16, Box<str>)]> = placed
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &(_, x))| {
+                // pushed as the entries were: sorted by entry
+                let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
+                Some((at as u16, aliased[a].1.into()))
+            })
+            .collect();
         let entries: Box<[FieldLayout]> = placed
             .iter()
-            .map(|&(_, x)| ents[x as usize].take().unwrap())
+            .map(|&(_, x)| pending_entries[x as usize].take().unwrap())
             .collect();
         let l = &mut self.layouts[id as usize];
         l.fixed = entries.iter().all(|e| e.direct != Direct::General);
         l.aliased = aliased;
         l.entries = entries;
         l.duplicate_slot_count = dups;
-        self.layout_bufs.push(lb);
+        self.layout_bufs.push(buffers);
         self.pos_types = saved_types;
         self.pos_ret = saved_ret;
         id
+    }
+
+    /// Whether every place of a key has the same definition on every type. One key may be
+    /// different fields on different types (`... on A { v: a } ... on B { v: b }`); one name
+    /// is the same definition when the field is the type's own (an object type), or the schema
+    /// says every implementation agrees.
+    fn same_def(&self, key_places: &[(u32, u32)], occurrences: &[(u32, u32, u32)]) -> bool {
+        let name_at = |e: &(u32, u32)| self.op.fields[occurrences[e.1 as usize].0 as usize].name;
+        let name = name_at(&key_places[0]);
+        key_places.iter().all(|e| name_at(e) == name)
+            && (name == self.s.typename
+                || self.pos_types.len() == 1
+                || self
+                    .s
+                    .field(self.pos_ret, name)
+                    .is_some_and(|f| self.s.fields[f as usize].flags & F_SAME != 0))
+    }
+
+    /// The definition of the key's field on `t` at the first place of `mask`, `None` when `t`
+    /// has no such field
+    fn part_shape(
+        &self,
+        same_def: bool,
+        mask: &[u64],
+        key_places: &[(u32, u32)],
+        occurrences: &[(u32, u32, u32)],
+        t: TypeId,
+    ) -> Option<Shape> {
+        if same_def {
+            return Some(SAME_SHAPE);
+        }
+        let name = self.op.fields[occurrences[first_place(mask, key_places)].0 as usize].name;
+        field_shape_signature(self.s, t, name)
+    }
+
+    /// Splits a key's places into `parts`: the types that get the same places with the same
+    /// definition. Place masks are `key_places.len().div_ceil(64)` words, a bit per place.
+    fn select_parts(
+        &mut self,
+        key_places: &[(u32, u32)],
+        occurrences: &[(u32, u32, u32)],
+        same_def: bool,
+        parts: &mut Vec<Part>,
+        words: &mut Vec<u64>,
+    ) {
+        let op = self.op;
+        let n = self.pos_types.len();
+        let w = key_places.len().div_ceil(64);
+        let at = |b: usize| (b / 64, 1u64 << (b % 64));
+        // One row of `w` words per type: every type gets the unguarded places, the guarded
+        // ones only their types. Row `n`: an object only known as the interface, unguarded
+        // places only.
+        let mut rows = std::mem::take(&mut self.masks);
+        rows.clear();
+        rows.resize(w, 0);
+        for (b, e) in key_places.iter().enumerate() {
+            if occurrences[e.1 as usize].2 == 0 {
+                let (word, bit) = at(b);
+                rows[word] |= bit;
+            }
+        }
+        let any_all = rows.iter().any(|&v| v != 0);
+        if w == 1 {
+            rows.resize(n + 1, rows[0]);
+        } else {
+            for _ in 0..n {
+                rows.extend_from_within(0..w);
+            }
+        }
+        // the types a guarded place names; without unguarded places, the only ones that get
+        // any
+        let mut named = std::mem::take(&mut self.named);
+        named.clear();
+        for (b, e) in key_places.iter().enumerate() {
+            let ts = occurrences[e.1 as usize].2;
+            if ts == 0 {
+                continue;
+            }
+            let (word, bit) = at(b);
+            for &t in self.guards[ts as usize].iter() {
+                if let Ok(x) = self.pos_types.binary_search(&t) {
+                    let row = &mut rows[x * w..][..w];
+                    if row.iter().all(|&v| v == 0) {
+                        named.push(x as u32);
+                    }
+                    row[word] |= bit;
+                }
+            }
+        }
+        // A leaf is only written up to its first place that always holds, later places change
+        // nothing: dropping them lets the types that write the same entries share one part.
+        // Only for keys of more than 64 places: the others' layouts stay as they were (a part
+        // merged to every object type loses its guard, see `part_guard`).
+        let leaf = w > 1
+            && key_places.iter().all(|e| {
+                op.set(op.fields[occurrences[e.1 as usize].0 as usize].set)
+                    .is_empty()
+            });
+        if leaf {
+            for row in rows.chunks_exact_mut(w) {
+                let unconditional =
+                    set_bits(row).find(|&b| occurrences[key_places[b].1 as usize].1 == 0);
+                if let Some(b) = unconditional {
+                    clear_after(row, b);
+                }
+            }
+        }
+        if any_all {
+            named.clear();
+            named.extend(0..n as u32);
+        } else {
+            named.sort_unstable();
+        }
+        for &x in named.iter() {
+            let mask = &rows[x as usize * w..][..w];
+            let t = self.pos_types[x as usize];
+            if let Some(def) = self.part_shape(same_def, mask, key_places, occurrences, t) {
+                add_part(parts, words, mask, def, t);
+            }
+        }
+        // an object only known as the interface (an interface object subgraph names it, or no
+        // `__typename` came back) gets the unguarded places, with the interface's own
+        // definition
+        let ret = self.pos_ret;
+        if any_all && self.pos_types.binary_search(&ret).is_err() {
+            let mask = &rows[n * w..][..w];
+            if let Some(def) = self.part_shape(same_def, mask, key_places, occurrences, ret) {
+                add_part(parts, words, mask, def, ret);
+            }
+        }
+        self.masks = rows;
+        self.named = named;
+    }
+
+    /// The type guard of a part and the type its entry is made for. A part of every object
+    /// type needs no guard; the interface itself isn't one of them.
+    fn part_guard(&mut self, mut types: Vec<TypeId>) -> (u32, TypeId) {
+        // objects come first, so `types[0]` is one whenever there is one
+        let representative = types[0];
+        let ret = self.pos_ret;
+        if types.iter().filter(|&&t| t != ret).count() == self.pos_types.len() {
+            (0, self.pos_types[0])
+        } else {
+            types.sort_unstable();
+            (self.guard(types.into_boxed_slice()), representative)
+        }
+    }
+
+    /// Makes the entry of `key` for `representative` and puts it at each of `places`, in document order:
+    /// the key is written at its first place that holds
+    fn emit(
+        &mut self,
+        out: &mut Emit<'_, 's>,
+        occurrences: &[(u32, u32, u32)],
+        key: &LayoutKey,
+        places: &[usize],
+        type_guard: u32,
+        representative: TypeId,
+    ) {
+        let op = self.op;
+        let first = occurrences[places[0]].0;
+        let f = &op.fields[first as usize];
+        // the sub-selections of every place, each under its own condition
+        out.sub.clear();
+        out.sub.extend(
+            places
+                .iter()
+                .map(|&i| (op.fields[occurrences[i].0 as usize].set, occurrences[i].1))
+                .filter(|&(set, _)| !op.set(set).is_empty()),
+        );
+        out.sub.dedup();
+        // a key whose first place may not hold is written at each place until one that always
+        // does, at the first that holds
+        let written = places
+            .iter()
+            .position(|&i| occurrences[i].1 == 0)
+            .map_or(places.len(), |p| p + 1);
+        let duplicate_slot = if written > 1 && places.len() > 1 {
+            if out.key_dup == NO_DUP {
+                out.key_dup = out.dups;
+                out.dups += 1;
+            }
+            out.key_dup
+        } else {
+            NO_DUP
+        };
+        // the root's introspection: one value the router puts in the root object
+        let intro = self.pos_ret == self.root_ty()
+            && crate::fast_exec::program::is_introspection(op, first);
+        let Some(template) = self.entry(
+            representative,
+            f.name,
+            key.name,
+            key.cell,
+            key.child_class,
+            out.sub,
+            intro,
+        ) else {
+            return;
+        };
+        // the root's introspection fields have no name in the schema
+        let alias = self
+            .s
+            .names
+            .names
+            .get(f.name as usize)
+            .copied()
+            .filter(|&n| n != key.name);
+        let entries = std::iter::repeat_n(template, written);
+        for (&i, mut e) in places.iter().zip(entries) {
+            if let Some(a) = alias {
+                out.aliased.push((out.pending_entries.len() as u32, a));
+            }
+            e.cond = occurrences[i].1;
+            e.type_guard = type_guard;
+            e.duplicate_slot = duplicate_slot;
+            e.direct = self.direct_write(&e);
+            out.placed
+                .push((i as u32, out.pending_entries.len() as u32));
+            out.pending_entries.push(Some(e));
+        }
     }
 
     /// See `Direct`. Children's layouts are built before their parent's entries are placed.
@@ -777,7 +835,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             });
         }
         let fd = &s.fields[s.field(ty, name)? as usize];
-        let depth = fd.flags >> crate::query_planner::planner::schema::LIST_SHIFT;
+        let depth = fd.flags >> LIST_SHIFT;
         let ret = fd.ret;
         let kind = match s.ty(ret).kind {
             Kind::Object | Kind::Interface | Kind::Union => {
@@ -879,4 +937,20 @@ fn key_window(key: &str) -> ResponseKey {
     window[2..len - 2].copy_from_slice(key.as_bytes());
     window[len - 2..len].copy_from_slice(b"\":");
     ResponseKey::Inline(window, len as u8)
+}
+
+#[test]
+fn list_depth_and_item_nullability_are_independent() {
+    // These used to collide: depth bit 0 and nullability bit 8 shared bit 24.
+    let schema = crate::query_planner::planner::schema::load(
+        "schema { query: Query }
+         enum join__Graph { A @join__graph(name: \"a\", url: \"\") }
+         type Query @join__type(graph: A) { x: [[[[[[[[Int!]]]]]]]] }
+         type Other @join__type(graph: A) { x: [[[[[[[[[Int]]]]]]]]] }",
+    )
+    .unwrap();
+    let field = schema.names.get("x").unwrap();
+    let shape =
+        |ty| field_shape_signature(&schema, schema.type_by_name(ty).unwrap(), field).unwrap();
+    assert_ne!(shape("Query"), shape("Other"));
 }
