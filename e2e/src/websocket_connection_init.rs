@@ -269,8 +269,32 @@ mod websocket_connection_init_e2e_tests {
         }
     }
 
+    #[derive(Default)]
+    struct RejectPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for RejectPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_reject"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_websocket_connection_init<'exec>(
+            &'exec self,
+            payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+        ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
+            record(format!("hook {}", connection_id(&payload)));
+            payload.end_with_response(CloseCode::Forbidden("Forbidden".into()))
+        }
+    }
+
     /// A router with these plugins enabled, in this order: `test_end_recorder`,
-    /// `test_upgrade_context`, `test_token_auth`, `test_pending`.
+    /// `test_upgrade_context`, `test_token_auth`, `test_pending`, `test_reject`.
     async fn router(
         subgraphs: Option<&TestSubgraphs<Started>>,
         supergraph: &str,
@@ -295,6 +319,7 @@ mod websocket_connection_init_e2e_tests {
             .register_plugin::<UpgradeContextPlugin>()
             .register_plugin::<TokenAuthPlugin>()
             .register_plugin::<PendingPlugin>()
+            .register_plugin::<RejectPlugin>()
             .build()
             .start()
             .await
@@ -777,7 +802,14 @@ headers:
 
     #[ntex::test]
     async fn the_hooks_do_not_run_when_the_subprotocol_is_refused() {
-        let router = router(None, "supergraph.graphql", &["test_end_recorder"], "").await;
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(
+            Some(&subgraphs),
+            "supergraph.graphql",
+            &["test_reject"],
+            "traffic_shaping:\n    router:\n        max_long_lived_clients: 1",
+        )
+        .await;
 
         let ws_url = format!("ws://{}{}", router.serv().addr(), router.graphql_path());
         let cfg = ws::WsClientConfig::new()
@@ -788,29 +820,38 @@ headers:
             .await
             .expect("failed to connect")
             .seal();
-        let sink = conn.sink();
-        let mut receiver = conn.receiver();
-        sink.send(ws::Message::Text(
-            r#"{"type":"connection_init","payload":{"id":"refused-subprotocol"}}"#.into(),
-        ))
-        .await
-        .expect("failed to send connection_init");
+        let (io, codec, _) = conn.into_inner();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let close = io.recv(&codec).await.expect("failed to read close");
+            assert!(matches!(
+                close,
+                Some(ws::Frame::Close(Some(reason))) if u16::from(reason.code) == 4406
+            ));
 
-        let close = tokio::time::timeout(Duration::from_secs(5), async {
-            use futures::StreamExt;
-            loop {
-                match receiver.next().await {
-                    Some(Ok(ws::Frame::Close(close))) => return close,
-                    Some(Ok(_)) => continue,
-                    other => panic!("expected a close frame, got {other:?}"),
-                }
+            for text in [
+                r#"{"type":"connection_init","payload":{"id":"refused-subprotocol"}}"#,
+                r#"{"type":"subscribe","id":"1","payload":{"query":"{ topProducts { name } }"}}"#,
+            ] {
+                io.send(ws::Message::Text(text.into()), &codec)
+                    .await
+                    .expect("failed to send a frame after 4406");
             }
+            io.send(ws::Message::Close(None), &codec)
+                .await
+                .expect("failed to answer the close");
+
+            // the original codec discards everything after a close frame
+            let decoder = ws::Codec::new().set_client_mode();
+            assert_eq!(io.recv(&decoder).await.expect("failed to read"), None);
         })
         .await
         .expect("the router did not close the connection");
-        assert_eq!(close.map(|close| u16::from(close.code)), Some(4406));
-        // give a connection_init the router read anyway time to reach the hooks
-        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        wait_for_a_slot(&router).await;
+        assert!(subgraphs
+            .get_requests_log("products")
+            .unwrap_or_default()
+            .is_empty());
         assert!(!recorded("hook refused-subprotocol"));
     }
 }

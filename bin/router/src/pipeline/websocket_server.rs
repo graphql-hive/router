@@ -238,6 +238,9 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         frame: ws::Frame,
         ctx: Ctx<'_, Self, ws::WsSink>,
     ) -> Result<Self::Res, Self::Error> {
+        if !self.has_accepted_subprotocol {
+            return Ok(None);
+        }
         if let Some(init_hooks) = &self.init_hooks {
             init_hooks.record_received(&frame);
         }
