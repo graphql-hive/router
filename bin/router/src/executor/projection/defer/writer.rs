@@ -25,7 +25,7 @@ pub(crate) fn primary<'p>(
             } else {
                 w.object::<false>(layout, ty, first, None, None, 0, out)
             };
-            if written == W::Null {
+            if matches!(written, Written::Null | Written::SentNull) {
                 out.extend_from_slice(b"null");
             }
         }
@@ -72,9 +72,9 @@ pub(crate) fn part<'p>(
     } else {
         w.object::<false>(at.layout, at.ty, at.first, None, None, 0, out)
     };
-    if written == W::Null {
+    if matches!(written, Written::Null | Written::SentNull) {
         out.truncate(mark);
-        return Err(Failed(w.nulls));
+        return Err(Failed(w.done().nulls));
     }
     Ok(w.done())
 }
@@ -95,9 +95,6 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             found: Vec::new(),
             owned: 0,
             nulls: Vec::new(),
-            open: Vec::new(),
-            forced: false,
-            gone: false,
             objects: Vec::new(),
         }
     }
@@ -105,16 +102,35 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     pub(super) fn done(self) -> PartWriteResult<'p> {
         PartWriteResult {
             announced_parts: self.found,
-            nulls: self.nulls,
+            nulls: self.nulls.into_iter().map(|n| n.found).collect(),
         }
     }
 
-    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have
-    pub(super) fn origin(&mut self, non_null: bool, bad_enum: bool) {
-        let forced = std::mem::take(&mut self.forced);
+    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have.
+    /// `forced`: a plugin or authorization put the null there, so it isn't this writer's to
+    /// explain.
+    pub(super) fn origin(&mut self, non_null: bool, bad_enum: bool, forced: bool) {
         if (non_null && !forced) || bad_enum {
             self.record(bad_enum);
         }
+    }
+
+    /// Where the output lists stand now, to go back to with `rollback`
+    fn mark(&self, out: &[u8]) -> Mark {
+        Mark {
+            out: out.len(),
+            found: self.found.len(),
+            nulls: self.nulls.len(),
+            owned: self.owned,
+        }
+    }
+
+    /// Drops everything written and found since `mark`
+    fn rollback(&mut self, mark: Mark, out: &mut Vec<u8>) {
+        out.truncate(mark.out);
+        self.found.truncate(mark.found);
+        self.nulls.truncate(mark.nulls);
+        self.owned = mark.owned;
     }
 
     fn owned_path(&self) -> Vec<Seg> {
@@ -130,29 +146,31 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     #[cold]
     pub(super) fn record(&mut self, bad_enum: bool) {
         // the field and the objects it's in come on the way back up
-        self.nulls.push(Found {
-            path: self.owned_path(),
-            field: None,
-            objects: Vec::new(),
+        self.nulls.push(OpenNull {
+            found: Found {
+                path: self.owned_path(),
+                field: None,
+                objects: Vec::new(),
+            },
+            depth: u16::MAX,
+            settled: bad_enum,
         });
-        self.open.push((u16::MAX, bad_enum));
     }
 
     /// A null under field `name` of the object at `depth` (its first cell `first`) came back up:
     /// the ones still open get the object, and the field when it's the one they started in
     #[cold]
     pub(super) fn up(&mut self, depth: u16, ty: TypeId, name: &'p str, first: u32) {
-        for (i, o) in self.open.iter_mut().enumerate().rev() {
-            if o.0 <= depth {
+        for null in self.nulls.iter_mut().rev() {
+            if null.depth <= depth {
                 break;
             }
-            o.0 = depth;
-            let f = &mut self.nulls[i];
-            if !o.1 {
-                o.1 = true;
-                f.field = Some((ty, name));
+            null.depth = depth;
+            if !null.settled {
+                null.settled = true;
+                null.found.field = Some((ty, name));
             }
-            f.objects.push(first);
+            null.found.objects.push(first);
         }
     }
 
@@ -271,7 +289,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         patch: Option<&Patch>,
         depth: u16,
         out: &mut Vec<u8>,
-    ) -> W {
+    ) -> Written {
         let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
         let l: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
@@ -292,8 +310,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let mut written = WrittenKeys::new(l.duplicate_slot_count);
         let mut dirty = false;
         if self.part != Part::Primary && l.duplicate_slot_count > 0 {
-            // every place of a key walks the same child, so the sent copy is the one to walk:
-            // a null under it then fails the part instead of overwriting what went out
+            // Every place of a key walks the same child, so the copy an earlier part sent is
+            // the one to walk. A null under it then fails the part instead of overwriting what
+            // went out.
             for e in l.entries.iter() {
                 let Some(slot) = e.duplicate_slot() else {
                     continue;
@@ -316,19 +335,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 written.set(slot);
             }
             if status == FieldDelivery::Sent && self.sent_null::<CHANGED>(e, first, patch) {
-                self.gone = true;
                 out.truncate(mark);
                 self.found.truncate(found_mark);
                 self.objects.pop();
-                return W::Null;
+                return Written::SentNull;
             }
             // an earlier part wrote it: only an object can have more of this part under it
             if status == FieldDelivery::Sent && e.kind.children().is_none() {
                 continue;
             }
-            let key_mark = out.len();
-            let before = self.owned;
-            let marks = (self.found.len(), self.nulls.len(), self.open.len());
+            let entry_mark = self.mark(out);
             e.write_key(out);
             if e.kind == EntryKind::Typename {
                 put_typename(self.run, ty, out);
@@ -372,42 +388,37 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             }
             let path_mark = self.path.len();
             self.path.push(PathSeg::Key(e.response_key()));
-            self.forced = forced;
             let result = self.value::<CHANGED>(
                 e,
                 cell,
                 0,
                 status == FieldDelivery::Sent,
+                forced,
                 below,
                 changed,
                 depth + 1,
                 out,
             );
             self.path.truncate(path_mark);
-            if result == W::Null && self.gone && !e.non_null(0) {
+            if result == Written::SentNull && !e.non_null(0) {
                 // the earlier part's null stopped at this field: nothing of this part under it
-                self.gone = false;
-                out.truncate(key_mark);
-                self.found.truncate(marks.0);
-                self.nulls.truncate(marks.1);
-                self.open.truncate(marks.2);
-                self.owned = before;
+                self.rollback(entry_mark, out);
                 continue;
             }
-            if result != W::Clean {
+            if result != Written::Clean {
                 self.up(depth, ty, l.field_name(n, e), first);
-                if result == W::Null {
+                if matches!(result, Written::Null | Written::SentNull) {
                     out.truncate(mark);
                     self.found.truncate(found_mark);
                     self.objects.pop();
-                    return W::Null;
+                    return result;
                 }
                 dirty = true;
             }
             match status {
                 FieldDelivery::Owned => self.owned += 1,
                 // nothing of this part under it
-                _ if self.owned == before => out.truncate(key_mark),
+                _ if self.owned == entry_mark.owned => out.truncate(entry_mark.out),
                 _ => {}
             }
         }
@@ -419,9 +430,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         out.push(b'}');
         self.objects.pop();
         if dirty {
-            W::Dirty
+            Written::Dirty
         } else {
-            W::Clean
+            Written::Clean
         }
     }
 
@@ -450,8 +461,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         matches!(entry_cell(self.run, e, first), Cell::Missing | Cell::Null)
     }
 
-    /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
-    /// it is in the rejected paths
+    /// `sent`: an earlier part wrote this value, a null under it can't stop here. `forced`: a
+    /// plugin or authorization made this value null. `at`: where it is in the rejected paths
     // the writer's state as arguments: one call per value, a struct would cost more
     #[allow(clippy::too_many_arguments)]
     pub(super) fn value<const CHANGED: bool>(
@@ -460,35 +471,33 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         cell: Cell,
         level: u8,
         sent: bool,
+        forced: bool,
         at: Option<PathIndex>,
         patch: Option<&Patch>,
         depth: u16,
         out: &mut Vec<u8>,
-    ) -> W {
+    ) -> Written {
         let non_null = !sent && e.non_null(level);
         // a null written here, `below` when it came up from under it: a nullable place still
         // has errors under it then
         let null = |out: &mut Vec<u8>, below: bool| {
             out.extend_from_slice(b"null");
             match (non_null, below) {
-                (true, _) => W::Null,
-                (false, true) => W::Dirty,
-                (false, false) => W::Clean,
+                (true, _) => Written::Null,
+                (false, true) => Written::Dirty,
+                (false, false) => Written::Clean,
             }
         };
         // a null that starts here, not one coming up from below. Only a non-null one gets
         // recorded
         let start = |w: &mut Self, out: &mut Vec<u8>| {
-            w.origin(non_null, false);
+            w.origin(non_null, false, forced);
             null(out, false)
         };
         match (cell, e.kind) {
             // an earlier part's null at a non-null item: it went up from there, to where that
             // part wrote null
-            (Cell::Missing | Cell::Null, _) if sent && e.non_null(level) => {
-                self.gone = true;
-                W::Null
-            }
+            (Cell::Missing | Cell::Null, _) if sent && e.non_null(level) => Written::SentNull,
             (Cell::Missing | Cell::Null, _) => start(self, out),
             (Cell::List { start: first, len }, _) if level < e.list_depth => {
                 let mark = out.len();
@@ -501,12 +510,13 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                         out.push(b',');
                     }
                     let mut item = self.run.arena.items[(first + i) as usize];
+                    let mut item_forced = false;
                     let mut changed = None;
                     if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.index(i)) {
                         match &p.change {
                             Some(Change::Null) => {
                                 item = Cell::Missing;
-                                self.forced = true;
+                                item_forced = true;
                             }
                             Some(Change::Json(json)) if !sent => {
                                 out.extend_from_slice(json);
@@ -518,26 +528,29 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     }
                     let path_mark = self.path.len();
                     self.path.push(PathSeg::Index(i as usize));
-                    let item_mark = (out.len(), self.found.len(), self.nulls.len());
-                    let (open_mark, owned) = (self.open.len(), self.owned);
-                    let result =
-                        self.value::<CHANGED>(e, item, level + 1, sent, at, changed, depth, out);
+                    let item_mark = self.mark(out);
+                    let result = self.value::<CHANGED>(
+                        e,
+                        item,
+                        level + 1,
+                        sent,
+                        item_forced,
+                        at,
+                        changed,
+                        depth,
+                        out,
+                    );
                     self.path.truncate(path_mark);
                     match result {
-                        W::Clean => {}
-                        W::Dirty => dirty = true,
+                        Written::Clean => {}
+                        Written::Dirty => dirty = true,
                         // the earlier part's null stopped at this item: it went out as null
-                        W::Null if self.gone && !e.non_null(level + 1) => {
-                            self.gone = false;
-                            out.truncate(item_mark.0);
+                        Written::SentNull if !e.non_null(level + 1) => {
+                            self.rollback(item_mark, out);
                             out.extend_from_slice(b"null");
-                            self.found.truncate(item_mark.1);
-                            self.nulls.truncate(item_mark.2);
-                            self.open.truncate(open_mark);
-                            self.owned = owned;
                         }
-                        W::Null if sent => return W::Null,
-                        W::Null => {
+                        Written::Null | Written::SentNull if sent => return result,
+                        Written::Null | Written::SentNull => {
                             out.truncate(mark);
                             self.found.truncate(found_mark);
                             return null(out, true);
@@ -546,9 +559,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
                 out.push(b']');
                 if dirty {
-                    W::Dirty
+                    Written::Dirty
                 } else {
-                    W::Clean
+                    Written::Clean
                 }
             }
             _ if level < e.list_depth => start(self, out),
@@ -558,7 +571,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 };
                 let mark = out.len();
                 match self.object::<CHANGED>(layout, ty, first, at, patch, depth, out) {
-                    W::Null if !sent => {
+                    Written::Null if !sent => {
                         out.truncate(mark);
                         null(out, true)
                     }
@@ -566,9 +579,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
             _ => match write_leaf(self.run, e, cell, out) {
-                Leaf::Written => W::Clean,
+                Leaf::Written => Written::Clean,
                 Leaf::BadEnum => {
-                    self.origin(non_null, true);
+                    self.origin(non_null, true, forced);
                     null(out, true)
                 }
                 Leaf::Mismatch => start(self, out),

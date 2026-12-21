@@ -513,7 +513,7 @@ pub(crate) fn root_is_null(
             None => None,
         };
         scratch.clear();
-        if w.value::<false>(e, cell, 0, at, None, 0, &mut scratch) == W::Null {
+        if w.value::<false>(e, cell, 0, at, None, 0, &mut scratch) == Written::Null {
             return true;
         }
     }
@@ -573,13 +573,17 @@ struct Writer<'r, 'p, 's> {
 
 /// How a value went
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum W {
+pub(crate) enum Written {
     Clean,
     /// Written, but errors under it want the rest of their path
     Dirty,
     /// Null where the type says non-null: the parent has to be null. It may have errors
     /// under it too
     Null,
+    /// Only from the part writer: an earlier part's non-null field came back null, so that
+    /// part wrote null above here. This part goes up to the nullable place that null stopped
+    /// at, and writes nothing there.
+    SentNull,
 }
 
 impl<'r, 'p, 's> Writer<'r, 'p, 's> {
@@ -616,7 +620,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             Some(_) => self.object::<true>(layout, ty, first, at, patches, 0, out),
             None => self.object::<false>(layout, ty, first, at, None, 0, out),
         };
-        if written == W::Null {
+        if written == Written::Null {
             out.extend_from_slice(b"null");
         }
     }
@@ -678,7 +682,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         // how deep it is, see `Open::at`
         depth: u16,
         out: &mut Vec<u8>,
-    ) -> W {
+    ) -> Written {
         let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
         // a fragment segment names the object's own type
         let typed = match (self.rejected, at) {
@@ -767,7 +771,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 // the cost shape keeps the object around it, like any null there
                 if e.non_null(0) && !self.cost_shape {
                     out.truncate(mark);
-                    return W::Null;
+                    return Written::Null;
                 }
                 continue;
             }
@@ -779,11 +783,11 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
             }
             let written = self.value::<PATCHED>(e, cell, 0, below, changed, depth + 1, out);
-            if written != W::Clean {
+            if written != Written::Clean {
                 self.up_key(depth, l, n, ty, first);
-                if written == W::Null {
+                if written == Written::Null {
                     out.truncate(mark);
-                    return W::Null;
+                    return Written::Null;
                 }
                 dirty = true;
             }
@@ -796,9 +800,9 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         }
         out.push(b'}');
         if dirty {
-            W::Dirty
+            Written::Dirty
         } else {
-            W::Clean
+            Written::Clean
         }
     }
 
@@ -814,16 +818,16 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         patch: Option<&Patch>,
         depth: u16,
         out: &mut Vec<u8>,
-    ) -> W {
+    ) -> Written {
         let non_null = e.non_null(level) && !self.cost_shape;
         // a null from below stopped here when this is nullable: errors under it may want their
         // path, so it's dirty
         let null = |out: &mut Vec<u8>| {
             out.extend_from_slice(b"null");
             if non_null {
-                W::Null
+                Written::Null
             } else {
-                W::Dirty
+                Written::Dirty
             }
         };
         // a null that starts here, not one coming up from below
@@ -831,9 +835,9 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             out.extend_from_slice(b"null");
             if non_null {
                 w.origin(false);
-                W::Null
+                Written::Null
             } else {
-                W::Clean
+                Written::Clean
             }
         };
         match (cell, e.kind) {
@@ -868,9 +872,9 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     }
                     let written =
                         self.value::<PATCHED>(e, item, level + 1, at, changed, depth + 1, out);
-                    if written != W::Clean {
+                    if written != Written::Clean {
                         self.up_index(depth, i);
-                        if written == W::Null {
+                        if written == Written::Null {
                             out.truncate(mark);
                             return null(out);
                         }
@@ -879,9 +883,9 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
                 out.push(b']');
                 if dirty {
-                    W::Dirty
+                    Written::Dirty
                 } else {
-                    W::Clean
+                    Written::Clean
                 }
             }
             _ if level < e.list_depth => start(self, out),
@@ -891,7 +895,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 };
                 let mark = out.len();
                 match self.object::<PATCHED>(layout, ty, first, at, patch, depth + 1, out) {
-                    W::Null => {
+                    Written::Null => {
                         out.truncate(mark);
                         null(out)
                     }
@@ -899,7 +903,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 }
             }
             _ => match write_leaf(self.run, e, cell, out) {
-                Leaf::Written => W::Clean,
+                Leaf::Written => Written::Clean,
                 Leaf::BadEnum => {
                     self.origin(true);
                     null(out)

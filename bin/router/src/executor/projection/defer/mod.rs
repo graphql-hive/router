@@ -10,7 +10,7 @@ use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::response::{
     entry_cell, explained, failed_places, object_type, put_typename, write_leaf, Change, Found,
-    Leaf, Patch, W,
+    Leaf, Patch, Written,
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
@@ -126,17 +126,29 @@ struct PartWriter<'r, 'p, 's> {
     found: Vec<DeferInstance>,
     /// Entries this part wrote so far
     owned: usize,
-    nulls: Vec<Found<'p>>,
-    /// Per null: the depth of the last object that added to it, and whether it has its field.
-    /// The ones still below the object being written are at the end
-    open: Vec<(u16, bool)>,
-    /// The next null is one a plugin or authorization put there: not this writer's to explain
-    forced: bool,
-    /// An earlier part wrote null above here (a non-null field of its came back null): this
-    /// part goes up to the nullable place that null stopped at and writes nothing there
-    gone: bool,
+    /// The nulls in non-null places and the invalid enum values found so far. The ones still
+    /// below the object being written are at the end.
+    nulls: Vec<OpenNull<'p>>,
     /// The objects being written, from the root (where their cells start)
     objects: Vec<u32>,
+}
+
+/// A null the part writer found, filled in while the writer goes back up
+struct OpenNull<'p> {
+    found: Found<'p>,
+    /// The depth of the last object that added to it
+    depth: u16,
+    /// `found.field` is final: it's set, or this is an enum value, which names no field
+    settled: bool,
+}
+
+/// Where the part writer's output and lists stood, see `PartWriter::rollback`
+#[derive(Clone, Copy)]
+struct Mark {
+    out: usize,
+    found: usize,
+    nulls: usize,
+    owned: usize,
 }
 
 const NULL_ERROR: &str = "Cannot return null for non-nullable field.";
