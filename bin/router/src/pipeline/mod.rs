@@ -416,9 +416,9 @@ pub async fn execute_planned_request<'exec>(
         shared_state.validation_options,
     )?;
 
-    // decided before anything runs, so a client that can't take the parts costs no subgraph calls
-    // the format goes with the plans it's for
-    // a client that can't take parts is refused once the variables say something is deferred
+    // How deferred parts would go out is decided before anything runs. A client that can't take
+    // parts is refused at the start of `execute_pipeline`, once the variables say something is
+    // really deferred, so it costs no subgraph calls.
     let defer = if !normalize_payload.may_defer {
         DeferDelivery::Disabled
     } else {
@@ -430,9 +430,6 @@ pub async fn execute_planned_request<'exec>(
             None => DeferDelivery::Unsupported,
         }
     };
-    if normalize_payload.has_unconditional_defer && matches!(defer, DeferDelivery::Unsupported) {
-        return Err(ClientPipelineError::DeferTransportNotSupported.into());
-    }
 
     let client_request_details = MutableClientRequestDetails {
         method,
@@ -688,9 +685,9 @@ pub async fn execute_pipeline<'exec>(
     defer: DeferDelivery,
     client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
-    // a client that can't take parts, and the variables turn a `@defer` on: refused before any
-    // stage or plugin sees the operation, and before the introspection check (a literal
-    // `if: true` is refused before it too)
+    // A client that can't take parts is refused when the variables turn a `@defer` on. That
+    // happens before any stage or plugin sees the operation, and before the introspection
+    // check. A `@defer` that's on whatever the variables say is always refused here.
     if matches!(defer, DeferDelivery::Unsupported)
         && normalize_payload.defer_enabled_for(&variable_payload)
     {
