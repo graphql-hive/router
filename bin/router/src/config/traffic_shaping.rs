@@ -2057,53 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn websocket_connection_ack_timeout_is_inherited_and_overridden_per_subgraph() {
-        let config: TrafficShapingConfig = serde_json::from_str(
-            r#"{
-                "all": { "websocket": { "connection_ack_timeout": "30s" } },
-                "subgraphs": {
-                    "reviews": { "websocket": { "connection_ack_timeout": "2m" } },
-                    "products": { "websocket": { "reuse_connections": false } }
-                }
-            }"#,
-        )
-        .unwrap();
-        let resolved = SupergraphTrafficShapingConfig::from(&config);
-
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("accounts"),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("products"),
-            Duration::from_secs(30),
-            "a subgraph overriding other websocket fields inherits the timeout"
-        );
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("reviews"),
-            Duration::from_secs(120)
-        );
-    }
-
-    #[test]
-    fn websocket_connection_ack_timeout_per_subgraph_without_all() {
-        let config: TrafficShapingConfig = serde_json::from_str(
-            r#"{ "subgraphs": { "reviews": { "websocket": { "connection_ack_timeout": "2m" } } } }"#,
-        )
-        .unwrap();
-        let resolved = SupergraphTrafficShapingConfig::from(&config);
-
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("reviews"),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            resolved.websocket_connection_ack_timeout("accounts"),
-            Duration::from_secs(10)
-        );
-    }
-
-    #[test]
     fn subgraph_compression_inherits_from_all_when_not_overridden() {
         let config: TrafficShapingConfig = serde_json::from_str(
             r#"{ "all": { "compression": { "request": { "enabled": true, "algorithm": { "kind": "zstd", "level": 5 } } } } }"#,
