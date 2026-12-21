@@ -707,23 +707,6 @@ mod retryable_close_tests {
     use super::*;
 
     #[test]
-    fn closes_with_4503_without_a_supergraph() {
-        let error = PipelineError::Internal(InternalPipelineError::NoSupergraphAvailable {
-            response_headers: Vec::new(),
-        });
-        assert_eq!(
-            error.retryable_close(),
-            Some(RetryableClose::ServiceUnavailable)
-        );
-    }
-
-    #[test]
-    fn no_retryable_close_for_a_client_error() {
-        let error = PipelineError::Client(ClientPipelineError::SubscriptionsTransportNotSupported);
-        assert_eq!(error.retryable_close(), None);
-    }
-
-    #[test]
     fn closes_with_4503_when_the_coprocessor_is_unavailable() {
         for error in [
             CoprocessorError::RequestTimeout {

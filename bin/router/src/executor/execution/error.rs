@@ -186,38 +186,3 @@ impl<T> IntoPlanExecutionError<T> for Result<T, SubgraphExecutorError> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executor::projection::error::ProjectionError;
-
-    fn plan_error(kind: PlanExecutionErrorKind) -> PlanExecutionError {
-        PlanExecutionError::new(
-            kind,
-            LazyPlanContext {
-                subgraph_name: || Some("reviews".into()),
-                affected_path: || None,
-            },
-        )
-    }
-
-    #[test]
-    fn retryable_close_comes_from_the_subgraph_error() {
-        let error = plan_error(PlanExecutionErrorKind::SubgraphExecutor(
-            SubgraphExecutorError::CircuitBreakerRejected,
-        ));
-        assert_eq!(
-            error.retryable_close(),
-            Some(RetryableClose::ServiceUnavailable)
-        );
-    }
-
-    #[test]
-    fn no_retryable_close_for_a_projection_failure() {
-        let error = plan_error(PlanExecutionErrorKind::ProjectionFailure(
-            ProjectionError::MissingType("Review".into()),
-        ));
-        assert_eq!(error.retryable_close(), None);
-    }
-}

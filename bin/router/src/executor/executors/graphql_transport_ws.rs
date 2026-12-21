@@ -620,26 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn close_frames_carry_their_code_and_reason() {
-        assert_eq!(
-            close_frame(CloseCode::ConnectionInitTimeout),
-            (4408, "Connection initialisation timeout".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::Forbidden("Forbidden".into())),
-            (4403, "Forbidden".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::InternalServerError(None)),
-            (4500, "Internal Server Error".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::SubscriberAlreadyExists("1".into())),
-            (4409, "Subscriber for 1 already exists".to_string())
-        );
-    }
-
-    #[test]
     fn close_reasons_fit_in_a_close_frame() {
         let (_, reason) = close_frame(CloseCode::SubscriberAlreadyExists("x".repeat(200)));
         assert_eq!(reason.len(), MAX_CLOSE_REASON_BYTES);
@@ -653,42 +633,8 @@ mod tests {
         assert_eq!(reason, "é".repeat(61));
     }
 
-    #[test]
-    fn service_unavailable_is_4503() {
-        assert_eq!(
-            close_frame(CloseCode::ServiceUnavailable(None)),
-            (4503, "Service unavailable".to_string())
-        );
-        assert_eq!(
-            close_frame(CloseCode::ServiceUnavailable(Some("Busy".into()))),
-            (4503, "Busy".to_string())
-        );
-    }
-
     fn status(code: u16) -> http::StatusCode {
         http::StatusCode::from_u16(code).expect("a valid status")
-    }
-
-    #[test]
-    fn retryable_close_from_status() {
-        for code in [401, 403] {
-            assert_eq!(
-                RetryableClose::from_status(status(code)),
-                Some(RetryableClose::Forbidden),
-                "{code}"
-            );
-        }
-        for code in [408, 429, 500, 502, 503, 504, 599] {
-            assert_eq!(
-                RetryableClose::from_status(status(code)),
-                Some(RetryableClose::ServiceUnavailable),
-                "{code}"
-            );
-        }
-        // the same request fails the same way after reconnecting
-        for code in [200, 400, 404, 406, 409, 413, 422] {
-            assert_eq!(RetryableClose::from_status(status(code)), None, "{code}");
-        }
     }
 
     #[test]

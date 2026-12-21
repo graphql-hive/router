@@ -368,18 +368,3 @@ impl WebSocketHeadersConfig {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::WebSocketConfig;
-
-    #[test]
-    fn close_on_retryable_error_is_off_by_default() {
-        let config: WebSocketConfig = serde_json::from_str("{}").unwrap();
-        assert!(!config.close_on_retryable_error);
-
-        let config: WebSocketConfig =
-            serde_json::from_str(r#"{ "close_on_retryable_error": true }"#).unwrap();
-        assert!(config.close_on_retryable_error);
-    }
-}

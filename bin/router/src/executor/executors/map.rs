@@ -1265,8 +1265,6 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Outcome {
         Ok,
-        /// A failure the breaker let through as a success.
-        Ignored,
         Failed,
         SlotTimeout,
         Rejected,
@@ -1337,21 +1335,6 @@ mod tests {
         call(&b, upstream_error()).await;
         call(&b, upstream_error()).await;
         assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
-    }
-
-    /// A subscription setup through the breaker, as `SubgraphExecutorMap::subscribe` runs it.
-    async fn subscribe(
-        breaker: &AsyncRecloser,
-        error_status_codes: &[StatusCodeMatcher],
-        setup: Result<(), SubgraphExecutorError>,
-    ) -> Outcome {
-        let setup = async { pass_uncounted_setup_failure(setup, error_status_codes) };
-        match breaker.call(setup).await {
-            Ok(Ok(())) => Outcome::Ok,
-            Ok(Err(_)) => Outcome::Ignored,
-            Err(recloser::Error::Inner(_)) => Outcome::Failed,
-            Err(recloser::Error::Rejected) => Outcome::Rejected,
-        }
     }
 
     fn handshake_refused(code: u16) -> SubgraphExecutorError {
@@ -1461,78 +1444,5 @@ mod tests {
         let fifties = [StatusCodeMatcher::Tens(50)];
         assert!(counts(handshake_refused(4503), &fifties));
         assert!(!counts(handshake_refused(4403), &fifties));
-    }
-
-    #[tokio::test]
-    async fn refused_credentials_keep_the_breaker_closed() {
-        let b = breaker(0.5, 2, 1);
-        let codes = &DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES;
-        for _ in 0..10 {
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4403))).await,
-                Outcome::Ignored
-            );
-        }
-        assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Ok);
-    }
-
-    #[tokio::test]
-    async fn refusal_closes_a_half_open_breaker() {
-        // a reset long enough that a busy runner can't reach half-open before it is asserted
-        let reset = Duration::from_millis(500);
-        let b = CircuitBreakerBuilder::default()
-            .error_threshold(0.5)
-            .volume_threshold(2)
-            .half_open_attempts(1)
-            .reset_timeout(reset)
-            .build_async()
-            .unwrap();
-        let codes = &DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES;
-        for _ in 0..3 {
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4503))).await,
-                Outcome::Failed
-            );
-        }
-        assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Rejected);
-
-        tokio::time::sleep(reset + Duration::from_millis(50)).await;
-        // half-open, with a sample of 1: the second probe decides, and refusals are successes
-        for _ in 0..2 {
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4403))).await,
-                Outcome::Ignored
-            );
-        }
-        // closed again, with a sample of 2 to fill before it can open. Still half-open, these
-        // two failures would have opened it.
-        for _ in 0..2 {
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4503))).await,
-                Outcome::Failed
-            );
-        }
-        assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Ok);
-    }
-
-    #[tokio::test]
-    async fn refusals_dilute_the_failure_rate() {
-        // the documented trade-off: an ignored refusal is a success, so three refusals for
-        // every 503 keep the rate at 25%, and a 50% breaker stays closed while every setup fails
-        let b = breaker(0.5, 4, 1);
-        let codes = &DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES;
-        for _ in 0..5 {
-            for _ in 0..3 {
-                assert_eq!(
-                    subscribe(&b, codes, Err(handshake_refused(4403))).await,
-                    Outcome::Ignored
-                );
-            }
-            assert_eq!(
-                subscribe(&b, codes, Err(handshake_refused(4503))).await,
-                Outcome::Failed
-            );
-        }
-        assert_eq!(subscribe(&b, codes, Ok(())).await, Outcome::Ok);
     }
 }

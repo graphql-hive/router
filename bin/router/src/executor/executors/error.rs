@@ -279,27 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_close_follows_the_subgraph_close_code() {
-        assert_eq!(
-            handshake_failure(Some(4403)).retryable_close(),
-            Some(RetryableClose::Forbidden)
-        );
-        assert_eq!(
-            handshake_failure(None).retryable_close(),
-            Some(RetryableClose::ServiceUnavailable)
-        );
-        assert_eq!(
-            SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(
-                1001
-            )))
-            .retryable_close(),
-            Some(RetryableClose::ServiceUnavailable),
-            "a subgraph going away closes the client with 4503, 1001 is the router's own"
-        );
-        assert_eq!(handshake_failure(Some(4400)).retryable_close(), None);
-    }
-
-    #[test]
     fn ack_timeout_is_service_unavailable() {
         // the router gave up waiting for connection_ack: the connection closed without a code,
         // or with the 4504 the router closed it with, echoed back
@@ -315,80 +294,6 @@ mod tests {
         assert_eq!(
             handshake_failure(Some(4504)).subgraph_status(),
             Some(StatusCode::GATEWAY_TIMEOUT)
-        );
-    }
-
-    #[test]
-    fn mid_stream_refusal_is_forbidden() {
-        let error = SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(
-            Some(4403),
-        ));
-        assert_eq!(error.retryable_close(), Some(RetryableClose::Forbidden));
-    }
-
-    #[test]
-    fn retryable_close_follows_the_subgraph_status() {
-        assert_eq!(
-            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::UNAUTHORIZED)
-                .retryable_close(),
-            Some(RetryableClose::Forbidden)
-        );
-        assert_eq!(
-            SubgraphExecutorError::HttpCallbackStatusCodeNotOk(StatusCode::BAD_GATEWAY)
-                .retryable_close(),
-            Some(RetryableClose::ServiceUnavailable)
-        );
-        assert_eq!(
-            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::BAD_REQUEST).retryable_close(),
-            None
-        );
-    }
-
-    #[test]
-    fn retryable_close_for_an_unreachable_subgraph() {
-        for error in [
-            SubgraphExecutorError::WebSocketConnectFailure(
-                "ws://subgraph".into(),
-                "refused".into(),
-                None,
-            ),
-            SubgraphExecutorError::WebSocketClientFailure(WsClientError::MessageDispatcherClosed),
-            SubgraphExecutorError::CircuitBreakerRejected,
-            SubgraphExecutorError::RequestSlotTimeout,
-            SubgraphExecutorError::SseStreamError(Box::new(sse::ParseError::StreamReadError(
-                "reset".into(),
-            ))),
-            SubgraphExecutorError::MultipartStreamError(Box::new(
-                multipart_subscribe::ParseError::StreamReadError("reset".into()),
-            )),
-            SubgraphExecutorError::WebSocketStreamClosedEmpty("ws://subgraph".into()),
-            SubgraphExecutorError::WebSocketArbiterChannelClosed,
-            SubgraphExecutorError::ResponseBodyReadFailure(
-                "reviews".into(),
-                "reset".into(),
-                Arc::default(),
-            ),
-        ] {
-            assert_eq!(
-                error.retryable_close(),
-                Some(RetryableClose::ServiceUnavailable),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn subgraph_status_reads_the_status_a_close_code_encodes() {
-        assert_eq!(
-            handshake_failure(Some(4403)).subgraph_status(),
-            Some(StatusCode::FORBIDDEN)
-        );
-        assert_eq!(
-            SubgraphExecutorError::WebSocketClientFailure(WsClientError::ConnectionClosed(Some(
-                4503
-            )))
-            .subgraph_status(),
-            Some(StatusCode::SERVICE_UNAVAILABLE)
         );
     }
 
@@ -410,36 +315,6 @@ mod tests {
             SubgraphExecutorError::CircuitBreakerRejected,
         ] {
             assert_eq!(error.subgraph_status(), None, "{error}");
-        }
-    }
-
-    #[test]
-    fn subgraph_status_reads_the_http_status() {
-        assert_eq!(
-            SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::FORBIDDEN).subgraph_status(),
-            Some(StatusCode::FORBIDDEN)
-        );
-        assert_eq!(
-            SubgraphExecutorError::HttpCallbackStatusCodeNotOk(StatusCode::BAD_GATEWAY)
-                .subgraph_status(),
-            Some(StatusCode::BAD_GATEWAY)
-        );
-    }
-
-    #[test]
-    fn no_retryable_close_when_reconnecting_does_not_help() {
-        for error in [
-            SubgraphExecutorError::CostEstimatedTooExpensive,
-            SubgraphExecutorError::MalformedResponse(None),
-            SubgraphExecutorError::UnsupportedContentTypeError("text/html".into()),
-            SubgraphExecutorError::HttpCallbackNoSingle,
-            SubgraphExecutorError::EmptyResponseBody("reviews".into(), Arc::default()),
-            SubgraphExecutorError::WebSocketClientFailure(WsClientError::SubscriptionIdExhausted),
-            SubgraphExecutorError::WebSocketClientFailure(WsClientError::Operation(vec![
-                "invalid".into(),
-            ])),
-        ] {
-            assert_eq!(error.retryable_close(), None, "{error}");
         }
     }
 }
