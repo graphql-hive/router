@@ -1,6 +1,6 @@
 //! Merging what a subgraph sent into what's stored: cell by cell, no value trees.
 
-use crate::executor::response::storage::{Arena, Cell};
+use crate::executor::response::storage::{Arena, Cell, TooLarge};
 
 impl Arena {
     /// Merges `source` into what `target` holds: a null or missing source changes nothing,
@@ -50,10 +50,10 @@ impl Arena {
 
     /// `cell` with nested blocks of its own: for a value merged into two objects that get
     /// different values under it later (a `@fromContext` value from each one's ancestors).
-    /// `None` when it doesn't fit the arena: it only appends, so what's stored is unchanged.
+    /// Fails when it doesn't fit the arena: it only appends, so what's stored is unchanged.
     #[cold]
-    pub fn deep_copy(&mut self, widths: &[u16], cell: Cell) -> Option<Cell> {
-        Some(match cell {
+    pub fn deep_copy(&mut self, widths: &[u16], cell: Cell) -> Result<Cell, TooLarge> {
+        Ok(match cell {
             Cell::Object { class, first } => {
                 let width = widths[class as usize] as u32;
                 let copy = self.object(width as usize)?;
@@ -100,7 +100,7 @@ mod tests {
             class: 0,
             first: outer,
         };
-        let Some(Cell::Object { first, .. }) = arena.deep_copy(&widths, source) else {
+        let Ok(Cell::Object { first, .. }) = arena.deep_copy(&widths, source) else {
             panic!("no copy");
         };
         let Cell::List { start, len: 1 } = arena.cells[first as usize] else {

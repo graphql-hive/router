@@ -370,7 +370,7 @@ impl<'a> SubgraphResponse<'a> {
 // It checks the JSON (number grammar, string escapes, control characters, UTF-8), so it never
 // forwards something that isn't JSON.
 
-use crate::executor::response::storage::{Arena, Cell, Span, NO_GUESS};
+use crate::executor::response::storage::{Arena, Cell, Span, TooLarge, NO_GUESS};
 use crate::fast_exec::program::{Key, StoreClass, NO_CLASS};
 use std::ops::Range;
 
@@ -402,6 +402,25 @@ fn top_level_key(quoted: &[u8]) -> Option<&'static [u8]> {
         .find(|k| *k == name.as_bytes())
 }
 
+/// Why a body wasn't kept. Kept apart: a response too large for the arena is the router's
+/// failure, a malformed body is the subgraph's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    Malformed,
+    TooLarge,
+}
+
+impl From<TooLarge> for BodyError {
+    #[inline]
+    fn from(_: TooLarge) -> Self {
+        BodyError::TooLarge
+    }
+}
+
+type Parse<T> = Result<T, BodyError>;
+
+use BodyError::Malformed;
+
 pub struct ParsedSubgraphBody {
     /// `data`, `Missing` when the body has none
     pub data: Cell,
@@ -413,14 +432,15 @@ pub struct ParsedSubgraphBody {
     pub body_id: u32,
 }
 
-/// Reads `body` with `data` of class `class`. `None` when it isn't a valid response.
+/// Reads `body` with `data` of class `class`. Fails when it isn't a valid response, or
+/// doesn't fit the arena.
 pub fn parse_body(
     arena: &mut Arena,
     classes: &[StoreClass],
     widths: &[u16],
     class: u32,
     body: &Bytes,
-) -> Option<ParsedSubgraphBody> {
+) -> Parse<ParsedSubgraphBody> {
     let index = arena.add_body(body.clone())?;
     let scratch_len = arena.scratch.len();
     let mut parser = Parser {
@@ -493,7 +513,7 @@ struct Parser<'a, 'p> {
 }
 
 impl Parser<'_, '_> {
-    fn response(&mut self, class: u32) -> Option<ParsedSubgraphBody> {
+    fn response(&mut self, class: u32) -> Parse<ParsedSubgraphBody> {
         let mut parsed = ParsedSubgraphBody {
             data: Cell::Missing,
             errors_range: None,
@@ -503,14 +523,14 @@ impl Parser<'_, '_> {
         let mut saw_data = false;
         self.whitespace();
         if self.peek() != Some(b'{') {
-            return None;
+            return Err(Malformed);
         }
         self.pos += 1;
         if !self.consume_if_closed(b'}') {
             loop {
                 self.whitespace();
-                let (start, end) = self.read_key_range()?;
-                self.expect(b':')?;
+                let (start, end) = self.read_key_range().ok_or(Malformed)?;
+                self.expect(b':').ok_or(Malformed)?;
                 let key = &self.input[start..end];
                 let unescaped;
                 let key = if key.contains(&b'\\') {
@@ -527,25 +547,29 @@ impl Parser<'_, '_> {
                     b"errors" if parsed.errors_range.is_none() => {
                         self.whitespace();
                         let start = self.pos as u32;
-                        self.skip_value()?;
+                        self.skip_value().ok_or(Malformed)?;
                         parsed.errors_range = Some((start, self.pos as u32));
                     }
                     b"extensions" if parsed.extensions_range.is_none() => {
                         self.whitespace();
                         let start = self.pos as u32;
-                        self.skip_value()?;
+                        self.skip_value().ok_or(Malformed)?;
                         parsed.extensions_range = Some((start, self.pos as u32));
                     }
-                    b"data" | b"errors" | b"extensions" => return None,
-                    _ => self.skip_value()?,
+                    b"data" | b"errors" | b"extensions" => return Err(Malformed),
+                    _ => self.skip_value().ok_or(Malformed)?,
                 }
-                if !self.consume_separator_or_end(b'}')? {
+                if !self.consume_separator_or_end(b'}').ok_or(Malformed)? {
                     break;
                 }
             }
         }
         self.whitespace();
-        (self.pos == self.input.len()).then_some(parsed)
+        if self.pos == self.input.len() {
+            Ok(parsed)
+        } else {
+            Err(Malformed)
+        }
     }
 
     #[inline]
@@ -611,35 +635,35 @@ impl Parser<'_, '_> {
     }
 
     /// A value where the query has no object: a scalar, or a list of them
-    fn leaf(&mut self) -> Option<Cell> {
+    fn leaf(&mut self) -> Parse<Cell> {
         self.whitespace();
         let start = self.pos;
-        match self.peek()? {
+        match self.peek().ok_or(Malformed)? {
             b'"' => self.string_cell(),
             b'[' => self.list(NO_CLASS),
             // an object where a scalar was asked for (a custom scalar): kept as it came
             b'{' => {
-                self.skip_value()?;
-                Some(self.raw_cell(start))
+                self.skip_value().ok_or(Malformed)?;
+                Ok(self.raw_cell(start))
             }
-            b't' => self.literal(b"true", Cell::True),
-            b'f' => self.literal(b"false", Cell::False),
-            b'n' => self.literal(b"null", Cell::Null),
+            b't' => self.literal(b"true", Cell::True).ok_or(Malformed),
+            b'f' => self.literal(b"false", Cell::False).ok_or(Malformed),
+            b'n' => self.literal(b"null", Cell::Null).ok_or(Malformed),
             b'-' | b'0'..=b'9' => {
-                self.number()?;
-                Some(self.raw_cell(start))
+                self.number().ok_or(Malformed)?;
+                Ok(self.raw_cell(start))
             }
-            _ => None,
+            _ => Err(Malformed),
         }
     }
 
     /// A value we expect to be an object of `class`, or a list of them.
-    fn value(&mut self, class: u32) -> Option<Cell> {
+    fn value(&mut self, class: u32) -> Parse<Cell> {
         if class == NO_CLASS {
             return self.leaf();
         }
         self.whitespace();
-        match self.peek()? {
+        match self.peek().ok_or(Malformed)? {
             b'{' if self.records.is_some() => self.record(class),
             b'{' => self.object(class),
             b'[' => self.list(class),
@@ -647,7 +671,7 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn record(&mut self, class: u32) -> Option<Cell> {
+    fn record(&mut self, class: u32) -> Parse<Cell> {
         let start = self.pos;
         if self.input.len() - start < 128 {
             return self.object(class);
@@ -659,7 +683,10 @@ impl Parser<'_, '_> {
         let prefix = load_padded_u64_le(self.input, start)
             ^ load_padded_u64_le(self.input, start + 8).rotate_left(17);
         let slot = ((prefix ^ class as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 59) as usize;
-        if let Some(r) = self.records.as_ref()?[slot].as_ref().filter(|r| {
+        let Some(records) = self.records.as_ref() else {
+            return self.object(class);
+        };
+        if let Some(r) = records[slot].as_ref().filter(|r| {
             r.class == class && r.depth == self.depth && r.json.len() <= self.compare_left
         }) {
             // failed comparisons are charged too
@@ -667,32 +694,34 @@ impl Parser<'_, '_> {
             if self.input[start..].starts_with(r.json) {
                 let first = self.arena.duplicate(r.cells.clone(), r.items.clone())?;
                 self.pos += r.json.len();
-                return Some(Cell::Object { class, first });
+                return Ok(Cell::Object { class, first });
             }
         }
         let result = self.object(class)?;
         if self.pos - start >= 128 {
-            self.records.as_mut()?[slot] = Some(Record {
-                class,
-                depth: self.depth,
-                json: &self.input[start..self.pos],
-                cells: first..self.arena.cells.len(),
-                items: item..self.arena.items.len(),
-            });
+            if let Some(records) = self.records.as_mut() {
+                records[slot] = Some(Record {
+                    class,
+                    depth: self.depth,
+                    json: &self.input[start..self.pos],
+                    cells: first..self.arena.cells.len(),
+                    items: item..self.arena.items.len(),
+                });
+            }
         }
-        Some(result)
+        Ok(result)
     }
 
-    fn object(&mut self, class: u32) -> Option<Cell> {
+    fn object(&mut self, class: u32) -> Parse<Cell> {
         self.pos += 1;
         let classes = self.classes;
         let c = &classes[class as usize];
         let first = self.arena.object(c.keys.len())?;
         let result = Cell::Object { class, first };
         if self.consume_if_closed(b'}') {
-            return Some(result);
+            return Ok(result);
         }
-        self.enter()?;
+        self.enter().ok_or(Malformed)?;
         let keys = &c.keys[..];
         // subgraphs answer in the order asked: try the key that came after the last one the
         // last time (a class mixes selections, so it's not always the next one in the class)
@@ -720,40 +749,40 @@ impl Parser<'_, '_> {
                         self.arena.guesses[slot] = at as u16;
                         slot = base + at + 1;
                         self.pos += key.quoted as usize;
-                        self.expect(b':')?;
+                        self.expect(b':').ok_or(Malformed)?;
                         self.field(key, first, at)?;
                     }
                     None => {
                         // a key we didn't ask for, or one written with escapes
-                        let (a, b) = self.read_key_range()?;
-                        self.expect(b':')?;
+                        let (a, b) = self.read_key_range().ok_or(Malformed)?;
+                        self.expect(b':').ok_or(Malformed)?;
                         match escaped_key(keys, &self.input[a - 1..b + 1]) {
                             Some(at) => self.field(&keys[at], first, at)?,
-                            None => self.skip_value()?,
+                            None => self.skip_value().ok_or(Malformed)?,
                         }
                     }
                 }
             }
-            if !self.consume_separator_or_end(b'}')? {
+            if !self.consume_separator_or_end(b'}').ok_or(Malformed)? {
                 self.depth -= 1;
-                return Some(result);
+                return Ok(result);
             }
         }
     }
 
     #[inline(always)]
-    fn string_cell(&mut self) -> Option<Cell> {
+    fn string_cell(&mut self) -> Parse<Cell> {
         let start = self.pos;
-        if self.string()? {
+        if self.string().ok_or(Malformed)? {
             return self.unescaped_name(start);
         }
-        Some(self.raw_cell(start))
+        Ok(self.raw_cell(start))
     }
 
     /// Reads a field's value, after its key (the `index`th of the object at `first`), into
     /// its cell
     #[inline]
-    fn field(&mut self, key: &Key, first: u32, index: usize) -> Option<()> {
+    fn field(&mut self, key: &Key, first: u32, index: usize) -> Parse<()> {
         // A quote unambiguously starts a scalar. Avoid recursing through
         // value() for the common compact JSON spelling.
         let value = if self.peek() == Some(b'"') {
@@ -766,7 +795,7 @@ impl Parser<'_, '_> {
         } else {
             self.aliased(first as usize + key.cell as usize, value);
         }
-        Some(())
+        Ok(())
     }
 
     /// A field aliased per type shares its plain key's cell: merges the two
@@ -811,22 +840,22 @@ impl Parser<'_, '_> {
                 .is_some_and(|rest| rest == &key.quoted_key[8..])
     }
 
-    fn list(&mut self, object: u32) -> Option<Cell> {
+    fn list(&mut self, object: u32) -> Parse<Cell> {
         self.pos += 1;
         if self.consume_if_closed(b']') {
-            return Some(Cell::List { start: 0, len: 0 });
+            return Ok(Cell::List { start: 0, len: 0 });
         }
-        self.enter()?;
+        self.enter().ok_or(Malformed)?;
         let mark = self.arena.scratch.len();
         loop {
             let value = self.value(object)?;
             self.arena.scratch.push(value);
-            if !self.consume_separator_or_end(b']')? {
+            if !self.consume_separator_or_end(b']').ok_or(Malformed)? {
                 break;
             }
         }
         self.depth -= 1;
-        self.arena.finish_list(mark)
+        Ok(self.arena.finish_list(mark)?)
     }
 
     /// Checks a value without keeping it.
@@ -892,10 +921,10 @@ impl Parser<'_, '_> {
     /// everywhere. Others stay as written.
     #[cold]
     #[inline(never)]
-    fn unescaped_name(&mut self, start: usize) -> Option<Cell> {
+    fn unescaped_name(&mut self, start: usize) -> Parse<Cell> {
         let raw = self.raw_cell(start);
         let Ok(text) = sonic_rs::from_slice::<String>(&self.input[start..self.pos]) else {
-            return Some(raw);
+            return Ok(raw);
         };
         let mut chars = text.bytes();
         let name = chars
@@ -903,12 +932,12 @@ impl Parser<'_, '_> {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_');
         if !name {
-            return Some(raw);
+            return Ok(raw);
         }
         let body = self
             .arena
             .add_body(Bytes::from(format!("\"{text}\"").into_bytes()))?;
-        Some(Cell::Raw(Span {
+        Ok(Cell::Raw(Span {
             body,
             start: 0,
             len: text.len() as u32 + 2,

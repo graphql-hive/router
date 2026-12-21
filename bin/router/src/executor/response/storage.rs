@@ -55,8 +55,20 @@ pub struct Arena {
     pub guesses: Vec<u16>,
     /// The run's own buffers, pooled along
     pub run: crate::executor::execution::plan::RunBuffers,
-    /// Something didn't fit the `u32` offsets: a failure was the size, not a bad body
-    pub full: bool,
+}
+
+/// Something doesn't fit the arena's `u32` offsets: the response is too large, not malformed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge;
+
+/// `start` as a compact offset, when `start + len` fits one too. Every growth of the arena
+/// goes through this: cells point at each other by `u32`.
+#[inline]
+fn offset(start: usize, len: usize) -> Result<u32, TooLarge> {
+    match start.checked_add(len) {
+        Some(end) if end <= u32::MAX as usize => Ok(start as u32),
+        _ => Err(TooLarge),
+    }
 }
 
 pub const NO_GUESS: u16 = u16::MAX;
@@ -119,19 +131,6 @@ impl Arena {
         self.scratch.clear();
         self.guesses.clear();
         self.run.clear();
-        self.full = false;
-    }
-
-    /// `start` as a compact offset, when `start + len` fits one too; otherwise `None`, and the
-    /// arena is `full`. Every growth of the arena goes through this: cells point at each other
-    /// by `u32`.
-    #[inline]
-    fn offset(&mut self, start: usize, len: usize) -> Option<u32> {
-        let fits = start
-            .checked_add(len)
-            .is_some_and(|end| end <= u32::MAX as usize);
-        self.full |= !fits;
-        fits.then_some(start as u32)
     }
 
     #[inline]
@@ -139,40 +138,41 @@ impl Arena {
         &self.bodies[span.body as usize][span.start as usize..(span.start + span.len) as usize]
     }
 
-    /// Keeps `body` for the request: its index, `None` when it or its spans don't fit `u32`
+    /// Keeps `body` for the request and gives its index. Fails when the body or its spans
+    /// don't fit `u32`.
     #[inline]
-    pub fn add_body(&mut self, body: Bytes) -> Option<u32> {
+    pub fn add_body(&mut self, body: Bytes) -> Result<u32, TooLarge> {
         // spans in it are offsets too
-        self.offset(0, body.len())?;
-        let index = self.offset(self.bodies.len(), 1)?;
+        offset(0, body.len())?;
+        let index = offset(self.bodies.len(), 1)?;
         self.bodies.push(body);
-        Some(index)
+        Ok(index)
     }
 
     /// A new block of `width` missing cells
     #[inline]
-    pub fn object(&mut self, width: usize) -> Option<u32> {
-        let first = self.offset(self.cells.len(), width)?;
+    pub fn object(&mut self, width: usize) -> Result<u32, TooLarge> {
+        let first = offset(self.cells.len(), width)?;
         self.cells.resize(first as usize + width, Cell::Missing);
-        Some(first)
+        Ok(first)
     }
 
     /// A new run of `len` missing items
     #[inline]
-    pub fn item_run(&mut self, len: usize) -> Option<u32> {
-        let start = self.offset(self.items.len(), len)?;
+    pub fn item_run(&mut self, len: usize) -> Result<u32, TooLarge> {
+        let start = offset(self.items.len(), len)?;
         self.items.resize(start as usize + len, Cell::Missing);
-        Some(start)
+        Ok(start)
     }
 
     /// The list of the scratch items from `mark` on, moved to `items`
     #[inline]
-    pub fn finish_list(&mut self, mark: usize) -> Option<Cell> {
+    pub fn finish_list(&mut self, mark: usize) -> Result<Cell, TooLarge> {
         let len = self.scratch.len() - mark;
-        let start = self.offset(self.items.len(), len)?;
+        let start = offset(self.items.len(), len)?;
         self.items.extend_from_slice(&self.scratch[mark..]);
         self.scratch.truncate(mark);
-        Some(Cell::List {
+        Ok(Cell::List {
             start,
             len: len as u32,
         })
@@ -180,13 +180,13 @@ impl Arena {
 
     /// Appends a copy of a parsed subtree, its blocks in `cells` and `items`, and gives where
     /// its first block went. Only for blocks that point nowhere outside the two ranges.
-    pub fn duplicate(&mut self, cells: Range<usize>, items: Range<usize>) -> Option<u32> {
-        let first = self.offset(self.cells.len(), cells.len())?;
-        let item = self.offset(self.items.len(), items.len())?;
+    pub fn duplicate(&mut self, cells: Range<usize>, items: Range<usize>) -> Result<u32, TooLarge> {
+        let first = offset(self.cells.len(), cells.len())?;
+        let item = offset(self.items.len(), items.len())?;
         let (moved_cells, moved_items) = (first - cells.start as u32, item - items.start as u32);
         relocate(&mut self.cells, cells, moved_cells, moved_items);
         relocate(&mut self.items, items, moved_cells, moved_items);
-        Some(first)
+        Ok(first)
     }
 
     #[inline]
@@ -223,14 +223,9 @@ mod tests {
     #[test]
     fn compact_offsets_include_the_end_of_each_block() {
         let max = u32::MAX as usize;
-        let mut arena = Arena::default();
-        assert_eq!(arena.offset(max - 1, 1), Some(u32::MAX - 1));
-        assert!(!arena.full);
-        assert_eq!(arena.offset(max, 1), None);
-        assert_eq!(arena.offset(usize::MAX, 1), None);
-        assert!(arena.full);
-        arena.clear();
-        assert!(!arena.full);
+        assert_eq!(offset(max - 1, 1), Ok(u32::MAX - 1));
+        assert_eq!(offset(max, 1), Err(TooLarge));
+        assert_eq!(offset(usize::MAX, 1), Err(TooLarge));
     }
 
     #[test]
@@ -253,7 +248,7 @@ mod tests {
             len: 1,
         };
         arena.cells[child as usize] = Cell::List { start: 0, len: 0 };
-        assert_eq!(arena.duplicate(1..4, 1..2), Some(4));
+        assert_eq!(arena.duplicate(1..4, 1..2), Ok(4));
         let moved = Cell::Object { class: 1, first: 6 };
         assert_eq!(
             arena.cells[4..],

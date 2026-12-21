@@ -1,6 +1,8 @@
 //! Answers: subgraph bodies merged into the response, failures, and the written response.
 
 use super::*;
+use crate::executor::response::storage::TooLarge;
+use crate::executor::response::subgraph_response::BodyError;
 
 /// The run's error when the response outgrows the arena's `u32` offsets
 const TOO_LARGE: &[u8] =
@@ -31,7 +33,7 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
 
 impl<'p, 's> OperationRun<'p, 's> {
     /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
-    /// the client wants them), see `Completion`; only `TooLarge` adds its own.
+    /// the client wants them), see `Completion`; only `TooLarge` adds its own error.
     pub fn complete(&mut self, ticket: Ticket, body: Bytes) -> Completion {
         self.complete_ref(ticket, &body)
     }
@@ -46,61 +48,76 @@ impl<'p, 's> OperationRun<'p, 's> {
             Some(ctx) if group.has_copies() => ctx.class,
             _ => r.class,
         };
-        self.arena.full = false;
+        let done = match self.merge_body(i, group, class, body) {
+            Ok(done) => done,
+            Err(error) => {
+                self.request_failed(i);
+                match error {
+                    BodyError::Malformed => Completion::Invalid,
+                    BodyError::TooLarge => {
+                        self.error(TOO_LARGE);
+                        Completion::TooLarge
+                    }
+                }
+            }
+        };
+        self.finish_part(i);
+        done
+    }
+
+    /// Parses `body` and merges its data. Nothing is merged when it fails.
+    fn merge_body(
+        &mut self,
+        i: u32,
+        group: Group,
+        class: u32,
+        body: &Bytes,
+    ) -> Result<Completion, BodyError> {
+        let program = self.program;
         let parsed = parse_body(
             &mut self.arena,
             &program.classes,
             &program.widths,
             class,
             body,
-        )
-        .and_then(|parsed| readable_errors(parsed, body));
-        let done = parsed
-            .and_then(|parsed| {
-                if matches!(parsed.data, Cell::Missing | Cell::Null) {
-                    // Without data, the subgraph must supply errors explaining the nulls.
-                    parsed.errors_range?;
-                    self.request_failed(i);
-                } else {
-                    self.merge(i, group, parsed.data)?;
-                }
-                Some(Completion::Done {
-                    errors: parsed.errors_range,
-                    extensions: parsed.extensions_range,
-                })
-            })
-            .unwrap_or_else(|| {
-                self.request_failed(i);
-                if !self.arena.full {
-                    return Completion::Invalid;
-                }
-                self.error(TOO_LARGE);
-                Completion::TooLarge
-            });
-        self.finish_part(i);
-        done
+        )?;
+        let parsed = readable_errors(parsed, body).ok_or(BodyError::Malformed)?;
+        if matches!(parsed.data, Cell::Missing | Cell::Null) {
+            // Without data, the subgraph must supply errors explaining the nulls.
+            if parsed.errors_range.is_none() {
+                return Err(BodyError::Malformed);
+            }
+            self.request_failed(i);
+        } else {
+            self.merge(i, group, parsed.data)?;
+        }
+        Ok(Completion::Done {
+            errors: parsed.errors_range,
+            extensions: parsed.extensions_range,
+        })
     }
 
     /// Root fields the router answers itself (introspection), `{"data":{…}}`, put in the
     /// root object before any request
     pub fn answer_root(&mut self, body: Bytes) {
         let program = self.program;
-        let parsed = parse_body(
+        let data = match parse_body(
             &mut self.arena,
             &program.classes,
             &program.widths,
             program.root_class,
             &body,
-        );
-        let Some(data) = parsed
-            .map(|p| p.data)
-            .filter(|d| matches!(d, Cell::Object { .. }))
-        else {
+        ) {
+            Ok(ParsedSubgraphBody {
+                data: data @ Cell::Object { .. },
+                ..
+            }) => data,
+            Ok(_) | Err(BodyError::Malformed) => return,
             // too large to keep: its fields are left null, not without an error
-            if self.arena.full {
+            Err(BodyError::TooLarge) => {
                 self.error(TOO_LARGE);
+                return;
             }
-            return;
         };
         self.root = match self.root {
             Cell::Missing => data,
@@ -137,9 +154,9 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.buffers.failed = true;
     }
 
-    /// Merges `data` of request `i` where it goes. `None` when a copy doesn't fit the arena:
-    /// then nothing is written, as merges wait for every copy.
-    fn merge(&mut self, i: u32, group: Group, data: Cell) -> Option<()> {
+    /// Merges `data` of request `i` where it goes. Fails when a copy doesn't fit the arena:
+    /// then nothing is written, as every copy is made before the first write.
+    fn merge(&mut self, i: u32, group: Group, data: Cell) -> Result<(), TooLarge> {
         let program = self.program;
         let widths = &program.widths[..];
         let r = &program.requests[i as usize];
@@ -147,7 +164,7 @@ impl<'p, 's> OperationRun<'p, 's> {
             first: data_first, ..
         } = data
         else {
-            return Some(());
+            return Ok(());
         };
         match &r.kind {
             RequestKind::Root => {
@@ -198,9 +215,9 @@ impl<'p, 's> OperationRun<'p, 's> {
                 } = &mut self.buffers;
                 let alias_targets = &targets[i as usize];
                 let arena = &mut self.arena;
-                // only an alias that copies can fail midway: then the merges wait in `staged`
-                // until every copy is made
-                let stage = aliases.iter().any(|a| a.copy_shared);
+                // only an alias that copies can fail (`deep_copy` below): its writes are
+                // collected in `staged` and made after every copy succeeded
+                let defer_writes = aliases.iter().any(|a| a.copy_shared);
                 staged.clear();
                 for k in 0..copies * n {
                     let (a, alias) = (k % n, &aliases[k % n]);
@@ -246,7 +263,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                         if class != alias.class || first == target {
                             continue;
                         }
-                        if stage {
+                        if defer_writes {
                             staged.push((width, target, first));
                         } else {
                             arena.merge_object(widths, width, target, first);
@@ -258,7 +275,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
     pub(super) fn add_error(&mut self, i: u32, message: &str) {
@@ -296,7 +313,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
         let class = self.program.root_class;
         let width = self.program.widths[class as usize] as usize;
-        let Some(first) = self.arena.object(width) else {
+        let Ok(first) = self.arena.object(width) else {
             // `data` is written as null; once, however often this is called
             self.root = Cell::Null;
             self.error(TOO_LARGE);
