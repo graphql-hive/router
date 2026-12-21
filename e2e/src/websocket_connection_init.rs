@@ -405,7 +405,9 @@ mod websocket_connection_init_e2e_tests {
 
         for router in [&without_plugins, &with_the_hook] {
             let mut client = connect(router).await;
-            let ack = client.init_with(Some(r#"{"id":"bare-ack","token":"anything"}"#)).await;
+            let ack = client
+                .init_with(Some(r#"{"id":"bare-ack","token":"anything"}"#))
+                .await;
             assert_eq!(ack, r#"{"type":"connection_ack"}"#);
         }
     }
