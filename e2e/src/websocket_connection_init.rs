@@ -301,7 +301,7 @@ mod websocket_connection_init_e2e_tests {
     }
 
     async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        RawWebSocketClient::connect(router.serv().addr(), router.graphql_path()).await
+        RawWebSocketClient::new(router.ws().await)
     }
 
     /// The `payload` of the operation's first `next`.
@@ -369,7 +369,7 @@ mod websocket_connection_init_e2e_tests {
 
         for router in [&without_plugins, &with_the_hook] {
             let mut client = connect(router).await;
-            let ack = client.init_with(Some(r#"{"token":"anything"}"#)).await;
+            let ack = client.init_with(Some(r#"{"id":"bare-ack","token":"anything"}"#)).await;
             assert_eq!(ack, r#"{"type":"connection_ack"}"#);
         }
     }
@@ -546,7 +546,7 @@ headers:
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router(
             Some(&subgraphs),
-            "supergraph-authz-subscriptions.graphql",
+            "supergraph-authz.graphql",
             &["test_token_auth"],
             "subscriptions:\n    enabled: true",
         )
@@ -704,23 +704,17 @@ headers:
 
     /// Opens connections until one is accepted, the router frees a slot once it's done with
     /// a closed connection.
-    async fn wait_for_a_slot(router: &TestRouter<Started>) {
-        let uri = format!("ws://{}{}", router.serv().addr(), router.graphql_path())
-            .parse()
-            .expect("a valid websocket url");
+    async fn wait_for_a_slot(router: &TestRouter<Started>) -> RawWebSocketClient {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if hive_router::executor::executors::websocket_client::connect(&uri, None)
-                    .await
-                    .is_ok()
-                {
-                    return;
+                if let Ok(connection) = router.try_ws().await {
+                    return RawWebSocketClient::new(connection);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the router did not free the connection's long-lived client slot");
+        .expect("the router did not free the connection's long-lived client slot")
     }
 
     #[ntex::test]
@@ -777,8 +771,8 @@ headers:
         wait_for(r#"end late acknowledged=false close=Some((4504, "Connection acknowledgement timeout"))"#).await;
         // the silent client's connection has no id, its hook would have recorded `hook `
         assert!(!recorded("hook "), "no hook ran for the silent client");
-        wait_for_a_slot(&router).await;
-        wait_for_a_slot(&router).await;
+        let _first = wait_for_a_slot(&router).await;
+        let _second = wait_for_a_slot(&router).await;
     }
 
     #[ntex::test]

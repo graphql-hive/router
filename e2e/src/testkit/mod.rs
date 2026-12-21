@@ -1234,6 +1234,10 @@ impl TestRouter<Started> {
     }
 
     pub async fn ws(&self) -> WsConnection<Sealed> {
+        self.try_ws().await.expect("Failed to connect to websocket")
+    }
+
+    pub async fn try_ws(&self) -> Result<WsConnection<Sealed>, websocket_client::WsConnectError> {
         let url = self.serv().url(
             self.websocket_path
                 .as_deref()
@@ -1241,9 +1245,7 @@ impl TestRouter<Started> {
         );
         let ws_url = url.as_str().replace("http://", "ws://");
         let ws_uri = ws_url.parse::<http::Uri>().expect("Failed to parse ws url");
-        websocket_client::connect(&ws_uri, None)
-            .await
-            .expect("Failed to connect to websocket")
+        websocket_client::connect(&ws_uri, None).await
     }
 }
 

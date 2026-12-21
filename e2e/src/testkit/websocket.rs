@@ -1,15 +1,14 @@
-//! A `graphql-transport-ws` client whose every frame the test controls, for the cases
-//! [`TestRouter::ws`](super::TestRouter::ws) can't produce: it never answers a ping or a close
-//! frame on its own, so it can stay silent, misbehave, and see exactly how the router closes the
+//! A `graphql-transport-ws` client for tests that control individual frames on a
+//! [`TestRouter::ws`](super::TestRouter::ws) connection. It answers heartbeat pings but never
+//! answers a close frame on its own, so tests can misbehave and see how the router closes the
 //! connection.
 //!
 //! Every read waits at most [`RawWebSocketClient::DEFAULT_WAIT`] (or the bound given to
 //! [`RawWebSocketClient::with_wait`]) and panics after it, so a router that never answers fails
 //! the test instead of hanging it.
 
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
-use hive_router::executor::executors::websocket_client;
 use ntex::{
     io::{Io, Sealed},
     ws,
@@ -67,17 +66,9 @@ impl RawWebSocketClient {
     /// How long a read waits for the router before it fails the test.
     pub const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 
-    /// Opens a connection to the router at `addr` on `path`.
-    pub async fn connect(addr: SocketAddr, path: &str) -> Self {
-        let uri = format!("ws://{addr}{path}")
-            .parse()
-            .expect("a valid websocket url");
-        let (io, codec, _) =
-            tokio::time::timeout(Self::DEFAULT_WAIT, websocket_client::connect(&uri, None))
-                .await
-                .expect("the router did not accept the websocket connection in time")
-                .expect("failed to connect to the router")
-                .into_inner();
+    /// Takes over an open WebSocket connection.
+    pub fn new(connection: ws::WsConnection<Sealed>) -> Self {
+        let (io, codec, _) = connection.into_inner();
         Self {
             io,
             codec,
@@ -167,6 +158,9 @@ impl RawWebSocketClient {
         let received = tokio::time::timeout(wait, self.io.recv(&self.codec))
             .await
             .ok()?;
+        if let Ok(Some(ws::Frame::Ping(data))) = &received {
+            self.send(ws::Message::Pong(data.clone())).await;
+        }
         Some(received.ok().flatten().map(RawFrame::from))
     }
 

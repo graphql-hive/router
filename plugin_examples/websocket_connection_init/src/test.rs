@@ -19,7 +19,7 @@ mod tests {
     }
 
     async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        RawWebSocketClient::connect(router.serv().addr(), router.graphql_path()).await
+        RawWebSocketClient::new(router.ws().await)
     }
 
     #[ntex::test]
