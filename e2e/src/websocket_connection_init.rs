@@ -151,7 +151,8 @@ mod websocket_connection_init_e2e_tests {
 
     /// Authenticates connections from the `token` of their `connection_init` payload and
     /// removes it from the payload: `reader` is a user with the `read:price` scope,
-    /// `anonymous` is let through unauthenticated, no token closes with `4401`, `custom` with
+    /// `shipping` has `read:shipping`, `anonymous` is let through unauthenticated,
+    /// no token closes with `4401`, `custom` with
     /// `4499` and any other token with `4403`. Sends the user to subgraphs in
     /// `x-connection-user`.
     #[derive(Default)]
@@ -177,8 +178,9 @@ mod websocket_connection_init_e2e_tests {
                 .connection_init_payload
                 .as_mut()
                 .and_then(|init| init.fields.remove("token"));
-            match token.as_ref().and_then(|token| token.as_str()) {
-                Some("reader") => {}
+            let (user, scope) = match token.as_ref().and_then(|token| token.as_str()) {
+                Some("reader") => ("reader", "read:price"),
+                Some("shipping") => ("shipping", "read:shipping"),
                 Some("anonymous") => return payload.proceed(),
                 Some("custom") => {
                     let close = CloseFrame::new(4499, "Custom close").expect("a sendable code");
@@ -196,20 +198,20 @@ mod websocket_connection_init_e2e_tests {
                         StatusCode::UNAUTHORIZED,
                     )
                 }
-            }
+            };
 
             payload
                 .request_context
                 .write()
                 .expect("request context lock")
                 .authentication()
-                .set_authenticated(["read:price"]);
-            payload.context.insert(ConnectionUser("reader"));
+                .set_authenticated([scope]);
+            payload.context.insert(ConnectionUser(user));
             if let Some(init) = payload.connection_init_payload.as_mut() {
                 init.fields
-                    .insert("x-authenticated-user".to_string(), json!("reader"));
+                    .insert("x-authenticated-user".to_string(), json!(user));
             }
-            payload.connection_ack_payload = json!({ "user": "reader" }).into_object();
+            payload.connection_ack_payload = json!({ "user": user }).into_object();
             payload.proceed()
         }
 
@@ -592,6 +594,49 @@ headers:
         anonymous.init_with(Some(r#"{"token":"anonymous"}"#)).await;
         let event = first_result(&mut anonymous, "1", SUBSCRIPTION).await;
         assert_eq!(denied(&event), ["reviewAdded.body"], "{event}");
+    }
+
+    #[ntex::test]
+    async fn dedupe_does_not_share_subscription_events_across_scopes() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router(
+            Some(&subgraphs),
+            "supergraph-authz.graphql",
+            &["test_token_auth"],
+            r#"
+subscriptions:
+    enabled: true
+traffic_shaping:
+    router:
+        dedupe:
+            enabled: true
+"#,
+        )
+        .await;
+        const SUBSCRIPTION: &str =
+            "subscription { reviewAdded(intervalInMs: 300) { id product { upc price } } }";
+
+        // the explicit headers object keeps both operations' headers identical
+        let mut reader = connect(&router).await;
+        reader
+            .init_with(Some(r#"{"token":"reader","headers":{}}"#))
+            .await;
+        let event = first_result(&mut reader, "1", SUBSCRIPTION).await;
+        assert!(
+            event["data"]["reviewAdded"]["product"]["price"].is_number(),
+            "{event}"
+        );
+
+        let mut shipping = connect(&router).await;
+        shipping
+            .init_with(Some(r#"{"token":"shipping","headers":{}}"#))
+            .await;
+        let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
+        assert_eq!(denied(&event), ["reviewAdded.product.price"], "{event}");
+        assert!(
+            event["data"]["reviewAdded"]["product"]["price"].is_null(),
+            "{event}"
+        );
     }
 
     fn jwt_with_scopes(scopes: &str) -> String {

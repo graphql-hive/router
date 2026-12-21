@@ -355,6 +355,7 @@ pub(crate) async fn execute_operation<'exec>(
             .as_ref()
             .and_then(|state| state.context.inbound_dedupe_partition());
 
+        let context = request_context.read_lock()?;
         Some(inbound_request_fingerprint(
             // let chains are only allowed in Rust 2024 or later... so we assert
             // connection_fingerprint because it will be present when request_dedupe_enabled
@@ -363,6 +364,7 @@ pub(crate) async fn execute_operation<'exec>(
             variables_hash,
             extensions_hash,
             partition,
+            &context,
         ))
     } else {
         None

@@ -28,7 +28,7 @@ use crate::{
         },
         plugin_context::{PluginContext, PluginRequestState},
         plugins::hooks,
-        request_context::{RequestContextExt, SharedRequestContext},
+        request_context::{RequestContext, RequestContextExt, SharedRequestContext},
         response::graphql_error::GraphQLError,
     },
     http_utils::body::drain_body_stream,
@@ -867,6 +867,7 @@ pub fn inbound_request_fingerprint(
     variables_hash: u64,
     extensions_hash: u64,
     partition: Option<u64>,
+    context: &RequestContext,
 ) -> InboundRequestFingerprint {
     let mut hasher = Xxh3::new();
     connection.hash(&mut hasher);
@@ -874,6 +875,12 @@ pub fn inbound_request_fingerprint(
     variables_hash.hash(&mut hasher);
     extensions_hash.hash(&mut hasher);
     partition.hash(&mut hasher);
+    context.authentication.jwt_status.hash(&mut hasher);
+    if let Some(scopes) = &context.authentication.jwt_scopes {
+        let mut scopes: Vec<_> = scopes.iter().collect();
+        scopes.sort_unstable();
+        scopes.hash(&mut hasher);
+    }
     InboundRequestFingerprint::from_hash(hasher.finish())
 }
 
@@ -913,9 +920,10 @@ mod fingerprint_tests {
             connection,
             connection_fingerprint(&Method::POST, "/graphql", &second, &policy, 7)
         );
+        let context = RequestContext::default();
         assert_ne!(
-            inbound_request_fingerprint(connection, 1, 2, 3, None),
-            inbound_request_fingerprint(connection, 2, 2, 3, None)
+            inbound_request_fingerprint(connection, 1, 2, 3, None, &context),
+            inbound_request_fingerprint(connection, 2, 2, 3, None, &context)
         );
         assert_eq!(
             connection,
@@ -929,21 +937,35 @@ mod fingerprint_tests {
         let connection =
             connection_fingerprint(&Method::POST, "/graphql", &HeaderMap::new(), &policy, 7);
 
-        assert_eq!(
-            inbound_request_fingerprint(connection, 1, 2, 3, None),
-            inbound_request_fingerprint(connection, 1, 2, 3, None)
-        );
+        let context = RequestContext::default();
+        let fingerprint = |partition| {
+            inbound_request_fingerprint(connection, 1, 2, 3, partition, &context)
+        };
+        assert_eq!(fingerprint(None), fingerprint(None));
+        assert_ne!(fingerprint(None), fingerprint(Some(42)));
+        assert_ne!(fingerprint(Some(42)), fingerprint(Some(43)));
+        assert_eq!(fingerprint(Some(42)), fingerprint(Some(42)));
+    }
+
+    #[test]
+    fn authentication_changes_the_fingerprint_but_scope_order_does_not() {
+        let connection = ConnectionFingerprint::from_hash(7);
+        let fingerprint = |status, scopes: &[&str]| {
+            let mut context = RequestContext::default();
+            context.authentication.jwt_status = Some(status);
+            context.authentication.jwt_scopes =
+                Some(scopes.iter().map(|scope| scope.to_string()).collect());
+            inbound_request_fingerprint(connection, 1, 2, 3, None, &context)
+        };
+
+        assert_ne!(fingerprint(true, &[]), fingerprint(false, &[]));
         assert_ne!(
-            inbound_request_fingerprint(connection, 1, 2, 3, None),
-            inbound_request_fingerprint(connection, 1, 2, 3, Some(42))
-        );
-        assert_ne!(
-            inbound_request_fingerprint(connection, 1, 2, 3, Some(42)),
-            inbound_request_fingerprint(connection, 1, 2, 3, Some(43))
+            fingerprint(true, &["price"]),
+            fingerprint(true, &["shipping"])
         );
         assert_eq!(
-            inbound_request_fingerprint(connection, 1, 2, 3, Some(42)),
-            inbound_request_fingerprint(connection, 1, 2, 3, Some(42))
+            fingerprint(true, &["price", "shipping"]),
+            fingerprint(true, &["shipping", "price"])
         );
     }
 }
