@@ -54,7 +54,7 @@ impl<T> WsState<T> {
 
     /// State for a client connection, which awaits the server's `connection_ack` itself, so
     /// nothing listens for the handshake completion.
-    pub fn new_client() -> Self {
+    pub(crate) fn new_client() -> Self {
         let (acknowledged_tx, _) = oneshot::channel();
         Self::new(acknowledged_tx)
     }

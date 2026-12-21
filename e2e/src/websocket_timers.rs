@@ -341,7 +341,7 @@ mod websocket_timers_e2e_tests {
                 },
             )
             .await;
-        let body = tokio::time::timeout(Duration::from_secs(10), response.body())
+        let body = tokio::time::timeout(Duration::from_secs(20), response.body())
             .await
             .expect("the subscription did not end in time")
             .expect("failed to read the body");
@@ -385,8 +385,9 @@ mod websocket_timers_e2e_tests {
 
     #[ntex::test]
     async fn waits_for_a_slow_subgraph_ack_within_connection_ack_timeout() {
+        // the subgraph heartbeat would close a silent connection after 10s
         let subgraph = MockWebSocketSubgraph::builder()
-            .init_reply(InitReply::Ack(Duration::from_millis(500)))
+            .init_reply(InitReply::Ack(Duration::from_secs(11)))
             .start()
             .await;
         let router = router_with(
@@ -408,7 +409,7 @@ mod websocket_timers_e2e_tests {
                     subgraphs:
                         reviews:
                             websocket:
-                                connection_ack_timeout: 5s
+                                connection_ack_timeout: 15s
             "#,
         )
         .await;

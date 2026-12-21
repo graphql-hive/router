@@ -226,10 +226,6 @@ impl WsClient<Connected> {
 
         let state: WsStateRef = Rc::new(RefCell::new(WsState::new_client()));
 
-        // heartbeats
-        let (heartbeat_stop_tx, heartbeat_stop_rx) = oneshot::channel();
-        rt::spawn(heartbeat(state.clone(), sink.clone(), heartbeat_stop_rx));
-
         // send init and wait for ack or connection close
         sink.send(ClientMessage::init(payload)).await?;
         let ack = wait_for_ack(&mut receiver, &sink, &state);
@@ -241,6 +237,11 @@ impl WsClient<Connected> {
             return Err(WsInitError::ConnectionAckTimeout);
         };
         acknowledged?;
+
+        // heartbeats start at ack, so a slow handshake doesn't count as silence
+        state.borrow_mut().last_heartbeat = std::time::Instant::now();
+        let (heartbeat_stop_tx, heartbeat_stop_rx) = oneshot::channel();
+        rt::spawn(heartbeat(state.clone(), sink.clone(), heartbeat_stop_rx));
 
         let dispatcher_state = state.clone();
         let dispatcher_sink = sink.clone();
