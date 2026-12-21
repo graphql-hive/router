@@ -910,7 +910,11 @@ traffic_shaping:
         late_client.send_init(Some(r#"{"id":"late"}"#)).await;
         wait_for("pending late").await;
 
-        let (silent, late) = tokio::join!(silent_client.until_close(), late_client.until_close());
+        let (silent, late) = tokio::time::timeout(wait, async {
+            tokio::join!(silent_client.until_close(), late_client.until_close())
+        })
+        .await
+        .expect("the router did not close both connections after the init timeout");
         drop((silent_client, late_client));
         assert!(silent.texts.is_empty(), "{silent:?}");
         assert_eq!(silent.code, Some(4408), "{silent:?}");
