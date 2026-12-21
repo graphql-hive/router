@@ -255,8 +255,8 @@ mod websocket_retryable_close_e2e_tests {
 
     #[ntex::test]
     async fn subgraph_error_ends_only_the_operation_even_when_retryable_close_is_on() {
-        let errors = r#"[{"message":"invalid input"},{"message":"private","extensions":{"code":"DENIED","service":"reviews"}}]"#;
-        let masked = r#"[{"message":"invalid input"},{"message":"Unexpected error","extensions":{"code":"DENIED","service":"reviews"}}]"#;
+        let errors = r#"[{"message":"invalid input","path":["reviewAdded","_internal_qp_alias_0"]},{"message":"private","extensions":{"code":"DENIED","service":"reviews"}}]"#;
+        let masked = r#"[{"message":"invalid input","path":["reviewAdded"]},{"message":"Unexpected error","extensions":{"code":"DENIED","service":"reviews"}}]"#;
         for reuse_connections in [true, false] {
             let subgraph = MockWebSocketSubgraph::builder()
                 .events(1, StreamEnd::Error(errors))

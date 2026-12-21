@@ -90,7 +90,7 @@ use crate::executor::{
         defer::{is_part_path, DeferGroup, DeferPlans, IncrementalFormat, IncrementalWriter},
         error::ProjectionError,
         plan::ProjectionPlan,
-        response::{done_root_fields_null_data, project_by_operation},
+        response::{done_root_fields_null_data, project_by_operation, trim_error_paths},
     },
     response::{
         graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
@@ -451,9 +451,10 @@ pub async fn execute_query_plan<'exec>(
                 )) = stream_result {
                     // like errors in a next payload, these already carry their own extensions
                     initial_errors.extend(errors);
-                    let (errors, _) = errors_for_client(
+                    let (mut errors, _) = errors_for_client(
                         None, error_masking_runtime.as_ref().as_ref(), initial_errors,
                     );
+                    trim_error_paths(&mut errors, &opts.projection_plan);
                     yield SubscriptionItem::Failure(SubscriptionFailure {
                         errors,
                         retryable_close: None,
