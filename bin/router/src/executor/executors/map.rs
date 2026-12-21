@@ -1386,6 +1386,25 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_breaker_uses_the_websocket_upgrade_status() {
+        let refused = || {
+            SubgraphExecutorError::WebSocketConnectFailure(
+                "ws://subgraph".into(),
+                "refused".into(),
+                Some(StatusCode::UNAUTHORIZED),
+            )
+        };
+        assert!(!counts(
+            refused(),
+            &DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES
+        ));
+        assert!(counts(
+            refused(),
+            &[StatusCodeMatcher::Exact(StatusCode::UNAUTHORIZED)]
+        ));
+    }
+
+    #[test]
     fn subscribe_breaker_counts_unavailable_and_unreachable_subgraphs() {
         for error in [
             handshake_refused(4503),
@@ -1402,6 +1421,7 @@ mod tests {
             SubgraphExecutorError::WebSocketConnectFailure(
                 "ws://subgraph".into(),
                 "refused".into(),
+                None,
             ),
             SubgraphExecutorError::WebSocketClientFailure(WsClientError::MessageDispatcherClosed),
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::BAD_GATEWAY),

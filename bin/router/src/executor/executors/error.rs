@@ -89,9 +89,10 @@ pub enum SubgraphExecutorError {
     #[error("Unsupported content-type '{0}': expected 'multipart/mixed' or 'text/event-stream' for HTTP subscriptions")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_UNSUPPORTED_CONTENT_TYPE")]
     UnsupportedContentTypeError(String),
+    /// Holds the HTTP status, when the subgraph rejected the WebSocket upgrade.
     #[error("Failed to connect WebSocket to '{0}': {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_CONNECT_FAILURE")]
-    WebSocketConnectFailure(String, String),
+    WebSocketConnectFailure(String, String, Option<StatusCode>),
     /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket protocol handshake with '{0}' failed: {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE")]
@@ -152,9 +153,9 @@ impl SubgraphExecutorError {
             | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
                 RetryableClose::from_subgraph_close(*code)
             }
-            Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
-                RetryableClose::from_status(*status)
-            }
+            Self::WebSocketConnectFailure(_, _, Some(status))
+            | Self::StreamStatusCodeNotOk(status)
+            | Self::HttpCallbackStatusCodeNotOk(status) => RetryableClose::from_status(*status),
             Self::InternalServerError(response) => {
                 response.status.and_then(RetryableClose::from_status)
             }
@@ -165,7 +166,7 @@ impl SubgraphExecutorError {
             | Self::RequestSlotTimeout
             | Self::ResponseBodyReadFailure(..)
             | Self::CircuitBreakerRejected
-            | Self::WebSocketConnectFailure(..)
+            | Self::WebSocketConnectFailure(_, _, None)
             | Self::WebSocketStreamClosedEmpty(_)
             | Self::WebSocketArbiterChannelClosed
             | Self::WebSocketClientFailure(
@@ -214,6 +215,7 @@ impl SubgraphExecutorError {
             | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
                 code.and_then(status_from_close_code)
             }
+            Self::WebSocketConnectFailure(_, _, status) => *status,
             Self::InternalServerError(response) => response.status,
             Self::EndpointParseFailure(..)
             | Self::WebSocketEndpointBuildFailure(..)
@@ -239,7 +241,6 @@ impl SubgraphExecutorError {
             | Self::CircuitBreakerCreationError(..)
             | Self::CircuitBreakerRejected
             | Self::UnsupportedContentTypeError(_)
-            | Self::WebSocketConnectFailure(..)
             | Self::WebSocketStreamClosedEmpty(_)
             | Self::WebSocketArbiterChannelClosed
             | Self::WebSocketClientFailure(
@@ -369,6 +370,7 @@ mod tests {
             SubgraphExecutorError::WebSocketConnectFailure(
                 "ws://subgraph".into(),
                 "refused".into(),
+                None,
             ),
             SubgraphExecutorError::WebSocketClientFailure(WsClientError::MessageDispatcherClosed),
             SubgraphExecutorError::CircuitBreakerRejected,
@@ -421,6 +423,7 @@ mod tests {
             SubgraphExecutorError::WebSocketConnectFailure(
                 "ws://subgraph".into(),
                 "refused".into(),
+                None,
             ),
             SubgraphExecutorError::CircuitBreakerRejected,
         ] {

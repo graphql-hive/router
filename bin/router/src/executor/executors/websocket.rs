@@ -133,6 +133,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                     SubgraphExecutorError::WebSocketConnectFailure(
                         endpoint.to_string(),
                         e.to_string(),
+                        e.response_status(),
                     )
                 })?;
                 let client = WsClient::new(wsconn);
@@ -251,6 +252,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                     let _ = tx.try_send(Err(SubgraphExecutorError::WebSocketConnectFailure(
                         endpoint.to_string(),
                         e.to_string(),
+                        e.response_status(),
                     )));
                     return;
                 }

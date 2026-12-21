@@ -154,6 +154,27 @@ mod websocket_retryable_close_e2e_tests {
         .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
     }
 
+    #[ntex::test]
+    async fn closes_with_4403_when_the_subgraph_refuses_the_websocket_upgrade_with_401() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                (req.path == "/reviews")
+                    .then(|| ResponseLike::new(StatusCode::UNAUTHORIZED, None, None))
+            })
+            .build()
+            .start()
+            .await;
+        let router = router_for(subgraphs.url(), true).await;
+
+        assert_eq!(
+            subscribe(&router).await,
+            [close_with(
+                4403,
+                "Forbidden: SUBGRAPH_WEBSOCKET_CONNECT_FAILURE"
+            )]
+        );
+    }
+
     // subgraph refusals at connection_init
 
     #[ntex::test]

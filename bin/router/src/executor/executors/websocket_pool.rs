@@ -15,7 +15,7 @@ use crate::telemetry::{
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap};
 use futures::{stream::BoxStream, StreamExt};
-use http::{HeaderMap, Uri};
+use http::{HeaderMap, StatusCode, Uri};
 use ntex::rt;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -70,7 +70,7 @@ impl WebSocketConnectionId {
 #[derive(Clone, Debug, thiserror::Error)]
 enum PoolInitError {
     #[error("WebSocket connection failed: {0}")]
-    Connect(String),
+    Connect(String, Option<StatusCode>),
     /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket handshake failed: {0}")]
     Handshake(String, Option<u16>),
@@ -79,8 +79,8 @@ enum PoolInitError {
 impl PoolInitError {
     fn into_executor_error(self, endpoint: &Uri) -> SubgraphExecutorError {
         match self {
-            Self::Connect(error) => {
-                SubgraphExecutorError::WebSocketConnectFailure(endpoint.to_string(), error)
+            Self::Connect(error, status) => {
+                SubgraphExecutorError::WebSocketConnectFailure(endpoint.to_string(), error, status)
             }
             Self::Handshake(error, close_code) => SubgraphExecutorError::WebSocketHandshakeFailure(
                 endpoint.to_string(),
@@ -375,7 +375,7 @@ async fn initialize_connection(
         id.target.permessage_deflate,
     )
     .await
-    .map_err(|error| PoolInitError::Connect(error.to_string()))?;
+    .map_err(|error| PoolInitError::Connect(error.to_string(), error.response_status()))?;
     let client = WsClient::new(wsconn);
     let init_payload = (!init.headers.is_empty()).then(|| init.headers.into());
     let mut client = client

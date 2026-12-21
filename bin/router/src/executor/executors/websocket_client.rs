@@ -73,6 +73,18 @@ pub enum WsClientError {
     SubscriptionIdExhausted,
 }
 
+impl WsConnectError {
+    pub(super) fn response_status(&self) -> Option<http::StatusCode> {
+        let Self::Client(error) = self else {
+            return None;
+        };
+        match **error {
+            ws::error::WsClientError::InvalidResponseStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
 impl WsInitError {
     /// The server's close code, when it closed the connection with one.
     pub fn close_code(&self) -> Option<u16> {
