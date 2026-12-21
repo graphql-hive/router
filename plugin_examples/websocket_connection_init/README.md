@@ -4,6 +4,8 @@ This example plugin authenticates WebSocket connections from a token in their `c
 
 ## How to run?
 
+From `plugin_examples/websocket_connection_init`:
+
 ```bash
 cargo run --package websocket-connection-init-plugin-example
 ```
@@ -26,8 +28,17 @@ let Some(scopes) = self.tokens.get(token) else {
 A known token marks the connection as authenticated with the token's scopes. `@authenticated` and `@requiresScopes` are then checked against them for every operation of this connection:
 
 ```rust
-if let Ok(mut write) = payload.request_context.write() {
-    write.authentication().set_authenticated(scopes.iter().cloned());
+let written = payload.request_context.write().map(|mut write| {
+    write
+        .authentication()
+        .set_authenticated(scopes.iter().cloned());
+});
+if let Err(err) = written {
+    tracing::error!(error = ?err, "failed to write the request context");
+    return payload.end_with_graphql_error(
+        GraphQLError::from_message_and_code("Internal error", "INTERNAL_ERROR"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
 }
 ```
 
