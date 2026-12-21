@@ -78,6 +78,10 @@ harness = false
 name = "coprocessor_benches"
 harness = false
 
+[[bench]]
+name = "variables_benches"
+harness = false
+
 
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
