@@ -835,17 +835,12 @@ pub fn print(document: &Doc<'_>) -> String {
                 if let Some(name) = op.name {
                     let _ = write!(out, " {name}");
                 }
-                let vars = document.vars(op.vars);
-                for (i, var) in vars.iter().enumerate() {
-                    out.push_str(if i == 0 { "(" } else { ", " });
+                print_list(&mut out, document.vars(op.vars), |out, var| {
                     let _ = write!(out, "${}: {}", var.name, var.ty);
                     if let Some(default) = &var.default {
                         let _ = write!(out, " = {default}");
                     }
-                }
-                if !vars.is_empty() {
-                    out.push(')');
-                }
+                });
                 print_directives(&mut out, document, op.dirs);
                 if !keyword.is_empty() {
                     out.push(' ');
@@ -877,14 +872,7 @@ fn print_set(out: &mut String, document: &Doc<'_>, set: Range, depth: usize) {
                     let _ = write!(out, "{alias}: ");
                 }
                 out.push_str(field.name);
-                let args = document.args(field.args);
-                for (i, arg) in args.iter().enumerate() {
-                    out.push_str(if i == 0 { "(" } else { ", " });
-                    let _ = write!(out, "{}: {}", arg.name, arg.value);
-                }
-                if !args.is_empty() {
-                    out.push(')');
-                }
+                print_arguments(out, document.args(field.args));
                 print_directives(out, document, field.dirs);
                 if field.set.0 != field.set.1 {
                     out.push(' ');
@@ -916,14 +904,24 @@ fn print_set(out: &mut String, document: &Doc<'_>, set: Range, depth: usize) {
 fn print_directives(out: &mut String, document: &Doc<'_>, dirs: Range) {
     for dir in document.dirs(dirs) {
         let _ = write!(out, " @{}", dir.name);
-        let args = document.args(dir.args);
-        for (i, arg) in args.iter().enumerate() {
-            out.push_str(if i == 0 { "(" } else { ", " });
-            let _ = write!(out, "{}: {}", arg.name, arg.value);
-        }
-        if !args.is_empty() {
-            out.push(')');
-        }
+        print_arguments(out, document.args(dir.args));
+    }
+}
+
+fn print_arguments(out: &mut String, args: &[Arg<'_>]) {
+    print_list(out, args, |out, arg| {
+        let _ = write!(out, "{}: {}", arg.name, arg.value);
+    });
+}
+
+/// `(a, b)`, nothing for no items
+fn print_list<T>(out: &mut String, items: &[T], mut item: impl FnMut(&mut String, &T)) {
+    for (i, x) in items.iter().enumerate() {
+        out.push_str(if i == 0 { "(" } else { ", " });
+        item(out, x);
+    }
+    if !items.is_empty() {
+        out.push(')');
     }
 }
 
