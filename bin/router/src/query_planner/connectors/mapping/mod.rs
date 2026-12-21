@@ -10,6 +10,8 @@ mod tests;
 
 pub(crate) use eval::Variables;
 pub(crate) use hive_federation_composition::connectors::mapping::*;
+// the syntax tree isn't a stable api, composition only exposes it for us here
+pub(crate) use hive_federation_composition::connectors::mapping::__internal::*;
 pub(crate) use methods::scalar_string;
 pub(crate) use prune::FieldSetExt;
 pub(crate) use template::{TemplateExt, TemplateMode};
