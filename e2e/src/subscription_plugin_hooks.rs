@@ -19,6 +19,7 @@ mod subscription_plugin_hooks_e2e_tests {
     use futures::{stream, StreamExt};
     use hive_router::{
         async_trait,
+        config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
         executor::{
             executors::{
                 common::{
@@ -150,7 +151,7 @@ mod subscription_plugin_hooks_e2e_tests {
         init_payload: Option<ConnectionInitPayload>,
     ) -> Vec<SubgraphResponse<'static>> {
         let mut client = WsClient::new(router.ws().await)
-            .init(init_payload)
+            .init(init_payload, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let stream = client
@@ -598,7 +599,7 @@ mod subscription_plugin_hooks_e2e_tests {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with::<ReplaceExecutorPlugin<EndlessOverWebSocket>>(&subgraphs).await;
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut stream = client
@@ -898,7 +899,7 @@ mod subscription_plugin_hooks_e2e_tests {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with::<RecordCallsPlugin>(&subgraphs).await;
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut subscription = client
