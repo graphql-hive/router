@@ -129,9 +129,9 @@ impl<'p, 's> OperationRun<'p, 's> {
                     let part = per[a].get(w);
                     let only = match part {
                         Some(p) if !by_type.is_empty() => {
-                            let (_, h, vars) = &by_type[p.rep as usize];
-                            head = h;
-                            Some(&vars[..])
+                            let split = &by_type[p.rep as usize];
+                            head = &split.head;
+                            Some(&split.vars[..])
                         }
                         _ => None,
                     };
@@ -265,7 +265,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         let Some(n) = self.typename(first, typename) else {
             return 0;
         };
-        by_type.iter().position(|(t, _, _)| &**t == n).unwrap_or(0) as u32
+        by_type.iter().position(|t| &*t.type_name == n).unwrap_or(0) as u32
     }
 
     /// `target_action` for one entity of a request sent in parts (no entity reuse): writes its

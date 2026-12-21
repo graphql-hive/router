@@ -6412,9 +6412,9 @@ fn name_requests(
             continue;
         };
         ctx.name = Some(full.as_str().into());
-        for (_, head, _) in ctx.by_type.iter_mut() {
-            if let Some(named) = named_head(head, &full) {
-                *head = named.into_boxed_slice();
+        for split in ctx.by_type.iter_mut() {
+            if let Some(named) = named_head(&split.head, &full) {
+                split.head = named.into_boxed_slice();
             }
         }
     }

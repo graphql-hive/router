@@ -268,10 +268,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 one_per_wave |= v.non_null;
             }
         }
-        let tpl = ctx_template(text, &grouped);
         // a text that can't be copied per wave (no template): empty parts, so one request per
         // wave (`one_per_wave` below)
-        let (shared, defs, fields, frags) = tpl.unwrap_or_default();
+        let CtxTemplate {
+            shared,
+            defs,
+            fields,
+            frags,
+        } = ctx_template(text, &grouped).unwrap_or_default();
         let mut keys = Vec::with_capacity(GROUP_WAVES * aliases.len());
         for k in 0..GROUP_WAVES {
             for (a, alias) in aliases.iter().enumerate() {
@@ -313,7 +317,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     .filter(|(_, v)| uses_var(&text, &name(&v.json_key)))
                     .map(|(k, _)| k as u16)
                     .collect();
-                by_type.push((ty.into(), head.into(), vars.into()));
+                by_type.push(TypeSplit {
+                    type_name: ty.into(),
+                    head: head.into(),
+                    vars: vars.into(),
+                });
             }
         }
         Some(Box::new(CtxReq {
@@ -739,7 +747,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             if !osub.on.is_empty() {
                 self.rep_on(osub, Some(&types), class, nullable, on);
             }
-            on.push((types.into(), of.into()));
+            on.push(OnType {
+                types: types.into(),
+                fields: of.into(),
+            });
         }
     }
 }
@@ -753,17 +764,29 @@ pub(super) fn mark_copy_shared(out: &mut [RequestTemplate], has_ctx: bool) {
     // only the cells count here, type filters aside: paths with the same cells get the same
     // writers, so each is kept once
     let cells = |path: &Path| -> Vec<u16> { path.iter().map(|s| s.field).collect() };
-    // every writer: (request, alias or `u32::MAX` for a nested root query, its path's cells)
-    let mut writers: Vec<(u32, u32, Vec<u16>)> = Vec::new();
+    let mut writers: Vec<PathWriter> = Vec::new();
     if !has_ctx {
         for (j, r) in out.iter().enumerate() {
+            let request = j as u32;
             match &r.kind {
                 RequestKind::Root => {}
-                RequestKind::Query(path) => writers.push((j as u32, u32::MAX, cells(path))),
+                RequestKind::Query(path) => writers.push(PathWriter {
+                    writer: Writer {
+                        request,
+                        alias: None,
+                    },
+                    cells: cells(path),
+                }),
                 RequestKind::Entities(aliases) => {
                     for (a, alias) in aliases.iter().enumerate() {
                         for path in alias.paths.iter() {
-                            writers.push((j as u32, a as u32, cells(path)));
+                            writers.push(PathWriter {
+                                writer: Writer {
+                                    request,
+                                    alias: Some(a as u32),
+                                },
+                                cells: cells(path),
+                            });
                         }
                     }
                 }
@@ -781,7 +804,11 @@ pub(super) fn mark_copy_shared(out: &mut [RequestTemplate], has_ctx: bool) {
                 let mut paths: Vec<Vec<u16>> = alias.paths.iter().map(cells).collect();
                 paths.sort_unstable();
                 paths.dedup();
-                shared_spot(&writers, (i as u32, a as u32), &paths)
+                let me = Writer {
+                    request: i as u32,
+                    alias: Some(a as u32),
+                };
+                shared_spot(&writers, me, &paths)
             };
         }
     }
@@ -797,32 +824,66 @@ fn merge_closure(closure: &mut [bool], d: u32, closures: &[Vec<bool>]) {
     }
 }
 
+/// A request that writes into the store at some path: a nested root query, or an alias of
+/// an entity request
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Writer {
+    request: u32,
+    /// `None` for a nested root query
+    alias: Option<u32>,
+}
+
+/// A writer and the cells of a path it writes at
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PathWriter {
+    writer: Writer,
+    cells: Vec<u16>,
+}
+
+/// A writer reaching a spot below one of the paths `shared_spot` looks at
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct WriterBelow<'c> {
+    /// the spot: the cells below the path
+    spot: &'c [u16],
+    /// which path it's under
+    path: usize,
+    writer: Writer,
+}
+
 /// Some writer other than `me` reaches a spot below one path of `paths` but not the same spot
 /// below another path that's written too. Paths and writers as cells.
-fn shared_spot(writers: &[(u32, u32, Vec<u16>)], me: (u32, u32), paths: &[Vec<u16>]) -> bool {
+fn shared_spot(writers: &[PathWriter], me: Writer, paths: &[Vec<u16>]) -> bool {
     if paths.len() < 2 {
         return false;
     }
-    // (the cells below it, which path it's under, writer), sorted so each spot's writers
-    // per path sit together
-    let mut below: Vec<(&[u16], usize, (u32, u32))> = Vec::new();
-    for (j, a, path) in writers {
-        if (*j, *a) == me {
+    // sorted so each spot's writers per path sit together
+    let mut below: Vec<WriterBelow> = Vec::new();
+    for w in writers {
+        if w.writer == me {
             continue;
         }
         for (k, p) in paths.iter().enumerate() {
-            if path.len() > p.len() && path.starts_with(p) {
-                below.push((&path[p.len()..], k, (*j, *a)));
+            if w.cells.len() > p.len() && w.cells.starts_with(p) {
+                below.push(WriterBelow {
+                    spot: &w.cells[p.len()..],
+                    path: k,
+                    writer: w.writer,
+                });
             }
         }
     }
     below.sort_unstable();
     below.dedup();
     // per spot: the first path's writers, every other path written there has the same ones
-    below.chunk_by(|x, y| x.0 == y.0).any(|spot| {
-        let mut per_path = spot.chunk_by(|x, y| x.1 == y.1);
-        let first: Vec<_> = per_path.next().unwrap().iter().map(|x| x.2).collect();
-        per_path.any(|w| !w.iter().map(|x| x.2).eq(first.iter().copied()))
+    below.chunk_by(|x, y| x.spot == y.spot).any(|spot| {
+        let mut per_path = spot.chunk_by(|x, y| x.path == y.path);
+        let first: Vec<Writer> = per_path
+            .next()
+            .expect("a chunk isn't empty")
+            .iter()
+            .map(|x| x.writer)
+            .collect();
+        per_path.any(|w| !w.iter().map(|x| x.writer).eq(first.iter().copied()))
     })
 }
 

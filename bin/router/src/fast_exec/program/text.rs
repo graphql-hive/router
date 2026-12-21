@@ -11,13 +11,21 @@ pub(super) fn push_wave(s: &mut String, tpl: &str, w: usize) {
     }
 }
 
-/// The copied parts of `text`, an entity request (`query(<defs>){<fields>}<fragments>`):
-/// (shared definitions, copied ones, fields, fragments). `grouped` are the variables each copy
-/// gets its own of. `None` when the text isn't of that shape.
-pub(super) fn ctx_template(
-    text: &str,
-    grouped: &[String],
-) -> Option<(String, String, String, String)> {
+/// An entity request (`query(<defs>){<fields>}<fragments>`) split for copies per wave, see
+/// `CtxReq`
+#[derive(Default)]
+pub(super) struct CtxTemplate {
+    /// The variable definitions every copy shares
+    pub(super) shared: String,
+    /// The variable definitions each copy gets its own of
+    pub(super) defs: String,
+    pub(super) fields: String,
+    pub(super) frags: String,
+}
+
+/// The copied parts of `text`, an entity request. `grouped` are the variables each copy gets
+/// its own of. `None` when the text isn't of that shape.
+pub(super) fn ctx_template(text: &str, grouped: &[String]) -> Option<CtxTemplate> {
     let rest = text.strip_prefix("query(")?;
     let close = matching(rest, b'(', b')')?;
     let (defs, rest) = (&rest[..close], rest[close + 1..].strip_prefix('{')?);
@@ -53,12 +61,12 @@ pub(super) fn ctx_template(
             wave_names(call, grouped, &frag_names)
         ));
     }
-    Some((
-        shared.join(","),
-        copied.join(","),
-        out_fields.join(" "),
-        wave_names(frags, grouped, &frag_names),
-    ))
+    Some(CtxTemplate {
+        shared: shared.join(","),
+        defs: copied.join(","),
+        fields: out_fields.join(" "),
+        frags: wave_names(frags, grouped, &frag_names),
+    })
 }
 
 /// `text`, an entity request, without the `... on T` parts for the types of `all` other
@@ -361,17 +369,17 @@ pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String 
 /// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
 /// or with `if: false`.
 pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
-    defer_args(text).map(|(label, var, ..)| (label, var))
+    defer_args(text).map(|d| (d.label, d.if_var))
 }
 
 /// Only `@defer` on it (and directives only the router knows), without `if: false`
 pub(crate) fn bare_defer(text: &str) -> bool {
-    defer_args(text).is_some_and(|(_, _, alone)| alone)
+    defer_args(text).is_some_and(|d| d.alone)
 }
 
-/// `DeferArgs` of `text`. None: no `@defer`, or `if: false`. Read token by token: a label may
-/// hold anything, `null` included.
-pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
+/// The `@defer` of `text`, a fragment's directives. `None`: no `@defer`, or `if: false`. Read
+/// token by token: a label may hold anything, `null` included.
+fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
     use graphql_tools::lex::{Lex, Tk};
     let mut lx = Lex::new(text);
     let mut dirs = 0;
@@ -383,15 +391,17 @@ pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
         }
         lx.bump();
         let defer = lx.is("defer");
-        // a directive only the router knows doesn't count: it's never sent
+        // only `@defer`, `@include` and `@skip` count, every other directive is left out
         if defer || lx.is("include") || lx.is("skip") {
             dirs += 1;
         }
         lx.bump();
-        if !defer || found.is_some() || lx.tk != Tk::P(b'(') {
-            if defer && found.is_none() {
-                found = Some((None, None));
-            }
+        // the first `@defer` has the arguments, a later one only counts
+        if !defer || found.is_some() {
+            continue;
+        }
+        if lx.tk != Tk::P(b'(') {
+            found = Some((None, None));
             continue;
         }
         lx.bump();
@@ -418,8 +428,12 @@ pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
         }
         found = Some((label, var));
     }
-    let (label, var) = found?;
-    Some((label, var, dirs == 1))
+    let (label, if_var) = found?;
+    Some(DeferArgs {
+        label,
+        if_var,
+        alone: dirs == 1,
+    })
 }
 
 /// `name` in quotes: a GraphQL name, which never needs a JSON escape
@@ -493,7 +507,8 @@ mod tests {
         let text = format!(
             "query($r:[_Any!]!){{_entities(representations:$r){{...on T{{...F}}}}}}{frags}"
         );
-        let (_, _, fields, frags) = super::ctx_template(&text, &["r".to_string()]).unwrap();
+        let super::CtxTemplate { fields, frags, .. } =
+            super::ctx_template(&text, &["r".to_string()]).unwrap();
         assert!(fields.contains("...on T{...F_\u{1}}"), "{fields}");
         assert!(frags.contains("fragment F_\u{1} on T"), "{frags}");
     }

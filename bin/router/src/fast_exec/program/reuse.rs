@@ -104,10 +104,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             sources.push(source);
             if self.describe {
-                let steps = (f.segs.iter()).zip(&f.lists).map(|(&(key, on), &list)| {
-                    let on = (on != NONE).then(|| s.type_name(on).into());
-                    (key.into(), on, list)
-                });
+                let steps = (f.segs.iter())
+                    .zip(&f.lists)
+                    .map(|(&(key, on), &list)| SourceStep {
+                        response_key: key.into(),
+                        on: (on != NONE).then(|| s.type_name(on).into()),
+                        list_depth: list,
+                    });
                 described_sources.push(steps.collect());
             }
         }

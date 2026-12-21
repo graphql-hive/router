@@ -304,9 +304,9 @@ impl OperationRun<'_, '_> {
                 }
                 if !f.on.is_empty() {
                     let ty = self.type_of(first, tn_field);
-                    for (types, fields) in f.on.iter() {
-                        if types.binary_search(&ty).is_ok()
-                            && !self.write_fields(fields, first, body, true)
+                    for on in f.on.iter() {
+                        if on.types.binary_search(&ty).is_ok()
+                            && !self.write_fields(&on.fields, first, body, true)
                         {
                             return false;
                         }
@@ -375,9 +375,9 @@ impl OperationRun<'_, '_> {
                 h = self.fingerprint(&f.fields, first, h)?;
                 if !f.on.is_empty() {
                     let ty = self.type_of(first, tn_field);
-                    for (types, fields) in f.on.iter() {
-                        if types.binary_search(&ty).is_ok() {
-                            h = self.fingerprint(fields, first, h)?;
+                    for on in f.on.iter() {
+                        if on.types.binary_search(&ty).is_ok() {
+                            h = self.fingerprint(&on.fields, first, h)?;
                         }
                     }
                 }

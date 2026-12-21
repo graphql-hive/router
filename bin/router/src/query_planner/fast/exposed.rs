@@ -67,14 +67,14 @@ pub(super) fn entity_reuse(
         .iter()
         .map(|steps| {
             let mut segments = Vec::new();
-            for (key, on, list) in steps {
-                if let Some(on) = on {
+            for step in steps {
+                if let Some(on) = &step.on {
                     segments.push(PathSegment::TypeCondition(Box::new(
                         TypeCondition::from_names([&**on]),
                     )));
                 }
-                segments.push(PathSegment::Field(key.clone()));
-                for _ in 0..*list {
+                segments.push(PathSegment::Field(step.response_key.clone()));
+                for _ in 0..step.list_depth {
                     segments.push(PathSegment::List);
                 }
             }

@@ -332,9 +332,15 @@ pub struct RequestTemplate {
     pub ctx: Option<Box<CtxReq>>,
 }
 
-/// One entry of `CtxReq::by_type`: (quoted type name, request head with only that type's
-/// parts, indexes of the alias's variables it declares)
-pub type TypeSplit = (Box<[u8]>, Box<[u8]>, Box<[u16]>);
+/// One entry of `CtxReq::by_type`: the request as it goes out for the entities of one type
+pub struct TypeSplit {
+    /// The type's name, quoted
+    pub type_name: Box<[u8]>,
+    /// The request head (`{"query":…,"variables":{`) with only that type's parts
+    pub head: Box<[u8]>,
+    /// The variables it declares, as indexes into the alias's
+    pub vars: Box<[u16]>,
+}
 
 /// Most waves of @fromContext groups one request carries.
 /// Limit each batch so its response class can be compiled ahead of time.
@@ -535,8 +541,13 @@ pub struct RepresentationTemplate {
     pub send_as: Box<[u8]>,
 }
 
-/// `... on T` fields in a key: the types and their fields
-pub type OnType = (Box<[TypeId]>, Box<[RepresentationField]>);
+/// `... on T` fields in a key
+#[derive(Clone)]
+pub struct OnType {
+    /// The object types they're written for, sorted
+    pub types: Box<[TypeId]>,
+    pub fields: Box<[RepresentationField]>,
+}
 
 #[derive(Clone)]
 pub struct RepresentationField {
@@ -614,8 +625,14 @@ pub fn build_described(
     build_inner(s, p, requests, opts)
 }
 
-/// A step of a reuse source: response key, type condition, how many lists deep the field is
-pub type SourceStep = (Box<str>, Option<Box<str>>, u8);
+/// A step of a reuse source
+pub struct SourceStep {
+    pub response_key: Box<str>,
+    /// The type condition it's under, if any
+    pub on: Option<Box<str>>,
+    /// How many lists deep the field is
+    pub list_depth: u8,
+}
 
 /// An alias's `Reuse` in response terms
 pub struct DescribedReuse {
@@ -1249,8 +1266,14 @@ pub fn innermost(atoms: &[Atom]) -> Part {
     }
 }
 
-/// `@defer`'s label and `if` variable, and whether it's the only directive
-type DeferArgs<'a> = (Option<Box<str>>, Option<&'a str>, bool);
+/// The `@defer` of a fragment's directives
+struct DeferArgs<'t> {
+    label: Option<Box<str>>,
+    /// The `if:` variable
+    if_var: Option<&'t str>,
+    /// `@defer` is the only one of `@defer`, `@include` and `@skip` there
+    alone: bool,
+}
 
 #[cfg(test)]
 mod tests {
