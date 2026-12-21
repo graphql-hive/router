@@ -717,3 +717,88 @@ fn many_unused_fragments_take_linear_time() {
         "16x the fragments took {large:?} vs {small:?}"
     );
 }
+
+#[test]
+fn single_field_subscription_messages() {
+    let sdl_text = "type Query { a: String }\ntype Subscription { s: String t: String }\n";
+    let errs = |q: &str| run(sdl_text, q, &Options::default(), "SingleFieldSubscriptions");
+    assert_eq!(
+        errs("subscription S($v: Boolean!) { s @include(if: $v) t __typename }"),
+        [
+            "Subscription \"S\" must not use `@skip` or `@include` directives in the top level selection.",
+            "Subscription \"S\" must select only one top level field.",
+            "Subscription \"S\" must not select an introspection top level field.",
+        ]
+    );
+    assert_eq!(
+        errs("subscription($v: Boolean!) { s @skip(if: $v) __typename }"),
+        [
+            "Anonymous Subscription must not use `@skip` or `@include` directives in the top level selection.",
+            "Anonymous Subscription must select only one top level field.",
+            "Anonymous Subscription must not select an introspection top level field.",
+        ]
+    );
+}
+
+#[test]
+fn missing_required_arguments_name_the_field_or_directive() {
+    let sdl_text =
+        "directive @d(x: Int!, y: Int = 1) on FIELD\ntype Query { a(x: Int!, y: String!): Int }\n";
+    let errs = |q: &str| {
+        run(
+            sdl_text,
+            q,
+            &Options::default(),
+            "ProvidedRequiredArguments",
+        )
+    };
+    assert_eq!(
+        errs("{ a(y: \"s\") @d(y: 2) }"),
+        [
+            "Field \"a\" argument \"x\" of type \"Int!\" is required, but it was not provided.",
+            "Directive \"@d\" argument \"x\" of type \"Int!\" is required, but it was not provided.",
+        ]
+    );
+}
+
+// past 16 names the checks use a map: same errors, in the order first seen
+#[test]
+fn repeated_argument_and_input_field_names() {
+    let sdl_text = "input I { a: Int b: Int }\ntype Query { f(a: Int, b: Int, i: I): Int }\n";
+    let errs = |q: &str, code| run(sdl_text, q, &Options::default(), code);
+    assert_eq!(
+        errs("{ f(b: 1, a: 1, b: 2, a: 3, b: 4) }", "UniqueArgumentNames"),
+        [
+            "There can be only one argument named \"b\".",
+            "There can be only one argument named \"a\".",
+        ]
+    );
+    let many: String = (0..20).map(|i| format!("x{i}: 1, ")).collect();
+    assert_eq!(
+        errs(
+            &format!("{{ f({many}b: 1, x3: 2, b: 2) }}"),
+            "UniqueArgumentNames"
+        ),
+        [
+            "There can be only one argument named \"x3\".",
+            "There can be only one argument named \"b\".",
+        ]
+    );
+    assert_eq!(
+        errs(
+            "{ f(i: { b: 1, a: 1, b: 2, b: 3 }) }",
+            "UniqueInputFieldNames"
+        ),
+        [
+            "There can be only one input field named \"b\".",
+            "There can be only one input field named \"b\".",
+        ]
+    );
+    assert_eq!(
+        errs(
+            &format!("{{ f(i: {{ {many}a: 1, x3: 2 }}) }}"),
+            "UniqueInputFieldNames"
+        ),
+        ["There can be only one input field named \"x3\"."]
+    );
+}
