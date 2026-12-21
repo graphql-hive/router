@@ -167,7 +167,6 @@ pub async fn normalize_request_with_cache(
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
-    // ponytail: no span of its own, a cache hit costs a lookup; a miss walks the operation once
     {
         let cache_key = match &graphql_params.operation_name {
             Some(operation_name) => {

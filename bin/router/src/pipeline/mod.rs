@@ -627,6 +627,49 @@ fn materialize_shared_response_headers(
     Arc::new(response.headers().clone())
 }
 
+type Rejected = (Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>);
+
+/// Authorization's rejections first, then the plugins'
+fn merge_rejected(
+    unauthorized: Option<Rejected>,
+    plugin_filtered: Option<Rejected>,
+) -> Option<Rejected> {
+    match (unauthorized, plugin_filtered) {
+        (None, None) => None,
+        (a, b) => {
+            let (mut paths, mut errors) = a.unwrap_or_default();
+            if let Some((more_paths, more_errors)) = b {
+                paths.extend(more_paths);
+                errors.extend(more_errors);
+            }
+            Some((paths, errors))
+        }
+    }
+}
+
+/// What a coprocessor that ended the operation at the analysis stage answers with
+fn coprocessor_early_output(
+    response: &ntex::web::HttpResponse,
+    response_header_sink: &ResponseHeaderSink,
+) -> PlanExecutionOutput {
+    let body = match response.body() {
+        ResponseBody::Body(Body::Bytes(bytes)) => bytes.to_vec(),
+        _ => Vec::new(),
+    };
+    if !response.headers().is_empty() {
+        // an early return: the coprocessor's headers all go to the response, no
+        // header propagation rules apply
+        response_header_sink.store(ResponseHeaderAggregator::from_early_response(
+            response.headers(),
+        ));
+    }
+    PlanExecutionOutput {
+        body,
+        error_count: 0,
+        status_code: response.status(),
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_pipeline<'exec>(
@@ -703,22 +746,10 @@ pub async fn execute_pipeline<'exec>(
                 }
             }
             ControlFlow::Break(response) => {
-                let body = match response.body() {
-                    ResponseBody::Body(Body::Bytes(bytes)) => bytes.to_vec(),
-                    _ => Vec::new(),
-                };
-                if !response.headers().is_empty() {
-                    // an early return: the coprocessor's headers all go to the response, no
-                    // header propagation rules apply
-                    response_header_sink.store(ResponseHeaderAggregator::from_early_response(
-                        response.headers(),
-                    ));
-                }
-                return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
-                    body,
-                    error_count: 0,
-                    status_code: response.status(),
-                }));
+                return Ok(QueryPlanExecutionResult::Single(coprocessor_early_output(
+                    &response,
+                    &response_header_sink,
+                )));
             }
         }
     }
@@ -788,18 +819,7 @@ pub async fn execute_pipeline<'exec>(
         // only skipped fields left out of the plan: nothing for the writer
         (!errors.is_empty() || !paths.is_empty()).then_some((paths, errors))
     });
-    // authorization's errors first, then the plugins'
-    let rejected = match (unauthorized, plugin_filtered) {
-        (None, None) => None,
-        (a, b) => {
-            let (mut paths, mut errors) = a.unwrap_or_default();
-            if let Some((more_paths, more_errors)) = b {
-                paths.extend(more_paths);
-                errors.extend(more_errors);
-            }
-            Some((paths, errors))
-        }
-    };
+    let rejected = merge_rejected(unauthorized, plugin_filtered);
 
     let planner_rejected = normalize_payload.remap_rejected_fields(&rejected_fields);
     // what the plan is made from, for the cached program and the plan shown to the client

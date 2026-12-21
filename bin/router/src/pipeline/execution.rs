@@ -123,6 +123,64 @@ pub fn expose_mode(
     }
 }
 
+fn demand_control_estimate(planned: &PlannedRequest<'_>) -> Option<DemandControlEstimatedCost> {
+    planned
+        .demand_control
+        .as_deref()
+        .map(|dc| DemandControlEstimatedCost {
+            estimated: dc.evaluation.estimated_cost,
+            max: dc.operation.operation_max_cost,
+        })
+}
+
+/// The claims every subgraph request carries in `extensions`, as JSON members
+fn jwt_request_extensions(
+    app_state: &RouterSharedState,
+    planned: &PlannedRequest<'_>,
+) -> Result<Option<Vec<u8>>, PipelineError> {
+    let jwt = &app_state.router_config.jwt;
+    if !jwt.is_jwt_extensions_forwarding_enabled() {
+        return Ok(None);
+    }
+    let forward = &jwt.forward_claims_to_upstream_extensions;
+    Ok(planned
+        .client_request_details
+        .jwt
+        .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
+        .map(|plan| {
+            let mut members = Vec::new();
+            crate::fast_exec::program::json_string(&mut members, &plan.extension_field_name);
+            members.push(b':');
+            sonic_rs::to_writer(&mut members, &plan.extension_field_value)
+                .expect("claims are JSON values");
+            members
+        }))
+}
+
+/// Use incremental delivery only if at least one deferred fragment survives
+/// its own `if` condition and the enclosing `@skip` and `@include` directives.
+fn has_deferred_fragment(planned: &PlannedRequest<'_>) -> bool {
+    if matches!(planned.defer, DeferDelivery::Disabled) {
+        return false;
+    }
+    let program = &planned.program;
+    let value = |v: u16| {
+        let var = &program.vars[v as usize];
+        match planned.variable_payload.variable(&var.name) {
+            Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
+            None => var.default_bool,
+        }
+    };
+    program.blocks.iter().any(|b| {
+        b.deferred(value)
+            && b.conds.iter().any(|&c| {
+                program.conds[c as usize].iter().all(|&(v, want)| {
+                    v >= crate::fast_exec::program::DEFER_ATOM || value(v).unwrap_or(false) == want
+                })
+            })
+    })
+}
+
 #[inline]
 pub async fn execute_plan<'exec>(
     supergraph: &SelectedSupergraph,
@@ -170,28 +228,7 @@ pub async fn execute_plan<'exec>(
                     ..Default::default()
                 }));
             }
-            // the claims every subgraph request carries in `extensions`, as JSON members
-            let jwt = &app_state.router_config.jwt;
-            let request_extensions = if jwt.is_jwt_extensions_forwarding_enabled() {
-                let forward = &jwt.forward_claims_to_upstream_extensions;
-                planned_request
-                    .client_request_details
-                    .jwt
-                    .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
-                    .map(|plan| {
-                        let mut members = Vec::new();
-                        crate::fast_exec::program::json_string(
-                            &mut members,
-                            &plan.extension_field_name,
-                        );
-                        members.push(b':');
-                        sonic_rs::to_writer(&mut members, &plan.extension_field_value)
-                            .expect("claims are JSON values");
-                        members
-                    })
-            } else {
-                None
-            };
+            let request_extensions = jwt_request_extensions(app_state, &planned_request)?;
             let fast = &supergraph.snapshot.schemas().fast_planner;
 
             // the coerced values, defaults included
@@ -249,28 +286,8 @@ pub async fn execute_plan<'exec>(
                     subscribe_query_plan(sub, &planned_request.client_request_details).await?;
                 return Ok(QueryPlanExecutionResult::Stream(output));
             }
-            // with every fragment's `if:` false nothing is deferred, it's a regular response
             let program = &planned_request.program;
-            let value = |v: u16| {
-                let var = &program.vars[v as usize];
-                match planned_request.variable_payload.variable(&var.name) {
-                    Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
-                    None => var.default_bool,
-                }
-            };
-            // a fragment is deferred unless its `if:` is false, and in the response when a place
-            // it's written at is (`@skip`/`@include`)
-            let deferred = !matches!(planned_request.defer, DeferDelivery::Disabled)
-                && program.blocks.iter().any(|b| {
-                    b.deferred(value)
-                        && b.conds.iter().any(|&c| {
-                            program.conds[c as usize].iter().all(|&(v, want)| {
-                                v >= crate::fast_exec::program::DEFER_ATOM
-                                    || value(v).unwrap_or(false) == want
-                            })
-                        })
-                });
-            if deferred {
+            if has_deferred_fragment(&planned_request) {
                 let DeferDelivery::Supported { format, deadline } = planned_request.defer else {
                     return Err(ClientPipelineError::DeferTransportNotSupported.into());
                 };
@@ -282,12 +299,7 @@ pub async fn execute_plan<'exec>(
                             state: state.into(),
                             operation: planned_request.client_operation.clone(),
                             variables: planned_request.variable_payload.clone(),
-                            estimate: planned_request.demand_control.as_deref().map(|dc| {
-                                DemandControlEstimatedCost {
-                                    estimated: dc.evaluation.estimated_cost,
-                                    max: dc.operation.operation_max_cost,
-                                }
-                            }),
+                            estimate: demand_control_estimate(&planned_request),
                         });
                 let (rejected_paths, rejected_errors) =
                     planned_request.rejected.take().unwrap_or_default();
@@ -323,12 +335,7 @@ pub async fn execute_plan<'exec>(
                         &planned_request.client_operation,
                         &planned_request.variable_payload,
                         supergraph,
-                        planned_request.demand_control.as_deref().map(|dc| {
-                            DemandControlEstimatedCost {
-                                estimated: dc.evaluation.estimated_cost,
-                                max: dc.operation.operation_max_cost,
-                            }
-                        }),
+                        demand_control_estimate(&planned_request),
                         planned_request
                             .rejected
                             .as_ref()
@@ -350,7 +357,7 @@ pub async fn execute_plan<'exec>(
                 .rejected
                 .as_ref()
                 .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
-            let executed = run_query_plan(
+            let mut executed = run_query_plan(
                 &planned_request.program,
                 fast,
                 &variables,
@@ -384,7 +391,6 @@ pub async fn execute_plan<'exec>(
                 },
             )
             .await?;
-            let mut executed = executed;
             let cost = planned_request.demand_control.as_deref().map(|dc| {
                 let variables = &planned_request.variable_payload.variables_map;
                 let actual = executed.actual_cost(dc, variables, rejected.as_ref());
@@ -399,10 +405,9 @@ pub async fn execute_plan<'exec>(
                 }
             });
             let masking = supergraph.runtime.error_masking.as_ref().as_ref();
-            // the run's errors as it found them, before the hooks and masking, with the
-            // filters' ones
-            // called for the run's errors, then for the ones writing the response found: the
-            // span's count is of both
+            // called for the run's errors as it found them (before the hooks and masking, with
+            // the filters' ones), then for the ones writing the response found: the span's
+            // count is of both
             let recorded = std::cell::RefCell::new(RecordedErrors::default());
             let record = |errors: &[GraphQLError]| {
                 if errors.is_empty() {

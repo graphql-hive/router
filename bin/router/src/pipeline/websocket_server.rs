@@ -44,7 +44,9 @@ use crate::pipeline::operation::{
     execute_operation, OperationOutcome, OperationRequest, Transport,
 };
 use crate::schema_state::SchemaState;
-use crate::shared_state::{RouterSharedState, SharedRouterResponse};
+use crate::shared_state::{
+    RouterSharedState, SharedRouterPartsResponse, SharedRouterResponse, SharedRouterStreamResponse,
+};
 use crate::telemetry::logging::request_id::WithRequestIdentifiers;
 use crate::telemetry::logging::summary::{self, WithRequestSummary};
 use crate::telemetry::logging::targets;
@@ -372,49 +374,14 @@ async fn handle_text_frame(
             let span_clone = operation_span.clone();
             let hive_trace_scope = HiveTraceScope::new();
 
-            let result = hive_trace_scope.scope(async {
+            hive_trace_scope.scope(async {
                 async {
-                let config = &shared_state.router_config.websocket;
-
-                let connection_init_headers = if config.headers.accepts_connection_headers() {
-                    let state_borrow = state.borrow();
-                    parse_headers_from_connection_init_payload(state_borrow.init_payload.as_ref())
-                } else {
-                    HeaderMap::new()
-                };
-
-                let extensions_headers = if config.headers.accepts_operation_headers() {
-                    parse_headers_from_extensions(payload.extensions.as_ref())
-                } else {
-                    HeaderMap::new()
-                };
-
-                // merge, extensions have precedence
-                let mut headers = connection_init_headers;
-                for (key, value) in extensions_headers.iter() {
-                    headers.insert(key.clone(), value.clone());
-                }
-
-                // store the merged headers back to init_payload if configured to do so
-                if config.headers.persist {
-                    if let Some(ref mut init_payload) = state.borrow_mut().init_payload {
-                        for (key, value) in headers.iter() {
-                            if let Ok(val_str) = value.to_str() {
-                                init_payload
-                                    .fields
-                                    .insert(key.to_string(), Value::from(val_str));
-                            }
-                        }
-                    }
-                }
-
-                // done after persisting so that init_payload only ever holds what the client sent
-                for name in &config.headers.upgrade {
-                    headers.remove(name.get_header_ref());
-                }
-                for (name, value) in upgrade_headers.iter() {
-                    headers.append(name.clone(), value.clone());
-                }
+                let headers = merge_subscribe_headers(
+                    shared_state,
+                    &state,
+                    payload.extensions.as_ref(),
+                    upgrade_headers,
+                );
 
                 let parent_ctx = shared_state
                     .telemetry_context
@@ -426,32 +393,23 @@ async fn handle_text_frame(
                         .extract(&headers, &parent_ctx));
                 let headers = Arc::new(headers);
 
-                let inner_res = async {
+                async {
                   let _summary = summary::SummaryOnDrop::new(started_at);
                   let Some(supergraph) = supergraph else {
                       // IMPORTANT: we dont do this earlier because router might be loading the
                       // supergraph as we speak, so we simply reject the operation request instead
                       error!(target: targets::WEBSOCKET_SERVER, "No supergraph available yet, unable to process client subscribe message");
 
-                      return Some(ServerMessage::error(
-                          &id,
-                          &[GraphQLError::from_message_and_extensions(
-                              "No supergraph available yet".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
-                          )],
-                      ));
+                      return Some(service_unavailable(&id, "No supergraph available yet"));
                   };
 
                   if supergraph.snapshot.is_retired() {
                       // the supergraph selected at upgrade time has since been retired (configured
                       // reload, or the owning plugin dropped/replaced its variant) - reject new
                       // operations on this connection rather than create work from a stale schema.
-                      return Some(ServerMessage::error(
+                      return Some(service_unavailable(
                           &id,
-                          &[GraphQLError::from_message_and_extensions(
-                              "Supergraph used by this connection has been retired".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
-                          )],
+                          "Supergraph used by this connection has been retired",
                       ));
                   }
 
@@ -620,131 +578,19 @@ async fn handle_text_frame(
                       }
                       SharedRouterResponse::Parts(response) => {
                           let _ = sink.send(ServerMessage::next(&id, &response.primary)).await;
-                          // the deferred parts are spawned and can be cancelled like a
-                          // subscription, waiting for them here would hold up every other
-                          // message on the connection, `complete` included
-                          let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-                          let own = cancel_tx.downgrade();
-                          state
-                              .borrow_mut()
-                              .subscriptions
-                              .insert(id.clone(), cancel_tx);
-                          let guard = SubscriptionGuard {
-                              state: state.clone(),
-                              id: id.clone(),
-                              own: own.clone(),
-                          };
-                          let mut rest = response.take_rest();
-                          let sink = sink.clone();
-                          let id = id.clone();
-                          let request_scope = RequestTaskScope::capture();
-                          rt::spawn(request_scope.scope(async move {
-                              let _guard = guard;
-                              // every part and the final `complete` go out inside `forward`, so
-                              // a client `complete` stops it wherever it is, a send that waits
-                              // included, and nothing more goes out under its id
-                              let forward = async {
-                                  while let Some(part) = rest.next().await {
-                                      let _ = sink.send(ServerMessage::next(&id, &part)).await;
-                                  }
-                                  let _ = sink.send(ServerMessage::complete(&id)).await;
-                              };
-                              tokio::select! {
-                                  biased;
-                                  // dropping `rest` stops the deferred fetches
-                                  _ = cancel_rx.recv() => {
-                                      trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Deferred operation cancelled");
-                                  }
-                                  _ = forward => {}
-                              }
-                          }));
+                          spawn_deferred_forwarder(&state, &sink, &id, response);
                           None
                       }
                       SharedRouterResponse::Stream(response) => {
-                          let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-                          let own = cancel_tx.downgrade();
-
-                          state
-                              .borrow_mut()
-                              .subscriptions
-                              .insert(id.clone(), cancel_tx);
-
-                          let guard = SubscriptionGuard {
-                              state: state.clone(),
-                              id: id.clone(),
-                              own: own.clone(),
-                          };
-
-                          let mut receiver = response
-                              .receiver
-                              .unwrap_or_else(|| response.body.subscribe());
-
-                          let client_op_guard = shared_state.telemetry_context.metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
-                          let metrics = shared_state.telemetry_context.metrics.clone();
-
-                          trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
-
-                          let sink = sink.clone();
-                          let id_for_loop = id.clone();
-                          // must be spawned - blocking the frame handler would prevent
-                          // ClientMessage::Complete from being received and processed,
-                          // making cancellation impossible
-                          let request_scope = RequestTaskScope::capture();
-                          rt::spawn(request_scope.scope(async move {
-                              let _guard = guard;
-                              let mut client_op_guard = client_op_guard;
-                              // every event and the final `complete` go out inside `forward`, so
-                              // a client `complete` stops it wherever it is, a send that waits
-                              // included, and nothing more goes out under its id
-                              let forward = async {
-                                  loop {
-                                      match receiver.recv().await {
-                                          Ok(SubscriptionEvent::Raw(data)) => {
-                                              let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
-                                              metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
-                                          }
-                                          Ok(SubscriptionEvent::Error(errors)) => {
-                                              client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
-                                              break;
-                                          }
-                                          Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                              // NOTE: not warn to avoid log spam when receiver starts
-                                              // lagging. users should rely on the lagged_messages
-                                              // metric to detect slow consumers and tune accordingly
-                                              debug!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, lagged = n, "Broadcast receiver lagged, dropping message");
-                                              metrics.subscriptions.record_client_lag(SubscriptionTransport::WebSocket, n);
-                                          }
-                                          Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                              client_op_guard.set_end_reason(SubscriptionEndReason::Completed);
-                                              break;
-                                          }
-                                      }
-                                  }
-                                  trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription completed");
-                                  let _ = sink.send(ServerMessage::complete(&id_for_loop)).await;
-                              };
-                              tokio::select! {
-                                  biased;
-                                  _ = cancel_rx.recv() => {
-                                      trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription cancelled");
-                                  }
-                                  _ = forward => {}
-                              }
-                          }));
-
+                          spawn_subscription_forwarder(&state, shared_state, &sink, &id, response);
                           None
                       }
                   }
-                }.with_request_id(request_identifiers.clone()).with_request_summary().await;
-
-                inner_res
+                }.with_request_id(request_identifiers).with_request_summary().await
             }
             .instrument(span_clone)
             .await
-            }).await;
-
-            result
+            }).await
         }
         ClientMessage::Complete { id } => {
             if let Some(msg) = state.borrow().check_acknowledged() {
@@ -764,6 +610,188 @@ async fn handle_text_frame(
         }
         ClientMessage::Pong {} => None,
     }
+}
+
+/// Headers of a subscribe message: the connection init ones, overridden by the operation's
+/// own, then the upgrade request's.
+fn merge_subscribe_headers(
+    shared_state: &RouterSharedState,
+    state: &WsStateRef,
+    extensions: Option<&HashMap<String, Value>>,
+    upgrade_headers: &HeaderMap,
+) -> HeaderMap {
+    let config = &shared_state.router_config.websocket;
+
+    let mut headers = if config.headers.accepts_connection_headers() {
+        parse_headers_from_connection_init_payload(state.borrow().init_payload.as_ref())
+    } else {
+        HeaderMap::new()
+    };
+
+    if config.headers.accepts_operation_headers() {
+        // extensions have precedence
+        for (key, value) in parse_headers_from_extensions(extensions).iter() {
+            headers.insert(key.clone(), value.clone());
+        }
+    }
+
+    // store the merged headers back to init_payload if configured to do so
+    if config.headers.persist {
+        if let Some(ref mut init_payload) = state.borrow_mut().init_payload {
+            for (key, value) in headers.iter() {
+                if let Ok(val_str) = value.to_str() {
+                    init_payload
+                        .fields
+                        .insert(key.to_string(), Value::from(val_str));
+                }
+            }
+        }
+    }
+
+    // done after persisting so that init_payload only ever holds what the client sent
+    for name in &config.headers.upgrade {
+        headers.remove(name.get_header_ref());
+    }
+    for (name, value) in upgrade_headers.iter() {
+        headers.append(name.clone(), value.clone());
+    }
+
+    headers
+}
+
+fn service_unavailable(id: &str, message: &str) -> ws::Message {
+    ServerMessage::error(
+        id,
+        &[GraphQLError::from_message_and_extensions(
+            message.to_string(),
+            GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
+        )],
+    )
+}
+
+/// Registers the operation as cancellable by a client `complete`. The guard unregisters it
+/// when the task holding it ends.
+fn register_subscription(state: &WsStateRef, id: &str) -> (SubscriptionGuard, mpsc::Receiver<()>) {
+    let (cancel_tx, cancel_rx) = mpsc::channel::<()>(1);
+    let own = cancel_tx.downgrade();
+    state
+        .borrow_mut()
+        .subscriptions
+        .insert(id.to_string(), cancel_tx);
+    let guard = SubscriptionGuard {
+        state: state.clone(),
+        id: id.to_string(),
+        own,
+    };
+    (guard, cancel_rx)
+}
+
+/// Sends the deferred parts after the primary one. They run in a spawned task that can be
+/// cancelled like a subscription, waiting for them in the frame handler would hold up every
+/// other message on the connection, `complete` included.
+fn spawn_deferred_forwarder(
+    state: &WsStateRef,
+    sink: &ws::WsSink,
+    id: &str,
+    response: SharedRouterPartsResponse,
+) {
+    let (guard, mut cancel_rx) = register_subscription(state, id);
+    let mut rest = response.take_rest();
+    let sink = sink.clone();
+    let id = id.to_string();
+    rt::spawn(RequestTaskScope::capture().scope(async move {
+        let _guard = guard;
+        // every part and the final `complete` go out inside `forward`, so a client
+        // `complete` stops it wherever it is, a send that waits included, and nothing more
+        // goes out under its id
+        let forward = async {
+            while let Some(part) = rest.next().await {
+                let _ = sink.send(ServerMessage::next(&id, &part)).await;
+            }
+            let _ = sink.send(ServerMessage::complete(&id)).await;
+        };
+        tokio::select! {
+            biased;
+            // dropping `rest` stops the deferred fetches
+            _ = cancel_rx.recv() => {
+                trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Deferred operation cancelled");
+            }
+            _ = forward => {}
+        }
+    }));
+}
+
+/// Forwards a subscription's events to the client. It must be spawned: blocking the frame
+/// handler would prevent `ClientMessage::Complete` from being processed, making
+/// cancellation impossible.
+fn spawn_subscription_forwarder(
+    state: &WsStateRef,
+    shared_state: &RouterSharedState,
+    sink: &ws::WsSink,
+    id: &str,
+    response: SharedRouterStreamResponse,
+) {
+    let (guard, mut cancel_rx) = register_subscription(state, id);
+    let mut receiver = response
+        .receiver
+        .unwrap_or_else(|| response.body.subscribe());
+
+    let mut client_op_guard = shared_state
+        .telemetry_context
+        .metrics
+        .subscriptions
+        .active_client_operation(SubscriptionTransport::WebSocket);
+    let metrics = shared_state.telemetry_context.metrics.clone();
+
+    trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
+
+    let sink = sink.clone();
+    let id = id.to_string();
+    rt::spawn(RequestTaskScope::capture().scope(async move {
+        let _guard = guard;
+        // every event and the final `complete` go out inside `forward`, so a client
+        // `complete` stops it wherever it is, a send that waits included, and nothing more
+        // goes out under its id
+        let forward = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(SubscriptionEvent::Raw(data)) => {
+                        let _ = sink.send(ServerMessage::next(&id, &data)).await;
+                        metrics
+                            .subscriptions
+                            .record_client_sent(SubscriptionTransport::WebSocket);
+                    }
+                    Ok(SubscriptionEvent::Error(errors)) => {
+                        client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                        let _ = sink.send(ServerMessage::error(&id, &errors)).await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        // NOTE: not warn to avoid log spam when receiver starts
+                        // lagging. users should rely on the lagged_messages
+                        // metric to detect slow consumers and tune accordingly
+                        debug!(target: targets::WEBSOCKET_SERVER, id = %id, lagged = n, "Broadcast receiver lagged, dropping message");
+                        metrics
+                            .subscriptions
+                            .record_client_lag(SubscriptionTransport::WebSocket, n);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        client_op_guard.set_end_reason(SubscriptionEndReason::Completed);
+                        break;
+                    }
+                }
+            }
+            trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription completed");
+            let _ = sink.send(ServerMessage::complete(&id)).await;
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_rx.recv() => {
+                trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription cancelled");
+            }
+            _ = forward => {}
+        }
+    }));
 }
 
 /// Sends a response that a plugin or coprocessor ended the operation with as the
