@@ -202,125 +202,59 @@ mod graceful_shutdown_tests {
         );
     }
 
-    async fn start_real_router(
-        subgraphs: Option<&TestSubgraphs<Started>>,
-        config: &str,
-    ) -> TestRouter<Started> {
-        let builder = TestRouter::builder()
+    #[ntex::test]
+    async fn should_send_going_away_with_the_heartbeat_off() {
+        let router = TestRouter::builder()
             .with_real_http_server()
-            .inline_config(config);
-        let builder = match subgraphs {
-            Some(subgraphs) => builder.with_subgraphs(subgraphs),
-            None => builder,
-        };
-        builder.build().start_without_healthcheck().await
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat: null
+                http:
+                    shutdown_timeout: 10s
+                "#,
+            )
+            .build()
+            .start_without_healthcheck()
+            .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+
+        let close = stop_within(
+            &router,
+            Duration::from_secs(3),
+            until_going_away(&mut client),
+        )
+        .await;
+
+        assert_going_away(&close);
     }
 
     /// An open WebSocket doesn't hold the stop for the whole `shutdown_timeout`: it is closed
     /// with `1001` (going away) right away, so its client reconnects to another instance.
     #[ntex::test]
-    async fn sends_going_away_to_open_connections_when_the_router_stops() {
-        let router = start_real_router(
-            None,
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
-
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
-        client.init().await;
-
-        let close = stop_within(
-            &router,
-            Duration::from_secs(3),
-            until_going_away(&mut client),
-        )
-        .await;
-
-        assert_going_away(&close);
-        assert!(close.texts.is_empty(), "{close:?}");
-    }
-
-    #[ntex::test]
-    async fn sends_going_away_to_a_connection_before_connection_init() {
-        let router = start_real_router(
-            None,
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
-
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
-
-        let close = stop_within(
-            &router,
-            Duration::from_secs(3),
-            until_going_away(&mut client),
-        )
-        .await;
-
-        assert_going_away(&close);
-    }
-
-    #[ntex::test]
-    async fn sends_going_away_with_the_heartbeat_off() {
-        let router = start_real_router(
-            None,
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-                heartbeat: null
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
-
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
-        client.init().await;
-
-        let close = stop_within(
-            &router,
-            Duration::from_secs(3),
-            until_going_away(&mut client),
-        )
-        .await;
-
-        assert_going_away(&close);
-    }
-
-    #[ntex::test]
-    async fn sends_going_away_to_every_open_connection() {
-        let router = start_real_router(
-            None,
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
+    async fn should_send_going_away_to_every_open_connection() {
+        let router = TestRouter::builder()
+            .with_real_http_server()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                http:
+                    shutdown_timeout: 10s
+                "#,
+            )
+            .build()
+            .start_without_healthcheck()
+            .await;
 
         let mut clients = Vec::new();
         for initialized in [true, false, true, false, true] {
@@ -341,29 +275,34 @@ mod graceful_shutdown_tests {
 
         for close in &closes {
             assert_going_away(close);
+            assert!(close.texts.is_empty(), "{close:?}");
         }
     }
 
     /// A subscription ends when the router starts to stop, without `complete`, so clients like
     /// `graphql-ws` resubscribe once they reconnect after the `1001`.
     #[ntex::test]
-    async fn sends_going_away_to_a_connection_with_an_active_subscription() {
+    async fn should_send_going_away_to_a_connection_with_an_active_subscription() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = start_real_router(
-            Some(&subgraphs),
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-            subscriptions:
-                enabled: true
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .with_real_http_server()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                subscriptions:
+                    enabled: true
+                http:
+                    shutdown_timeout: 10s
+                "#,
+            )
+            .build()
+            .start_without_healthcheck()
+            .await;
 
         let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
         client.init().await;
@@ -400,14 +339,36 @@ mod graceful_shutdown_tests {
         .expect("the subgraph subscription was not cleaned up");
     }
 
-    /// Sends `{ topProducts { upc } }` as `id` and waits until it reached the products
-    /// subgraph.
-    async fn query_in_flight(
-        client: &mut RawWebSocketClient,
-        subgraphs: &TestSubgraphs<Started>,
-        id: &str,
-    ) {
-        client.subscribe(id, "{ topProducts { upc } }").await;
+    /// The router sends `1001` without waiting for an in-flight query to finish.
+    /// The router must ignore new operations while waiting for the client's close frame.
+    #[ntex::test]
+    async fn should_send_going_away_to_a_connection_with_a_query_in_flight() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_path_delay("/products", Duration::from_secs(1))
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .with_real_http_server()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                http:
+                    shutdown_timeout: 10s
+                "#,
+            )
+            .build()
+            .start_without_healthcheck()
+            .await;
+
+        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
+        client.init().await;
+        client.subscribe("1", "{ topProducts { upc } }").await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while subgraphs.get_requests_log("products").is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -415,34 +376,6 @@ mod graceful_shutdown_tests {
         })
         .await
         .expect("the query never reached the products subgraph");
-    }
-
-    /// The router sends `1001` without waiting for an in-flight query to finish.
-    /// The router must ignore new operations while waiting for the client's close frame.
-    #[ntex::test]
-    async fn sends_going_away_to_a_connection_with_a_query_in_flight() {
-        let subgraphs = TestSubgraphs::builder()
-            .with_path_delay("/products", Duration::from_secs(1))
-            .build()
-            .start()
-            .await;
-        let router = start_real_router(
-            Some(&subgraphs),
-            r#"
-            supergraph:
-                source: file
-                path: supergraph.graphql
-            websocket:
-                enabled: true
-            http:
-                shutdown_timeout: 10s
-            "#,
-        )
-        .await;
-
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr(), "/graphql").await;
-        client.init().await;
-        query_in_flight(&mut client, &subgraphs, "1").await;
 
         stop_within(&router, Duration::from_secs(3), async {
             let close = client.until_close().await;
