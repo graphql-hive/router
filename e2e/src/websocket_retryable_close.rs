@@ -858,7 +858,7 @@ mod websocket_retryable_close_e2e_tests {
         );
     }
 
-    // with the option off, every failure goes out as the operation's result
+    // with the option off, operation failures go out as the operation's result
 
     #[ntex::test]
     async fn sends_the_failure_as_the_result_by_default() {

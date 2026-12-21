@@ -19,13 +19,12 @@ pub enum SubscriptionEvent {
     /// A normal subscription event from the upstream, already serialized.
     /// Uses Bytes for zero-copy cloning across broadcast receivers.
     Raw(Bytes),
-    /// An upstream failure or an error pushed externally (e.g. supergraph reload, shutdown).
+    /// An upstream failure or an error sent by the router, such as a supergraph reload.
     /// Consumers should yield this as the final event and then stop.
     Error {
         errors: Vec<GraphQLError>,
         /// How to close a WebSocket client instead, when a new connection can fix the error,
-        /// like after a supergraph reload. `None` when the router closes connections itself,
-        /// like on shutdown.
+        /// like after a supergraph reload. `None` sends the error to the operation instead.
         retryable_close: Option<RetryableClose>,
     },
 }
@@ -81,8 +80,7 @@ impl ActiveSubscriptions {
     }
 
     /// Close all active subscriptions with an error and clear the registry. WebSocket clients
-    /// get the error as the operation's result, never a retryable close: a caller that wants
-    /// the connections closed, like on shutdown, closes them itself.
+    /// receive the error as the operation's result. This does not close their connections.
     pub fn close_all_with_error(&self, errors: Vec<GraphQLError>) {
         let item = SubscriptionEvent::Error {
             errors,

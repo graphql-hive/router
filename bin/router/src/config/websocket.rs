@@ -64,8 +64,8 @@ pub struct WebSocketConfig {
     ///
     /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
     /// (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the
-    /// protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`. The router sends `1001` on
-    /// graceful shutdown regardless of this setting.
+    /// protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`. The router
+    /// sends `1001` on graceful shutdown regardless of this setting.
     ///
     /// Failures a new connection runs into again, like a `400` or an `error` message from the
     /// subgraph, are still sent as the result. The close reason names the failure's error code.
@@ -78,7 +78,8 @@ pub struct WebSocketConfig {
     /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
     /// returned, makes clients reconnect every few seconds for as long as it lasts.
     ///
-    /// By default, failures are sent as the operation's result and the connection stays open.
+    /// By default, when an operation fails, the router sends the error as its result and
+    /// keeps the connection open.
     #[serde(default)]
     pub close_on_retryable_error: bool,
 

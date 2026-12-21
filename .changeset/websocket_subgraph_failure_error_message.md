@@ -12,13 +12,10 @@ The router now sends these failures as the operation's `error` message, as the [
 {"type":"error","id":"1","payload":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}
 ```
 
-The protocol sends nothing after an `error` message, so the router no longer sends `complete` after one. Before, it did so when a supergraph reload or shutdown ended a subscription.
+The protocol sends nothing after an `error` message, so the router no longer sends `complete` after one. Before, it did so when a supergraph reload ended a subscription.
 
-GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. For SSE and multipart clients, a subgraph's own `error` message now arrives as `{"errors":[...]}` instead of `{"data":null,"errors":[...]}`. Other SSE and multipart responses and HTTP callback responses are unchanged.
+GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. For SSE and multipart clients, a subgraph's own `error` message now arrives as `{"errors":[...]}` instead of `{"data":null,"errors":[...]}`. Other SSE, multipart and HTTP callback payloads keep their previous format.
+
+A full subscription buffer no longer drops the error that ends a subscription, including when an HTTP callback completes with errors.
 
 When a subscription fails after it started, the router now records it as ended with reason `error` on every transport, and no longer counts the failure as a message sent to the client. Before, it recorded such a failure as `completed` and counted it as a sent message.
-
-## Breaking changes for Rust API users
-
-- `subscription_buffer::drain_into` and `subscription_buffer::buffered` now stop at the first `Err` and wait for room to forward it instead of dropping it when the buffer is full.
-- The stream returned by `WsClient::subscribe` ends with `Err(WsClientError::Operation(errors))` when the server sends an `error` message, instead of a response carrying the errors. `WsClientError` has the new `Operation` variant.
