@@ -728,7 +728,7 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
     let mut errors = errors;
     let mut patches = None;
     if !callbacks.is_empty() {
-        // plugins get the run itself, an empty one stands in until they give it back
+        // The plugins get the run itself. An empty one stands in until they give it back.
         let taken = std::mem::replace(run, run.empty_placeholder());
         let EndHooksRun {
             run: taken,
@@ -804,7 +804,7 @@ fn run_end_hooks<'exec>(
     for callback in callbacks {
         let result = callback(payload);
         payload = result.payload;
-        // errors a plugin set with a null go in the list the next one reads
+        // Errors that a plugin attached to a null go into the list the next plugin reads.
         let data_errors = payload.data.take_errors();
         payload.errors.extend(data_errors);
         if let EndControlFlow::EndWithResponse(response) = result.control_flow {
@@ -997,7 +997,7 @@ fn finish_with_plugins<'exec>(
 
     let (mut errors, status_code) = plugin_errors(state, errors);
     mask_errors(masking, &mut errors);
-    // the errors and extensions as the writer writes them
+    // The run gets the final errors and extensions, the way the writer writes them.
     set_run_errors(&mut executed.run, &errors);
     executed.extensions = members_with_plan(extensions, query_plan);
     let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink, &record);

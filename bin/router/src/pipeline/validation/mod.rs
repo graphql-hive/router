@@ -221,9 +221,8 @@ pub async fn validate_operation_with_cache(
     .await
 }
 
-/// `fast`'s errors, the same ones graphql-tools gives. `None` when it can't run here: no
-/// fast schema (plugins are registered), an option it doesn't do, or a document only
-/// graphql-tools' parser takes.
+/// Validates `doc` against the supergraph's validation schema with the configured limits.
+/// The errors are the ones graphql-tools gives, in the router's error type.
 fn fast_validation(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,

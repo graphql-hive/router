@@ -237,7 +237,8 @@ fn summarize(
         .flatten()
         .and_then(|extracted| match Parsed::new(extracted.text.into()) {
             Ok(parsed) => Some((parsed, extracted.arguments)),
-            // our own rewrite is broken: plan what the client sent, it still works
+            // The router's own rewrite produced text that doesn't parse. That's a bug, but
+            // the client's text still plans and runs, so it falls back to that.
             Err(_) => {
                 tracing::error!(text = %parsed.text(), "arguments_to_variables wrote text that doesn't parse");
                 None

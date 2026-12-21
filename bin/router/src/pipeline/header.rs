@@ -355,6 +355,171 @@ impl RequestAccepts for HttpRequest {
     }
 }
 
+/// A response type we can send: its type, subtype and the parameters that set it apart.
+#[derive(Clone, Copy)]
+struct Representation {
+    ty: &'static str,
+    subtype: &'static str,
+    params: &'static [(&'static str, &'static str)],
+}
+
+impl Representation {
+    const fn new(
+        ty: &'static str,
+        subtype: &'static str,
+        params: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        Self {
+            ty,
+            subtype,
+            params,
+        }
+    }
+}
+
+const JSON: Representation = Representation::new("application", "json", &[]);
+const GRAPHQL_RESPONSE_JSON: Representation =
+    Representation::new("application", "graphql-response+json", &[]);
+const SSE: Representation = Representation::new("text", "event-stream", &[]);
+const APOLLO_MULTIPART: Representation =
+    Representation::new("multipart", "mixed", &[("subscriptionSpec", "1.0")]);
+const INCREMENTAL_SPEC: Representation =
+    Representation::new("multipart", "mixed", &[("incrementalSpec", "v0.2")]);
+const INCREMENTAL_LEGACY: Representation =
+    Representation::new("multipart", "mixed", &[("deferSpec", "20220824")]);
+
+/// How much the client wants a type, see [`quality`].
+#[derive(Debug, Clone, Copy)]
+struct Quality {
+    q: f32,
+    /// Where the entry that decided it is in the parsed `Accept`, ties go to the earlier one.
+    entry: usize,
+    /// That entry names one of the type's parameters, like a `@defer` version.
+    named: bool,
+}
+
+/// The `q` the client gives `representation`, RFC 9110 §12.5.1: the most specific entry that
+/// matches it decides, a more specific `q=0` turns it off whatever `*/*` says. An entry matches
+/// when its type and subtype do, `*` matching any, and each of its parameters is one the type has.
+/// Names are case-insensitive, `q`, `boundary` and `charset` aren't compared. `None` when no
+/// entry matches or the one that decides says `q=0`.
+fn quality(accept: &Accept, representation: Representation) -> Option<Quality> {
+    let mut best: Option<(Specificity, Quality)> = None;
+    for (entry, media_type) in accept.media_types().enumerate() {
+        let Some((specificity, quality)) =
+            entry_quality(&media_type.to_ref(), entry, representation)
+        else {
+            continue;
+        };
+        // the parsed entries are sorted, so the first of equal specificity is the client's first
+        if best.is_some_and(|(most, _)| specificity <= most) {
+            continue;
+        }
+        best = Some((specificity, quality));
+    }
+    best.map(|(_, quality)| quality)
+        .filter(|quality| quality.q > 0.0)
+}
+
+/// How specific an entry is: a concrete type, a concrete subtype, how many parameters it compares.
+type Specificity = (bool, bool, usize);
+
+/// What the `entry`th entry of `Accept` says about `representation`, `None` when it doesn't match.
+fn entry_quality(
+    media_type: &MediaType,
+    entry: usize,
+    representation: Representation,
+) -> Option<(Specificity, Quality)> {
+    let Representation {
+        ty,
+        subtype,
+        params,
+    } = representation;
+    let entry_ty = media_type.ty.as_str();
+    let entry_subty = media_type.subty.as_str();
+    if entry_ty != "*" && !entry_ty.eq_ignore_ascii_case(ty) {
+        return None;
+    }
+    if entry_subty != "*" && !same_subtype(entry_subty, media_type.suffix.as_ref(), subtype) {
+        return None;
+    }
+    let mut q = 1.0;
+    let mut compared = 0;
+    for (name, value) in media_type.params.iter() {
+        let name = name.as_str();
+        let value = value.unquoted_str();
+        if name.eq_ignore_ascii_case("q") {
+            q = value.parse::<f32>().unwrap_or(1.0);
+            continue;
+        }
+        if name.eq_ignore_ascii_case("boundary") || name.eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let has_it = params.iter().any(|(own_name, own_value)| {
+            own_name.eq_ignore_ascii_case(name) && own_value.eq_ignore_ascii_case(&value)
+        });
+        if !has_it {
+            return None;
+        }
+        compared += 1;
+    }
+    let specificity = (entry_ty != "*", entry_subty != "*", compared);
+    let quality = Quality {
+        q,
+        entry,
+        named: compared > 0,
+    };
+    Some((specificity, quality))
+}
+
+/// Whether `subty` and `suffix`, how `graphql-response+json` is parsed, spell `full`, without
+/// building the string: it runs for every entry of every request.
+fn same_subtype(subty: &str, suffix: Option<&Name<'_>>, full: &str) -> bool {
+    match suffix {
+        None => subty.eq_ignore_ascii_case(full),
+        Some(suffix) => full.split_once('+').is_some_and(|(own_subty, own_suffix)| {
+            own_subty.eq_ignore_ascii_case(subty)
+                && own_suffix.eq_ignore_ascii_case(suffix.as_str())
+        }),
+    }
+}
+
+/// The candidate the client wants most, the earlier entry on a tie, then the earlier candidate.
+fn best<T>(candidates: impl IntoIterator<Item = (T, Option<Quality>)>) -> Option<T> {
+    let mut best: Option<(T, Quality)> = None;
+    for (candidate, quality) in candidates {
+        let Some(quality) = quality else { continue };
+        if best.as_ref().is_some_and(|(_, most)| !quality.beats(most)) {
+            continue;
+        }
+        best = Some((candidate, quality));
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+impl Quality {
+    /// Wanted more: a higher `q`, or the same from an earlier entry.
+    fn beats(&self, other: &Quality) -> bool {
+        self.q > other.q || (self.q == other.q && self.entry < other.entry)
+    }
+}
+
+/// The `@defer` format `multipart/mixed` goes out in, with how much the client wants it: the
+/// current one (`incrementalSpec=v0.2`) or the legacy one (`deferSpec=20220824`), whichever the
+/// client wants more, the current one on a tie of the same entry. A plain `multipart/mixed` takes
+/// both, a version with `q=0` turns off that one only. The format is named only when the client
+/// named it, or for the legacy one, which goes out labeled. `None` when the client takes neither.
+fn incremental_delivery(accept: &Accept) -> Option<(Option<IncrementalFormat>, Quality)> {
+    let current =
+        quality(accept, INCREMENTAL_SPEC).map(|q| (q.named.then_some(IncrementalFormat::Spec), q));
+    let legacy = quality(accept, INCREMENTAL_LEGACY).map(|q| (Some(IncrementalFormat::Legacy), q));
+    match (current, legacy) {
+        (Some(current), Some(legacy)) if legacy.1.beats(&current.1) => Some(legacy),
+        (Some(current), _) => Some(current),
+        (None, legacy) => legacy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ntex::web::test::TestRequest;
@@ -679,148 +844,6 @@ mod tests {
             .expect("unable to parse accept header");
         assert_eq!(agreed, ResponseMode::Laboratory);
     }
-}
-
-/// A response type we can send: its type, subtype and the parameters that set it apart.
-type Representation = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
-
-const JSON: Representation = ("application", "json", &[]);
-const GRAPHQL_RESPONSE_JSON: Representation = ("application", "graphql-response+json", &[]);
-const SSE: Representation = ("text", "event-stream", &[]);
-const APOLLO_MULTIPART: Representation = ("multipart", "mixed", &[("subscriptionSpec", "1.0")]);
-const INCREMENTAL_SPEC: Representation = ("multipart", "mixed", &[("incrementalSpec", "v0.2")]);
-const INCREMENTAL_LEGACY: Representation = ("multipart", "mixed", &[("deferSpec", "20220824")]);
-
-/// How much the client wants a type, see [`quality`].
-#[derive(Debug, Clone, Copy)]
-struct Quality {
-    q: f32,
-    /// Where the entry that decided it is in the parsed `Accept`, ties go to the earlier one.
-    entry: usize,
-    /// That entry names one of the type's parameters, like a `@defer` version.
-    named: bool,
-}
-
-/// The `q` the client gives `representation`, RFC 9110 §12.5.1: the most specific entry that
-/// matches it decides, a more specific `q=0` turns it off whatever `*/*` says. An entry matches
-/// when its type and subtype do, `*` matching any, and each of its parameters is one the type has.
-/// Names are case-insensitive, `q`, `boundary` and `charset` aren't compared. `None` when no
-/// entry matches or the one that decides says `q=0`.
-fn quality(accept: &Accept, representation: Representation) -> Option<Quality> {
-    let mut best: Option<(Specificity, Quality)> = None;
-    for (entry, media_type) in accept.media_types().enumerate() {
-        let Some((specificity, quality)) =
-            entry_quality(&media_type.to_ref(), entry, representation)
-        else {
-            continue;
-        };
-        // the parsed entries are sorted, so the first of equal specificity is the client's first
-        if best.is_some_and(|(most, _)| specificity <= most) {
-            continue;
-        }
-        best = Some((specificity, quality));
-    }
-    best.map(|(_, quality)| quality)
-        .filter(|quality| quality.q > 0.0)
-}
-
-/// How specific an entry is: a concrete type, a concrete subtype, how many parameters it compares.
-type Specificity = (bool, bool, usize);
-
-/// What the `entry`th entry of `Accept` says about `representation`, `None` when it doesn't match.
-fn entry_quality(
-    media_type: &MediaType,
-    entry: usize,
-    (ty, subty, params): Representation,
-) -> Option<(Specificity, Quality)> {
-    let entry_ty = media_type.ty.as_str();
-    let entry_subty = media_type.subty.as_str();
-    if entry_ty != "*" && !entry_ty.eq_ignore_ascii_case(ty) {
-        return None;
-    }
-    if entry_subty != "*" && !same_subtype(entry_subty, media_type.suffix.as_ref(), subty) {
-        return None;
-    }
-    let mut q = 1.0;
-    let mut compared = 0;
-    for (name, value) in media_type.params.iter() {
-        let name = name.as_str();
-        let value = value.unquoted_str();
-        if name.eq_ignore_ascii_case("q") {
-            q = value.parse::<f32>().unwrap_or(1.0);
-            continue;
-        }
-        if name.eq_ignore_ascii_case("boundary") || name.eq_ignore_ascii_case("charset") {
-            continue;
-        }
-        let has_it = params.iter().any(|(own_name, own_value)| {
-            own_name.eq_ignore_ascii_case(name) && own_value.eq_ignore_ascii_case(&value)
-        });
-        if !has_it {
-            return None;
-        }
-        compared += 1;
-    }
-    let specificity = (entry_ty != "*", entry_subty != "*", compared);
-    let quality = Quality {
-        q,
-        entry,
-        named: compared > 0,
-    };
-    Some((specificity, quality))
-}
-
-/// Whether `subty` and `suffix`, how `graphql-response+json` is parsed, spell `full`, without
-/// building the string: it runs for every entry of every request.
-fn same_subtype(subty: &str, suffix: Option<&Name<'_>>, full: &str) -> bool {
-    match suffix {
-        None => subty.eq_ignore_ascii_case(full),
-        Some(suffix) => full.split_once('+').is_some_and(|(own_subty, own_suffix)| {
-            own_subty.eq_ignore_ascii_case(subty)
-                && own_suffix.eq_ignore_ascii_case(suffix.as_str())
-        }),
-    }
-}
-
-/// The candidate the client wants most, the earlier entry on a tie, then the earlier candidate.
-fn best<T>(candidates: impl IntoIterator<Item = (T, Option<Quality>)>) -> Option<T> {
-    let mut best: Option<(T, Quality)> = None;
-    for (candidate, quality) in candidates {
-        let Some(quality) = quality else { continue };
-        if best.as_ref().is_some_and(|(_, most)| !quality.beats(most)) {
-            continue;
-        }
-        best = Some((candidate, quality));
-    }
-    best.map(|(candidate, _)| candidate)
-}
-
-impl Quality {
-    /// Wanted more: a higher `q`, or the same from an earlier entry.
-    fn beats(&self, other: &Quality) -> bool {
-        self.q > other.q || (self.q == other.q && self.entry < other.entry)
-    }
-}
-
-/// The `@defer` format `multipart/mixed` goes out in, with how much the client wants it: the
-/// current one (`incrementalSpec=v0.2`) or the legacy one (`deferSpec=20220824`), whichever the
-/// client wants more, the current one on a tie of the same entry. A plain `multipart/mixed` takes
-/// both, a version with `q=0` turns off that one only. The format is named only when the client
-/// named it, or for the legacy one, which goes out labeled. `None` when the client takes neither.
-fn incremental_delivery(accept: &Accept) -> Option<(Option<IncrementalFormat>, Quality)> {
-    let current =
-        quality(accept, INCREMENTAL_SPEC).map(|q| (q.named.then_some(IncrementalFormat::Spec), q));
-    let legacy = quality(accept, INCREMENTAL_LEGACY).map(|q| (Some(IncrementalFormat::Legacy), q));
-    best(
-        [current, legacy]
-            .into_iter()
-            .flatten()
-            .map(|(format, q)| ((format, q), Some(q))),
-    )
 }
 
 #[cfg(test)]

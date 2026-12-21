@@ -160,8 +160,8 @@ pub(crate) async fn execute_operation<'exec>(
     };
 
     summary::record(|s| {
-        s.set_operation_name(parser_payload.operation_name.as_deref());
-        s.set_operation_type(parser_payload.operation_type.as_str());
+        s.set_operation_name(parser_payload.first_operation_name.as_deref());
+        s.set_operation_type(parser_payload.first_operation_type.as_str());
         s.set_operation_hash(Some(parser_payload.hive_operation_hash.as_str()));
     });
 
@@ -189,8 +189,8 @@ pub(crate) async fn execute_operation<'exec>(
 
     request_context.update(|ctx| {
         ctx.operation.update(
-            parser_payload.operation_name.clone(),
-            Some(parser_payload.operation_type.clone()),
+            parser_payload.first_operation_name.clone(),
+            Some(parser_payload.first_operation_type.clone()),
         );
 
         // Set initial state for progressive overrides in request context
@@ -254,8 +254,8 @@ pub(crate) async fn execute_operation<'exec>(
 
             request_context.update(|ctx| {
                 ctx.operation.update(
-                    parser_payload.operation_name.clone(),
-                    Some(parser_payload.operation_type.clone()),
+                    parser_payload.first_operation_name.clone(),
+                    Some(parser_payload.first_operation_type.clone()),
                 );
             })?;
         }
@@ -275,9 +275,12 @@ pub(crate) async fn execute_operation<'exec>(
         Some(normalize_payload.operation_identity.operation_type.as_str()),
     );
 
-    // Update the request context if the operation name or type has changed
-    if parser_payload.operation_name.as_ref() != normalize_payload.operation_identity.name.as_ref()
-        || parser_payload.operation_type != normalize_payload.operation_identity.operation_type
+    // The parser recorded the document's first operation. Normalization picked the requested
+    // one, so the request context switches to it when they differ.
+    if parser_payload.first_operation_name.as_ref()
+        != normalize_payload.operation_identity.name.as_ref()
+        || parser_payload.first_operation_type
+            != normalize_payload.operation_identity.operation_type
     {
         request_context.update(|ctx| {
             ctx.operation.update(
@@ -315,8 +318,8 @@ pub(crate) async fn execute_operation<'exec>(
     // ends. the parsed operation kind is used instead of the `Accept` header
     // because clients like urql advertise streaming support on every
     // operation, and regular queries must not count toward the limit.
-    // TODO: SharedRouterResponse::Stream should be used for long-lived connection count
-    // once we add support for things like @stream and @defer
+    // A deferred response streams too, but it doesn't count: it ends once its last part is
+    // sent.
     let long_lived_client_guard = if is_subscription && matches!(transport, Transport::Http { .. })
     {
         match try_reserve_long_lived_client(shared_state) {

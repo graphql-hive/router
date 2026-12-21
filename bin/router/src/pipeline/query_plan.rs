@@ -59,7 +59,7 @@ pub async fn plan_operation_with_cache<'p>(
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
-    // what the plugins' `on_query_plan` reads, when there are plugins
+    // The operation the plugins' `on_query_plan` hooks read. It's `None` without plugins.
     operation: Option<crate::executor::operation_view::OperationView<'_>>,
 ) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();

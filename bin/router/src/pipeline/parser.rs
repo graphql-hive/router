@@ -35,8 +35,11 @@ pub struct GraphQLParserPayload {
     /// The client's text parsed, what every later stage reads the operation from
     pub parsed: Arc<Parsed>,
     pub minified_document: Arc<String>,
-    pub operation_name: Option<String>,
-    pub operation_type: OperationKind,
+    /// The name of the document's first operation, which isn't always the one that runs. Spans
+    /// and the summary use it until normalization picks the requested operation.
+    pub first_operation_name: Option<String>,
+    /// The kind of the document's first operation, see `first_operation_name`
+    pub first_operation_type: OperationKind,
     pub cache_key: u64,
     pub cache_key_string: String,
     pub hive_operation_hash: Arc<String>,
@@ -45,8 +48,8 @@ pub struct GraphQLParserPayload {
 impl<'a> From<&'a GraphQLParserPayload> for GraphQLSpanOperationIdentity<'a> {
     fn from(op_id: &'a GraphQLParserPayload) -> Self {
         GraphQLSpanOperationIdentity {
-            name: op_id.operation_name.as_deref(),
-            operation_type: op_id.operation_type.as_str(),
+            name: op_id.first_operation_name.as_deref(),
+            operation_type: op_id.first_operation_type.as_str(),
             client_document_hash: &op_id.cache_key_string,
         }
     }
@@ -170,18 +173,18 @@ pub async fn parse_operation_with_cache(
         let cache_key_string = cache_key.to_string();
 
         let first = parsed.doc().ops.first();
-        let operation_type = match first.map(|op| op.kind) {
+        let first_operation_type = match first.map(|op| op.kind) {
             Some(OpKind::Mutation) => OperationKind::Mutation,
             Some(OpKind::Subscription) => OperationKind::Subscription,
             _ => OperationKind::Query,
         };
-        let operation_name = first.and_then(|op| op.name).map(str::to_string);
+        let first_operation_name = first.and_then(|op| op.name).map(str::to_string);
 
         let payload = GraphQLParserPayload {
             parsed,
             minified_document: parse_cache_item.document_minified_string,
-            operation_name,
-            operation_type,
+            first_operation_name,
+            first_operation_type,
             cache_key,
             cache_key_string,
             hive_operation_hash: parse_cache_item.hive_operation_hash.clone(),
