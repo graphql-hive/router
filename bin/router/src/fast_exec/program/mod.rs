@@ -388,10 +388,12 @@ impl CtxReq {
         }
         s.push('(');
         s.push_str(&self.shared);
+        let mut first = self.shared.is_empty();
         for w in 0..n {
-            if !s.ends_with('(') {
+            if !first {
                 s.push(',');
             }
+            first = false;
             push_wave(&mut s, &self.defs, w);
         }
         s.push_str("){");

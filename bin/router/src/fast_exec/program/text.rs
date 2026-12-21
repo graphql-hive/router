@@ -2,11 +2,14 @@
 
 use super::*;
 
+/// Appends `tpl` with the wave number `w` where it has `\u{1}`
 pub(super) fn push_wave(s: &mut String, tpl: &str, w: usize) {
     let mut parts = tpl.split('\u{1}');
     s.push_str(parts.next().unwrap_or(""));
+    let mut digits = itoa::Buffer::new();
+    let w = digits.format(w);
     for part in parts {
-        s.push_str(&w.to_string());
+        s.push_str(w);
         s.push_str(part);
     }
 }
