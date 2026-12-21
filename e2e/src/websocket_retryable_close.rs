@@ -7,7 +7,7 @@ mod websocket_retryable_close_e2e_tests {
     use tempfile::NamedTempFile;
 
     use crate::testkit::{
-        get_available_port, some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
+        non_listening_socket, some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
         websocket::{RawFrame, RawWebSocketClient},
         websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         ResponseLike, Started, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY as QUERY,
@@ -249,7 +249,8 @@ mod websocket_retryable_close_e2e_tests {
 
     #[ntex::test]
     async fn closes_with_4503_when_the_subgraph_cannot_be_reached() {
-        let router = router_for(format!("http://127.0.0.1:{}", get_available_port()), true).await;
+        let (socket, _listener) = non_listening_socket();
+        let router = router_for(format!("http://{}", socket.local_addr().unwrap()), true).await;
 
         assert_eq!(
             subscribe(&router).await,

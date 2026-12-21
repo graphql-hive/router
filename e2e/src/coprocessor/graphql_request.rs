@@ -650,7 +650,7 @@ mod websocket {
     };
 
     use crate::testkit::{
-        get_available_port,
+        non_listening_socket,
         websocket::{subscribe_expect_error, RawWebSocketClient},
     };
 
@@ -966,7 +966,8 @@ mod websocket {
     #[ntex::test]
     async fn websocket_operation_closes_when_the_coprocessor_is_unreachable() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let unreachable = format!("http://127.0.0.1:{}/coprocessor", get_available_port());
+        let (socket, _listener) = non_listening_socket();
+        let unreachable = format!("http://{}/coprocessor", socket.local_addr().unwrap());
         let router = router_closing_on_retryable_errors(&subgraphs, &unreachable, "request").await;
 
         let mut client = RawWebSocketClient::connect(&router).await;

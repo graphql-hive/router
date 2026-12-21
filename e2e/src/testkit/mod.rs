@@ -27,7 +27,7 @@ use std::{
     future::Future,
     io::Write,
     marker::PhantomData,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -64,6 +64,17 @@ pub fn get_available_port() -> u16 {
         .local_addr()
         .expect("failed to get local address")
         .port()
+}
+
+/// Reserves the client port of a loopback connection. New connections to the client's local
+/// address are refused. Keep both sockets alive while testing that address.
+pub fn non_listening_socket() -> (TcpStream, TcpListener) {
+    // on macos a bound but unconnected socket times out instead of refusing connections
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket =
+        TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(5))
+            .unwrap();
+    (socket, listener)
 }
 
 /// Creates a Some(http::HeaderMap) from a list of key-value pairs, for use in test requests.
