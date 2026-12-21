@@ -262,6 +262,44 @@ mod websocket_retryable_close_e2e_tests {
         );
     }
 
+    #[ntex::test]
+    async fn subgraph_error_ends_only_the_operation_even_when_retryable_close_is_on() {
+        let errors = r#"[{"message":"invalid input"},{"message":"private","extensions":{"code":"DENIED","service":"reviews"}}]"#;
+        let masked = r#"[{"message":"invalid input"},{"message":"Unexpected error","extensions":{"code":"DENIED","service":"reviews"}}]"#;
+        for reuse_connections in [true, false] {
+            let subgraph = MockWebSocketSubgraph::builder()
+                .events(1, StreamEnd::Error(errors))
+                .start()
+                .await;
+            let config = format!(
+                r#"{}
+                subgraph_buffer_capacity: 1
+            traffic_shaping:
+                all:
+                    websocket:
+                        reuse_connections: {reuse_connections}
+                "#,
+                config(true, "supergraph.graphql").trim_end()
+            );
+            let router = router_with_config(subgraph.url(), config).await;
+
+            assert_eq!(
+                subscribe(&router).await,
+                [
+                    next_with_id(1),
+                    text(&format!(
+                        r#"{{"type":"error","id":"1","payload":{masked}}}"#
+                    ))
+                ]
+            );
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains(&format!(r#"{{"errors":{masked}}}"#)),
+                "{body}"
+            );
+        }
+    }
+
     // subgraph connections lost mid-stream
 
     #[ntex::test]

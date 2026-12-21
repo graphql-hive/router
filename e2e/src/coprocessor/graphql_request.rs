@@ -645,7 +645,8 @@ async fn condition_check() {
 mod websocket {
     use futures::StreamExt;
     use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+        graphql_transport_ws::SubscribePayload,
+        websocket_client::{WsClient, WsClientError},
     };
 
     use crate::testkit::{get_available_port, websocket::RawWebSocketClient};
@@ -877,11 +878,11 @@ mod websocket {
                     None,
                 )
                 .await
-                .expect("Failed to subscribe")
-                .map(|response| response.expect("WebSocket response failed"));
+                .expect("Failed to subscribe");
 
-            let response = stream.next().await.expect("Expected a response");
-            let errors = response.errors.expect("Expected GraphQL errors");
+            let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
+                panic!("expected a WebSocket operation error");
+            };
             assert_eq!(errors[0].extensions.code.as_deref(), Some("UNAUTHORIZED"));
             assert_eq!(
                 errors[0].message,

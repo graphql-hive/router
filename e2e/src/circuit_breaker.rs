@@ -16,7 +16,7 @@ mod circuit_breaker_e2e_tests {
     use crate::testkit::{
         otel::{CollectedSpan, OtlpCollector},
         some_header_map,
-        websocket_subgraph::{InitReply, MockWebSocketSubgraph},
+        websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
     };
 
@@ -2761,6 +2761,23 @@ mod circuit_breaker_e2e_tests {
             .build()
             .start()
             .await
+    }
+
+    #[ntex::test]
+    async fn websocket_subscription_operation_errors_do_not_open_the_breaker() {
+        let subgraph = MockWebSocketSubgraph::builder()
+            .events(0, StreamEnd::Error(r#"[{"message":"invalid operation"}]"#))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        for _ in 0..6 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains(r#"{"errors":[{"message":"invalid operation"}]}"#),
+                "{body}"
+            );
+        }
     }
 
     /// A subgraph refusing the router's credentials with `4403` says nothing about its health,

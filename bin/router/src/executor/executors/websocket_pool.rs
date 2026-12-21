@@ -29,6 +29,7 @@ use crate::executor::{
         error::SubgraphExecutorError,
         graphql_transport_ws::SubscribePayload,
         subscription_buffer::drain_into,
+        websocket::single_response,
         websocket_client::{self, WsClient, WsClientError},
     },
     plugin_context::PluginRequestState,
@@ -527,9 +528,7 @@ impl SubgraphExecutor for PooledWebSocketExecutor {
             );
         let operation = async {
             let mut responses = self.submit(execution_request, 1).await?;
-            responses.recv().await.ok_or_else(|| {
-                SubgraphExecutorError::WebSocketStreamClosedEmpty(self.endpoint.to_string())
-            })?
+            single_response(responses.recv().await, self.endpoint())
         };
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, operation).await?,

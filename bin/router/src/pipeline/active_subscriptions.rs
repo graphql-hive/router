@@ -35,7 +35,7 @@ impl From<SubscriptionItem> for SubscriptionEvent {
         match item {
             SubscriptionItem::Event(data) => Self::Raw(data.into()),
             SubscriptionItem::Failure(failure) => Self::Error {
-                errors: vec![failure.error],
+                errors: failure.errors,
                 retryable_close: failure.retryable_close,
             },
         }
@@ -131,13 +131,17 @@ mod tests {
     #[test]
     fn a_failure_keeps_its_retryable_close() {
         let event = SubscriptionEvent::from(SubscriptionItem::Failure(SubscriptionFailure {
-            error: GraphQLError::from_message_and_code("failure", "SUBGRAPH_REQUEST_FAILURE"),
+            errors: vec![GraphQLError::from_message_and_code(
+                "failure",
+                "SUBGRAPH_REQUEST_FAILURE",
+            )],
             retryable_close: Some(RetryableClose::ServiceUnavailable),
         }));
         let SubscriptionEvent::Error {
             errors,
             retryable_close,
-        } = event else {
+        } = event
+        else {
             panic!("expected a terminal error, got {event:?}");
         };
         assert_eq!(retryable_close, Some(RetryableClose::ServiceUnavailable));

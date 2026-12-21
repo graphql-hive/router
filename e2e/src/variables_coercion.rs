@@ -4,7 +4,8 @@
 mod variables_coercion_e2e_tests {
     use futures::StreamExt;
     use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+        graphql_transport_ws::SubscribePayload,
+        websocket_client::{WsClient, WsClientError},
     };
     use ntex::http;
     use reqwest::StatusCode;
@@ -307,12 +308,9 @@ mod variables_coercion_e2e_tests {
             .await
             .expect("failed to subscribe");
 
-        let response = stream
-            .next()
-            .await
-            .expect("expected a response")
-            .expect("WebSocket response failed");
-        let errors = response.errors.expect("expected GraphQL errors");
+        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
+            panic!("expected a WebSocket operation error");
+        };
         assert_eq!(errors[0].message, MISSING_INT_MESSAGE);
         assert_eq!(errors[0].extensions.code.as_deref(), Some("BAD_USER_INPUT"));
         assert!(
@@ -346,12 +344,9 @@ mod variables_coercion_e2e_tests {
             .await
             .expect("failed to subscribe");
 
-        let response = stream
-            .next()
-            .await
-            .expect("expected a response")
-            .expect("WebSocket response failed");
-        let errors = response.errors.expect("expected GraphQL errors");
+        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
+            panic!("expected a WebSocket operation error");
+        };
         assert_eq!(
             errors[0].message,
             r#"Variable "$color" has invalid value: Value "PURPLE" does not exist in "Color" enum."#

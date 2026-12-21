@@ -16,7 +16,7 @@ use crate::telemetry::TelemetryContext;
 use crate::executor::executors::common::{SubgraphExecutionRequest, SubgraphExecutor};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::executors::subscription_buffer::drain_into;
-use crate::executor::executors::websocket_client::{self, WsClient};
+use crate::executor::executors::websocket_client::{self, WsClient, WsClientError};
 use crate::executor::executors::websocket_pool::{
     WebSocketConnectionId, WebSocketInit, WebSocketPool, WebSocketTarget,
 };
@@ -52,6 +52,22 @@ impl WsSubgraphExecutor {
             idle_timeout,
             reuse_connections,
         }
+    }
+}
+
+// for queries and mutations an operation error is the response, not a transport failure
+pub(super) fn single_response(
+    item: Option<Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+    endpoint: &http::Uri,
+) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+    match item {
+        Some(Err(SubgraphExecutorError::WebSocketClientFailure(
+            err @ WsClientError::Operation(_),
+        ))) => Ok(err.into()),
+        Some(response) => response,
+        None => Err(SubgraphExecutorError::WebSocketStreamClosedEmpty(
+            endpoint.to_string(),
+        )),
     }
 }
 
@@ -159,12 +175,10 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                     .subscribe(subscribe_payload, custom_scalar_paths)
                     .await?;
 
-                match stream.next().await {
-                    Some(response) => Ok(response?),
-                    None => Err(SubgraphExecutorError::WebSocketStreamClosedEmpty(
-                        endpoint.to_string(),
-                    )),
-                }
+                single_response(
+                    stream.next().await.map(|item| item.map_err(Into::into)),
+                    &endpoint,
+                )
             }
             .await;
 
@@ -321,5 +335,19 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                 yield item;
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_response_preserves_operation_errors() {
+        let error = WsClientError::Operation(vec!["first".into(), "second".into()]);
+        let response = single_response(Some(Err(error.into())), &http::Uri::default()).unwrap();
+        let errors = response.errors.unwrap();
+        assert_eq!(errors[0].message, "first");
+        assert_eq!(errors[1].message, "second");
     }
 }

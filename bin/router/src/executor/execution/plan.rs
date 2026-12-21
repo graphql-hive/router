@@ -62,7 +62,10 @@ use crate::executor::{
         rewrites::FetchRewriteExt,
     },
     execution_context::ExecutionContext,
-    executors::{common::SubgraphExecutionRequest, map::SubgraphExecutorMap},
+    executors::{
+        common::SubgraphExecutionRequest, error::SubgraphExecutorError, map::SubgraphExecutorMap,
+        websocket_client::WsClientError,
+    },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
         plan::HeaderRulesPlan,
@@ -203,8 +206,8 @@ pub enum SubscriptionItem {
 /// The masked failure that ends a subscription. The transport chooses how to send it.
 #[derive(Clone, Debug)]
 pub struct SubscriptionFailure {
-    /// The failure as the client sees it, after error masking.
-    pub error: GraphQLError,
+    /// The errors as the client sees them, after error masking.
+    pub errors: Vec<GraphQLError>,
     /// How to close a WebSocket client instead, when a new connection can fix the failure.
     pub retryable_close: Option<RetryableClose>,
 }
@@ -212,7 +215,7 @@ pub struct SubscriptionFailure {
 impl SubscriptionFailure {
     fn new(err: &PlanExecutionError, error_masking_runtime: &Option<ErrorMaskingRuntime>) -> Self {
         Self {
-            error: masked_error(err.into(), error_masking_runtime),
+            errors: vec![masked_error(err.into(), error_masking_runtime)],
             retryable_close: err.retryable_close(),
         }
     }
@@ -442,6 +445,21 @@ pub async fn execute_query_plan<'exec>(
 
         let body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
+                let mut initial_errors = opts.initial_errors.clone();
+                if let Err(SubgraphExecutorError::WebSocketClientFailure(
+                    WsClientError::Operation(errors),
+                )) = stream_result {
+                    // like errors in a next payload, these already carry their own extensions
+                    initial_errors.extend(errors);
+                    let (errors, _) = errors_for_client(
+                        None, error_masking_runtime.as_ref().as_ref(), initial_errors,
+                    );
+                    yield SubscriptionItem::Failure(SubscriptionFailure {
+                        errors,
+                        retryable_close: None,
+                    });
+                    return;
+                }
                 let response = match stream_result.with_plan_context(LazyPlanContext {
                                 subgraph_name: || Some(subgraph_name.to_string()),
                                 affected_path: || None,
@@ -471,7 +489,6 @@ pub async fn execute_query_plan<'exec>(
                         return;
                     }
                 };
-                let mut initial_errors = opts.initial_errors.clone();
                 if let Some(new_errors) = response.errors {
                     initial_errors.extend(new_errors);
                 }

@@ -41,6 +41,8 @@ pub enum InitReply {
 pub enum StreamEnd {
     /// Sends `complete`.
     Complete,
+    /// Sends `error` with this JSON array of GraphQL errors.
+    Error(&'static str),
     /// Closes the connection with this close code.
     Close(u16),
     /// Keeps the subscription open without sending anything more.
@@ -235,6 +237,14 @@ async fn serve(mut socket: WebSocket, state: MockState) {
                     StreamEnd::Complete => {
                         open.remove();
                         send(&mut socket, format!(r#"{{"type":"complete","id":"{id}"}}"#)).await
+                    }
+                    StreamEnd::Error(payload) => {
+                        open.remove();
+                        send(
+                            &mut socket,
+                            format!(r#"{{"type":"error","id":"{id}","payload":{payload}}}"#),
+                        )
+                        .await;
                     }
                     StreamEnd::Close(code) => {
                         close(&mut socket, code).await;

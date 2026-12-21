@@ -65,6 +65,9 @@ pub enum WsClientError {
     ConnectionClosed(Option<u16>),
     #[error("Message dispatcher closed")]
     MessageDispatcherClosed,
+    /// The server ended this operation with a GraphQL `error` message.
+    #[error("WebSocket operation failed")]
+    Operation(Vec<GraphQLError>),
     #[error("Failed to deserialize payload")]
     FailedToDeserializePayload,
     #[error("Failed to send WebSocket message: {0}")]
@@ -100,6 +103,7 @@ impl WsClientError {
         match self {
             WsClientError::ConnectionClosed(_) => "WS_CONNECTION_CLOSED",
             WsClientError::MessageDispatcherClosed => "WS_MESSAGE_DISPATCHER_CLOSED",
+            WsClientError::Operation(_) => "WS_OPERATION_ERROR",
             WsClientError::FailedToDeserializePayload => "WS_FAILED_TO_DESERIALIZE_PAYLOAD",
             WsClientError::SendFailed(_) => "WS_SEND_FAILED",
             WsClientError::SubscriptionIdExhausted => "WS_SUBSCRIPTION_ID_EXHAUSTED",
@@ -110,10 +114,13 @@ impl WsClientError {
 impl From<WsClientError> for SubgraphResponse<'static> {
     fn from(err: WsClientError) -> Self {
         SubgraphResponse {
-            errors: Some(vec![GraphQLError::from_message_and_code(
-                err.to_string(),
-                err.error_code(),
-            )]),
+            errors: Some(match err {
+                WsClientError::Operation(errors) => errors,
+                err => vec![GraphQLError::from_message_and_code(
+                    err.to_string(),
+                    err.error_code(),
+                )],
+            }),
             ..Default::default()
         }
     }
@@ -361,7 +368,8 @@ impl WsClient<Initialized> {
     /// Execute a GraphQL operation (query, mutation, or subscription) over WebSocket.
     ///
     /// Returns a stream of responses. The stream completes when the server sends
-    /// a Complete message, or can be cancelled by dropping the stream.
+    /// `complete`, yields a final [`WsClientError::Operation`] on `error`, and can be
+    /// cancelled by dropping the stream.
     ///
     /// Multiple subscriptions can be active simultaneously on the same connection.
     pub async fn subscribe(
@@ -554,10 +562,9 @@ fn handle_text_frame(text: String, state: &WsStateRef) -> Option<ws::Message> {
         }
         ServerMessage::Error { id, payload } => {
             if let Some(subscription) = state.borrow_mut().subscriptions.remove(&id) {
-                let _ = subscription.sender.send(Ok(SubgraphResponse {
-                    errors: Some(payload),
-                    ..Default::default()
-                }));
+                let _ = subscription
+                    .sender
+                    .send(Err(WsClientError::Operation(payload)));
                 subscription.sender.close();
             }
             None

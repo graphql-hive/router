@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod enforcement_tests {
     use super::super::common::*;
+    use hive_router::executor::executors::websocket_client::WsClientError;
 
     #[ntex::test]
     async fn rejects_request_when_estimated_cost_exceeds_max() {
@@ -201,12 +202,10 @@ mod enforcement_tests {
         let mut stream = client
             .subscribe(subscribe_payload, None)
             .await
-            .expect("Failed to subscribe")
-            .map(|response| response.expect("WebSocket response failed"));
-        let first = stream.next().await.expect("Expected a rejection response");
-        let errors = first
-            .errors
-            .expect("Expected errors for over-budget subscription");
+            .expect("Failed to subscribe");
+        let Some(Err(WsClientError::Operation(errors))) = stream.next().await else {
+            panic!("expected an operation error for the over-budget subscription");
+        };
 
         assert_eq!(
             errors[0].extensions.code.as_deref(),

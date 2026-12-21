@@ -194,7 +194,9 @@ impl SubgraphExecutorError {
             | Self::CircuitBreakerCreationError(..)
             | Self::UnsupportedContentTypeError(_)
             | Self::WebSocketClientFailure(
-                WsClientError::FailedToDeserializePayload | WsClientError::SubscriptionIdExhausted,
+                WsClientError::Operation(_)
+                | WsClientError::FailedToDeserializePayload
+                | WsClientError::SubscriptionIdExhausted,
             )
             | Self::MultipartBoundaryParseFailure(_)
             | Self::HttpCallbackNoSingle
@@ -416,6 +418,9 @@ mod tests {
             SubgraphExecutorError::HttpCallbackNoSingle,
             SubgraphExecutorError::EmptyResponseBody("reviews".into(), Arc::default()),
             SubgraphExecutorError::WebSocketClientFailure(WsClientError::SubscriptionIdExhausted),
+            SubgraphExecutorError::WebSocketClientFailure(WsClientError::Operation(vec![
+                "invalid".into(),
+            ])),
         ] {
             assert_eq!(error.retryable_close(), None, "{error}");
         }
