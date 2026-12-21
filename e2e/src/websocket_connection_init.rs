@@ -242,8 +242,8 @@ mod websocket_connection_init_e2e_tests {
         }
     }
 
-    /// A hook that waits for `delayMs` or forever if omitted. Records `pending <id>` when
-    /// it starts and `dropped <id>` when the router drops it.
+    /// A hook that waits for a `waitFor` event, `delayMs`, or forever if neither is set.
+    /// Records `pending <id>` when it starts and `dropped <id>` when the router drops it.
     #[derive(Default)]
     struct PendingPlugin;
 
@@ -266,10 +266,17 @@ mod websocket_connection_init_e2e_tests {
             let id = connection_id(&payload);
             let _dropped = DropRecorder(id.clone());
             record(format!("pending {id}"));
-            if let Some(delay) = payload
+            let fields = payload
                 .connection_init_payload
                 .as_ref()
-                .and_then(|init| init.fields.get("delayMs"))
+                .map(|init| &init.fields);
+            if let Some(event) = fields
+                .and_then(|fields| fields.get("waitFor"))
+                .and_then(|event| event.as_str())
+            {
+                wait_for(event).await;
+            } else if let Some(delay) = fields
+                .and_then(|fields| fields.get("delayMs"))
                 .and_then(|delay| delay.as_u64())
             {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -832,6 +839,55 @@ traffic_shaping:
         wait_for("dropped empty-close").await;
         drop(client);
         wait_for("end empty-close acknowledged=false close=None").await;
+    }
+
+    #[ntex::test]
+    async fn shutdown_while_the_hook_runs_prevents_acknowledgement() {
+        let router = TestRouter::builder()
+            .with_real_http_server()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat: null
+                plugins:
+                    test_end_recorder:
+                        enabled: true
+                    test_pending:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<EndRecorderPlugin>()
+            .register_plugin::<PendingPlugin>()
+            .build()
+            .start_without_healthcheck()
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+            client
+                .send_init(Some(r#"{"id":"shutdown","waitFor":"going away"}"#))
+                .await;
+            wait_for("pending shutdown").await;
+            tokio::join!(router.real_serv().stop(), async {
+                let close = client.until_close().await;
+                assert_eq!(close.code, 1001);
+                assert!(close.texts.is_empty(), "{close:?}");
+                record("going away".into());
+                wait_for("dropped shutdown").await;
+                client.send(ws::Message::Close(None)).await;
+            });
+            assert!(
+                recorded(r#"end shutdown acknowledged=false close=Some((1001, "Going away"))"#),
+                "{:?}",
+                EVENTS.lock().unwrap()
+            );
+        })
+        .await
+        .expect("the router and the connection did not stop in time");
     }
 
     #[ntex::test]

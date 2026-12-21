@@ -127,7 +127,7 @@ struct WsConnectionService {
     conn_guard: RefCell<Option<ActiveClientConnectionGuard>>,
     /// The plugins' `on_websocket_connection_init` hooks, unset without plugins or when the
     /// subprotocol was refused.
-    init_hooks: OnceCell<ConnectionInitHooks>,
+    init_hooks: OnceCell<Rc<ConnectionInitHooks>>,
 }
 
 impl WsConnectionService {
@@ -221,7 +221,11 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 &self.plugin_context,
             ) {
                 self.init_hooks.get_or_init(|| {
-                    ConnectionInitHooks::new(plugins.clone(), context.clone(), timeout.deadline())
+                    Rc::new(ConnectionInitHooks::new(
+                        plugins.clone(),
+                        context.clone(),
+                        timeout.deadline(),
+                    ))
                 });
             }
 
@@ -230,6 +234,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 sink.clone(),
                 heartbeat_rx,
                 self.shared_state.clone(),
+                self.init_hooks.get().cloned(),
             ));
             rt::spawn(wait_for_handshake(
                 self.state.clone(),
@@ -266,7 +271,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 &self.ws_uri,
                 &self.ws_path,
                 &self.upgrade_headers,
-                self.init_hooks.get(),
+                self.init_hooks.get().map(Rc::as_ref),
             )
             .await),
             Err(FrameNotParsedToText::Message(msg)) => Ok(Some(msg)),
@@ -334,6 +339,7 @@ async fn watch_connection(
     sink: ws::WsSink,
     mut stop_rx: oneshot::Receiver<()>,
     shared_state: Arc<RouterSharedState>,
+    init_hooks: Option<Rc<ConnectionInitHooks>>,
 ) {
     let heartbeat = async {
         let Some(heartbeat) = shared_state.router_config.websocket.heartbeat else {
@@ -346,7 +352,11 @@ async fn watch_connection(
     let going_away = async {
         shared_state.server_shutdown.cancelled().await;
         debug!(target: targets::WEBSOCKET_SERVER, "router is stopping, closing websocket connection");
-        let _ = sink.send(CloseCode::GoingAway.into()).await;
+        if let Some(hooks) = &init_hooks {
+            hooks.send_close(&sink, CloseCode::GoingAway).await;
+        } else {
+            let _ = sink.send(CloseCode::GoingAway.into()).await;
+        }
     };
     // whichever ends first closes the connection, so it's closed once
     tokio::select! {

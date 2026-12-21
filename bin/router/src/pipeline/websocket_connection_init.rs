@@ -140,7 +140,7 @@ impl ConnectionInitHooks {
         }
     }
 
-    async fn send_close(&self, sink: &ws::WsSink, close: CloseCode) {
+    pub(super) async fn send_close(&self, sink: &ws::WsSink, close: CloseCode) {
         let message = ws::Message::from(close);
         let frame = match &message {
             ws::Message::Close(Some(reason)) => Some(CloseFrame::from_close_reason(reason)),
