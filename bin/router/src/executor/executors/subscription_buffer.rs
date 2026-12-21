@@ -93,6 +93,7 @@ pub async fn drain_into<S>(
                     break;
                 };
                 if item.is_err() {
+                    drop(source);
                     let _ = tx.send(item).await;
                     break;
                 }
@@ -163,13 +164,17 @@ mod tests {
 
     #[ntex::test]
     async fn full_buffer_drops_events_but_not_the_terminal_error() {
+        let (tx, source) = futures::channel::mpsc::unbounded();
+        for item in [
+            Ok(SubgraphResponse::default()),
+            Ok(SubgraphResponse::default()),
+            Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
+            Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
+        ] {
+            tx.unbounded_send(item).unwrap();
+        }
         let mut stream = buffered(
-            futures::stream::iter([
-                Ok(SubgraphResponse::default()),
-                Ok(SubgraphResponse::default()),
-                Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
-                Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
-            ]),
+            source,
             1,
             TelemetryContext::from_propagation_config(&Default::default(), &Default::default())
                 .into(),
@@ -178,6 +183,7 @@ mod tests {
             "ws://subgraph".into(),
         );
         assert!(matches!(stream.next().await, Some(Ok(_))));
+        assert!(tx.is_closed());
         assert!(matches!(
             stream.next().await,
             Some(Err(SubgraphExecutorError::WebSocketArbiterChannelClosed))
