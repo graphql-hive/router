@@ -2,12 +2,13 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, PoisonError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use http::{header::RETRY_AFTER, HeaderValue, Method, StatusCode};
@@ -69,6 +70,20 @@ use crate::{
 ///
 /// `Router` is cheap to clone. Call [`Router::shutdown`] to stop it gracefully. Dropping the
 /// last clone stops it too, without waiting.
+///
+/// The router also stops when that Tokio runtime does, as when `main` returns, and then
+/// without the graceful part: its telemetry isn't flushed and the plugins' `on_shutdown`
+/// doesn't run. The runtime's shutdown waits for the router's thread to stop, for
+/// `http.shutdown_timeout` at most, and that's for each router on the runtime. So call
+/// [`Router::shutdown`] before the runtime stops. A `Router` that outlives its runtime is shut
+/// down: it isn't ready, and [`Router::execute`] fails with [`ExecuteError::ShutDown`], from
+/// other runtimes too.
+///
+/// A router thread that's busy for longer than `http.shutdown_timeout` (blocked in a plugin,
+/// say) is left behind: the runtime stops without it. When the thread gets back to its work,
+/// what it polls next that uses a timer panics with `A Tokio 1.x context was found, but it is
+/// being shutdown`. The thread ends either way, but the panic is printed, and it aborts an
+/// application built with `panic = "abort"`.
 #[derive(Clone)]
 pub struct Router {
     inner: Arc<RouterInner>,
@@ -83,14 +98,32 @@ struct RouterInner {
     graphql_path: Path<Url>,
     /// [`RouterBuilder::spans`]
     spans: bool,
+    lifecycle: Arc<Lifecycle>,
+    /// Asks the router thread to shut down, with a sender for its acknowledgement. Dropped
+    /// with the last `Router`, which also tells the thread to shut down.
+    shutdown: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
+}
+
+/// What the `Router`s share with the router thread, and with the [`RuntimeWatch`].
+struct Lifecycle {
+    /// The router runs no more operations. Set by [`Router::shutdown`], and without it when
+    /// the router's Tokio runtime stops ([`RuntimeWatch`]) or its thread ends
+    /// ([`ShutDownWithTheThread`]): what the router relies on is gone then.
     shut_down: AtomicBool,
     /// Tracks the operations that are running, so shutdown can wait for them. Each one holds
     /// a read lock for as long as it runs. The router thread takes the write lock before it
     /// stops the router, and nothing else does.
-    in_flight: Arc<RwLock<()>>,
-    /// Asks the router thread to shut down, with a sender for its acknowledgement. Dropped
-    /// with the last `Router`, which also tells the thread to shut down.
-    shutdown: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
+    in_flight: RwLock<()>,
+}
+
+/// Held by the router thread, so the router is shut down when the thread ends, however it
+/// does: the runtime stopped under it, or it unwinds.
+struct ShutDownWithTheThread(Arc<Lifecycle>);
+
+impl Drop for ShutDownWithTheThread {
+    fn drop(&mut self) {
+        self.0.shut_down.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +162,9 @@ impl Router {
     /// before it keeps serving, and when there's none, the router stays not ready. That
     /// covers a supergraph that sends queries and mutations to a subgraph over WebSocket
     /// (see [`RouterBuilder::build`]).
+    ///
+    /// A router that's shut down isn't ready, whether [`Router::shutdown`] was called or its
+    /// Tokio runtime stopped.
     pub fn is_ready(&self) -> bool {
         let inner = &*self.inner;
         // there's no configured supergraph to wait for when each operation brings its own
@@ -137,7 +173,7 @@ impl Router {
             SupergraphSource::Plugin
         );
 
-        !inner.shut_down.load(Ordering::Relaxed)
+        !inner.lifecycle.shut_down.load(Ordering::Relaxed)
             && (supergraph_per_operation || inner.schema_state.has_configured_supergraph())
     }
 
@@ -152,7 +188,10 @@ impl Router {
     /// The router thread does the waiting and the stopping. Dropping this future doesn't
     /// interrupt them.
     pub async fn shutdown(&self) {
-        self.inner.shut_down.store(true, Ordering::Relaxed);
+        self.inner
+            .lifecycle
+            .shut_down
+            .store(true, Ordering::Relaxed);
         let shutdown = self
             .inner
             .shutdown
@@ -191,6 +230,10 @@ impl RouterBuilder {
     /// The spans go to the application's `tracing` subscriber, with the target `hive-router`,
     /// under the span that's current when [`Router::execute`] is called. This setting is this
     /// router's alone: it doesn't change what other routers in the process do.
+    ///
+    /// The `graphql.operation` span is an `internal` one (its `otel.kind`), not the `server`
+    /// span it is in the router's HTTP server: the application owns the span of the request
+    /// it serves.
     pub fn spans(mut self, enabled: bool) -> Self {
         self.spans = enabled;
         self
@@ -219,10 +262,7 @@ impl RouterBuilder {
     pub async fn build(self) -> Result<Router, RouterBuildError> {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
-        // The router sets up TLS for its subgraph clients even when no subgraph uses it.
-        // Without a provider, rustls panics on the first of those: a default build has both of
-        // its providers in it, so it can't pick one by itself.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
+        if !crate::has_rustls_crypto_provider() {
             return Err(RouterBuildError::NoCryptoProvider);
         }
         let router_config = self.config.into_static();
@@ -231,26 +271,60 @@ impl RouterBuilder {
 
         let (started_tx, started_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<oneshot::Sender<()>>();
-        let in_flight = Arc::new(RwLock::new(()));
-        let router_in_flight = in_flight.clone();
+        let (runtime_alive_tx, runtime_stopping_rx) = oneshot::channel::<Infallible>();
+        let (router_thread_alive_tx, router_thread_alive_rx) =
+            std::sync::mpsc::channel::<Infallible>();
+        let lifecycle = Arc::new(Lifecycle {
+            shut_down: AtomicBool::new(false),
+            in_flight: RwLock::new(()),
+        });
+        let router_lifecycle = lifecycle.clone();
+        let thread_lifecycle = ShutDownWithTheThread(lifecycle.clone());
 
         std::thread::Builder::new()
             .name("hive-router".into())
             .spawn(move || {
+                // Declared first, so it's dropped last: by then this thread polls nothing
+                // anymore, also when it unwinds. `RuntimeWatch` waits for that.
+                let _polling = router_thread_alive_tx;
+                // Dropped before `_polling`: the router is shut down by the time the runtime's
+                // shutdown stops waiting for this thread.
+                let _shut_down = thread_lifecycle;
                 // ntex runs on the Tokio runtime it finds entered on its thread
                 let _tokio = tokio_handle.enter();
                 ntex::rt::System::build()
                     .name("hive-router")
                     .build(ntex::rt::DefaultRuntime)
-                    .block_on(run_router(
-                        router_config,
-                        plugins,
-                        started_tx,
-                        shutdown_rx,
-                        router_in_flight,
-                    ));
+                    .block_on(async move {
+                        tokio::select! {
+                            // the runtime is checked first, each time this thread wakes
+                            biased;
+                            // `Err`, as nothing is ever sent: `RuntimeWatch` dropped the sender
+                            _ = runtime_stopping_rx => warn!(
+                                target: targets::CORE,
+                                "the Tokio runtime of the embedded router stopped before the router did: its telemetry isn't flushed and the plugins' `on_shutdown` doesn't run. Call `Router::shutdown` before the runtime stops"
+                            ),
+                            () = run_router(
+                                router_config,
+                                plugins,
+                                started_tx,
+                                shutdown_rx,
+                                router_lifecycle,
+                            ) => {}
+                        }
+                    });
             })
             .map_err(RouterBuildError::ThreadSpawn)?;
+
+        tokio::spawn(
+            RuntimeWatch {
+                runtime_alive: Some(runtime_alive_tx),
+                router_thread_alive: router_thread_alive_rx,
+                wait: router_config.http.shutdown_timeout,
+                lifecycle: lifecycle.clone(),
+            }
+            .until_the_router_thread_ends(),
+        );
 
         let (shared_state, schema_state) = started_rx
             .await
@@ -268,11 +342,66 @@ impl RouterBuilder {
                 graphql_path: Path::new(graphql_uri.clone()),
                 graphql_uri,
                 spans,
-                shut_down: AtomicBool::new(false),
-                in_flight,
+                lifecycle,
                 shutdown: Mutex::new(Some(shutdown_tx)),
             }),
         })
+    }
+}
+
+/// Stops the router thread when the application's Tokio runtime stops under it, as when `main`
+/// returns without a call to [`Router::shutdown`].
+///
+/// The router thread polls its tasks on that runtime, and a timer panics when it's polled
+/// after its runtime's timers are gone. A runtime drops its tasks before it stops its timers,
+/// so a task holds this, and its drop holds the runtime there until the router thread polls
+/// nothing anymore. A check on the router thread alone can't do that: the thread may be in
+/// the middle of a turn, with timers still to poll in it.
+///
+/// The runtime isn't held forever for a thread that's stuck: after `wait` it stops, and what
+/// that thread polls next that uses a timer panics. The thread ends either way: Tokio catches
+/// the panic of a task, and one in the router's own start or stop unwinds the thread.
+struct RuntimeWatch {
+    /// Dropped to tell the router thread that the runtime is stopping. `None` once the router
+    /// thread has ended by itself.
+    runtime_alive: Option<oneshot::Sender<Infallible>>,
+    /// Disconnects when the router thread polls nothing anymore.
+    router_thread_alive: std::sync::mpsc::Receiver<Infallible>,
+    /// How long the runtime is held for a router thread that's busy: `http.shutdown_timeout`.
+    wait: Duration,
+    lifecycle: Arc<Lifecycle>,
+}
+
+impl RuntimeWatch {
+    async fn until_the_router_thread_ends(mut self) {
+        if let Some(runtime_alive) = &mut self.runtime_alive {
+            runtime_alive.closed().await;
+        }
+        self.runtime_alive = None;
+    }
+}
+
+impl Drop for RuntimeWatch {
+    fn drop(&mut self) {
+        // `None`: the router thread ended first, there's nothing to hold the runtime for.
+        // Otherwise the runtime is stopping, and the sender dropped here tells the router thread.
+        if self.runtime_alive.take().is_none() {
+            return;
+        }
+        // No operation starts from here on. The router thread does the same when it ends, but
+        // it may be busy for longer than this waits.
+        self.lifecycle.shut_down.store(true, Ordering::Relaxed);
+        // Holds the runtime until the router thread is done. `Disconnected` is the answer: the
+        // router thread never sends.
+        if self.router_thread_alive.recv_timeout(self.wait)
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            warn!(
+                target: targets::CORE,
+                timeout = ?self.wait,
+                "the embedded router's thread is still busy after `http.shutdown_timeout`, its Tokio runtime stops without waiting for it: that thread may panic with `A Tokio 1.x context was found, but it is being shutdown`"
+            );
+        }
     }
 }
 
@@ -286,7 +415,7 @@ async fn run_router(
     plugins: PluginRegistry,
     started_tx: oneshot::Sender<Started>,
     shutdown_rx: oneshot::Receiver<oneshot::Sender<()>>,
-    in_flight: Arc<RwLock<()>>,
+    lifecycle: Arc<Lifecycle>,
 ) {
     let started = match Telemetry::init_embedded(router_config) {
         Ok(telemetry) => RouterRuntime::start(router_config, telemetry, plugins, true).await,
@@ -323,7 +452,9 @@ async fn run_router(
     // caller that stops waiting for `shutdown` can't leave the router half stopped.
     info!(target: targets::CORE, "embedded router stopping, waiting for running operations");
     let drain_timeout = router_config.http.shutdown_timeout;
-    let _no_operations = match tokio::time::timeout(drain_timeout, in_flight.write()).await {
+    let _no_operations = match tokio::time::timeout(drain_timeout, lifecycle.in_flight.write())
+        .await
+    {
         Ok(guard) => Some(guard),
         Err(_) => {
             warn!(
@@ -450,8 +581,8 @@ impl ExecutionResponse {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExecuteError {
-    /// [`Router::shutdown`] was called. The router is waiting for running operations to
-    /// finish, or has stopped.
+    /// [`Router::shutdown`] was called, and the router is waiting for running operations to
+    /// finish or has stopped. Or the router's Tokio runtime stopped, and the router with it.
     #[error("the router is shut down")]
     ShutDown,
     /// A plugin or coprocessor ended the operation with a streamed body, which an in-process
@@ -495,12 +626,13 @@ impl Router {
         // Held until the operation is done, response and summary included, so shutdown waits
         // for it. Only shutdown takes the write lock, so when the read lock isn't free the
         // router is waiting for running operations, or stopping.
-        let Ok(_in_flight) = inner.in_flight.try_read() else {
+        let Ok(_in_flight) = inner.lifecycle.in_flight.try_read() else {
             return Err(ExecuteError::ShutDown);
         };
-        // checked under the lock: `shutdown` was called, and the router thread hasn't asked
-        // for the write lock yet, or gave up waiting for it
-        if inner.shut_down.load(Ordering::Relaxed) {
+        // Checked under the lock: `shutdown` was called, and the router thread hasn't asked
+        // for the write lock yet, or gave up waiting for it. Or the router's runtime stopped,
+        // and nothing takes the write lock then.
+        if inner.lifecycle.shut_down.load(Ordering::Relaxed) {
             return Err(ExecuteError::ShutDown);
         }
 
@@ -696,7 +828,7 @@ async fn prepare_and_execute<'a>(
     };
     let supergraph = selected.insert(supergraph);
 
-    let operation_span = GraphQLOperationSpan::new();
+    let operation_span = GraphQLOperationSpan::in_process();
     operation_span.record_supergraph_name(&supergraph.snapshot.name);
     operation_span.record_hive_target(supergraph.snapshot.options.hive_target.as_deref());
 

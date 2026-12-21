@@ -107,6 +107,8 @@ mod subgraph_apq;
 #[cfg(test)]
 mod subgraph_compression;
 #[cfg(test)]
+mod subscription_dedupe_teardown;
+#[cfg(test)]
 mod subscription_plugin_hooks;
 #[cfg(test)]
 mod subscriptions;
@@ -126,6 +128,8 @@ mod variables_coercion;
 mod websocket;
 #[cfg(test)]
 mod websocket_pool;
+#[cfg(test)]
+mod websocket_timers;
 
 pub use insta;
 pub use mockito;

@@ -1,0 +1,50 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
+  query: Query
+  mutation: Mutation
+}
+
+directive @link(url: String!, for: link__Purpose) repeatable on SCHEMA
+enum link__Purpose { EXECUTION SECURITY }
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!) repeatable on OBJECT | INTERFACE | UNION
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+enum join__Graph {
+  RADIO @join__graph(name: "radio", url: "http://0.0.0.0:4200/radio")
+}
+
+type Query @join__type(graph: RADIO) {
+  station(callSign: String!): Station!
+}
+
+type Mutation @join__type(graph: RADIO) {
+  archiveEpisode(recording: ID!): Boolean!
+}
+
+type Station @join__type(graph: RADIO) {
+  onAir: Broadcast!
+  editorsPick: Highlight!
+}
+
+interface Broadcast @join__type(graph: RADIO) {
+  title: String!
+}
+
+type Interview implements Broadcast
+  @join__type(graph: RADIO)
+  @join__implements(graph: RADIO, interface: "Broadcast") {
+  title: String!
+  guest: String!
+}
+
+type Roundup @join__type(graph: RADIO) {
+  clips: [Interview!]!
+}
+
+union Highlight
+  @join__type(graph: RADIO)
+  @join__unionMember(graph: RADIO, member: "Interview")
+  @join__unionMember(graph: RADIO, member: "Roundup") = Interview | Roundup
