@@ -344,19 +344,13 @@ pub(super) fn defer_layout(p: &plan::Plan) -> DeferLayout {
     }
 }
 
-/// The directives of a deferred fragment: an inline fragment, or a spread (`SPREAD`)
+/// The directives of a deferred fragment, packed as the planner keeps it
 pub(super) fn frag_dirs(op: &op::Op, frag: u32) -> op::Span {
-    match frag.checked_sub(SPREAD) {
-        Some(spread) => op.spreads[spread as usize].dirs,
-        None => op.inlines[frag as usize].dirs,
-    }
+    plan::FragRef::from_packed(frag).dirs(op)
 }
 
 pub(super) fn frag_set(op: &op::Op, frag: u32) -> u32 {
-    match frag.checked_sub(SPREAD) {
-        Some(spread) => op.frags[op.spreads[spread as usize].frag as usize].set,
-        None => op.inlines[frag as usize].set,
-    }
+    plan::FragRef::from_packed(frag).set(op)
 }
 
 /// The client's selection `set` as written, `{ a b { c } }`, without the deferred fragments

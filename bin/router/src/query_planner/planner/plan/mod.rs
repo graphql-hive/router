@@ -10,7 +10,6 @@ use super::cond;
 use super::lex::{FxHasher, FxMap, Interner};
 use super::op::{Op, Sel, Span};
 use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
-use crate::fast_exec::program::SPREAD;
 
 mod context;
 mod defer;
@@ -532,8 +531,47 @@ pub struct Fetch {
     pub defer: u32,
 }
 
+/// A fragment as written in the operation: an inline fragment or a fragment spread, by index
+/// into `Op::inlines` or `Op::spreads`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FragRef {
+    Inline(u32),
+    Spread(u32),
+}
+
+/// The planner keeps a `FragRef` in one `u32`: an inline fragment's index as it is, a spread's
+/// with this bit set. `FragRef::from_packed` reads it.
+pub const SPREAD: u32 = 1 << 29;
+
+impl FragRef {
+    pub fn from_packed(id: u32) -> Self {
+        if id & SPREAD != 0 {
+            FragRef::Spread(id & !SPREAD)
+        } else {
+            FragRef::Inline(id)
+        }
+    }
+
+    /// Its directives
+    pub fn dirs(self, op: &Op) -> Span {
+        match self {
+            FragRef::Inline(i) => op.inlines[i as usize].dirs,
+            FragRef::Spread(i) => op.spreads[i as usize].dirs,
+        }
+    }
+
+    /// Its selection set
+    pub fn set(self, op: &Op) -> u32 {
+        match self {
+            FragRef::Inline(i) => op.inlines[i as usize].set,
+            FragRef::Spread(i) => op.frags[op.spreads[i as usize].frag as usize].set,
+        }
+    }
+}
+
 /// A `... @defer` fragment placed at a path.
 pub struct Defer {
+    /// The fragment, packed (see `SPREAD`)
     pub inline: u32,
     pub path: u32,
     /// the block it's nested in (NONE: primary)

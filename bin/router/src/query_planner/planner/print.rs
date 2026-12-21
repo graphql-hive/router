@@ -1485,13 +1485,7 @@ fn ctx_json(p: &Plan, f: u32, x: &super::plan::Fetch) -> String {
 
 /// `label:` of a `... @defer` fragment, as JSON (null if none).
 fn defer_label(p: &Plan, id: u32) -> String {
-    // an inline fragment, or a spread (tagged)
-    const SPR: u32 = 1 << 29;
-    let dirs = if id & SPR != 0 {
-        p.op.spreads[(id & !SPR) as usize].dirs
-    } else {
-        p.op.inlines[id as usize].dirs
-    };
+    let dirs = super::plan::FragRef::from_packed(id).dirs(p.op);
     let text = p.op.text(dirs);
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {

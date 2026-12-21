@@ -14,7 +14,7 @@ use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayo
 use crate::query_planner::planner::cond::{self, RunWhen};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
-use crate::query_planner::planner::plan::{typed_alias, Plan, SelectionKind};
+use crate::query_planner::planner::plan::{typed_alias, FragRef, Plan, SelectionKind};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
@@ -94,9 +94,6 @@ pub enum Atom {
 // The run checks every atom of every condition per request, and plans keep a few hundred.
 const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
-/// A spread's id among `@defer` fragments, next to inline fragment ids (same as the planner's)
-pub const SPREAD: u32 = 1 << 29;
-
 /// Which part of an incremental response something goes out in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Part {
@@ -132,8 +129,7 @@ pub struct RequestBlock {
 pub struct DeferBlock {
     /// The part it's nested in
     pub parent: Part,
-    /// The inline fragment, or the spread with `SPREAD`
-    pub frag: u32,
+    pub frag: FragRef,
     pub label: Option<Box<str>>,
     /// `if: $var`: deferred only when the variable is true
     pub var: Option<u16>,
@@ -778,9 +774,8 @@ fn block_matches(
 ) -> bool {
     let planned = &p.defers[planned_defer as usize];
     let frag = blocks[block as usize].frag;
-    if frag != planned.inline
-        && !(same_written(p, frag, planned.inline) && on_path(p, frag, fetches))
-    {
+    let planned_frag = FragRef::from_packed(planned.inline);
+    if frag != planned_frag && !(same_written(p, frag, planned_frag) && on_path(p, frag, fetches)) {
         return false;
     }
     if planned.parent == NONE {
@@ -797,26 +792,29 @@ fn block_matches(
 }
 
 /// A written fragment with no block of its own that's written like `planned`'s
-fn same_written(p: &Plan, frag: u32, planned: u32) -> bool {
-    !p.defers.iter().any(|d| d.inline == frag) && written_alike(p.op, frag, planned)
+fn same_written(p: &Plan, frag: FragRef, planned: FragRef) -> bool {
+    !p.defers
+        .iter()
+        .any(|d| FragRef::from_packed(d.inline) == frag)
+        && written_alike(p.op, frag, planned)
 }
 
-/// Two fragments (inline, or a spread with `SPREAD` set) written the same way, compared as
-/// the planner compares selections: same tokens (labels aside, see `same_dirs`), same fragment
-/// for a spread
-pub(crate) fn written_alike(op: &Op, x: u32, y: u32) -> bool {
-    if (x ^ y) & SPREAD != 0 {
-        return false;
+/// Two fragments written the same way, compared as the planner compares selections: same
+/// tokens (labels aside, see `same_dirs`), and the same fragment for spreads
+pub(crate) fn written_alike(op: &Op, x: FragRef, y: FragRef) -> bool {
+    match (x, y) {
+        (FragRef::Spread(x), FragRef::Spread(y)) => {
+            let (a, b) = (&op.spreads[x as usize], &op.spreads[y as usize]);
+            a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs))
+        }
+        (FragRef::Inline(x), FragRef::Inline(y)) => {
+            let (a, b) = (&op.inlines[x as usize], &op.inlines[y as usize]);
+            op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
+                && same_dirs(op.text(a.dirs), op.text(b.dirs))
+                && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
+        }
+        _ => false,
     }
-    if x & SPREAD != 0 {
-        let a = &op.spreads[(x & !SPREAD) as usize];
-        let b = &op.spreads[(y & !SPREAD) as usize];
-        return a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs));
-    }
-    let (a, b) = (&op.inlines[x as usize], &op.inlines[y as usize]);
-    op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
-        && same_dirs(op.text(a.dirs), op.text(b.dirs))
-        && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
 }
 
 /// Same directives on two fragments, as far as fetching goes: a label only names the
@@ -831,7 +829,7 @@ fn same_dirs(a: &str, b: &str) -> bool {
 
 /// Is written fragment `frag` on the way to where one of `fetches` puts its data: in a
 /// selection at that path or above it. Another fragment written the same way elsewhere isn't
-fn on_path(p: &Plan, frag: u32, fetches: &[u32]) -> bool {
+fn on_path(p: &Plan, frag: FragRef, fetches: &[u32]) -> bool {
     fetches.iter().any(|&f| {
         let segs = p.paths.segments(p.fetches[f as usize].path);
         let keys: Vec<u32> = segs.iter().map(|s| s.0).collect();
@@ -840,16 +838,21 @@ fn on_path(p: &Plan, frag: u32, fetches: &[u32]) -> bool {
 }
 
 /// Is `frag` in `set`, or below it by response keys `keys`, through fragments
-fn along(op: &Op, set: u32, keys: &[u32], frag: u32) -> bool {
+fn along(op: &Op, set: u32, keys: &[u32], frag: FragRef) -> bool {
     op.set(set).iter().any(|&sel| match sel {
         Sel::Field(fid) => {
             let f = &op.fields[fid as usize];
             keys.first() == Some(&f.key) && along(op, f.set, &keys[1..], frag)
         }
-        Sel::Inline(i) => i == frag || along(op, op.inlines[i as usize].set, keys, frag),
+        Sel::Inline(i) => {
+            FragRef::Inline(i) == frag || along(op, op.inlines[i as usize].set, keys, frag)
+        }
         Sel::Spread(sp) => {
-            let fr = op.spreads[sp as usize].frag;
-            sp | SPREAD == frag || fr != NONE && along(op, op.frags[fr as usize].set, keys, frag)
+            if FragRef::Spread(sp) == frag {
+                return true;
+            }
+            let fragment = op.spreads[sp as usize].frag;
+            fragment != NONE && along(op, op.frags[fragment as usize].set, keys, frag)
         }
     })
 }
@@ -1109,7 +1112,7 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
     pub(crate) has_defer: bool,
     pub(crate) blocks: Vec<DeferBlock>,
-    block_ids: FxMap<(u32, Part), u32>,
+    block_ids: FxMap<(FragRef, Part), u32>,
     /// The anchors `collect` found for the layout being built
     pub(crate) anchors: Vec<crate::executor::projection::plan::layout::DeferAnchor>,
 }

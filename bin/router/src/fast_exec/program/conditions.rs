@@ -163,7 +163,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// `cond` with the block of the `@defer` in `dirs`, when there's one: the fragment `frag`
     /// sits under `cond`, its fields are written in the block's part. Its anchor goes to the
     /// layout being built.
-    pub(crate) fn defer_block(&mut self, frag: u32, dirs: Span, cond: u32, types: u32) -> u32 {
+    pub(crate) fn defer_block(&mut self, frag: FragRef, dirs: Span, cond: u32, types: u32) -> u32 {
         if dirs.0 == dirs.1 {
             return cond;
         }

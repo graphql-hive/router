@@ -66,10 +66,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // with a nested `@defer` inside, its fetches would be shared with the deferred copy's and
         // wait on that copy's fetch: so only the deferred copy is planned, as for a root one
-        let set = match id & SPREAD {
-            0 => self.op.inlines[id as usize].set,
-            _ => self.op.frags[self.op.spreads[(id & !SPREAD) as usize].frag as usize].set,
-        };
+        let set = FragRef::from_packed(id).set(self.op);
         if self.defers_inside(set) {
             return c;
         }
@@ -104,7 +101,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             return k;
         }
         let op = self.op;
-        let alike = |i: u32| crate::fast_exec::program::written_alike(op, i, d);
+        let alike = |i: u32| {
+            crate::fast_exec::program::written_alike(
+                op,
+                FragRef::from_packed(i),
+                FragRef::from_packed(d),
+            )
+        };
         let k = match d & SPREAD {
             0 => (0..d).find(|&i| alike(i)),
             _ => (0..d & !SPREAD).map(|i| i | SPREAD).find(|&i| alike(i)),

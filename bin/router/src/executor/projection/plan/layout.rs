@@ -2,8 +2,9 @@
 //! the spec's field collection gives them, each with its store cell, its condition and what
 //! kind of value it is. The writer (`projection/response.rs`) walks these, never the data.
 
-use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD, SPREAD};
+use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD};
 use crate::query_planner::planner::op::{Sel, Span};
+use crate::query_planner::planner::plan::FragRef;
 use crate::query_planner::planner::schema::{Kind, Schema, TypeId, F_SAME, LIST_SHIFT, NONE};
 
 /// `"key":` padded to a fixed window, written with one fixed-size copy
@@ -371,7 +372,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         continue;
                     }
                     if self.has_defer {
-                        c = self.defer_block(i, inl.dirs, c, ts);
+                        c = self.defer_block(FragRef::Inline(i), inl.dirs, c, ts);
                     }
                     self.collect(inl.set, c, ts, out, spreads);
                 }
@@ -389,7 +390,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                     if self.has_defer {
                         // each `@defer` spread is a block of its own: walk them all
-                        c = self.defer_block(sp | SPREAD, dirs, c, ts);
+                        c = self.defer_block(FragRef::Spread(sp), dirs, c, ts);
                     } else if spreads.insert((spread.frag, c, ts), ()).is_some() {
                         continue;
                     }
