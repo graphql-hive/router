@@ -626,6 +626,7 @@ mod progressive_override {
 
 mod websocket {
     use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
@@ -692,7 +693,7 @@ mod websocket {
             .await;
 
         let mut client = WsClient::new(router.ws().await)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
