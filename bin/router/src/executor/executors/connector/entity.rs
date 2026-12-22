@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use futures::future::join_all;
 use graphql_tools::static_graphql::query as gql;
@@ -188,7 +191,7 @@ impl ConnectorExecutor {
                 .collect();
             values.into_iter()
         };
-        let mut results: Vec<Result<Projected, Box<GraphQLError>>> = if self.batch_key.is_empty() {
+        let mut results: Vec<Result<Projected, Arc<GraphQLError>>> = if self.batch_key.is_empty() {
             let (project, field_args) = (&project, &field_args);
             join_all(
                 calls
@@ -268,7 +271,8 @@ impl ConnectorExecutor {
                         missing_count += missing;
                     }
                     Err(error) => {
-                        results.resize_with(results.len() + chunk.len(), || Err(error.clone()))
+                        let error = Arc::from(error);
+                        results.resize_with(results.len() + chunk.len(), || Err(Arc::clone(&error)))
                     }
                 }
             }
