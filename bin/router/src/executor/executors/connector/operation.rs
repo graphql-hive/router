@@ -363,17 +363,12 @@ impl<'a, 'exec> Projection<'a, 'exec> {
         data: At<'_, '_>,
         group: &mut FieldGroup<'a, 'exec>,
     ) -> ResponseValue<'exec> {
-        if !group.is_raw() {
-            return self.value(data, group, group.shape);
+        match self.value(data, group, group.shape) {
+            value @ ResponseValue::RawJson(_) => value,
+            // lists of custom scalars
+            value if group.is_raw() => raw_json(&value),
+            value => value,
         }
-        // custom scalars are usually taken as they are
-        let item = group.shape.and_then(FieldNullability::list_item);
-        let raw = if matches!(group.leaf, Some(Leaf::Any)) && item.is_none() {
-            sonic_rs::to_string(&data)
-        } else {
-            sonic_rs::to_string(&self.value(data, group, group.shape))
-        };
-        ResponseValue::RawJson(raw.expect("JSON value serializes").into())
     }
 
     fn value(
@@ -405,6 +400,8 @@ impl<'a, 'exec> Projection<'a, 'exec> {
                 )
             }
             _ if item_shape.is_some() => ResponseValue::Null,
+            // without going through `whole`, which would keep every key of the scalar
+            (_, Some(Leaf::Any)) if group.is_raw() => raw_json(&data),
             (view, Some(leaf)) => {
                 let valid = match (leaf, &view) {
                     (Leaf::Id, _) => {
@@ -651,6 +648,11 @@ impl<'a, 'exec> FieldGroup<'a, 'exec> {
     }
 }
 
+fn raw_json<'v>(value: &impl serde::Serialize) -> ResponseValue<'v> {
+    let json = sonic_rs::to_string(value).expect("JSON value serializes");
+    ResponseValue::RawJson(json.into())
+}
+
 pub(super) fn output_id<'v>(value: At<'_, 'v>) -> Option<Cow<'v, str>> {
     match value.view() {
         View::String(_) => value.substring(|text| text),
@@ -706,6 +708,8 @@ fn coerce<'v>(
                     .map(|position| fields.remove(position).1)
                     .or_else(|| operation.value(definition.default_value.as_ref()?))
                 {
+                    // json can repeat a key, but only its first value was validated
+                    fields.retain(|(key, _)| key != name);
                     let value = coerce_child(value, &definition.value_type);
                     fields.push((name.clone().into(), value));
                 }
@@ -1061,6 +1065,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_input_keys_keep_only_the_validated_value() {
+        let document = parse_query::<String>("{ a }").unwrap().into_static();
+        let operation = Operation {
+            document: &document,
+            variables: HashMap::new(),
+        };
+        let schema = parse_schema("type Query { a: Int } input Item { id: ID!, name: String }");
+        let value = sonic_rs::from_str(r#"{"id": 1, "name": "a", "id": false, "id": 2}"#).unwrap();
+        let coerced = coerce(
+            &operation,
+            &connector_input_objects(&schema),
+            Json::Doc(&value),
+            &gql::Type::NamedType("Item".into()),
+            0,
+        );
+        assert_eq!(
+            sonic_rs::to_string(&coerced).unwrap(),
+            r#"{"id":"1","name":"a"}"#
+        );
+    }
+
+    #[test]
     fn keeps_custom_scalars_raw() {
         let schema = ConsumerSchema::from(Arc::new(parse_schema(
             r#"
@@ -1093,6 +1119,10 @@ mod tests {
         let ResponseValue::Array(rows) = projection.field(rows, &mut group) else {
             unreachable!()
         };
+        // the keys within custom scalars come from the data, so they aren't kept
+        let mut names: Vec<_> = projection.names.iter().copied().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Row", "id", "many", "payload"]);
         let rows: Vec<_> = rows
             .iter()
             .map(|row| {
