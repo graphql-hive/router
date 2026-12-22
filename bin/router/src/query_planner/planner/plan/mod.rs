@@ -9,7 +9,7 @@
 use super::cond;
 use super::lex::{FxHasher, FxMap, Interner};
 use super::op::{Op, Sel, Span};
-use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
+use super::schema::{bit, set_bit, KeySel, Schema, SubgraphId, TypeId, F_REQUIRES, NONE};
 
 mod context;
 mod defer;
@@ -766,6 +766,15 @@ impl Paths {
             return NONE;
         }
         self.child(b, k, l, on)
+    }
+    /// Fields from the root to `p`
+    pub fn depth(&self, mut p: u32) -> usize {
+        let mut n = 0;
+        while p != 0 {
+            n += 1;
+            p = self.nodes[p as usize].0;
+        }
+        n
     }
     /// (response key, list, type condition) from the root down
     pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
@@ -1678,11 +1687,7 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
         let Some(n) = s.names.get(key) else { continue };
         // the planner adds `__typename` anywhere, and the executor reads the type from it
         if n == s.typename {
-            let w = n as usize / 64;
-            if out.len() <= w {
-                out.resize(w + 1, 0);
-            }
-            out[w] |= 1 << (n % 64);
+            set_bit(&mut out, n);
             continue;
         }
         if !s.may_add_somewhere(n) {
@@ -1692,11 +1697,7 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
         if !s.may_add(n, parent) {
             continue;
         }
-        let w = n as usize / 64;
-        if out.len() <= w {
-            out.resize(w + 1, 0);
-        }
-        out[w] |= 1 << (n % 64);
+        set_bit(&mut out, n);
     }
     out
 }
@@ -1904,18 +1905,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             field: u32,
             argument: u32,
             ancestor: u32,
-            depth: u32,
+            depth: usize,
         }
         let mut names = FxMap::default();
         let mut next = 0usize;
         self.ctx_names.reserve(self.fetches.len());
         for fetch in &self.fetches {
-            let mut depth = 0;
-            let mut path = fetch.path;
-            while path != 0 {
-                depth += 1;
-                path = self.paths.nodes[path as usize].0;
-            }
+            let depth = self.paths.depth(fetch.path);
             let mut variables = Vec::with_capacity(fetch.ctx.len());
             for &(field, argument, ancestor) in &fetch.ctx {
                 let key = ContextKey {

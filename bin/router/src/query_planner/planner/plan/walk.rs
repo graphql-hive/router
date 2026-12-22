@@ -1419,7 +1419,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let path = self.plan.paths.child(
             c.path,
             self.op.fields[fid as usize].key,
-            fdef.flags >> LIST_SHIFT,
+            fdef.list_depth(),
             c.on,
         );
         // a subgraph that returns its own type (`[Book]` where the supergraph has `[Media]`):

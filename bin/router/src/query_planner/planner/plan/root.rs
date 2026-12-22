@@ -899,12 +899,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .iter()
                 .map(|&(g, _)| self.unkeyed(Item::field(fid), g, o))
                 .collect();
-            let min = counts.iter().copied().min().unwrap_or(0);
-            let mut i = 0;
-            owners.retain(|_| {
-                i += 1;
-                counts[i - 1] == min
-            });
+            keep_cheapest(&mut owners, &counts);
         }
         // the owners that leave the least below for other fetches (none: it
         // all stays local)
@@ -916,12 +911,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     spots * 1000 + self.escape_fetches(r, g)
                 })
                 .collect();
-            let min = left.iter().copied().min().unwrap_or(0);
-            let mut i = 0;
-            owners.retain(|_| {
-                i += 1;
-                left[i - 1] == min
-            });
+            keep_cheapest(&mut owners, &left);
         }
         let path = self.fetch_path(path);
         let here = owners
@@ -1144,6 +1134,13 @@ impl RootSeq {
         self.cursor = j + 1;
         Some(j as u32)
     }
+}
+
+/// Keeps the items with the lowest cost, `costs[i]` being `items[i]`'s
+fn keep_cheapest<T>(items: &mut Vec<T>, costs: &[usize]) {
+    let min = costs.iter().min();
+    let mut costs = costs.iter();
+    items.retain(|_| costs.next() == min);
 }
 
 /// (fetch, node, the field's own directives, the conditions the node is under)

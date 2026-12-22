@@ -40,7 +40,11 @@ impl KeySel {
 
     /// Fields in it, nested ones and `... on` parts included.
     fn size(&self) -> usize {
-        self.fields.iter().chain(&self.on).map(|(_, s)| 1 + s.size()).sum()
+        self.fields
+            .iter()
+            .chain(&self.on)
+            .map(|(_, s)| 1 + s.size())
+            .sum()
     }
 }
 
@@ -89,6 +93,13 @@ pub struct FieldDef {
     /// bit `i` set: level `i` of the type is non-null, 0 the outermost (the field
     /// itself), the list depth the innermost (the items)
     pub non_null: u16,
+}
+
+impl FieldDef {
+    /// How many lists the field's type is nested in
+    pub fn list_depth(&self) -> u8 {
+        self.flags >> LIST_SHIFT
+    }
 }
 
 pub struct Schema<'a> {
@@ -159,8 +170,12 @@ impl<'a> Schema<'a> {
     pub fn shape_in(&self, f: u32, sg: SubgraphId) -> (TypeId, u16, u8) {
         let x = &self.fields[f as usize];
         match self.sg_typed.get(&(f, sg)) {
-            Some(&(nn, depth)) => (self.sg_ret.get(&(f, sg)).copied().unwrap_or(x.ret), nn, depth),
-            None => (x.ret, x.non_null, x.flags >> LIST_SHIFT),
+            Some(&(nn, depth)) => (
+                self.sg_ret.get(&(f, sg)).copied().unwrap_or(x.ret),
+                nn,
+                depth,
+            ),
+            None => (x.ret, x.non_null, x.list_depth()),
         }
     }
     pub fn ty(&self, t: TypeId) -> &TypeDef {
@@ -309,7 +324,10 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                 if vt == Tk::Str
                     && checked
                     && v.contains('\\')
-                    && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")
+                    && matches!(
+                        an,
+                        "graph" | "name" | "member" | "overrideLabel" | "interface" | "type"
+                    )
                 {
                     return Err(format!("@{name}({an}:) has escapes in its string"));
                 }
@@ -320,9 +338,19 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String
                     && lx.src[start..].starts_with("\"\"\"")
                     && (v.contains('\\')
                         || (v.contains(['\n', '\r'])
-                            && matches!(an, "graph" | "name" | "member" | "overrideLabel" | "interface" | "type")))
+                            && matches!(
+                                an,
+                                "graph"
+                                    | "name"
+                                    | "member"
+                                    | "overrideLabel"
+                                    | "interface"
+                                    | "type"
+                            )))
                 {
-                    return Err(format!("@{name}({an}:) is a block string with a backslash or line break"));
+                    return Err(format!(
+                        "@{name}({an}:) is a block string with a backslash or line break"
+                    ));
                 }
                 let s = matches!(vt, Tk::Str | Tk::Name).then_some(v);
                 match an {
@@ -529,7 +557,8 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                             "union" => {
                                 for d in &dirs {
                                     if d.name == "join__unionMember" {
-                                        let Some(&g) = graph_ids.get(d.args.graph.unwrap_or("")) else {
+                                        let Some(&g) = graph_ids.get(d.args.graph.unwrap_or(""))
+                                        else {
                                             continue;
                                         };
                                         p.members.push((d.args.member.unwrap_or(""), tid, g));
@@ -593,7 +622,11 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     mark_typed_apart(&mut s);
 
     s.override_labels.sort_unstable();
-    s.names_like_ours = s.names.names.iter().any(|n| super::plan::looks_generated(n));
+    s.names_like_ours = s
+        .names
+        .names
+        .iter()
+        .any(|n| super::plan::looks_generated(n));
     Ok(s)
 }
 
@@ -629,7 +662,7 @@ fn mark_typed_apart(s: &mut Schema) {
     let mut fields: Vec<u64> = Vec::new();
     let sig = |f: u32| {
         let fd = &s.fields[f as usize];
-        (fd.ret, fd.non_null, fd.flags >> LIST_SHIFT)
+        (fd.ret, fd.non_null, fd.list_depth())
     };
     for t in 0..s.types.len() as TypeId {
         if s.is_object(t) {
@@ -754,7 +787,7 @@ fn walk_added(
     }
 }
 
-fn set_bit(bits: &mut Vec<u64>, i: u32) {
+pub(super) fn set_bit(bits: &mut Vec<u64>, i: u32) {
     let w = i as usize / 64;
     if bits.len() <= w {
         bits.resize(w + 1, 0);
@@ -762,7 +795,7 @@ fn set_bit(bits: &mut Vec<u64>, i: u32) {
     bits[w] |= 1 << (i % 64);
 }
 
-fn bit(bits: &[u64], i: u32) -> bool {
+pub(super) fn bit(bits: &[u64], i: u32) -> bool {
     bits.get(i as usize / 64)
         .is_some_and(|w| w & 1 << (i % 64) != 0)
 }
@@ -779,7 +812,7 @@ fn mark_same(s: &mut Schema) {
         let sig = |o: TypeId| {
             s.field(o, name).map(|g| {
                 let g = &s.fields[g as usize];
-                (g.ret, g.flags >> LIST_SHIFT, g.non_null)
+                (g.ret, g.list_depth(), g.non_null)
             })
         };
         let objs = s.possible_all(t);
@@ -959,10 +992,12 @@ fn parse_fields<'a>(
             let sg_written = d.args.ty.map(|t| t.split_whitespace().collect::<String>());
             if let Some(w) = sg_written.filter(|w| *w != written) {
                 let depth = w.bytes().take_while(|&c| c == b'[').count() as u8;
-                s.sg_typed.insert((fid, g), (non_null_bits(&w, depth), depth));
-                let named = d.args.ty.unwrap_or_default().trim_matches(|c: char| {
-                    c == '[' || c == ']' || c == '!' || c.is_whitespace()
-                });
+                s.sg_typed
+                    .insert((fid, g), (non_null_bits(&w, depth), depth));
+                let named =
+                    d.args.ty.unwrap_or_default().trim_matches(|c: char| {
+                        c == '[' || c == ']' || c == '!' || c.is_whitespace()
+                    });
                 if named != ret {
                     p.sg_rets.push((fid, g, named));
                 }
@@ -1075,7 +1110,10 @@ fn finish<'a>(
         .filter(|&t| {
             let ty = &s.types[t as usize];
             matches!(ty.kind, Kind::Union)
-                && ty.possible.chunk_by(|a, b| a.0 == b.0).any(|m| m.len() < ty.sgs.len())
+                && ty
+                    .possible
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .any(|m| m.len() < ty.sgs.len())
         })
         .collect();
     s.query = s.type_by_name(q).unwrap_or(NONE);
@@ -1140,10 +1178,12 @@ fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str, braced: bool) -> Resul
     // field sets are strings: undo the escapes before reading them. The decoded text is
     // local, so names are looked up (they're all in the interner by now), never borrowed
     if text.contains('\\') {
-        let text = unescape(text).ok_or_else(|| format!("malformed escape in field set \"{text}\""))?;
+        let text =
+            unescape(text).ok_or_else(|| format!("malformed escape in field set \"{text}\""))?;
         // an unknown name is no field or type anywhere, known_fields would refuse it anyway
         let look = |i: &mut Interner<'a>, n: &str| {
-            i.get(n).ok_or_else(|| format!("field set names {n} which isn't there"))
+            i.get(n)
+                .ok_or_else(|| format!("field set names {n} which isn't there"))
         };
         return read_field_set(s, &text, braced, look);
     }
@@ -1180,11 +1220,13 @@ pub(crate) fn unescape(raw: &str) -> Option<String> {
             continue;
         }
         let hex: String = chars.by_ref().take(4).collect();
-        let n = u32::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 4)?;
+        let n = u32::from_str_radix(&hex, 16)
+            .ok()
+            .filter(|_| hex.len() == 4)?;
         match (hi.take(), n) {
-            (Some(h), 0xDC00..=0xDFFF) => {
-                out.push(char::from_u32(0x10000 + ((h - 0xD800) << 10) + (n - 0xDC00))?)
-            }
+            (Some(h), 0xDC00..=0xDFFF) => out.push(char::from_u32(
+                0x10000 + ((h - 0xD800) << 10) + (n - 0xDC00),
+            )?),
             (Some(_), _) | (None, 0xDC00..=0xDFFF) => return None,
             (None, 0xD800..=0xDBFF) => hi = Some(n),
             (None, _) => out.push(char::from_u32(n)?),
@@ -1221,11 +1263,25 @@ fn read_field_set<'l, 'a>(
 /// `... on U { }` on an object `t` that `U` covers becomes `t`'s own fields, and one that can't
 /// match goes: the representation has no `__typename` to test it with at such a place
 fn inline_on(s: &Schema<'_>, t: TypeId, sel: KeySel) -> KeySel {
-    let KeySel { fields, fargs, on, args } = sel;
-    let mut out = KeySel { fields: Vec::new(), fargs: Vec::new(), on: Vec::new(), args };
+    let KeySel {
+        fields,
+        fargs,
+        on,
+        args,
+    } = sel;
+    let mut out = KeySel {
+        fields: Vec::new(),
+        fargs: Vec::new(),
+        on: Vec::new(),
+        args,
+    };
     for ((n, sub), a) in fields.into_iter().zip(fargs) {
         let ret = s.field(t, n).map_or(NONE, |f| s.fields[f as usize].ret);
-        let sub = if ret == NONE { sub } else { inline_on(s, ret, sub) };
+        let sub = if ret == NONE {
+            sub
+        } else {
+            inline_on(s, ret, sub)
+        };
         add_field(&mut out, n, a, sub);
     }
     let obj = s.is_object(t);
@@ -1245,7 +1301,12 @@ fn inline_on(s: &Schema<'_>, t: TypeId, sel: KeySel) -> KeySel {
 
 /// Adds field `n` to `sel`, merged into one already there with the same arguments
 fn add_field(sel: &mut KeySel, n: u32, a: String, sub: KeySel) {
-    let Some(i) = sel.fields.iter().zip(&sel.fargs).position(|((m, _), b)| *m == n && *b == a) else {
+    let Some(i) = sel
+        .fields
+        .iter()
+        .zip(&sel.fargs)
+        .position(|((m, _), b)| *m == n && *b == a)
+    else {
         sel.fields.push((n, sub));
         sel.fargs.push(a);
         return;
@@ -1267,13 +1328,19 @@ fn known_fields(s: &Schema<'_>, t: TypeId, sel: &KeySel) -> Result<(), String> {
         }
         let Some(f) = s.field(t, *n) else {
             let ty = s.names.name(s.types[t as usize].name);
-            return Err(format!("field set names {ty}.{} which isn't there", s.names.name(*n)));
+            return Err(format!(
+                "field set names {ty}.{} which isn't there",
+                s.names.name(*n)
+            ));
         };
         known_fields(s, s.fields[f as usize].ret, sub)?;
     }
     for (on, sub) in &sel.on {
         let Some(&o) = s.type_of_name.get(on) else {
-            return Err(format!("field set names type {} which isn't there", s.names.name(*on)));
+            return Err(format!(
+                "field set names type {} which isn't there",
+                s.names.name(*on)
+            ));
         };
         known_fields(s, o, sub)?;
     }
@@ -1282,7 +1349,11 @@ fn known_fields(s: &Schema<'_>, t: TypeId, sel: &KeySel) -> Result<(), String> {
 
 /// `name_of` turns a name into its id: it interns for text that lives as long as the schema, and
 /// only looks up for decoded (short-lived) text
-fn parse_key_sel<'l, 'a>(s: &mut Schema<'a>, lx: &mut Lex<'l>, name_of: &mut impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>) -> Result<KeySel, String> {
+fn parse_key_sel<'l, 'a>(
+    s: &mut Schema<'a>,
+    lx: &mut Lex<'l>,
+    name_of: &mut impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>,
+) -> Result<KeySel, String> {
     let mut out = KeySel::default();
     loop {
         if lx.tk == Tk::Spread {
@@ -1376,8 +1447,15 @@ union U @join__unionMember(graph: NOPE, member: "User") = User
     #[test]
     fn block_string_with_backslash_or_newline_is_rejected() {
         let g = "enum join__Graph { A @join__graph(name: \"a\", url: \"\") B @join__graph(name: \"b\", url: \"\") }";
-        let with = |key: &str| format!("{}{g}", TYPES.replace("key: \"id\"", &format!("key: {key}")));
-        let err = load(&with("\"\"\"i\\u0064\"\"\"")).err().expect("should reject");
+        let with = |key: &str| {
+            format!(
+                "{}{g}",
+                TYPES.replace("key: \"id\"", &format!("key: {key}"))
+            )
+        };
+        let err = load(&with("\"\"\"i\\u0064\"\"\""))
+            .err()
+            .expect("should reject");
         assert!(err.contains("block string"), "{err}");
         // a line break is fine in a field set, not in an override label
         assert!(load(&with("\"\"\"\n  id\n\"\"\"")).is_ok());
@@ -1417,18 +1495,27 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     // quietly be a different name, so it's refused like the join ones
     #[test]
     fn escaped_context_name_is_rejected() {
-        let ctx = |name: &str| CTX.replace("NAME", name).replace("SEL", r#""{ currency }""#);
+        let ctx = |name: &str| {
+            CTX.replace("NAME", name)
+                .replace("SEL", r#""{ currency }""#)
+        };
         assert!(load(&ctx(r#""c""#)).is_ok());
         let err = load(&ctx(r#""\u0063""#)).err().expect("should reject");
         assert!(err.contains("escapes"), "{err}");
-        let err = load(&ctx("\"\"\"\nc\n\"\"\"")).err().expect("should reject");
+        let err = load(&ctx("\"\"\"\nc\n\"\"\""))
+            .err()
+            .expect("should reject");
         assert!(err.contains("block string"), "{err}");
     }
 
     // escaped whitespace or braces around a context selection are undone before the braces go
     #[test]
     fn escaped_text_around_context_selection() {
-        for sel in [r#""\n{ currency }\n""#, r#""\u007b currency \u007d""#, r#""{ currency }""#] {
+        for sel in [
+            r#""\n{ currency }\n""#,
+            r#""\u007b currency \u007d""#,
+            r#""{ currency }""#,
+        ] {
             let src = CTX.replace("NAME", r#""c""#).replace("SEL", sel);
             let s = load(&src).unwrap_or_else(|er| panic!("{er}: {sel}"));
             let args = s.ctx_args.values().next().expect("ctx args");
@@ -1452,7 +1539,10 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 
     #[test]
     fn unescape_covers_the_spec() {
-        assert_eq!(unescape(r"a\tb\r\n\/\u0041\uD83D\uDE00").as_deref(), Some("a\tb\r\n/A\u{1F600}"));
+        assert_eq!(
+            unescape(r"a\tb\r\n\/\u0041\uD83D\uDE00").as_deref(),
+            Some("a\tb\r\n/A\u{1F600}")
+        );
         assert_eq!(unescape(r"\uD83D"), None);
         assert_eq!(unescape(r"\q"), None);
     }

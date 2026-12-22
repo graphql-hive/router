@@ -822,7 +822,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         }
         let fdef = &s.fields[fd as usize];
-        let (ret, list) = (fdef.ret, fdef.flags >> LIST_SHIFT);
+        let (ret, list) = (fdef.ret, fdef.list_depth());
         let cp = if f == NONE {
             NONE
         } else {

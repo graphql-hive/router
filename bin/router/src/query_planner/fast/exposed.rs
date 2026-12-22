@@ -489,7 +489,8 @@ pub(super) fn context(p: &plan::Plan, fetches: &[u32]) -> Option<Box<FetchContex
                 continue;
             }
             let a = &s.ctx_args[&(field, x.sg)][arg as usize];
-            let parents = vec![FetchNodePathSegment::Parent; depth(p, x.path) - depth(p, ancestor)];
+            let parents =
+                vec![FetchNodePathSegment::Parent; p.paths.depth(x.path) - p.paths.depth(ancestor)];
             // an ancestor whose type doesn't set the context gives a value only when it's an
             // object of a type that does, like the executor reads it
             let sets = s
@@ -549,16 +550,6 @@ pub(super) fn context_rewrites(
         ));
         context_rewrites(p, sub, &path, &path, variable, out);
     }
-}
-
-/// Field steps from the root to the path
-pub(super) fn depth(p: &plan::Plan, mut at: u32) -> usize {
-    let mut n = 0;
-    while at != 0 {
-        n += 1;
-        at = p.paths.nodes[at as usize].0;
-    }
-    n
 }
 
 /// When the fetches run, from the planner's conditions.

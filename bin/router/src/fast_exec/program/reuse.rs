@@ -480,7 +480,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         out.at.push(Position {
                             parent,
                             seg: (op.keys.name(f.key), on),
-                            list: s.fields[fd as usize].flags >> LIST_SHIFT,
+                            list: s.fields[fd as usize].list_depth(),
                             possible: s.possible_all(ret),
                             first: node.first_child,
                             ret,

@@ -2,7 +2,7 @@
 
 use super::lex::{push_min, FxMap, Lex, Tk};
 use super::plan::{cond_dir_ranges, Plan, SelectionKind};
-use super::schema::{KeySel, Kind, SubgraphId, TypeId, LIST_SHIFT, NONE};
+use super::schema::{KeySel, Kind, SubgraphId, TypeId, NONE};
 use std::fmt::Write as _;
 
 pub struct Alias {
@@ -348,7 +348,7 @@ pub(crate) fn no_defer(text: &str) -> String {
 /// Same return type, list shape and nullability
 fn same_type(s: &super::schema::Schema, a: u32, b: u32) -> bool {
     let (a, b) = (&s.fields[a as usize], &s.fields[b as usize]);
-    a.ret == b.ret && a.flags >> LIST_SHIFT == b.flags >> LIST_SHIFT && a.non_null == b.non_null
+    a.ret == b.ret && a.list_depth() == b.list_depth() && a.non_null == b.non_null
 }
 
 /// The field names a printed selection (inside its braces) asks for right in it: `a:b(x:1){…}`

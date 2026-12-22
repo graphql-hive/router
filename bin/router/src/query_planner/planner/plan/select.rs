@@ -496,9 +496,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Does the operation use name `n` as a response key for something else?
     pub fn is_alias(&self, n: u32) -> bool {
-        self.alias_bits
-            .get(n as usize / 64)
-            .is_some_and(|w| w & 1 << (n % 64) != 0)
+        bit(&self.alias_bits, n)
     }
 
     /// Response key of a planner-added field: aliased with arguments, or
