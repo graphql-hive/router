@@ -1,0 +1,553 @@
+#[cfg(test)]
+mod websocket_timers_e2e_tests {
+    use std::future::Future;
+    use std::time::{Duration, Instant};
+
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use futures::StreamExt;
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
+    use hive_router::executor::executors::{
+        graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
+        websocket_client::WsClient,
+    };
+    use ntex::{
+        util::Bytes,
+        ws::{self, Frame},
+    };
+    use sonic_rs::{json, JsonValueTrait, Value};
+    use tokio::sync::mpsc;
+
+    use crate::testkit::{
+        some_header_map, websocket::RawWebSocketClient, ClientResponseExt, Started, TestRouter,
+        TestSubgraphs,
+    };
+
+    /// Long enough for a 100ms router timer on a busy runner, short enough to tell it from the
+    /// 5s and 10s defaults.
+    const WAIT: Duration = Duration::from_secs(2);
+
+    #[ntex::test]
+    async fn closes_with_4408_when_connection_init_does_not_arrive_in_time() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    connection_init_timeout: 200ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        // with the 10s default, the read would give up first
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+
+        assert_eq!(client.until_close().await.code, 4408);
+    }
+
+    #[ntex::test]
+    async fn keeps_pinging_past_the_init_timeout_after_connection_init() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    connection_init_timeout: 200ms
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 5s
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        client.init().await;
+
+        // well past the init timeout, the connection only gets pings
+        // the 5s default interval would leave each read without a frame
+        let started = Instant::now();
+        let mut pings = 0;
+        while pings < 3 || started.elapsed() < Duration::from_millis(600) {
+            assert!(matches!(client.next_frame().await, Some(Frame::Ping(_))));
+            pings += 1;
+        }
+    }
+
+    #[ntex::test]
+    async fn closes_a_silent_client_with_1002_on_heartbeat_timeout() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 300ms
+                        on_timeout: close
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        client.init().await;
+
+        // the raw client never answers the router's pings
+        assert_eq!(client.until_close().await.code, 1002);
+    }
+
+    #[ntex::test]
+    async fn closes_a_silent_client_before_connection_init() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    connection_init_timeout: 10s
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 300ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+
+        assert_eq!(
+            client.until_close().await.code,
+            1002,
+            "the heartbeat runs before connection_init, so it closes first"
+        );
+    }
+
+    #[ntex::test]
+    async fn terminates_a_silent_client_without_a_close_frame() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 300ms
+                        on_timeout: terminate
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        client.init().await;
+
+        tokio::time::timeout(WAIT, async {
+            while let Some(frame) = client.next_frame().await {
+                assert!(
+                    matches!(frame, Frame::Ping(_)),
+                    "expected no close frame, got {frame:?}"
+                );
+            }
+        })
+        .await
+        .expect("the router never terminated the connection");
+    }
+
+    #[ntex::test]
+    async fn sends_no_pings_when_the_heartbeat_is_off() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat: null
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        client.init().await;
+
+        // the default heartbeat would ping after 5s and close a silent client after 10s
+        client.assert_silent_for(Duration::from_secs(6)).await;
+        client.send(ws::Message::Ping(Bytes::new())).await;
+        assert!(
+            matches!(client.next_frame().await, Some(Frame::Pong(_))),
+            "the connection should still be open"
+        );
+    }
+
+    #[ntex::test]
+    async fn keeps_a_client_that_answers_pings_past_the_heartbeat_timeout() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 1s
+                subscriptions:
+                    enabled: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = WsClient::new(router.ws().await)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+            .await
+            .expect("failed to init the client");
+        // 11 events 250ms apart outlive the 1s timeout more than twice
+        let mut stream = client
+            .subscribe(
+                SubscribePayload {
+                    query: "subscription { reviewAdded(step: 1, intervalInMs: 250) { id } }".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("failed to subscribe");
+
+        let received = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut received = 0;
+            while let Some(response) = stream.next().await {
+                let response = response.expect("the connection should stay open");
+                assert!(response.errors.is_none(), "{:?}", response.errors);
+                received += 1;
+            }
+            received
+        })
+        .await
+        .expect("the subscription did not complete in time");
+        assert_eq!(received, 11);
+    }
+
+    #[ntex::test]
+    async fn keeps_a_client_that_only_pings() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                websocket:
+                    enabled: true
+                    heartbeat:
+                        interval: 100ms
+                        timeout: 300ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        client.init().await;
+
+        // the client never answers a ping, but its own pings count as signs of life
+        let started = Instant::now();
+        let mut pings = tokio::time::interval(Duration::from_millis(50));
+        while started.elapsed() < Duration::from_secs(1) {
+            tokio::select! {
+                _ = pings.tick() => client.send(ws::Message::Ping(Bytes::new())).await,
+                frame = client.next_frame() => assert!(
+                    matches!(frame, Some(Frame::Ping(_) | Frame::Pong(_))),
+                    "the connection should stay open, got {frame:?}"
+                ),
+            }
+        }
+    }
+
+    async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tx.clone();
+        let app = axum::Router::new().fallback(move |upgrade: WebSocketUpgrade| async move {
+            upgrade
+                .protocols([WS_SUBPROTOCOL])
+                .on_upgrade(move |socket| async move {
+                    let _ = tx.send(socket).await;
+                })
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown.closed().await })
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    async fn read_message(socket: &mut WebSocket) -> Value {
+        loop {
+            match socket.recv().await.unwrap().unwrap() {
+                Message::Text(text) => return sonic_rs::from_str(&text).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("expected a graphql message, got {other:?}"),
+            }
+        }
+    }
+
+    async fn accept_init(sockets: &mut mpsc::Receiver<WebSocket>) -> WebSocket {
+        let mut socket = sockets.recv().await.unwrap();
+        assert_eq!(read_message(&mut socket).await["type"], "connection_init");
+        socket
+    }
+
+    async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
+        router
+            .send_graphql_request(
+                "subscription { reviewAdded { id } }",
+                None,
+                some_header_map! {
+                    http::header::ACCEPT => "text/event-stream"
+                },
+            )
+            .await
+            .string_body()
+            .await
+    }
+
+    async fn request_without_ack(
+        sockets: &mut mpsc::Receiver<WebSocket>,
+        request: impl Future<Output = String>,
+    ) -> String {
+        let (body, ()) = tokio::time::timeout(WAIT, async {
+            tokio::join!(request, async {
+                let mut socket = accept_init(sockets).await;
+                let close = socket.recv().await.unwrap().unwrap();
+                let Message::Close(Some(frame)) = close else {
+                    panic!("expected a close frame, got {close:?}");
+                };
+                assert_eq!(frame.code, 4504);
+                assert_eq!(frame.reason, "Connection acknowledgement timeout");
+            })
+        })
+        .await
+        .expect("the router did not time out the handshake and close the connection");
+
+        assert!(
+            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+            "{body}"
+        );
+        body
+    }
+
+    async fn subscribe_with_ack(
+        router: &TestRouter<Started>,
+        sockets: &mut mpsc::Receiver<WebSocket>,
+        delay: Duration,
+    ) -> String {
+        let (body, ()) = tokio::time::timeout(delay + WAIT, async {
+            tokio::join!(subscribe_over_sse(router), async {
+                let mut socket = accept_init(sockets).await;
+                // reading here would let axum answer pings during the handshake
+                tokio::time::sleep(delay).await;
+                socket
+                    .send(Message::text(r#"{"type":"connection_ack"}"#))
+                    .await
+                    .unwrap();
+                let subscribe = read_message(&mut socket).await;
+                assert_eq!(subscribe["type"], "subscribe");
+                let id = subscribe["id"].as_str().unwrap();
+                let next = json!({
+                    "type": "next",
+                    "id": id,
+                    "payload": { "data": { "reviewAdded": { "id": "1" } } },
+                });
+                let complete = json!({ "type": "complete", "id": id });
+                socket.send(Message::text(next.to_string())).await.unwrap();
+                socket
+                    .send(Message::text(complete.to_string()))
+                    .await
+                    .unwrap();
+            })
+        })
+        .await
+        .expect("the subscription did not complete in time");
+        body
+    }
+
+    #[ntex::test]
+    async fn closes_with_4504_and_reconnects_after_a_pooled_ack_timeout() {
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {}
+                traffic_shaping:
+                    all:
+                        websocket:
+                            connection_ack_timeout: 100ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        // the pool reports an internal error, so only the close frame has the timeout reason
+        let first = request_without_ack(&mut sockets, subscribe_over_sse(&router)).await;
+        assert!(!first.contains("reviewAdded"), "{first}");
+
+        let body = subscribe_with_ack(&router, &mut sockets, Duration::ZERO).await;
+        assert!(
+            body.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
+            "the failed connection should not be reused: {body}"
+        );
+    }
+
+    #[ntex::test]
+    async fn waits_for_a_slow_subgraph_ack_within_connection_ack_timeout() {
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {}
+                traffic_shaping:
+                    all:
+                        websocket:
+                            connection_ack_timeout: 100ms
+                    subgraphs:
+                        reviews:
+                            websocket:
+                                connection_ack_timeout: 20s
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        // a heartbeat running during the handshake would close the silent subgraph at the 15s
+        // ping (checked every 5s, closes after more than 10s), so ack after that
+        let body = subscribe_with_ack(&router, &mut sockets, Duration::from_secs(16)).await;
+        assert!(
+            body.contains(r#"{"data":{"reviewAdded":{"id":"1"}}}"#),
+            "the per-subgraph timeout should override the one in all: {body}"
+        );
+    }
+
+    #[ntex::test]
+    async fn fails_the_subscription_on_ack_timeout_without_connection_reuse() {
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {}
+                error_masking:
+                    enabled: false
+                traffic_shaping:
+                    all:
+                        websocket:
+                            reuse_connections: false
+                            connection_ack_timeout: 100ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let body = request_without_ack(&mut sockets, subscribe_over_sse(&router)).await;
+        assert!(
+            body.contains("Connection acknowledgement timeout"),
+            "{body}"
+        );
+        assert!(!body.contains("reviewAdded"), "{body}");
+    }
+
+    #[ntex::test]
+    async fn fails_the_query_on_ack_timeout_in_websocket_execute_mode() {
+        let (url, mut sockets) = start_subgraph().await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(url)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {}
+                error_masking:
+                    enabled: false
+                traffic_shaping:
+                    all:
+                        websocket:
+                            execute_mode: websocket
+                            reuse_connections: false
+                            connection_ack_timeout: 100ms
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let body = request_without_ack(&mut sockets, async {
+            router
+                .send_graphql_request("{ topProducts { upc } }", None, None)
+                .await
+                .string_body()
+                .await
+        })
+        .await;
+        assert!(
+            body.contains("Connection acknowledgement timeout"),
+            "{body}"
+        );
+    }
+}

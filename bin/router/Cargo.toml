@@ -1,6 +1,6 @@
 [package]
 name = "hive-router"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "GraphQL router for Federation, part of the Hive platform"
 license = "MIT"
@@ -84,7 +84,8 @@ harness = false
 
 
 [dependencies]
-hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
+# without its `ring` feature: the SDK's clients use the crypto provider the process installed
+hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.25", default-features = false }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
 
 tokio = { workspace = true }
@@ -209,7 +210,9 @@ opentelemetry-otlp = { workspace = true, features = [
     "grpc-tonic",
     "http-proto",
     "logs",
-    "tls",
+    # gRPC over TLS, without a crypto backend: `tls` would pick `ring`. The `aws-lc-rs` and
+    # `ring` features of this crate pick it, through `tonic`
+    "tls-provider-agnostic",
     "tonic",
     "trace",
     "metrics",

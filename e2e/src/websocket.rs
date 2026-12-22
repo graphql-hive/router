@@ -5,6 +5,7 @@ mod websocket_e2e_tests {
     use std::collections::HashMap;
 
     use crate::testkit::{TestRouter, TestSubgraphs};
+    use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
         graphql_transport_ws::{ConnectionInitPayload, SubscribePayload, WS_SUBPROTOCOL},
         websocket_client::WsClient,
@@ -142,7 +143,7 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
@@ -218,7 +219,7 @@ mod websocket_e2e_tests {
         assert!(wsconn.codec().deflate().is_some());
 
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
@@ -318,7 +319,7 @@ mod websocket_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut stream = client
@@ -370,7 +371,7 @@ mod websocket_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut stream = client
@@ -418,7 +419,7 @@ mod websocket_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut stream = client
@@ -469,7 +470,7 @@ mod websocket_e2e_tests {
 
         let wsconn = router.ws().await;
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
         let mut stream = client
@@ -519,7 +520,7 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
@@ -578,7 +579,7 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
@@ -695,10 +696,13 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(Some(ConnectionInitPayload::new(HashMap::from([(
-                "x-context".to_string(),
-                json!("my-init_payload-value"),
-            )]))))
+            .init(
+                Some(ConnectionInitPayload::new(HashMap::from([(
+                    "x-context".to_string(),
+                    json!("my-init_payload-value"),
+                )]))),
+                DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
+            )
             .await
             .expect("Failed to init WsClient");
 
@@ -766,7 +770,7 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(None)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
             .await
             .expect("Failed to init WsClient");
 
@@ -840,10 +844,13 @@ mod websocket_e2e_tests {
         let wsconn = router.ws().await;
 
         let mut client = WsClient::new(wsconn)
-            .init(Some(ConnectionInitPayload::new(HashMap::from([(
-                "x-context".to_string(),
-                json!("my-init_payload-value"),
-            )]))))
+            .init(
+                Some(ConnectionInitPayload::new(HashMap::from([(
+                    "x-context".to_string(),
+                    json!("my-init_payload-value"),
+                )]))),
+                DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
+            )
             .await
             .expect("Failed to init WsClient");
 
@@ -1035,10 +1042,13 @@ mod websocket_e2e_tests {
             .seal();
 
         let mut client = WsClient::new(wsconn)
-            .init(Some(ConnectionInitPayload::new(HashMap::from([(
-                "x-real-ip".to_string(),
-                json!("6.6.6.6"),
-            )]))))
+            .init(
+                Some(ConnectionInitPayload::new(HashMap::from([(
+                    "x-real-ip".to_string(),
+                    json!("6.6.6.6"),
+                )]))),
+                DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
+            )
             .await
             .expect("Failed to init WsClient");
 
@@ -1075,10 +1085,13 @@ mod websocket_e2e_tests {
 
         // an upgrade without the header must not let the client sent value through
         let mut client = WsClient::new(router.ws().await)
-            .init(Some(ConnectionInitPayload::new(HashMap::from([(
-                "x-real-ip".to_string(),
-                json!("6.6.6.6"),
-            )]))))
+            .init(
+                Some(ConnectionInitPayload::new(HashMap::from([(
+                    "x-real-ip".to_string(),
+                    json!("6.6.6.6"),
+                )]))),
+                DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
+            )
             .await
             .expect("Failed to init WsClient");
         let mut stream = client

@@ -37,4 +37,6 @@ pub enum RouterInitError {
     TlsCertificatesError(#[from] TlsCertificatesError),
     #[error(transparent)]
     StorageError(#[from] StorageError),
+    #[error("no rustls crypto provider is installed for the process: call `hive_router::init_rustls_crypto_provider()`, or install another one, before `router_entrypoint`")]
+    NoCryptoProvider,
 }
