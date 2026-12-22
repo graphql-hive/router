@@ -4304,6 +4304,39 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         }
     }
 
+    const SHARED_ENTITY_SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) { posts: [Post] @join__field(graph: A) feed: [Item] @join__field(graph: A) }
+union Item @join__type(graph: A) @join__unionMember(graph: A, member: "Post") @join__unionMember(graph: A, member: "Ad") = Post | Ad
+type Post @join__type(graph: A, key: "id") { id: ID! author: Author }
+type Ad @join__type(graph: A, key: "id") { id: ID! author: Author }
+type Author @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! bio: Bio @join__field(graph: B) }
+type Bio @join__type(graph: B) { text: String lang: String }
+"#;
+
+    /// Two posts by one author share the author's fetched data. Parts nested below both posts
+    /// each deliver their own place: one that went out for the first post isn't one that went
+    /// out for the second.
+    #[test]
+    fn a_part_is_only_sent_at_the_place_it_went_out_for() {
+        let reply = |body: &str| {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"bio":{"text":"T","lang":"L"}}]}}"#
+            } else {
+                r#"{"data":{"posts":[{"id":"1","author":{"__typename":"Author","id":"x"}},{"id":"2","author":{"__typename":"Author","id":"x"}}],"feed":[{"__typename":"Post","author":{"__typename":"Author","id":"x"}},{"__typename":"Ad","author":{"__typename":"Author","id":"x"}}]}}"#
+            }
+        };
+        for (query, texts) in [
+            ("{ posts { id ... @defer { author { bio { ... @defer { text } ... @defer { text lang } } } } } }", 2),
+            ("{ feed { ... on Post { author { bio { ... @defer { text } } } } ... on Ad { author { bio { ... @defer { text lang } } } } } }", 2),
+            ("{ feed { ... on Post { ... @defer { author { bio { ... @defer { text } } } } } ... on Ad { ... @defer { author { bio { ... @defer { text lang } } } } } } }", 2),
+        ] {
+            let (all, _) = run_deferred(SHARED_ENTITY_SDL, query, b"{}", reply);
+            assert_eq!(all.matches(r#""text":"T""#).count(), texts, "{query}: {all}");
+        }
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

@@ -145,9 +145,12 @@ impl<'a> Incremental<'a> {
         }
         // All announced parts ready now share this update. Children it
         // announces can go out on the next read.
-        let (going, waiting) = std::mem::take(&mut self.pending)
+        let (mut going, waiting): (Vec<_>, _) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(ready);
+        // One entity can be at two places. A part leaves out what others delivered there, and that is
+        // known by block and entity: every place of a block is written before the next block looks.
+        going.sort_by_key(|p| p.at.block);
         self.pending = waiting;
         self.index = PartIndex::default();
         out.push(self.later(run, going, hooks.as_mut()));
