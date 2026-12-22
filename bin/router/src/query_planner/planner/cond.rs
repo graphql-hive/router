@@ -20,25 +20,7 @@ pub fn none_name(k: u32) -> &'static str {
 /// The name of the router's `k`-th variable in `op`: `none_name`, skipping the ones the client
 /// declared (`query($__none_0: Boolean)`)
 pub fn none_var(op: &Op, k: u32) -> &'static str {
-    let taken = |name: &str| op.vars.iter().any(|&(n, _)| op.text(n) == name);
-    if !op
-        .vars
-        .iter()
-        .any(|&(n, _)| op.text(n).starts_with("__none_"))
-    {
-        return none_name(k);
-    }
-    let (mut i, mut left) = (0, k);
-    loop {
-        let name = none_name(i);
-        if !taken(name) {
-            if left == 0 {
-                return name;
-            }
-            left -= 1;
-        }
-        i += 1;
-    }
+    none_name(op.free_var("__none_", k))
 }
 
 /// Holds when variable `var` is `want`.

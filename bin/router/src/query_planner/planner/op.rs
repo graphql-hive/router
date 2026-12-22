@@ -80,6 +80,27 @@ impl<'a> Op<'a> {
         let (a, b) = self.sets[set as usize];
         &self.items[a as usize..b as usize]
     }
+    /// Whether the operation declares `$name`
+    pub fn declares(&self, name: &str) -> bool {
+        self.vars.iter().any(|&(n, _)| self.text(n) == name)
+    }
+    fn declares_any(&self, prefix: &str) -> bool {
+        let mut vars = self.vars.iter();
+        vars.any(|&(n, _)| self.text(n).starts_with(prefix))
+    }
+    /// The numbers of the variables `$<prefix><number>` the router can add: all but the ones the
+    /// operation declares itself
+    pub fn free_vars<'b>(&'b self, prefix: &'b str) -> impl Iterator<Item = u32> + 'b {
+        let declared = self.declares_any(prefix);
+        (0..).filter(move |i| !declared || !self.declares(&format!("{prefix}{i}")))
+    }
+    /// The `k`-th of `free_vars`
+    pub fn free_var(&self, prefix: &str, k: u32) -> u32 {
+        if !self.declares_any(prefix) {
+            return k;
+        }
+        self.free_vars(prefix).nth(k as usize).unwrap()
+    }
     pub fn masked(&self, fid: u32) -> bool {
         self.masked.get(fid as usize).copied().unwrap_or(false)
     }

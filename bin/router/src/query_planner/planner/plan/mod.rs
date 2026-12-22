@@ -1908,7 +1908,6 @@ impl<'s, 'o> Plan<'s, 'o> {
             depth: usize,
         }
         let mut names = FxMap::default();
-        let mut next = 0usize;
         self.ctx_names.reserve(self.fetches.len());
         for fetch in &self.fetches {
             let depth = self.paths.depth(fetch.path);
@@ -1920,42 +1919,20 @@ impl<'s, 'o> Plan<'s, 'o> {
                     ancestor,
                     depth,
                 };
-                let name = names.entry(key).or_insert_with(|| loop {
-                    let candidate = format!("__context_{next}");
-                    next += 1;
-                    if !self
-                        .op
-                        .vars
-                        .iter()
-                        .any(|(v, _)| self.op.text(*v) == candidate)
-                    {
-                        break candidate;
-                    }
-                });
+                let k = names.len() as u32;
+                let name = names
+                    .entry(key)
+                    .or_insert_with(|| format!("__context_{}", self.op.free_var("__context_", k)));
                 variables.push(name.clone());
             }
             self.ctx_names.push(variables);
         }
     }
 
-    /// Whether the operation declares a `__batch_reps_*` variable of its own, so the batch
-    /// names have to go around it (see `batch_reps_name`)
-    pub fn batch_reps_taken(&self) -> bool {
-        self.op
-            .vars
-            .iter()
-            .any(|v| self.op.text(v.0).starts_with("__batch_reps_"))
-    }
-
     /// The representations variable of a one-alias entity request: `representations`, or a
     /// batch name when the operation declares `$representations` itself
     pub fn reps_name(&self) -> std::borrow::Cow<'static, str> {
-        if self
-            .op
-            .vars
-            .iter()
-            .any(|v| self.op.text(v.0) == "representations")
-        {
+        if self.op.declares("representations") {
             return self.batch_reps_name(0).into();
         }
         "representations".into()
@@ -1964,21 +1941,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Name of the representations variable of alias `i` in a batched entity request:
     /// `__batch_reps_<n>`, the `i`-th such name the operation doesn't declare itself.
     pub fn batch_reps_name(&self, i: usize) -> String {
-        if !self.batch_reps_taken() {
-            return format!("__batch_reps_{i}");
-        }
-        let mut left = i;
-        for c in 0.. {
-            let name = format!("__batch_reps_{c}");
-            if self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
-                continue;
-            }
-            if left == 0 {
-                return name;
-            }
-            left -= 1;
-        }
-        unreachable!()
+        let n = self.op.free_var("__batch_reps_", i as u32);
+        format!("__batch_reps_{n}")
     }
 
     /// The operation's root type.

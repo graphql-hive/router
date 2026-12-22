@@ -182,7 +182,7 @@ fn print_request(
         keys.push(std::mem::take(&mut pr.keys));
     } else {
         let single = r.aliases.len() == 1;
-        let taken = p.batch_reps_taken();
+        let mut numbers = p.op.free_vars("__batch_reps_");
         body.push('{');
         for (i, a) in r.aliases.iter().enumerate() {
             pr.out.clear();
@@ -198,15 +198,9 @@ fn print_request(
                 body.push_str("_entities(representations:$");
                 body.push_str(&p.reps_name());
                 body.push(')');
-            } else if !taken {
-                write!(body, "_e{i}:_entities(representations:$__batch_reps_{i})").unwrap();
             } else {
-                write!(
-                    body,
-                    "_e{i}:_entities(representations:${})",
-                    p.batch_reps_name(i)
-                )
-                .unwrap();
+                let n = numbers.next().unwrap();
+                write!(body, "_e{i}:_entities(representations:$__batch_reps_{n})").unwrap();
             }
             body.push_str(&pr.out);
         }
@@ -239,13 +233,8 @@ fn print_request(
     if r.entity && r.aliases.len() == 1 {
         vars.push(format!("${}:[_Any!]!", p.reps_name()));
     } else if r.entity {
-        if p.batch_reps_taken() {
-            vars.extend(
-                (0..r.aliases.len()).map(|i| format!("${}:[_Any!]!", p.batch_reps_name(i))),
-            );
-        } else {
-            vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
-        }
+        let numbers = p.op.free_vars("__batch_reps_").take(r.aliases.len());
+        vars.extend(numbers.map(|n| format!("$__batch_reps_{n}:[_Any!]!")));
     }
     let used = if p.op.vars.is_empty() && p.nones.is_empty() && p.s.ctx_args.is_empty() {
         Vec::new()
