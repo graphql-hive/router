@@ -871,9 +871,8 @@ fn block_matches(
 
 /// A written fragment with no block of its own that's written like `planned`'s
 fn same_written(p: &Plan, frag: FragRef, planned: FragRef) -> bool {
-    // the comparison first: it turns nearly every pair away, and there can be many defers
-    written_alike(p.op, frag, planned)
-        && !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
+    !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
+        && written_alike(p.op, frag, planned)
 }
 
 /// Two fragments written the same way, compared as the planner compares selections: same
