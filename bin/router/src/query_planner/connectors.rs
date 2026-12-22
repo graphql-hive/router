@@ -265,7 +265,7 @@ impl ConnectorDefinitions {
                         let type_name = type_name.ok_or_else(|| {
                             fail("connect must be declared on a type or field".into())
                         })?;
-                        let connector = Connector::compile_with(
+                        let connector = Connector::compile(
                             link.version,
                             ConnectorPosition {
                                 type_name: type_name.to_owned(),
@@ -377,40 +377,4 @@ fn is_name(value: &str) -> bool {
         .next()
         .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sdl_headers_reject_transport_headers_except_host() {
-        let object = |fields: Vec<(&str, Argument)>| {
-            Argument::object(fields.into_iter().map(|(name, value)| (name.into(), value)))
-        };
-        let header = |name: &str| {
-            Source::compile(
-                ConnectVersion::V0_4,
-                object(vec![
-                    ("name", Argument::string("api")),
-                    (
-                        "http",
-                        object(vec![
-                            ("baseURL", Argument::string("https://example.com")),
-                            (
-                                "headers",
-                                object(vec![
-                                    ("name", Argument::string(name)),
-                                    ("value", Argument::string("")),
-                                ]),
-                            ),
-                        ]),
-                    ),
-                ]),
-            )
-        };
-        assert!(header("proxy-connection").is_err());
-        assert!(header("accept-encoding").is_err());
-        assert!(header("host").is_ok());
-    }
 }

@@ -44,7 +44,9 @@ use crate::{
     },
     query_planner::connectors::{
         expand::SyntheticSubgraph,
-        mapping::{keep, to_document, At, Documents, Json, Selection, SelectionExt, Variables},
+        mapping::{
+            keep, to_document, At, Documents, Json, Selection, SelectionExt, TemplateExt, Variables,
+        },
         Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{

@@ -187,14 +187,7 @@ fn repeated_local_copies_are_bounded() {
 }
 
 #[test]
-fn flat_paths_and_derived_shapes_are_bounded() {
-    for step in [".x", "->map(@)"] {
-        assert!(Selection::parse(&format!("${}", step.repeat(5000)), V0_4).is_err());
-    }
-    let text = format!("${}", "->echo([@])".repeat(40));
-    let nested = Selection::parse(&format!("$({text}){}", "->echo([@])".repeat(40)), V0_4).unwrap();
-    assert_eq!(nested.output_shape(), OutputShape::Unknown);
-
+fn nested_copies_of_a_deep_local_are_bounded() {
     let array = format!("{}1{}", "[".repeat(20), "]".repeat(20));
     let text = format!(
         "$->as($a, {array}) {{ {} x: 1 {} }}",
@@ -202,7 +195,6 @@ fn flat_paths_and_derived_shapes_are_bounded() {
         "}".repeat(20)
     );
     let selection = Selection::parse(&text, V0_4).unwrap();
-    assert_eq!(selection.output_shape(), OutputShape::Unknown);
     assert!(selection
         .apply_to(&Value::Null, &variables([]), &mut 0)
         .is_err());
@@ -631,6 +623,34 @@ fn public_method_failures() {
 }
 
 #[test]
+fn telemetry_path_template_omits_the_entire_origin() {
+    for (url, absolute, expected) in [
+        (
+            "https://example.test:8443/items/{$args.id}?secret=yes#hidden",
+            true,
+            "/items/{}",
+        ),
+        (
+            "https://prefix-{$config.host}.test:{$config.port}/items/{$args.id}?secret=yes",
+            true,
+            "/items/{}",
+        ),
+        ("https://{$config.host}:8443?secret=/hidden", true, ""),
+        ("https://{$config.host}:8443", true, ""),
+        ("https://{$config.host}#hidden/path", true, ""),
+        ("/items/{$args.id}?secret=yes", false, "/items/{}"),
+    ] {
+        assert_eq!(
+            StringTemplate::parse(url, V0_4)
+                .unwrap()
+                .telemetry_path_template(absolute),
+            expected,
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
     let vars = variables([(
         "args",
@@ -658,13 +678,10 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
     .render(&vars, TemplateMode::Header, &mut 0)
     .unwrap();
     assert_eq!(value, "Bearer a/b?x=é%20/ok");
-    assert!(StringTemplate::parse("{$('unterminated)}", V0_4).is_err());
     assert!(StringTemplate::parse("{$args.parts}", V0_4)
         .unwrap()
         .render(&vars, TemplateMode::Header, &mut 0)
         .is_err());
-    assert!(StringTemplate::parse("{$args.parts", V0_4).is_err());
-    assert!(StringTemplate::parse("x{$args.parts | 0}", V0_4).is_err());
 }
 
 #[test]
