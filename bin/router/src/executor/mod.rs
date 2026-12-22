@@ -7,6 +7,7 @@ pub mod introspection;
 pub mod json_writer;
 pub mod operation_filter;
 pub mod plugins;
+pub mod program;
 pub mod projection;
 pub mod request_context;
 pub mod response;
