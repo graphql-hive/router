@@ -14,7 +14,7 @@ use crate::query_planner::federation_spec::{
     join_field::{OverrideLabel, Percentage},
     string_arg,
 };
-use crate::sdl::{Def, Dir, Document, Kind, Ty, TypeDef};
+use crate::sdl::{Def, Directive, Document, Kind, Ty, TypeDef};
 
 use super::entity_keys::EntityKeys;
 
@@ -71,7 +71,7 @@ impl LinkedSpecifications {
     }
 
     /// Auth and cost directives on a type, field or argument; `None` when there are none
-    fn directives(&self, dirs: &[Dir<'_>]) -> Option<Box<Directives>> {
+    fn directives(&self, dirs: &[Directive<'_>]) -> Option<Box<Directives>> {
         let gated = |on: bool| if on { dirs } else { &[] };
         Directives {
             authenticated: extract(gated(self.authenticated)),
@@ -86,7 +86,7 @@ impl LinkedSpecifications {
 }
 
 /// Every directive of kind `D` in `dirs`, in its sort order
-fn extract<'s, D: FederationDirective<'s>>(dirs: &[Dir<'s>]) -> Vec<D> {
+fn extract<'s, D: FederationDirective<'s>>(dirs: &[Directive<'s>]) -> Vec<D> {
     let mut result: Vec<D> = dirs.iter().filter(|d| D::is(d)).map(D::parse).collect();
     result.sort_by(D::sort_order);
     result

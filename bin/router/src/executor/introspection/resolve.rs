@@ -30,7 +30,7 @@ fn resolve_str_variable<'a>(
 }
 
 /// A string argument of a directive, as text
-fn string_arg<'a>(dirs: &'a [sdl::Dir<'a>], dir: &str, arg: &str) -> Option<Cow<'a, str>> {
+fn string_arg<'a>(dirs: &'a [sdl::Directive<'a>], dir: &str, arg: &str) -> Option<Cow<'a, str>> {
     let d = dirs.iter().find(|d| d.name == dir)?;
     match d.arg(arg)? {
         sdl::Value::Str(raw) => Some(sdl::unquote(raw)),
@@ -38,20 +38,20 @@ fn string_arg<'a>(dirs: &'a [sdl::Dir<'a>], dir: &str, arg: &str) -> Option<Cow<
     }
 }
 
-fn get_deprecation_reason<'a>(dirs: &'a [sdl::Dir<'a>]) -> Option<Cow<'a, str>> {
+fn get_deprecation_reason<'a>(dirs: &'a [sdl::Directive<'a>]) -> Option<Cow<'a, str>> {
     string_arg(dirs, "deprecated", "reason")
 }
 
-fn is_deprecated(dirs: &[sdl::Dir<'_>]) -> bool {
+fn is_deprecated(dirs: &[sdl::Directive<'_>]) -> bool {
     dirs.iter().any(|d| d.name == "deprecated")
 }
 
-fn is_one_of(dirs: &[sdl::Dir<'_>]) -> bool {
+fn is_one_of(dirs: &[sdl::Directive<'_>]) -> bool {
     dirs.iter().any(|d| d.name == "oneOf")
 }
 
-fn description<'a>(desc: Option<&'a str>) -> Value<'a> {
-    desc.map_or(Value::Null, |raw| Value::String(sdl::unquote(raw)))
+fn description<'a>(description: Option<&'a str>) -> Value<'a> {
+    description.map_or(Value::Null, |raw| Value::String(sdl::unquote(raw)))
 }
 
 fn text_or_null(text: Option<Cow<'_, str>>) -> Value<'_> {
@@ -78,7 +78,7 @@ fn resolve_input_value<'exec>(
     for field in items(selections, ctx) {
         let value = match field.name() {
             "name" => Value::String(iv.name.into()),
-            "description" => description(iv.desc),
+            "description" => description(iv.description),
             "type" => resolve_type(&iv.ty, field.selections(), ctx),
             "defaultValue" => iv.default.as_ref().map_or(Value::Null, |v| {
                 let mut out = String::new();
@@ -188,7 +188,7 @@ fn resolve_field<'exec>(
     for field in items(selections, ctx) {
         let value = match field.name() {
             "name" => Value::String(f.name.into()),
-            "description" => description(f.desc),
+            "description" => description(f.description),
             "args" => Value::Array(
                 f.args
                     .iter()
@@ -215,7 +215,7 @@ fn resolve_enum_value<'exec>(
     for field in items(selections, ctx) {
         let value = match field.name() {
             "name" => Value::String(ev.name.into()),
-            "description" => description(ev.desc),
+            "description" => description(ev.description),
             "isDeprecated" => Value::Bool(is_deprecated(&ev.dirs)),
             "deprecationReason" => text_or_null(get_deprecation_reason(&ev.dirs)),
             "__typename" => Value::String("__EnumValue".into()),
@@ -236,7 +236,7 @@ fn resolve_type_definition<'exec>(
         let value = match field.name() {
             "kind" => Value::String(kind_to_str(type_def).into()),
             "name" => Value::String(type_def.name.into()),
-            "description" => description(type_def.desc),
+            "description" => description(type_def.description),
             "specifiedByURL" if type_def.kind == Kind::Scalar => {
                 text_or_null(string_arg(&type_def.dirs, "specifiedBy", "url"))
             }
@@ -348,7 +348,7 @@ fn resolve_directive<'exec>(
     for field in items(selections, ctx) {
         let value = match field.name() {
             "name" => Value::String(d.name.into()),
-            "description" => description(d.desc),
+            "description" => description(d.description),
             "locations" => Value::Array(
                 d.locations
                     .iter()

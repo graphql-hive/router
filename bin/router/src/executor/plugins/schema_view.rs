@@ -15,7 +15,7 @@ use std::fmt;
 use std::borrow::Cow;
 
 use crate::query_planner::planner::doc::Ty;
-use crate::sdl::{self, Dir, Document, Field, InputValue, Kind, TypeDef};
+use crate::sdl::{self, Directive, Document, Field, InputValue, Kind, TypeDef};
 
 use crate::executor::operation_view::InputValueRef;
 
@@ -102,7 +102,7 @@ impl<'a> TypeRef<'a> {
     }
 
     pub fn description(&self) -> Option<Cow<'a, str>> {
-        description(self.definition.desc)
+        description(self.definition.description)
     }
 
     /// The directives on the type
@@ -184,7 +184,7 @@ impl<'a> FieldDefRef<'a> {
     }
 
     pub fn description(&self) -> Option<Cow<'a, str>> {
-        description(self.field.desc)
+        description(self.field.description)
     }
 
     /// The field's type, with its lists and Non-Null
@@ -222,7 +222,7 @@ impl<'a> InputValueDefRef<'a> {
     }
 
     pub fn description(&self) -> Option<Cow<'a, str>> {
-        description(self.value.desc)
+        description(self.value.description)
     }
 
     pub fn value_type(&self) -> WrappedType<'a> {
@@ -303,11 +303,11 @@ impl fmt::Display for WrappedType<'_> {
 #[derive(Clone, Copy)]
 pub struct Directives<'a> {
     document: &'a Document<'a>,
-    directives: &'a [Dir<'a>],
+    directives: &'a [Directive<'a>],
 }
 
 impl<'a> Directives<'a> {
-    fn new(document: &'a Document<'a>, directives: &'a [Dir<'a>]) -> Self {
+    fn new(document: &'a Document<'a>, directives: &'a [Directive<'a>]) -> Self {
         Self {
             document,
             directives,
@@ -345,7 +345,7 @@ impl<'a> Directives<'a> {
 #[derive(Clone, Copy)]
 pub struct DirectiveRef<'a> {
     document: &'a Document<'a>,
-    directive: &'a Dir<'a>,
+    directive: &'a Directive<'a>,
 }
 
 impl<'a> DirectiveRef<'a> {

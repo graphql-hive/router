@@ -16,7 +16,7 @@ use std::path::Path;
 
 use bumpalo::Bump;
 use graphql_tools::doc::{self, Doc};
-use graphql_tools::sdl::{self, Def, Dir, Document, Field, InputValue, Ty, TypeDef, Value};
+use graphql_tools::sdl::{self, Def, Directive, Document, Field, InputValue, Ty, TypeDef, Value};
 use graphql_tools::unquote;
 use rand::TryRng;
 
@@ -473,7 +473,7 @@ impl<'a> Run<'a> {
         output
     }
 
-    fn directives(&self, directives: &mut [Dir<'a>]) {
+    fn directives(&self, directives: &mut [Directive<'a>]) {
         for directive in directives {
             // join v0.5 defines it, but only Apollo Connectors and the like use it, and those
             // aren't supported by our composition or router
@@ -502,7 +502,7 @@ impl<'a> Run<'a> {
 
     // spec directives keep their name and argument names, the values are what carries user data
     // `name` is the spec's name for the directive, which differs from its own for aliases
-    fn spec_directive(&self, name: &'a str, directive: &mut Dir<'a>) {
+    fn spec_directive(&self, name: &'a str, directive: &mut Directive<'a>) {
         let spec_link = name == "link"
             && directive
                 .arg("url")
@@ -653,7 +653,7 @@ impl<'a> Run<'a> {
 
     fn fields(&self, fields: &mut [Field<'a>]) {
         for field in fields {
-            field.desc = None;
+            field.description = None;
             field.name = self.field_name(field.name);
             self.input_values(&mut field.args, Kind::Argument);
             self.type_ref(&mut field.ty);
@@ -663,7 +663,7 @@ impl<'a> Run<'a> {
 
     fn input_values(&self, values: &mut [InputValue<'a>], kind: Kind) {
         for value in values {
-            value.desc = None;
+            value.description = None;
             value.name = self.name(kind, value.name);
             self.type_ref(&mut value.ty);
             if let Some(default) = &mut value.default {
@@ -695,14 +695,14 @@ impl<'a> Run<'a> {
                     if schema.extend {
                         return Err("a supergraph can't have type extensions".into());
                     }
-                    schema.desc = None;
+                    schema.description = None;
                     self.directives(&mut schema.dirs);
                     for (_, root) in &mut schema.ops {
                         *root = self.type_name(root);
                     }
                 }
                 Def::Directive(directive) => {
-                    directive.desc = None;
+                    directive.description = None;
                     if self.aliases.contains_key(directive.name) {
                         // same arguments as the spec directive, only the name is hashed
                         directive.name = self.name(Kind::Directive, directive.name);
@@ -733,7 +733,7 @@ impl<'a> Run<'a> {
         if is_spec(definition.name) && definition.name != "join__Graph" {
             return;
         }
-        definition.desc = None;
+        definition.description = None;
         definition.name = self.type_name(definition.name);
         self.rename_all(&mut definition.interfaces);
         self.rename_all(&mut definition.members);
@@ -741,7 +741,7 @@ impl<'a> Run<'a> {
         self.fields(&mut definition.fields);
         self.input_values(&mut definition.inputs, Kind::InputField);
         for value in &mut definition.values {
-            value.desc = None;
+            value.description = None;
             value.name = self.name(Kind::EnumValue, value.name);
             self.directives(&mut value.dirs);
         }

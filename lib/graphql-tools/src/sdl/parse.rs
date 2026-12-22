@@ -54,7 +54,7 @@ impl<'a> Parser<'a> {
     }
 
     fn def(&mut self) -> Result<Def<'a>, String> {
-        let desc = self.description()?;
+        let description = self.description()?;
         let extend = self.eat_name("extend");
         if self.lexer.tk != Tk::Name {
             return Err(self.lexer.err("expected a definition"));
@@ -62,8 +62,8 @@ impl<'a> Parser<'a> {
         let word = self.lexer.text();
         self.lexer.bump();
         let kind = match word {
-            "schema" => return self.schema(desc, extend).map(Def::Schema),
-            "directive" => return self.directive(desc).map(Def::Directive),
+            "schema" => return self.schema(description, extend).map(Def::Schema),
+            "directive" => return self.directive(description).map(Def::Directive),
             "scalar" => Kind::Scalar,
             "type" => Kind::Object,
             "interface" => Kind::Interface,
@@ -73,7 +73,7 @@ impl<'a> Parser<'a> {
             _ => return Err(self.lexer.err(&format!("unexpected \"{word}\""))),
         };
         let mut t = TypeDef {
-            desc,
+            description,
             extend,
             kind,
             name: self.lexer.name()?,
@@ -107,10 +107,14 @@ impl<'a> Parser<'a> {
             }
             Kind::Enum if self.eat(b'{') => {
                 while !self.eat(b'}') {
-                    let desc = self.description()?;
+                    let description = self.description()?;
                     let name = self.lexer.name()?;
                     let dirs = self.dirs()?;
-                    t.values.push(EnumValue { desc, name, dirs });
+                    t.values.push(EnumValue {
+                        description,
+                        name,
+                        dirs,
+                    });
                 }
             }
             Kind::InputObject if self.eat(b'{') => {
@@ -123,7 +127,11 @@ impl<'a> Parser<'a> {
         Ok(Def::Type(t))
     }
 
-    fn schema(&mut self, desc: Option<&'a str>, extend: bool) -> Result<SchemaDef<'a>, String> {
+    fn schema(
+        &mut self,
+        description: Option<&'a str>,
+        extend: bool,
+    ) -> Result<SchemaDef<'a>, String> {
         let dirs = self.dirs()?;
         let mut ops = Vec::new();
         if self.eat(b'{') {
@@ -134,14 +142,14 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(SchemaDef {
-            desc,
+            description,
             extend,
             dirs,
             ops,
         })
     }
 
-    fn directive(&mut self, desc: Option<&'a str>) -> Result<DirectiveDef<'a>, String> {
+    fn directive(&mut self, description: Option<&'a str>) -> Result<DirectiveDef<'a>, String> {
         self.lexer.expect(b'@')?;
         let name = self.lexer.name()?;
         let args = self.args()?;
@@ -155,7 +163,7 @@ impl<'a> Parser<'a> {
             locations.push(self.lexer.name()?);
         }
         Ok(DirectiveDef {
-            desc,
+            description,
             name,
             args,
             repeatable,
@@ -164,14 +172,14 @@ impl<'a> Parser<'a> {
     }
 
     fn field(&mut self) -> Result<Field<'a>, String> {
-        let desc = self.description()?;
+        let description = self.description()?;
         let name = self.lexer.name()?;
         let args = self.args()?;
         self.lexer.expect(b':')?;
         let ty = self.values.ty(&mut self.lexer)?;
         let dirs = self.dirs()?;
         Ok(Field {
-            desc,
+            description,
             name,
             args,
             ty,
@@ -191,7 +199,7 @@ impl<'a> Parser<'a> {
     }
 
     fn input_value(&mut self) -> Result<InputValue<'a>, String> {
-        let desc = self.description()?;
+        let description = self.description()?;
         let name = self.lexer.name()?;
         self.lexer.expect(b':')?;
         let ty = self.values.ty(&mut self.lexer)?;
@@ -202,7 +210,7 @@ impl<'a> Parser<'a> {
         };
         let dirs = self.dirs()?;
         Ok(InputValue {
-            desc,
+            description,
             name,
             ty,
             default,
@@ -210,7 +218,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn dirs(&mut self) -> Result<Vec<Dir<'a>>, String> {
+    fn dirs(&mut self) -> Result<Vec<Directive<'a>>, String> {
         let mut dirs = Vec::new();
         while self.eat(b'@') {
             let name = self.lexer.name()?;
@@ -222,7 +230,7 @@ impl<'a> Parser<'a> {
                     args.push((arg, self.values.value(&mut self.lexer, true)?));
                 }
             }
-            dirs.push(Dir { name, args });
+            dirs.push(Directive { name, args });
         }
         Ok(dirs)
     }

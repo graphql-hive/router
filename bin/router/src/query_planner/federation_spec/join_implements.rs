@@ -1,6 +1,6 @@
 use super::directives::FederationDirective;
 use super::name_arg;
-use crate::sdl::Dir;
+use crate::sdl::Directive;
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct JoinImplementsDirective<'s> {
@@ -21,7 +21,7 @@ impl<'s> FederationDirective<'s> for JoinImplementsDirective<'s> {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'s>) -> Self {
+    fn parse(directive: &Directive<'s>) -> Self {
         let name = |arg| directive.arg(arg).and_then(name_arg).unwrap_or_default();
         Self {
             graph_id: name("graph"),

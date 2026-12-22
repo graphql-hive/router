@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use crate::executor::schema_view::{
     Directives, EnumValueRef, FieldDefRef, InputValueDefRef, SchemaView, TypeRef,
 };
-use crate::sdl::{self, Def, Dir, Document, Field, InputValue, Kind, Ty, TypeDef, Value};
+use crate::sdl::{self, Def, Directive, Document, Field, InputValue, Kind, Ty, TypeDef, Value};
 
 /// An element of the schema a filter decides about
 #[derive(Clone, Copy)]
@@ -242,7 +242,11 @@ fn retain_present(names: &mut Vec<&str>, present: &HashSet<&str>, changed: &mut 
 
 /// Federation's `@join__implements(interface:)` and `@join__unionMember(member:)` name types
 /// too
-fn prune_join_directives(dirs: &mut Vec<Dir<'_>>, present: &HashSet<&str>, changed: &mut bool) {
+fn prune_join_directives(
+    dirs: &mut Vec<Directive<'_>>,
+    present: &HashSet<&str>,
+    changed: &mut bool,
+) {
     let before = dirs.len();
     dirs.retain(|directive| {
         let argument = match directive.name {

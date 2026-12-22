@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::directives::FederationDirective;
 use super::string_arg;
-use crate::sdl::Dir;
+use crate::sdl::Directive;
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct JoinGraphDirective<'s> {
@@ -23,7 +23,7 @@ impl<'s> FederationDirective<'s> for JoinGraphDirective<'s> {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'s>) -> Self {
+    fn parse(directive: &Directive<'s>) -> Self {
         let string = |arg| directive.arg(arg).and_then(string_arg).unwrap_or_default();
         Self {
             name: string("name"),

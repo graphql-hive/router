@@ -1,7 +1,7 @@
 use crate::query_planner::federation_spec::{
     directives::FederationDirective, string_arg, FederationRules,
 };
-use crate::sdl::{Dir, Value};
+use crate::sdl::{Directive, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CostDirective {
@@ -21,7 +21,7 @@ impl FederationDirective<'_> for CostDirective {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'_>) -> Self {
+    fn parse(directive: &Directive<'_>) -> Self {
         if let Some(Value::Int(weight)) = directive.arg("weight") {
             return Self {
                 weight: u64::try_from(*weight)
@@ -71,7 +71,7 @@ impl FederationDirective<'_> for ListSizeDirective {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'_>) -> Self {
+    fn parse(directive: &Directive<'_>) -> Self {
         let mut assumed_size = None;
         let mut slicing_arguments = None;
         let mut sized_fields = None;

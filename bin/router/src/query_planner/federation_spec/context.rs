@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::directives::FederationDirective;
 use super::string_arg;
-use crate::sdl::Dir;
+use crate::sdl::Directive;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ContextDirective<'s> {
@@ -23,7 +23,7 @@ impl<'s> FederationDirective<'s> for ContextDirective<'s> {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'s>) -> Self {
+    fn parse(directive: &Directive<'s>) -> Self {
         Self {
             name: directive
                 .arg("name")

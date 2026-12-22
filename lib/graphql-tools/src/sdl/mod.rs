@@ -43,21 +43,21 @@ pub enum Kind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SchemaDef<'a> {
     /// raw string token, quotes included
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub extend: bool,
-    pub dirs: Vec<Dir<'a>>,
+    pub dirs: Vec<Directive<'a>>,
     /// (`query` / `mutation` / `subscription`, type name)
     pub ops: Vec<(&'a str, &'a str)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDef<'a> {
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub extend: bool,
     pub kind: Kind,
     pub name: &'a str,
     pub interfaces: Vec<&'a str>,
-    pub dirs: Vec<Dir<'a>>,
+    pub dirs: Vec<Directive<'a>>,
     /// objects and interfaces
     pub fields: Vec<Field<'a>>,
     /// unions
@@ -70,45 +70,45 @@ pub struct TypeDef<'a> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field<'a> {
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub name: &'a str,
     pub args: Vec<InputValue<'a>>,
     pub ty: Ty<'a>,
-    pub dirs: Vec<Dir<'a>>,
+    pub dirs: Vec<Directive<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputValue<'a> {
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub name: &'a str,
     pub ty: Ty<'a>,
     pub default: Option<Value<'a>>,
-    pub dirs: Vec<Dir<'a>>,
+    pub dirs: Vec<Directive<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnumValue<'a> {
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub name: &'a str,
-    pub dirs: Vec<Dir<'a>>,
+    pub dirs: Vec<Directive<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Dir<'a> {
+pub struct Directive<'a> {
     pub name: &'a str,
     pub args: Vec<(&'a str, Value<'a>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DirectiveDef<'a> {
-    pub desc: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub name: &'a str,
     pub args: Vec<InputValue<'a>>,
     pub repeatable: bool,
     pub locations: Vec<&'a str>,
 }
 
-impl<'a> Dir<'a> {
+impl<'a> Directive<'a> {
     pub fn arg(&self, name: &str) -> Option<&Value<'a>> {
         self.args.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
     }

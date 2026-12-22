@@ -21,7 +21,7 @@ use crate::query_planner::federation_spec::{
     join_owner::JoinOwnerDirective,
 };
 
-use crate::sdl::{self, Def, Dir, Document, InputValue, Kind};
+use crate::sdl::{self, Def, Directive, Document, InputValue, Kind};
 
 pub(crate) static DIRECTIVES_TO_STRIP: [&str; 19] = [
     JoinTypeDirective::NAME,
@@ -120,11 +120,11 @@ fn query_type<'a>(defs: &[Def<'a>]) -> Option<&'a str> {
     })
 }
 
-fn inaccessible(dirs: &[Dir<'_>]) -> bool {
+fn inaccessible(dirs: &[Directive<'_>]) -> bool {
     dirs.iter().any(|d| d.name == InaccessibleDirective::NAME)
 }
 
-fn strip<'a>(dirs: &[Dir<'a>]) -> Vec<Dir<'a>> {
+fn strip<'a>(dirs: &[Directive<'a>]) -> Vec<Directive<'a>> {
     dirs.iter()
         .filter(|d| !DIRECTIVES_TO_STRIP.contains(&d.name))
         .cloned()

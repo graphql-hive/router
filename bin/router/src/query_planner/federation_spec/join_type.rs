@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::directives::FederationDirective;
 use super::{name_arg, string_arg};
-use crate::sdl::{Dir, Value};
+use crate::sdl::{Directive, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct JoinTypeDirective<'s> {
@@ -26,7 +26,7 @@ impl<'s> FederationDirective<'s> for JoinTypeDirective<'s> {
         Self::NAME
     }
 
-    fn parse(directive: &Dir<'s>) -> Self {
+    fn parse(directive: &Directive<'s>) -> Self {
         let mut result = Self {
             graph_id: "",
             key: None,

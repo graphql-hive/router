@@ -1,5 +1,5 @@
 use super::directives::FederationDirective;
-use crate::sdl::{unquote, Dir, Value};
+use crate::sdl::{unquote, Directive, Value};
 
 /// What a `@requiresScopes(scopes:)` or `@policy(policies:)` argument holds: OR groups of AND
 /// groups of names. The other variants say why it doesn't, the auth code turns them into errors.
@@ -49,7 +49,7 @@ impl FederationDirective<'_> for AuthenticatedDirective {
         Self::NAME
     }
 
-    fn parse(_directive: &Dir<'_>) -> Self {
+    fn parse(_directive: &Directive<'_>) -> Self {
         Self {}
     }
 }
@@ -69,7 +69,7 @@ impl FederationDirective<'_> for RequiresScopesDirective {
     }
 
     // only reads: the auth code validates the value and reports errors
-    fn parse(directive: &Dir<'_>) -> Self {
+    fn parse(directive: &Directive<'_>) -> Self {
         Self {
             scopes: NameGroups::read(directive.arg("scopes")),
         }
@@ -91,7 +91,7 @@ impl FederationDirective<'_> for PolicyDirective {
     }
 
     // only reads, like `@requiresScopes`
-    fn parse(directive: &Dir<'_>) -> Self {
+    fn parse(directive: &Directive<'_>) -> Self {
         Self {
             policies: NameGroups::read(directive.arg("policies")),
         }

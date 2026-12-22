@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use super::string_arg;
-use crate::sdl::Dir;
+use crate::sdl::Directive;
 
 /// Represents a percentage value
 /// as I.F multiplied by 100_000_000
@@ -38,7 +38,7 @@ impl JoinFieldDirective {
     pub const NAME: &str = "join__field";
 
     /// The `overrideLabel` of a `@join__field`
-    pub(crate) fn override_label(directive: &Dir<'_>) -> Option<OverrideLabel> {
+    pub(crate) fn override_label(directive: &Directive<'_>) -> Option<OverrideLabel> {
         let label = string_arg(directive.arg("overrideLabel")?)?;
         Some(Self::parse_override_label(&label))
     }

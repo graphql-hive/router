@@ -33,8 +33,8 @@ impl Display for Value<'_> {
     }
 }
 
-fn desc(f: &mut Formatter<'_>, desc: Option<&str>, indent: &str) -> fmt::Result {
-    match desc {
+fn description(f: &mut Formatter<'_>, description: Option<&str>, indent: &str) -> fmt::Result {
+    match description {
         Some(d) => writeln!(f, "{indent}{d}"),
         None => Ok(()),
     }
@@ -48,7 +48,7 @@ fn extend(f: &mut Formatter<'_>, extend: bool) -> fmt::Result {
 }
 
 fn schema(f: &mut Formatter<'_>, s: &SchemaDef<'_>) -> fmt::Result {
-    desc(f, s.desc, "")?;
+    description(f, s.description, "")?;
     extend(f, s.extend)?;
     f.write_str("schema")?;
     dirs(f, &s.dirs)?;
@@ -63,7 +63,7 @@ fn schema(f: &mut Formatter<'_>, s: &SchemaDef<'_>) -> fmt::Result {
 }
 
 fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
-    desc(f, t.desc, "")?;
+    description(f, t.description, "")?;
     extend(f, t.extend)?;
     let word = match t.kind {
         Kind::Scalar => "scalar",
@@ -83,7 +83,7 @@ fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
         Kind::Object | Kind::Interface if !t.fields.is_empty() => {
             f.write_str(" {\n")?;
             for field in &t.fields {
-                desc(f, field.desc, "  ")?;
+                description(f, field.description, "  ")?;
                 write!(f, "  {}", field.name)?;
                 args(f, &field.args)?;
                 write!(f, ": {}", field.ty)?;
@@ -99,7 +99,7 @@ fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
         Kind::Enum if !t.values.is_empty() => {
             f.write_str(" {\n")?;
             for v in &t.values {
-                desc(f, v.desc, "  ")?;
+                description(f, v.description, "  ")?;
                 write!(f, "  {}", v.name)?;
                 dirs(f, &v.dirs)?;
                 f.write_str("\n")?;
@@ -109,7 +109,7 @@ fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
         Kind::InputObject if !t.inputs.is_empty() => {
             f.write_str(" {\n")?;
             for v in &t.inputs {
-                desc(f, v.desc, "  ")?;
+                description(f, v.description, "  ")?;
                 f.write_str("  ")?;
                 input_value(f, v)?;
                 f.write_str("\n")?;
@@ -122,7 +122,7 @@ fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
 }
 
 fn directive_def(f: &mut Formatter<'_>, d: &DirectiveDef<'_>) -> fmt::Result {
-    desc(f, d.desc, "")?;
+    description(f, d.description, "")?;
     write!(f, "directive @{}", d.name)?;
     args(f, &d.args)?;
     if d.repeatable {
@@ -138,10 +138,10 @@ fn args(f: &mut Formatter<'_>, args: &[InputValue<'_>]) -> fmt::Result {
     f.write_char('(')?;
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            f.write_str(if a.desc.is_some() { "," } else { ", " })?;
+            f.write_str(if a.description.is_some() { "," } else { ", " })?;
         }
         // a described argument goes on its own line
-        if let Some(d) = a.desc {
+        if let Some(d) = a.description {
             write!(f, "\n    {d}\n    ")?;
         }
         input_value(f, a)?;
@@ -158,7 +158,7 @@ fn input_value(f: &mut Formatter<'_>, v: &InputValue<'_>) -> fmt::Result {
     dirs(f, &v.dirs)
 }
 
-fn dirs(f: &mut Formatter<'_>, dirs: &[Dir<'_>]) -> fmt::Result {
+fn dirs(f: &mut Formatter<'_>, dirs: &[Directive<'_>]) -> fmt::Result {
     for d in dirs {
         write!(f, " @{}", d.name)?;
         if d.args.is_empty() {
