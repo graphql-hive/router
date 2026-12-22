@@ -125,13 +125,13 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
             // the later fetch first
             r.aliases.reverse();
         }
-        let (text, keys, pieces, vars, unlinked) = print_request(p, &cls, r);
-        r.unlinked_ctx = unlinked;
-        r.text = text;
-        r.pieces = pieces;
-        r.vars = vars;
-        for (a, k) in r.aliases.iter_mut().zip(keys) {
-            a.keys = k;
+        let printed = print_request(p, &cls, r);
+        r.text = printed.text;
+        r.pieces = printed.pieces;
+        r.vars = printed.vars;
+        r.unlinked_ctx = printed.unlinked_ctx;
+        for (alias, keys) in r.aliases.iter_mut().zip(printed.keys) {
+            alias.keys = keys;
         }
     }
     out
@@ -148,19 +148,17 @@ fn root_type(p: &Plan, f: u32) -> TypeId {
     }
 }
 
-/// The request's text, each alias's `KeyStep`s, each fragment's, and the variables it uses
-#[allow(clippy::type_complexity)]
-fn print_request(
-    p: &Plan,
-    cls: &Classes,
-    r: &Request,
-) -> (
-    String,
-    Vec<Vec<KeyStep>>,
-    Vec<(u32, Vec<KeyStep>)>,
-    Vec<u16>,
-    bool,
-) {
+/// What printing works out for a `Request`; the fields go into the ones of the same name
+struct PrintedRequest {
+    text: String,
+    /// per alias
+    keys: Vec<Vec<KeyStep>>,
+    pieces: Vec<(u32, Vec<KeyStep>)>,
+    vars: Vec<u16>,
+    unlinked_ctx: bool,
+}
+
+fn print_request(p: &Plan, cls: &Classes, r: &Request) -> PrintedRequest {
     let mut pr = Printer::new(p, cls);
     let mut keys = Vec::with_capacity(r.aliases.len());
     pr.sg = r.sg;
@@ -290,7 +288,13 @@ fn print_request(
         text
     };
     text.push_str(&frag_text);
-    (text, keys, pieces, var_ids, pr.unlinked)
+    PrintedRequest {
+        text,
+        keys,
+        pieces,
+        vars: var_ids,
+        unlinked_ctx: pr.unlinked,
+    }
 }
 
 /// Whether `text` has a `@defer`, read token by token: `@ defer` counts, a string holding
