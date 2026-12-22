@@ -24,6 +24,7 @@ use self::defer::DeferWalk;
 use self::escape::{DeepPass, UnitKey};
 use self::requires::ReqSite;
 use self::root::{DeferredRoot, MutationKey, RootSeq};
+use self::select::Found;
 use self::walk::{PieceKey, ReplayDone, ReplayKey, VariantKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1296,10 +1297,10 @@ struct Planner<'s, 'o> {
     req_ids: FxMap<(u32, String, u32), u32>,
     /// alias -> `reqf` entry it's given to, see `give_alias`
     given_aliases: FxMap<String, u32>,
-    /// `ensure` answers after a long walk of a node's children, (node, name, sub-selection
-    /// empty) -> the child that has it, `WRITTEN` when a written field does. Children are only
-    /// ever appended, so an answer holds: what's before it doesn't change.
-    ensured: FxMap<(u32, u32, bool), u32>,
+    /// `ensure_walk`'s answers after a long walk of a node's children, by (node, name,
+    /// sub-selection empty). Children are only ever appended, so an answer holds: what's
+    /// before it doesn't change.
+    ensured: FxMap<(u32, u32, bool), Found>,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
     /// `... @defer` escapes put off until the selection they're in is walked whole (`held`)

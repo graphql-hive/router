@@ -2,8 +2,16 @@
 
 use super::*;
 
-/// `ensure` found the name on a written field
-const WRITTEN: u32 = NONE - 1;
+/// What a node has for a field the planner needs there
+#[derive(Clone, Copy)]
+pub(super) enum Found {
+    /// a written leaf: nothing to add
+    Written,
+    /// this child, whose selection may need more
+    Child(u32),
+    Missing,
+}
+
 /// Walks of a node's children longer than this are remembered (`Planner::ensured`)
 const LONG_WALK: u32 = 16;
 
@@ -362,44 +370,50 @@ impl<'s, 'o> Planner<'s, 'o> {
         } else {
             self.ensured.get(&key).copied()
         };
-        let mut c = match known {
-            Some(c) => c,
+        let found = match known {
+            Some(found) => found,
             None => self.ensure_walk(key, sub),
         };
-        if c == WRITTEN {
-            return;
-        }
-        if c == NONE {
-            self.typed_apart(name, node);
-            c = self.append_node(node, SelectionKind::Added(name));
-            if let Some(known) = self.ensured.get_mut(&key) {
-                *known = c;
+        let child = match found {
+            Found::Written => return,
+            Found::Child(c) => c,
+            Found::Missing => {
+                self.typed_apart(name, node);
+                let c = self.append_node(node, SelectionKind::Added(name));
+                if let Some(known) = self.ensured.get_mut(&key) {
+                    *known = Found::Child(c);
+                }
+                c
             }
-        }
-        self.ensure_sub(c, sub);
+        };
+        self.ensure_sub(child, sub);
     }
 
-    /// `ensure`'s walk of `node`'s children: the one that has `name`, `WRITTEN` when a written
-    /// field does, `NONE` for neither. A long walk is remembered in `ensured`.
-    fn ensure_walk(&mut self, key: (u32, u32, bool), sub: &KeySel) -> u32 {
+    /// `ensure`'s walk of `node`'s children. A long one is remembered in `ensured`.
+    fn ensure_walk(&mut self, key: (u32, u32, bool), sub: &KeySel) -> Found {
         let (node, name, _) = key;
+        let mut found = Found::Missing;
         let mut steps = 0;
         let mut c = self.plan.nodes[node as usize].first_child;
         while c != NONE {
             steps += 1;
             match self.plan.nodes[c as usize].kind {
-                SelectionKind::Added(n) if n == name => break,
+                SelectionKind::Added(n) if n == name => {
+                    found = Found::Child(c);
+                    break;
+                }
                 SelectionKind::Field(fid) => {
                     let f = &self.op.fields[fid as usize];
                     let same = f.name == name && f.alias.is_none() && f.args.0 == f.args.1;
                     // one under @include / @skip may not be there; a leaf is done, one with a
                     // selection gets what's missing added under it
                     if same && f.dirs.0 == f.dirs.1 {
-                        let c = if sub.is_empty() { WRITTEN } else { c };
-                        if steps > LONG_WALK {
-                            self.ensured.insert(key, c);
-                        }
-                        return c;
+                        found = if sub.is_empty() {
+                            Found::Written
+                        } else {
+                            Found::Child(c)
+                        };
+                        break;
                     }
                     // a written field already uses the key's name as its response key
                     if !same && self.op.keys.name(f.key) == self.s.names.name(name) {
@@ -411,10 +425,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             c = self.plan.nodes[c as usize].next_sibling;
         }
         if steps > LONG_WALK {
-            // `NONE` is filled in once the caller adds the child
-            self.ensured.insert(key, c);
+            // `Missing` is replaced once the caller adds the child
+            self.ensured.insert(key, found);
         }
-        c
+        found
     }
 
     /// `ensure` for a field with arguments (as written, "" for none): it's
