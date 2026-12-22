@@ -1682,3 +1682,95 @@ fn deferred_chain_of_fragments_spread_twice_is_planned() -> Result<(), Box<dyn E
     assert!(connection_plan(&query)?.contains("total"));
     Ok(())
 }
+
+const STALE: &str = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
+  query: Query
+}
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+scalar join__FieldSet
+scalar link__Import
+enum link__Purpose { SECURITY EXECUTION }
+enum join__Graph {
+  NODES @join__graph(name: "nodes", url: "none")
+  USERS @join__graph(name: "users", url: "none")
+  PLACES @join__graph(name: "places", url: "none")
+  SCORES @join__graph(name: "scores", url: "none")
+}
+type Query @join__type(graph: NODES) { node: Node review: Review }
+type Review @join__type(graph: NODES) { stars: Int owner: User }
+union Node
+  @join__type(graph: NODES)
+  @join__unionMember(graph: NODES, member: "Post")
+  @join__unionMember(graph: NODES, member: "Page") = Post | Page
+type Post @join__type(graph: NODES) { owner: User }
+type Page @join__type(graph: NODES) { owner: User }
+type User @join__type(graph: NODES, key: "id") @join__type(graph: USERS, key: "id") {
+  id: ID!
+  name: String @join__field(graph: USERS)
+  email: String @join__field(graph: USERS)
+  profile: Profile @join__field(graph: USERS)
+}
+type Profile
+  @join__type(graph: USERS, key: "id")
+  @join__type(graph: PLACES, key: "id")
+  @join__type(graph: SCORES, key: "id") {
+  id: ID!
+  city: String @join__field(graph: PLACES)
+  zip: String @join__field(graph: PLACES)
+  team: Team @join__field(graph: USERS) @join__field(graph: SCORES, external: true)
+  score: Int @join__field(graph: SCORES, requires: "team { size }")
+}
+type Team
+  @join__type(graph: USERS, key: "id")
+  @join__type(graph: PLACES, key: "id")
+  @join__type(graph: SCORES) {
+  id: ID! @join__field(graph: USERS) @join__field(graph: PLACES)
+  size: Int @join__field(graph: PLACES) @join__field(graph: SCORES, external: true)
+}
+"#;
+
+fn stale_plan(query: &str) -> Result<String, Box<dyn Error>> {
+    Ok(build_query_plan_from_sdl(
+        STALE,
+        parse_operation(query),
+        Default::default(),
+        Default::default(),
+    )?
+    .to_string())
+}
+
+/// `label` differs per type, so the fetches below `owner` are planned again, the deferred one
+/// too: it doesn't go into the dropped fetch.
+#[test]
+fn deferred_field_below_a_clash_keeps_its_fetch() -> Result<(), Box<dyn Error>> {
+    let plan = stale_plan(
+        "{ node {
+          ... on Post { owner { label: name profile { ... @defer { city } } } }
+          ... on Page { owner { label: email } }
+        } }",
+    )?;
+    assert!(plan.contains("city"), "{plan}");
+    assert!(plan.contains("[0] at"), "{plan}");
+    Ok(())
+}
+
+/// A deferred `@requires` field below two clashes: what it waits for is planned again too.
+#[test]
+fn deferred_requires_below_a_clash_waits_for_the_new_fetch() -> Result<(), Box<dyn Error>> {
+    let plan = stale_plan(
+        "{ node {
+          ... on Post { owner { label: name profile { tag: city ... @defer { score } } } }
+          ... on Page { owner { label: email profile { tag: zip } } }
+        } }",
+    )?;
+    assert!(plan.contains("score") && plan.contains("size"), "{plan}");
+    Ok(())
+}
