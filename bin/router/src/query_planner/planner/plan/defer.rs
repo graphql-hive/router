@@ -1,6 +1,8 @@
 //! @defer: which fragments really get deferred and the fetches their fields go to.
 
 use super::*;
+use crate::query_planner::planner::op::same_tokens;
+use crate::query_planner::planner::text;
 
 impl<'s, 'o> Planner<'s, 'o> {
     /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
@@ -61,7 +63,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         dirs: Span,
         walk: impl Fn(&mut Self, SelectionContext),
     ) -> SelectionContext {
-        let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
+        let Some((_, Some(v))) = text::defer_dir(self.op.text(dirs)) else {
             return c;
         };
         // with a nested `@defer` inside, its fetches would be shared with the deferred copy's and
@@ -102,7 +104,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let op = self.op;
         let frag = FragRef::unpack(d);
-        let alike = |other: FragRef| crate::fast_exec::program::written_alike(op, other, frag);
+        let alike = |other: FragRef| written_alike(op, other, frag);
         // the first one of the same kind, by index
         let first = match frag {
             FragRef::Inline(n) => (0..n).map(FragRef::Inline).find(|&i| alike(i)),
@@ -115,12 +117,12 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// `@defer` on it, without `if: false`
     pub(super) fn is_defer(&self, dirs: Span) -> bool {
-        self.defer && crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
+        self.defer && text::defer_dir(self.op.text(dirs)).is_some()
     }
 
     /// Only `@defer` on it, without `if: false`
     pub(super) fn bare_defer(&self, dirs: Span) -> bool {
-        self.defer && crate::fast_exec::program::bare_defer(self.op.text(dirs))
+        self.defer && text::bare_defer(self.op.text(dirs))
     }
 
     /// The block of root-level `... @defer` `id`, in the block it's written in
@@ -1365,4 +1367,33 @@ impl Default for DeferWalk {
             reached: Default::default(),
         }
     }
+}
+
+/// Two fragments written the same way, compared as the planner compares selections: same
+/// tokens (labels aside, see `same_dirs`), and the same fragment for spreads
+pub(crate) fn written_alike(op: &Op, x: FragRef, y: FragRef) -> bool {
+    match (x, y) {
+        (FragRef::Spread(x), FragRef::Spread(y)) => {
+            let (a, b) = (&op.spreads[x as usize], &op.spreads[y as usize]);
+            a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs))
+        }
+        (FragRef::Inline(x), FragRef::Inline(y)) => {
+            let (a, b) = (&op.inlines[x as usize], &op.inlines[y as usize]);
+            op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
+                && same_dirs(op.text(a.dirs), op.text(b.dirs))
+                && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
+        }
+        _ => false,
+    }
+}
+
+/// Same directives on two fragments, as far as fetching goes: a label only names the
+/// fragment in the response, so `@defer(label: "x")` and `@defer(label: "y")` fetch the same
+fn same_dirs(a: &str, b: &str) -> bool {
+    if same_tokens(a, b) {
+        return true;
+    }
+    text::bare_defer(a)
+        && text::bare_defer(b)
+        && text::defer_dir(a).map(|d| d.1) == text::defer_dir(b).map(|d| d.1)
 }

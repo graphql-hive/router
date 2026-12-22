@@ -987,7 +987,8 @@ impl Out {
         }
         let selection = entities_at(text, alias)
             .and_then(|at| {
-                let end = crate::fast_exec::program::matching(&text[at + 1..], b'{', b'}')?;
+                let end =
+                    crate::query_planner::planner::text::matching(&text[at + 1..], b'{', b'}')?;
                 Some(text[at..at + 1 + end + 1].to_string())
             })
             .unwrap_or_default();

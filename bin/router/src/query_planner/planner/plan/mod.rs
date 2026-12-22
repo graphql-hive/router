@@ -19,6 +19,7 @@ mod requires;
 mod root;
 mod select;
 mod walk;
+pub(crate) use self::defer::written_alike;
 
 use self::context::{ContextReads, ContextSet};
 use self::defer::DeferWalk;

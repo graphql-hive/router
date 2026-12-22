@@ -137,7 +137,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 // it's written in unless `$v`, walked after the deferred one (so that one
                 // doesn't take this copy's fetch for its own): the same requests either way
                 let mut off = None;
-                let if_var = crate::fast_exec::program::defer_dir(op.text(dirs)).and_then(|d| d.1);
+                let if_var =
+                    crate::query_planner::planner::text::defer_dir(op.text(dirs)).and_then(|d| d.1);
                 // with a nested `@defer` inside, its fetches would be shared with the deferred
                 // copy's and wait on its root fetch: those keep their own root fetches
                 if let Some(v) = if_var.filter(|_| !self.defers_inside(inner)) {

@@ -17,6 +17,7 @@ pub mod print;
 pub mod schema;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text;
 
 pub static QUERY_PLAN_KIND: &str = "QueryPlan";
 

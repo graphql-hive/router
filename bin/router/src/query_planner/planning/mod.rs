@@ -4,13 +4,13 @@
 
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 
-use crate::fast_exec::program::defer_dir;
 use crate::query_planner::ast::defer::{
     DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
 };
 use crate::query_planner::planner::cond::RunWhen;
 use crate::query_planner::planner::doc;
 use crate::query_planner::planner::lex::{push_min, FxMap};
+use crate::query_planner::planner::text::defer_dir;
 use crate::query_planner::planner::{cond, display, op, plan, print, schema};
 
 use crate::pipeline::progressive_override::RequestOverrideContext;

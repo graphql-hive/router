@@ -361,7 +361,7 @@ fn top_fields(sel: &str) -> Vec<&str> {
     let (mut depth, mut i, mut item) = (0i32, 0, true);
     while i < b.len() {
         match b[i] {
-            b'"' => i = crate::fast_exec::program::skip_string(b, i),
+            b'"' => i = crate::query_planner::planner::text::skip_string(b, i),
             b'(' | b'{' | b'[' => depth += 1,
             b')' | b'}' | b']' => depth -= 1,
             b' ' if depth == 0 => item = true,
@@ -509,7 +509,7 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
             };
             i += offset;
             if bytes[i] == b'"' {
-                i = crate::fast_exec::program::skip_string(bytes, i);
+                i = crate::query_planner::planner::text::skip_string(bytes, i);
             } else {
                 // `$ x` is legal too
                 let rest = t[i + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',', '\u{feff}']);
@@ -1055,7 +1055,7 @@ impl<'a, 'p> Printer<'a, 'p> {
         let (mut depth, mut i) = (0i32, 0);
         while i < b.len() {
             match b[i] {
-                b'"' => i = crate::fast_exec::program::skip_string(b, i),
+                b'"' => i = crate::query_planner::planner::text::skip_string(b, i),
                 b'(' | b'{' | b'[' => depth += 1,
                 b')' | b'}' | b']' => depth -= 1,
                 b'.' if depth == 0 && text[i..].starts_with("...on ") => {
@@ -1121,7 +1121,7 @@ impl<'a, 'p> Printer<'a, 'p> {
         let (mut body_at, mut parens) = (dirs_at, 0i32);
         while body_at < b.len() && !(b[body_at] == b'{' && parens == 0) {
             match b[body_at] {
-                b'"' => body_at = crate::fast_exec::program::skip_string(b, body_at),
+                b'"' => body_at = crate::query_planner::planner::text::skip_string(b, body_at),
                 b'(' => parens += 1,
                 b')' => parens -= 1,
                 b'}' if parens == 0 => return None,
@@ -1132,7 +1132,8 @@ impl<'a, 'p> Printer<'a, 'p> {
         if body_at >= b.len() {
             return None;
         }
-        let close = crate::fast_exec::program::matching(&text[body_at + 1..], b'{', b'}')?;
+        let close =
+            crate::query_planner::planner::text::matching(&text[body_at + 1..], b'{', b'}')?;
         let end = body_at + 1 + close + 1;
         let ty = s.type_by_name(&text[name_at..dirs_at])?;
         let def = s.ty(ty);

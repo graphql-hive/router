@@ -1,6 +1,6 @@
-//! Text helpers: operation text for waves and @fromContext groups, @defer arguments, JSON strings.
+//! Text helpers: operation text for waves and @fromContext groups, JSON strings.
 
-use super::*;
+use crate::query_planner::planner::text::{matching, skip_string, split_top};
 
 /// Appends `tpl` with the wave number `w` where it has `\u{1}`
 pub(super) fn push_wave(s: &mut String, tpl: &str, w: usize) {
@@ -222,71 +222,6 @@ pub(super) fn uses_var(text: &str, name: &str) -> bool {
     false
 }
 
-/// Where the bracket opened before `s` closes (strings skipped)
-pub(crate) fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
-    let b = s.as_bytes();
-    let (mut depth, mut i) = (0usize, 0);
-    while i < b.len() {
-        match b[i] {
-            b'"' => i = skip_string(b, i),
-            c if c == open => depth += 1,
-            c if c == close => {
-                if depth == 0 {
-                    return Some(i);
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The index of the closing quote of the string starting at `i` (block strings too)
-pub(crate) fn skip_string(b: &[u8], i: usize) -> usize {
-    if b[i..].starts_with(b"\"\"\"") {
-        let mut j = i + 3;
-        while j < b.len() && !b[j..].starts_with(b"\"\"\"") {
-            // the only escape in a block string is \"""
-            j += if b[j..].starts_with(b"\\\"\"\"") {
-                4
-            } else {
-                1
-            };
-        }
-        return (j + 2).min(b.len());
-    }
-    let mut j = i + 1;
-    while j < b.len() && b[j] != b'"' {
-        j += if b[j] == b'\\' { 2 } else { 1 };
-    }
-    j
-}
-
-/// `s` split at `sep` outside brackets and strings
-pub(super) fn split_top(s: &str, sep: u8) -> Vec<&str> {
-    let b = s.as_bytes();
-    let (mut out, mut depth, mut start, mut i) = (Vec::new(), 0i32, 0, 0);
-    while i < b.len() {
-        match b[i] {
-            b'"' => i = skip_string(b, i),
-            b'(' | b'{' | b'[' => depth += 1,
-            b')' | b'}' | b']' => depth -= 1,
-            c if c == sep && depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
 /// `fragment ` at `i` starts a definition: only outside every selection set, since inside
 /// one it's just a field named `fragment`
 fn defines_fragment(s: &str, i: usize, depth: i32) -> bool {
@@ -367,76 +302,6 @@ pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String 
     }
     out.push_str(&s[copied..]);
     out
-}
-
-/// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
-/// or with `if: false`.
-pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
-    defer_args(text).map(|d| (d.label, d.if_var))
-}
-
-/// Only `@defer` on it (and directives only the router knows), without `if: false`
-pub(crate) fn bare_defer(text: &str) -> bool {
-    defer_args(text).is_some_and(|d| d.alone)
-}
-
-/// The `@defer` of `text`, a fragment's directives. `None`: no `@defer`, or `if: false`. Read
-/// token by token: a label may hold anything, `null` included.
-fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
-    use graphql_tools::lex::{Lex, Tk};
-    let mut lx = Lex::new(text);
-    let mut dirs = 0;
-    let mut found = None;
-    while lx.tk != Tk::Eof {
-        if lx.tk != Tk::P(b'@') {
-            lx.bump();
-            continue;
-        }
-        lx.bump();
-        let defer = lx.is("defer");
-        // only `@defer`, `@include` and `@skip` count, every other directive is left out
-        if defer || lx.is("include") || lx.is("skip") {
-            dirs += 1;
-        }
-        lx.bump();
-        // the first `@defer` has the arguments, a later one only counts
-        if !defer || found.is_some() {
-            continue;
-        }
-        if lx.tk != Tk::P(b'(') {
-            found = Some((None, None));
-            continue;
-        }
-        lx.bump();
-        let (mut label, mut var) = (None, None);
-        while lx.tk == Tk::Name {
-            let name = lx.text();
-            lx.bump();
-            if lx.tk != Tk::P(b':') {
-                return None;
-            }
-            lx.bump();
-            match (name, lx.tk) {
-                ("label", Tk::Str) => {
-                    label = Some(graphql_tools::unquote(&text[lx.start..lx.end]).into())
-                }
-                ("if", Tk::Name) if lx.is("false") => return None,
-                ("if", Tk::P(b'$')) => {
-                    lx.bump();
-                    var = Some(lx.text());
-                }
-                _ => {}
-            }
-            lx.skip_group();
-        }
-        found = Some((label, var));
-    }
-    let (label, if_var) = found?;
-    Some(DeferArgs {
-        label,
-        if_var,
-        alone: dirs == 1,
-    })
 }
 
 /// `name` in quotes: a GraphQL name, which never needs a JSON escape

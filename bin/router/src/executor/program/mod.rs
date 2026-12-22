@@ -14,10 +14,13 @@ use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayo
 use crate::query_planner::planner::cond::{self, RunWhen};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
-use crate::query_planner::planner::plan::{typed_alias, FragRef, Plan, SelectionKind};
+use crate::query_planner::planner::plan::{
+    typed_alias, written_alike, FragRef, Plan, SelectionKind,
+};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, NONE};
+use crate::query_planner::planner::text::defer_dir;
 use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
 
 mod classes;
@@ -876,34 +879,6 @@ fn same_written(p: &Plan, frag: FragRef, planned: FragRef) -> bool {
         && !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
 }
 
-/// Two fragments written the same way, compared as the planner compares selections: same
-/// tokens (labels aside, see `same_dirs`), and the same fragment for spreads
-pub(crate) fn written_alike(op: &Op, x: FragRef, y: FragRef) -> bool {
-    match (x, y) {
-        (FragRef::Spread(x), FragRef::Spread(y)) => {
-            let (a, b) = (&op.spreads[x as usize], &op.spreads[y as usize]);
-            a.frag == b.frag && same_dirs(op.text(a.dirs), op.text(b.dirs))
-        }
-        (FragRef::Inline(x), FragRef::Inline(y)) => {
-            let (a, b) = (&op.inlines[x as usize], &op.inlines[y as usize]);
-            op.set_sig[a.set as usize] == op.set_sig[b.set as usize]
-                && same_dirs(op.text(a.dirs), op.text(b.dirs))
-                && a.cond.map(|c| op.text(c)) == b.cond.map(|c| op.text(c))
-        }
-        _ => false,
-    }
-}
-
-/// Same directives on two fragments, as far as fetching goes: a label only names the
-/// fragment in the response, so `@defer(label: "x")` and `@defer(label: "y")` fetch the same
-fn same_dirs(a: &str, b: &str) -> bool {
-    use crate::query_planner::planner::op::same_tokens;
-    if same_tokens(a, b) {
-        return true;
-    }
-    bare_defer(a) && bare_defer(b) && defer_dir(a).map(|d| d.1) == defer_dir(b).map(|d| d.1)
-}
-
 /// Is written fragment `frag` on the way to where one of `fetches` puts its data: in a
 /// selection at that path or above it. Another fragment written the same way elsewhere isn't
 fn on_path(p: &Plan, frag: FragRef, fetches: &[u32]) -> bool {
@@ -1321,15 +1296,6 @@ pub fn innermost(atoms: &[Atom]) -> Part {
     }
 }
 
-/// The `@defer` of a fragment's directives
-struct DeferArgs<'t> {
-    label: Option<Box<str>>,
-    /// The `if:` variable
-    if_var: Option<&'t str>,
-    /// `@defer` is the only one of `@defer`, `@include` and `@skip` there
-    alone: bool,
-}
-
 #[cfg(test)]
 mod tests {
     // `innermost` reads a condition's block from its last atom, so blocks sort after variables
@@ -1427,32 +1393,5 @@ mod tests {
             assert!(aliases.iter().all(|a| a.reuse.is_none()), "{}", r.sg_name);
         }
         assert!(entity_requests >= 2, "{entity_requests}");
-    }
-
-    #[test]
-    fn defer_args_read_by_token() {
-        use super::{bare_defer, defer_dir};
-        let d =
-            |t: &str| defer_dir(t).map(|(l, v)| (l.map(|l| l.to_string()), v.map(str::to_string)));
-        assert_eq!(d("@defer"), Some((None, None)));
-        assert_eq!(d("@defer(label: null)"), Some((None, None)));
-        assert_eq!(
-            d(r#"@defer(label: "a)b")"#),
-            Some((Some("a)b".into()), None))
-        );
-        assert_eq!(
-            d(r#"@defer(label: "a\"b")"#),
-            Some((Some("a\"b".into()), None))
-        );
-        assert_eq!(d("@defer(if: $label)"), Some((None, Some("label".into()))));
-        assert_eq!(
-            d(r#"@defer(label: "if: false", if: $d)"#),
-            Some((Some("if: false".into()), Some("d".into())))
-        );
-        assert_eq!(d("@defer(if: false)"), None);
-        assert_eq!(d("@skip(if: $defer)"), None);
-        assert!(bare_defer(r#"@defer(label: "@x")"#));
-        assert!(!bare_defer("@defer @skip(if: $s)"));
-        assert!(!bare_defer("@defer(if: false)"));
     }
 }
