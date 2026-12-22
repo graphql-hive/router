@@ -2022,12 +2022,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             field: u32,
             argument: u32,
             ancestor: u32,
-            depth: usize,
+            depth: u32,
         }
         let mut names = FxMap::default();
         self.ctx_names.reserve(self.fetches.len());
         for fetch in &self.fetches {
-            let depth = self.paths.depth(fetch.path);
+            let depth = self.paths.depth(fetch.path) as u32;
             let mut variables = Vec::with_capacity(fetch.ctx.len());
             for &(field, argument, ancestor) in &fetch.ctx {
                 let key = ContextKey {
@@ -2036,11 +2036,9 @@ impl<'s, 'o> Plan<'s, 'o> {
                     ancestor,
                     depth,
                 };
-                let k = names.len() as u32;
-                let name = names
-                    .entry(key)
-                    .or_insert_with(|| format!("__context_{}", self.op.free_var("__context_", k)));
-                variables.push(name.clone());
+                let next = names.len() as u32;
+                let k = *names.entry(key).or_insert(next);
+                variables.push(format!("__context_{}", self.op.free_var("__context_", k)));
             }
             self.ctx_names.push(variables);
         }

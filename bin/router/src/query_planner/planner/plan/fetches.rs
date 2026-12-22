@@ -889,6 +889,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn copies(&self) -> ReuseIndex {
+        let typename = Leaf::plain(self.s.typename);
         // groups (subgraph, block, type) where one fetch right below a root fetch
         // is ready before another: only their fetches can have a `conflict`
         // ordered by group, then wave
@@ -942,7 +943,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if !self.leaves(self.plan.nodes[x.root as usize].first_child, &mut fields) {
                     return None;
                 }
-                fields.retain(|&f| f != Leaf::Plain(self.s.typename));
+                fields.retain(|&f| f != typename);
                 fields.sort_unstable();
                 fields.dedup();
                 let mask = fields.iter().fold(0, |m, f| m | f.bit());
@@ -1042,14 +1043,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                     let f = &self.op.fields[fid as usize];
                     let plain = f.alias.is_none() && f.args.0 == f.args.1 && f.dirs.0 == f.dirs.1;
                     out.push(if plain {
-                        Leaf::Plain(f.name)
+                        Leaf::plain(f.name)
                     } else {
-                        Leaf::Signature(f.field_signature)
+                        Leaf::signature(f.field_signature)
                     });
                     true
                 }
                 SelectionKind::Added(name) => {
-                    out.push(Leaf::Plain(name));
+                    out.push(Leaf::plain(name));
                     true
                 }
                 _ => false,
@@ -1285,23 +1286,29 @@ impl FetchDependents {
     }
 }
 
-/// A leaf field a fetch asks for: the same value when it's the same field
+/// A leaf field a fetch asks for: the same value when it's the same field. In one word, as
+/// they're sorted and searched
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Leaf {
-    /// `Op`'s signature of a written field with an alias, arguments or directives
-    Signature(u32),
-    /// the name of a field with none of them
-    Plain(u32),
-}
+struct Leaf(u32);
 
 impl Leaf {
+    const PLAIN: u32 = 1 << 31;
+
+    /// A written field with an alias, arguments or directives, by `Op`'s signature of it
+    fn signature(signature: u32) -> Self {
+        debug_assert!(signature < Self::PLAIN);
+        Leaf(signature)
+    }
+
+    /// A field with none of them, by its name
+    fn plain(name: u32) -> Self {
+        debug_assert!(name < Self::PLAIN);
+        Leaf(name | Self::PLAIN)
+    }
+
     /// One of 64 bits; other leaves can have the same one
     fn bit(self) -> u64 {
-        let n = match self {
-            Leaf::Signature(n) => n,
-            Leaf::Plain(n) => !n,
-        };
-        1 << (n.wrapping_mul(2654435761) >> 26)
+        1 << (self.0.wrapping_mul(2654435761) >> 26)
     }
 }
 
