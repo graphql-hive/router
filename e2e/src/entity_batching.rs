@@ -97,10 +97,16 @@ mod entity_batching_e2e_tests {
 
             let mut subgraph_request_counts: BTreeMap<&str, usize> = BTreeMap::new();
             for subgraph in ["accounts", "inventory", "products", "reviews"] {
-                let request_count = subgraphs
-                    .get_requests_log(subgraph)
-                    .map_or(0, |requests| requests.len());
-                subgraph_request_counts.insert(subgraph, request_count);
+                let requests = subgraphs.get_requests_log(subgraph).unwrap_or_default();
+                for request in &requests {
+                    let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+                    let calls = body.matches("_entities(").count();
+                    assert!(
+                        calls <= max_aliases,
+                        "{calls} entity calls in one request, at most {max_aliases} allowed: {body}"
+                    );
+                }
+                subgraph_request_counts.insert(subgraph, requests.len());
             }
             counts.push(subgraph_request_counts);
         }
@@ -109,9 +115,9 @@ mod entity_batching_e2e_tests {
             data[0], data[1],
             "splitting batches must not change the data"
         );
-        // inventory gets three entity calls: `inStock` for products with just their `upc`,
-        // `shippingEstimate` for the same products with the `price weight` it requires, and
-        // both for `topProducts`. One alias per request makes that three requests.
+        // The products at all four places go to inventory in one entity call, so one alias per
+        // request doesn't split it. reviews gets a call for users and one for products: those
+        // go out in two requests.
         insta::assert_snapshot!(sonic_rs::to_string_pretty(&counts).unwrap(), @r#"
         [
           {
@@ -122,7 +128,7 @@ mod entity_batching_e2e_tests {
           },
           {
             "accounts": 2,
-            "inventory": 3,
+            "inventory": 1,
             "products": 2,
             "reviews": 2
           }

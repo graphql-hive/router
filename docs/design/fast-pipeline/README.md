@@ -254,9 +254,12 @@ story.
   (184dc3984, 99f087bf5, 271664d43, cde21f499)
 - **With entity reuse on, the planner doesn't batch a fetch into a later request when that would
   delay a fetch it's the first source for.** With reuse off plans are byte-identical. (5cd877fb0)
-- **`max_aliases_per_request` splits batches, and a fetch whose body an earlier request has
-  joins it.** Bench op at 1 alias: 3 inventory requests, not 7. Calls from different fetches
-  aren't folded to match the old count (kept by design). (e05793bc5)
+- **`max_aliases_per_request` splits batches, and fetches that ask for the same thing count as
+  one alias.** Entity fetches to one subgraph in one wave share a call when their selection and
+  their representations are the same, whatever paths they're at. Bench op at 1 alias: 1 inventory
+  request for products at four paths. Fetches with different selections, keys or types keep a
+  call each, and so do `@fromContext` ones: the limit splits those. The bench op's 2 reviews
+  requests are one for users and one for products. (e05793bc5)
 - **`experimental_abstract_type_folding`**: sibling fragments covering all of an interface's
   members print as one `... on I`, when every field is typed the same. Only the text
   changes. (c1de1367b, 4274ff2f4)
@@ -500,8 +503,6 @@ Other choices:
   `extensions` go with the part whose request returned them; `x-cost-actual` is the primary
   part's. After a timeout, the response-shape actual cost covers the primary part only (the
   subgraph one covers every answer in).
-- Calls `max_aliases_per_request` splits aren't folded (`max_aliases_per_request_splits_batches`
-  is an accepted e2e failure).
 - A mutation field under many conditions plans instead of being refused.
 - Override labels set in `on_query_plan` change the plan.
 - An interface field is judged by the interface field's rule; per object only through fragments.
