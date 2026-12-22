@@ -398,6 +398,75 @@ async fn test_http_route_attribute_is_low_cardinality() {
     );
 }
 
+/// The variables of a GET request are in its query string, which no attribute has,
+/// under its current or its deprecated name
+#[ntex::test]
+async fn test_get_variables_are_not_in_server_span() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let supergraph_path = supergraph_path.to_str().unwrap();
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.grpc_endpoint();
+
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {supergraph_path}
+
+          telemetry:
+            tracing:
+              instrumentation:
+                spans:
+                  mode: spec_and_deprecated
+              exporters:
+                - kind: otlp
+                  endpoint: {otlp_endpoint}
+                  protocol: grpc
+                  batch_processor:
+                    scheduled_delay: 50ms
+                    max_export_timeout: 2s
+      "#,
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    // query($id: ID!) { user(id: $id) { id } } with {"id":"s3cret"}
+    let res = router
+        .serv()
+        .get(
+            "/graphql?query=query(%24id%3A%20ID!)%20%7B%20user(id%3A%20%24id)%20%7B%20id%20%7D%20%7D\
+             &variables=%7B%22id%22%3A%22s3cret%22%7D",
+        )
+        .send()
+        .await
+        .expect("failed to send the GET request");
+    assert!(res.status().is_success());
+
+    let http_server_span = otlp_collector
+        .wait_for_span_by_hive_kind_one("http.server")
+        .await;
+
+    for name in ["url.full", "http.url", "url.path", "http.target"] {
+        assert_eq!(
+            http_server_span.attributes.get(name).map(String::as_str),
+            Some("/graphql"),
+            "{name}"
+        );
+    }
+    for (name, value) in &http_server_span.attributes {
+        assert!(!value.contains("s3cret"), "{name} = {value}");
+    }
+}
+
 /// Verify default client identification
 #[ntex::test]
 async fn test_default_client_identification() {

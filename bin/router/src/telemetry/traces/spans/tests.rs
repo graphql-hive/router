@@ -304,6 +304,43 @@ fn test_http_server_request_span_route_is_the_template_not_the_path() {
     });
 }
 
+/// The variables of a GET request are in its query string
+#[test]
+fn test_http_server_request_span_has_no_query_string() {
+    let layer = RecordingLayer::default();
+    let subscriber = Registry::default().with(layer.clone());
+
+    with_default(subscriber, || {
+        for (uri, url_full) in [
+            (
+                "/graphql?query=%7Bme%7D&variables=%7B%22a%22%3A%22s3cret%22%7D",
+                "/graphql",
+            ),
+            // a second `?` belongs to the query string
+            ("/graphql?a=1?variables=s3cret", "/graphql"),
+            (
+                "http://router.test:4000/graphql?variables=s3cret",
+                "http://router.test:4000/graphql",
+            ),
+            ("/graphql", "/graphql"),
+        ] {
+            let req = TestRequest::with_uri(uri)
+                .header(HOST, "localhost:8080")
+                .to_http_request();
+            let span = HttpServerRequestSpan::from_request(&req, &None);
+
+            layer.assert_recorded_value(&span, attributes::URL_FULL, url_full);
+            layer.assert_recorded_value(&span, attributes::URL_PATH, "/graphql");
+
+            let id = span.id().expect("span id").into_u64();
+            let fields = layer.fields.lock().expect("recording layer lock");
+            for (name, value) in &fields[&id] {
+                assert!(!value.contains("s3cret"), "{name} = {value}");
+            }
+        }
+    });
+}
+
 #[test]
 fn test_http_server_request_span_client_address_from_various_values() {
     let layer = RecordingLayer::default();

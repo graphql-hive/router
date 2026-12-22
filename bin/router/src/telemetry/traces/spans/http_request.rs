@@ -106,7 +106,9 @@ impl HttpServerRequestSpan {
 
         let request_method = request.method().as_static_str();
         let header_user_agent = request.headers().get(USER_AGENT);
-        let url = Cow::Borrowed(request.uri());
+        let url = request.uri();
+        // without the query string: a GET request has its variables in it, and they're user data
+        let url_full = url.as_str().split('?').next().unwrap_or_default();
         let protocol_version = request.version().as_static_str();
         let url_scheme = url.scheme_static_str();
         let peer = request.peer_addr();
@@ -133,7 +135,7 @@ impl HttpServerRequestSpan {
             // Stable Attributes
             "server.address" = server_address,
             "server.port" = server_port.map(otel_int),
-            "url.full" = %url,
+            "url.full" = %url_full,
             "url.path" = url.path().as_str(),
             "url.scheme" = url_scheme,
             "http.request.body.size" = Empty,
