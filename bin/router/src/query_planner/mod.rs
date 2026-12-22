@@ -3,11 +3,12 @@
 
 pub mod ast;
 pub mod consumer_schema;
-pub mod fast;
 pub mod federation_spec;
 pub mod utils;
 
 pub mod planner;
+pub mod planning;
+pub use planning as fast;
 pub mod state;
 
 #[cfg(test)]
