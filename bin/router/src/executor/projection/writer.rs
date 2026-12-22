@@ -279,14 +279,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 field: None,
                 objects: Vec::new(),
             },
-            // Its own place: an object in a later item of the same list is no parent of it. With
-            // `@defer` it still starts deeper than any object, and such an object's field can
-            // end up in its error.
-            depth: if self.announcing {
-                usize::MAX
-            } else {
-                place.depth
-            },
+            // Its own place, not deeper: an object in a later item of the same list is no parent
+            // of it
+            depth: place.depth,
             settled: bad_enum,
         });
     }

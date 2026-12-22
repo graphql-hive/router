@@ -634,25 +634,91 @@ type Box @join__type(graph: A) { size: Int name: String! tags: [[String!]] }
         insta::assert_snapshot!(response, @r#"{"data":{"grid":[null,null]},"errors":[{"message":"Cannot return null for non-nullable field Query.grid.","path":["grid",0,0],"extensions":{"code":"NON_NULL_VIOLATION"}},{"message":"Cannot return null for non-nullable field Cell.box.","path":["grid",1,0,"box"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}"#);
     }
 
+    /// The payloads for `query`, each subgraph request answered by `answer`, `None` when it fails
+    fn payloads(
+        sdl: &str,
+        query: &str,
+        answer: impl Fn(&[u8]) -> Option<&'static str>,
+    ) -> Vec<String> {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = planned(&fast, query, true);
+        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let request = run.request_of(prepared.ticket);
+                match answer(&prepared.body) {
+                    Some(body) => {
+                        run.complete(prepared.ticket, bytes::Bytes::from_static(body.as_bytes()));
+                    }
+                    None => run.fail_with(prepared.ticket, br#"{"message":"HTTP 500"}"#),
+                }
+                parts.take_errors(&mut run, Some(request));
+            }
+        }
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect()
+    }
+
+    // The null at `grid[0][0]` is the list's own: `@defer` in the operation doesn't make it the
+    // `box` of the object in the next list
+    #[test]
+    fn with_defer_a_null_item_isnt_blamed_on_a_later_items_field() {
+        let sdl = GRID
+            .replace("[[Cell]]", "[[Cell!]]")
+            .replace("box: Box }", "box: Box! }");
+        let reply = r#"{"data":{"grid":[[null],[{"box":null}]]}}"#;
+        let primary = payloads(
+            &sdl,
+            "{ grid { box { name } } ... @defer { __typename } }",
+            |_| Some(reply),
+        );
+        insta::assert_snapshot!(primary[0], @r#"{"data":{"grid":[null,null]},"errors":[{"message":"Cannot return null for non-nullable field Query.grid.","path":["grid",0,0],"extensions":{"code":"NON_NULL_VIOLATION"}},{"message":"Cannot return null for non-nullable field Cell.box.","path":["grid",1,0,"box"],"extensions":{"code":"NON_NULL_VIOLATION"}}],"pending":[{"id":"0","path":[]}],"hasNext":true}"#);
+        let deferred = payloads(
+            &sdl,
+            "{ __typename ... @defer { grid { box { name } } } }",
+            |_| Some(reply),
+        );
+        insta::assert_snapshot!(deferred[1], @r#"{"incremental":[{"id":"0","data":{"grid":[null,null]},"errors":[{"message":"Cannot return null for non-nullable field Query.grid.","path":["grid",0,0],"extensions":{"code":"NON_NULL_VIOLATION"}},{"message":"Cannot return null for non-nullable field Cell.box.","path":["grid",1,0,"box"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}],"completed":[{"id":"0"}],"hasNext":false}"#);
+    }
+
+    // B failed for the object in the second list, which explains that object's null, not the null
+    // item in the first list: that one keeps its error
+    #[test]
+    fn with_defer_a_later_items_failed_request_doesnt_hide_a_null_items_error() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) @join__type(graph: B) { grid: [[Cell!]] @join__field(graph: A) }
+type Cell @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  size: Int! @join__field(graph: B)
+}
+"#;
+        let primary = payloads(sdl, "{ grid { size } ... @defer { __typename } }", |body| {
+            let entities = body.windows(9).any(|w| w == b"_entities");
+            (!entities).then_some(r#"{"data":{"grid":[[null],[{"__typename":"Cell","id":"1"}]]}}"#)
+        });
+        insta::assert_snapshot!(primary[0], @r#"{"data":{"grid":[null,null]},"errors":[{"message":"HTTP 500"},{"message":"Cannot return null for non-nullable field Query.grid.","path":["grid",0,0],"extensions":{"code":"NON_NULL_VIOLATION"}}],"pending":[{"id":"0","path":[]}],"hasNext":true}"#);
+    }
+
     // a deferred part's path starts at its object: the steps to it, then the ones below it
     #[test]
     fn a_deferred_parts_path_is_made_below_lists_and_aliases() {
-        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let query = r#"{ rows: grid { b: box { size ... @defer(label: "d") { labels: tags } } ... @defer(label: "e") { c: box { title: name } } } }"#;
-        let fast = PlannerSchemas::new(GRID).unwrap();
-        let program = planned(&fast, query, true);
-        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
-        answer_all(
-            &mut run,
-            r#"{"data":{"rows":[[],[null,{"__typename":"Cell","b":{"size":1,"labels":[["x"],["y",null]]},"c":{"title":null}}]]}}"#,
-        );
-        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
-        let mut payloads = Vec::new();
-        while !parts.step(&mut run, None, &mut payloads) {}
-        let payloads: Vec<String> = payloads
-            .into_iter()
-            .map(|p| String::from_utf8(p).unwrap())
-            .collect();
+        let payloads = payloads(GRID, query, |_| {
+            Some(
+                r#"{"data":{"rows":[[],[null,{"__typename":"Cell","b":{"size":1,"labels":[["x"],["y",null]]},"c":{"title":null}}]]}}"#,
+            )
+        });
         insta::assert_snapshot!(payloads.join("\n"), @r#"
         {"data":{"rows":[[],[null,{"b":{"size":1}}]]},"pending":[{"id":"0","path":["rows",1,1],"label":"e"},{"id":"1","path":["rows",1,1,"b"],"label":"d"}],"hasNext":true}
         {"incremental":[{"id":"0","data":{"c":null},"errors":[{"message":"Cannot return null for non-nullable field Box.name.","path":["rows",1,1,"c","title"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1","data":{"labels":[["x"],null]},"errors":[{"message":"Cannot return null for non-nullable field Box.tags.","path":["rows",1,1,"b","labels",1,1],"extensions":{"code":"NON_NULL_VIOLATION"}}]}],"completed":[{"id":"0"},{"id":"1"}],"hasNext":false}
