@@ -187,7 +187,7 @@ fn jwt_request_extensions(
         .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
         .map(|plan| {
             let mut members = Vec::new();
-            crate::fast_exec::program::json_string(&mut members, &plan.extension_field_name);
+            crate::executor::json_writer::json_string(&mut members, &plan.extension_field_name);
             members.push(b':');
             sonic_rs::to_writer(&mut members, &plan.extension_field_value)
                 .expect("claims are JSON values");

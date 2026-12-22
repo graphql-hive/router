@@ -10,6 +10,7 @@
 //!   representations.
 //! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
 
+use crate::executor::json_writer::{json_key, json_string, quoted};
 use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};
 use crate::query_planner::planner::cond::{self, RunWhen};
 use crate::query_planner::planner::lex::FxMap;
@@ -29,7 +30,7 @@ mod requests;
 mod reuse;
 mod text;
 pub(crate) mod waits;
-pub use self::text::*;
+use self::text::*;
 
 pub const NO_FIELD: u16 = u16::MAX;
 /// No type set: a step that keeps every object
@@ -243,7 +244,7 @@ pub struct Key {
 
 impl Key {
     pub(crate) fn new(name: &str, child: u32, cell: usize) -> Key {
-        let quoted = text::quoted(name);
+        let quoted = quoted(name);
         let mut prefix = [0u8; 8];
         let n = quoted.len().min(8);
         prefix[..n].copy_from_slice(&quoted[..n]);
@@ -1321,23 +1322,6 @@ mod tests {
         assert!(!uses_var(r#"{f(a:"\"$x")}"#, "x"));
         assert!(!uses_var(r#"{f(a:"""$x""")}"#, "x"));
         assert!(uses_var(r#"{f(a:"$y",b:$x)}"#, "x"));
-    }
-
-    #[test]
-    fn json_string_escapes() {
-        let mut out = Vec::new();
-        super::json_string(&mut out, "a\"b\\c\nd\u{1}e");
-        assert_eq!(out, b"\"a\\\"b\\\\c\\nd\\u0001e\"");
-        out.clear();
-        super::json_string(&mut out, "plain");
-        assert_eq!(out, b"\"plain\"");
-        // escapes past the first 8-byte chunks, and a tail shorter than a chunk
-        out.clear();
-        super::json_string(&mut out, "query { a(x: \"long value\") \\ }\t é");
-        assert_eq!(
-            out,
-            "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
-        );
     }
 
     #[test]

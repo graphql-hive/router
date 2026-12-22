@@ -279,7 +279,7 @@ fn name_body(body: &mut Vec<u8>, name: &str) {
         }
         rest = after.get(i + 1..).unwrap_or_default();
     }
-    let json_string = crate::fast_exec::program::json_string;
+    let json_string = crate::executor::json_writer::json_string;
     let mut named = Vec::with_capacity(body.len() + 2 * name.len() + 32);
     named.extend_from_slice(b"{\"query\":");
     json_string(&mut named, &name_operation(&text, name));

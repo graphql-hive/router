@@ -6,10 +6,11 @@
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::OperationRun;
+use crate::executor::json_writer::json_string;
 use crate::executor::projection::response::{explained, failed_places, Found, Patch, Written};
 use crate::executor::projection::writer::{PartWriter, Place};
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
-use crate::fast_exec::program::{json_string, ExecutionProgram, Part};
+use crate::fast_exec::program::{ExecutionProgram, Part};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 use http::StatusCode;

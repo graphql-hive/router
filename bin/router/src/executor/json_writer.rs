@@ -551,6 +551,68 @@ fn format_string(input_str: &str, writer: &mut Vec<u8>, need_quote: bool) {
     }
 }
 
+/// `name` in quotes: a GraphQL name, which never needs a JSON escape
+pub(crate) fn quoted(name: &str) -> Box<[u8]> {
+    let mut q = Vec::with_capacity(name.len() + 2);
+    q.push(b'"');
+    q.extend_from_slice(name.as_bytes());
+    q.push(b'"');
+    q.into()
+}
+
+/// `"name":`, the key of a JSON object member
+pub(crate) fn json_key(name: &str) -> Box<[u8]> {
+    let mut key = Vec::with_capacity(name.len() + 3);
+    json_string(&mut key, name);
+    key.push(b':');
+    key.into()
+}
+
+/// Appends `s` as a JSON string. `write_and_escape_string` differs in two characters: it
+/// writes `\b` and `\f`, this one `\u0008` and `\u000c`.
+pub fn json_string(out: &mut Vec<u8>, s: &str) {
+    out.reserve(s.len() + 2);
+    out.push(b'"');
+    let mut rest = s.as_bytes();
+    // copy runs between the bytes that need an escape, not byte by byte
+    while let Some(i) = next_escape(rest) {
+        out.extend_from_slice(&rest[..i]);
+        match rest[i] {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+        }
+        rest = &rest[i + 1..];
+    }
+    out.extend_from_slice(rest);
+    out.push(b'"');
+}
+
+/// Where the first byte that needs a JSON escape is: 8 bytes at a time while none of them
+/// can be, then byte by byte.
+fn next_escape(b: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    // a byte of `v` is 0 => its high bit in the result (bytes above it may be false hits)
+    let zero = |v: u64| v.wrapping_sub(LO) & !v & HI;
+    let mut i = 0;
+    for chunk in b.as_chunks::<8>().0 {
+        let v = u64::from_le_bytes(*chunk);
+        let control = v.wrapping_sub(LO * 0x20) & !v & HI;
+        if control | zero(v ^ (LO * b'"' as u64)) | zero(v ^ (LO * b'\\' as u64)) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    b[i..]
+        .iter()
+        .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+        .map(|p| p + i)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -615,6 +677,23 @@ mod test {
         assert_eq!(
             dst.as_slice(),
             b"\"query Foo($id: ID!) { node(id: \\\"quoted\\\\value\\\") { field } }\""
+        );
+    }
+
+    #[test]
+    fn json_string_escapes() {
+        let mut out = Vec::new();
+        super::json_string(&mut out, "a\"b\\c\nd\u{1}e");
+        assert_eq!(out, b"\"a\\\"b\\\\c\\nd\\u0001e\"");
+        out.clear();
+        super::json_string(&mut out, "plain");
+        assert_eq!(out, b"\"plain\"");
+        // escapes past the first 8-byte chunks, and a tail shorter than a chunk
+        out.clear();
+        super::json_string(&mut out, "query { a(x: \"long value\") \\ }\t é");
+        assert_eq!(
+            out,
+            "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
         );
     }
 }

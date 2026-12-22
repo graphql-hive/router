@@ -2,7 +2,8 @@
 //! the spec's field collection gives them, each with its store cell, its condition and what
 //! kind of value it is. The writer (`projection/response.rs`) walks these, never the data.
 
-use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD};
+use crate::executor::json_writer::quoted;
+use crate::fast_exec::program::{Builder, NEVER, NO_CLASS, NO_FIELD};
 use crate::query_planner::planner::op::{Sel, Span};
 use crate::query_planner::planner::plan::FragRef;
 use crate::query_planner::planner::schema::{Kind, Schema, TypeId, F_SAME, LIST_SHIFT, NONE};

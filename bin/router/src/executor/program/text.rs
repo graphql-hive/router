@@ -1,5 +1,6 @@
-//! Text helpers: operation text for waves and @fromContext groups, JSON strings.
+//! Text helpers: operation text for waves and @fromContext groups.
 
+use crate::executor::json_writer::quoted;
 use crate::query_planner::planner::text::{matching, skip_string, split_top};
 
 /// Appends `tpl` with the wave number `w` where it has `\u{1}`
@@ -302,67 +303,6 @@ pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String 
     }
     out.push_str(&s[copied..]);
     out
-}
-
-/// `name` in quotes: a GraphQL name, which never needs a JSON escape
-pub(crate) fn quoted(name: &str) -> Box<[u8]> {
-    let mut q = Vec::with_capacity(name.len() + 2);
-    q.push(b'"');
-    q.extend_from_slice(name.as_bytes());
-    q.push(b'"');
-    q.into()
-}
-
-/// `"name":`, the key of a JSON object member
-pub(crate) fn json_key(name: &str) -> Box<[u8]> {
-    let mut key = Vec::with_capacity(name.len() + 3);
-    json_string(&mut key, name);
-    key.push(b':');
-    key.into()
-}
-
-/// Where the first byte that needs a JSON escape is: 8 bytes at a time while none of them
-/// can be, then byte by byte.
-pub(super) fn next_escape(b: &[u8]) -> Option<usize> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    // a byte of `v` is 0 => its high bit in the result (bytes above it may be false hits)
-    let zero = |v: u64| v.wrapping_sub(LO) & !v & HI;
-    let mut i = 0;
-    for chunk in b.as_chunks::<8>().0 {
-        let v = u64::from_le_bytes(*chunk);
-        let control = v.wrapping_sub(LO * 0x20) & !v & HI;
-        if control | zero(v ^ (LO * b'"' as u64)) | zero(v ^ (LO * b'\\' as u64)) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    b[i..]
-        .iter()
-        .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
-        .map(|p| p + i)
-}
-
-/// Appends `s` as a JSON string
-pub fn json_string(out: &mut Vec<u8>, s: &str) {
-    out.reserve(s.len() + 2);
-    out.push(b'"');
-    let mut rest = s.as_bytes();
-    // copy runs between the bytes that need an escape, not byte by byte
-    while let Some(i) = next_escape(rest) {
-        out.extend_from_slice(&rest[..i]);
-        match rest[i] {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
-        }
-        rest = &rest[i + 1..];
-    }
-    out.extend_from_slice(rest);
-    out.push(b'"');
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! cells, object types, leaves and plugins' changes.
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
+use crate::executor::json_writer::json_string;
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::writer::PartWriter;
@@ -11,7 +12,7 @@ use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
 };
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, Part, NO_FIELD};
+use crate::fast_exec::program::{Part, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 

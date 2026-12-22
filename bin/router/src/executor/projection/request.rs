@@ -217,7 +217,7 @@ impl OperationRun<'_, '_> {
             write_cell_raw(&self.arena, cell, body);
             true
         } else if let [ty] = *rep.types {
-            crate::fast_exec::program::json_string(body, self.schema.type_name(ty));
+            crate::executor::json_writer::json_string(body, self.schema.type_name(ty));
             true
         } else {
             false

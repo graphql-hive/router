@@ -290,11 +290,11 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.buffers.error_count += 1;
         self.buffers.failed = true;
         self.buffers.errors.extend_from_slice(b"{\"message\":");
-        crate::fast_exec::program::json_string(&mut self.buffers.errors, message);
+        crate::executor::json_writer::json_string(&mut self.buffers.errors, message);
         self.buffers.errors.extend_from_slice(
             b",\"extensions\":{\"code\":\"SUBGRAPH_REQUEST_FAILURE\",\"serviceName\":",
         );
-        crate::fast_exec::program::json_string(&mut self.buffers.errors, sg);
+        crate::executor::json_writer::json_string(&mut self.buffers.errors, sg);
         self.buffers.errors.extend_from_slice(b"}}");
     }
 
