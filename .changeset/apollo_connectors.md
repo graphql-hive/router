@@ -91,7 +91,7 @@ Coming from Apollo Router: its `router.yaml` does not load as is. Write `{ from_
 - Request budgets count every HTTP request of one operation, including all `@defer` parts. For subscriptions the budget starts over on each event.
 - By default, concurrent queries share identical in-flight connector requests. The router compares the HTTP method, full URL, all outgoing headers and body before injecting tracing headers. Set `traffic_shaping.all.dedupe_enabled: false` to disable sharing. Mutations never share requests. Each request keeps its own timeout and circuit breaker: when the shared request times out or its source's breaker is open, a waiting request sends its own with the time it has left.
 - A response mapping only evaluates the fields the operation requests, plus batch keys and `__typename`. Parts it can't safely skip still run.
-- A mapping may build up to 64 MiB of JSON per evaluation. Going over fails the field instead of returning `null`: a request mapping fails with `CONNECTOR_FETCH` before anything is sent, a response mapping with `CONNECTOR_RESPONSE_INVALID`.
+- Each evaluation of a mapping has a budget of 64 MiB. It covers the values the mapping builds or returns, and the work it does on the way, such as comparing every pair of two long lists. Values can be nested up to 128 levels deep. Going over fails the field instead of returning `null`: a request mapping fails with `CONNECTOR_FETCH` before anything is sent, a response mapping with `CONNECTOR_RESPONSE_INVALID`.
 - A connector that sends one request for many entities (`$batch`) reports a failed request as one error per affected entity. Entities the REST API leaves out of a successful response are `null` without an error.
 - A mapping that reads `$request.headers` or `$response.headers` with a computed key (not a string literal) gets nothing. The router warns about it when the supergraph loads.
 
@@ -101,9 +101,9 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
 
 | `extensions.code`                        | When                                                                                                |
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `CONNECTOR_FETCH`                        | The request could not be built, or the response was not successful (by status code or `isSuccess`). |
+| `CONNECTOR_FETCH`                        | The request could not be built, also when a request mapping goes over its budget, or the response was not successful (by status code or `isSuccess`). |
 | `HTTP_CLIENT_ERROR`                      | The request could not be sent or the connection failed.                                             |
-| `CONNECTOR_RESPONSE_INVALID`             | The response body could not be decoded, or an abstract result has no usable `__typename`.           |
+| `CONNECTOR_RESPONSE_INVALID`             | The response body could not be decoded, a response mapping went over its budget, or an abstract result has no usable `__typename`.           |
 | `CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED` | The body is larger than `http_max_response_size`.                                                   |
 | `REQUEST_LIMIT_EXCEEDED`                 | The operation used up its request budget for the source.                                            |
 | `REQUEST_CIRCUIT_BREAKER_OPEN`           | The circuit breaker of the connector's source (or of the connector, when it has no source) is open. |

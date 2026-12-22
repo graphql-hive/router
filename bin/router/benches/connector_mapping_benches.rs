@@ -174,8 +174,8 @@ fn match_arms(c: &mut Criterion) {
     );
 }
 
-/// Pairs of a list with another list, quadratic unless the runtime avoids it. `find` runs out of
-/// the evaluation budget before 900 x 900, `in` near 1000 x 1000.
+/// Pairs of a list with another list, quadratic unless the runtime avoids it. Much longer lists
+/// run out of the evaluation budget.
 fn list_joins(c: &mut Criterion) {
     let ids = 500..1000;
     let mut input = rows(500);
