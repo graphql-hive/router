@@ -795,15 +795,30 @@ async fn send_request<'a>(
             }
         };
 
-        let body = match decode_content_encoding(&parts.headers, body) {
-            Ok(body) => body,
-            Err(content_encoding) => {
-                return Err(SubgraphExecutorError::ResponseDecompressionFailure(
-                    subgraph_name.to_string(),
-                    content_encoding.to_str().unwrap_or("<invalid>").to_string(),
-                    parts.headers.into(),
-                ));
+        let body = match parts.headers.get(http::header::CONTENT_ENCODING) {
+            // `identity` (RFC 9110 §8.4.1) and an empty token both mean "no encoding".
+            // An empty body has nothing to decode, it goes to the hooks as is
+            Some(content_encoding)
+                if !body.is_empty() && !is_identity_or_empty_encoding(content_encoding) =>
+            {
+                let algorithm = content_encoding
+                    .to_str()
+                    .ok()
+                    .and_then(CompressionAlgorithm::from_token);
+                let decompressed =
+                    algorithm.and_then(|algorithm| compression::decompress(&body, algorithm));
+                match decompressed {
+                    Some(decompressed) => Bytes::from(decompressed),
+                    None => {
+                        return Err(SubgraphExecutorError::ResponseDecompressionFailure(
+                            subgraph_name.to_string(),
+                            content_encoding.to_str().unwrap_or("<invalid>").to_string(),
+                            parts.headers.into(),
+                        ));
+                    }
+                }
             }
+            _ => body,
         };
 
         // the empty body fails later, after the hooks, but the span ends here
@@ -1418,21 +1433,6 @@ pub(super) fn accept_encoding_header(config: &AcceptEncodingConfig) -> Option<He
     config
         .header_value()
         .and_then(|value| HeaderValue::from_str(&value).ok())
-}
-
-fn decode_content_encoding(headers: &HeaderMap, body: Bytes) -> Result<Bytes, &HeaderValue> {
-    match headers.get(http::header::CONTENT_ENCODING) {
-        // `identity` (RFC 9110 §8.4.1) and an empty token both mean "no encoding".
-        // An empty body has nothing to decode, it goes to the hooks as is
-        Some(encoding) if !body.is_empty() && !is_identity_or_empty_encoding(encoding) => encoding
-            .to_str()
-            .ok()
-            .and_then(CompressionAlgorithm::from_token)
-            .and_then(|algorithm| compression::decompress(&body, algorithm))
-            .map(Bytes::from)
-            .ok_or(encoding),
-        _ => Ok(body),
-    }
 }
 
 /// Whether a `Content-Encoding` value means "no encoding" - either the explicit `identity`
