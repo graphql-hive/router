@@ -20,6 +20,7 @@ mod root;
 mod select;
 mod walk;
 
+use self::context::{ContextReads, ContextSet};
 use self::defer::DeferWalk;
 use self::escape::{DeepPass, UnitKey};
 use self::requires::ReqSite;
@@ -1370,16 +1371,7 @@ struct Planner<'s, 'o> {
     /// fetch placed from one: a split moves the fetch under the branch holding the unit
     cur_unit: u32,
     from_unit: Vec<(u32, u32, u32)>,
-    /// (context, selection) of the @fromContext arguments the operation may
-    /// use: selected wherever a type sets that context
-    ctx_sels: Vec<(u32, &'s KeySel)>,
-    /// by op selection set: which `ctx_sels` a @fromContext reader below reads here (the
-    /// nearest position that sets its context), so `ctx_select` adds just those. 0 for none,
-    /// else `m` for the bits at `ctx_masks[(m - 1) * ctx_words..]`. Empty without `ctx_sels`
-    ctx_sets: Vec<u32>,
-    /// the distinct sets of `ctx_sels` bits `ctx_sets` points at, `ctx_words` words each
-    ctx_masks: Vec<u64>,
-    ctx_words: usize,
+    ctx_reads: ContextReads<'s>,
     /// by field: it has @include/@skip and its response key is written elsewhere too
     cond_twins: Vec<bool>,
     /// where planner-added fields went whose names some sibling types type differently: see
@@ -1479,14 +1471,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             unit_keys: map_for(op.fields.len() * 6),
             path_units: FxMap::default(),
             sel_keys: false,
-            ctx_sels: if s.ctx_args.is_empty() {
-                Vec::new()
-            } else {
-                ctx_sels(s, op)
-            },
-            ctx_sets: Vec::new(),
-            ctx_masks: Vec::new(),
-            ctx_words: 0,
+            ctx_reads: ContextReads::new(s, op),
             unit_at: Vec::new(),
             unsplit: FxSet::default(),
             cur_unit: NONE,
@@ -1593,7 +1578,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // steps only with fetches: one without (introspection) had nothing to plan, it isn't
         // timed. A walk that stopped left fields out, so that one always fails.
         let deadline = self.deadline.is_some();
-        if !self.ctx_sels.is_empty() {
+        if !self.ctx_reads.is_empty() {
             self.mark_ctx_sets();
         }
         self.plan_root();
@@ -1625,45 +1610,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         if deadline && !self.plan.fetches.is_empty() && self.past_deadline() {
             return self.timed_out();
         }
-        if !self.ctx_sels.is_empty() {
+        if !self.ctx_reads.is_empty() {
             self.plan.name_contexts();
         }
         self.plan
     }
-}
-
-/// Selections of the @fromContext arguments of fields the operation names.
-#[cold]
-fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
-    let mut out: Vec<(u32, &'s KeySel)> = Vec::new();
-    let mut keys: Vec<&(u32, SubgraphId)> = s.ctx_args.keys().collect();
-    keys.sort_unstable();
-    // the fields a @requires of a written field selects read contexts too
-    let mut required: Vec<u32> = Vec::new();
-    for (&(fd, _), sel) in &s.requires {
-        if op
-            .fields
-            .iter()
-            .any(|f| f.name == s.fields[fd as usize].name)
-        {
-            key_sel_names(sel, &mut required);
-        }
-    }
-    for k in keys {
-        let name = s.fields[k.0 as usize].name;
-        if !op.fields.iter().any(|f| f.name == name) && !required.contains(&name) {
-            continue;
-        }
-        for a in &s.ctx_args[k] {
-            if !out
-                .iter()
-                .any(|(c, sel)| *c == a.ctx && std::ptr::eq(*sel, &a.sel))
-            {
-                out.push((a.ctx, &a.sel));
-            }
-        }
-    }
-    out
 }
 
 /// Every field name in `sel`, at any depth

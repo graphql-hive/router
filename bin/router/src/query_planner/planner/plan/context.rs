@@ -6,6 +6,121 @@ use crate::query_planner::planner::schema::CtxArg;
 /// Fragment spreads `mark_ctx_in` walked: (set, position, its type, read as, contexts above)
 type Walked = FxMap<(u32, u32, TypeId, TypeId, Box<[u32]>), ()>;
 
+/// The context selections the operation's @fromContext arguments read, and which of them each
+/// written selection set has to have
+pub(super) struct ContextReads<'s> {
+    /// (context, selection) of each argument the operation may use
+    selections: Vec<(u32, &'s KeySel)>,
+    /// by written selection set, empty without `selections`: what a reader below reads here, the
+    /// nearest position that sets its context
+    sets: Vec<ContextSet>,
+    /// `words` words per `ContextSet`, a bit per entry of `selections`
+    bits: Vec<u64>,
+    words: usize,
+}
+
+/// Some of `ContextReads::selections`: a number per different set of them, 0 for none
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ContextSet(u32);
+
+impl ContextSet {
+    pub(super) const NONE: Self = Self(0);
+}
+
+impl<'s> ContextReads<'s> {
+    pub(super) fn new(s: &'s Schema<'s>, op: &Op) -> Self {
+        let selections = if s.ctx_args.is_empty() {
+            Vec::new()
+        } else {
+            argument_selections(s, op)
+        };
+        Self {
+            words: selections.len().div_ceil(64),
+            selections,
+            sets: Vec::new(),
+            bits: Vec::new(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+
+    /// What the written selection set `set` has to have
+    pub(super) fn at(&self, set: u32) -> ContextSet {
+        if self.sets.is_empty() {
+            return ContextSet::NONE;
+        }
+        self.sets[set as usize]
+    }
+
+    /// Selection `i` when it's in `set`
+    fn selection_in(&self, set: ContextSet, i: usize) -> Option<(u32, &'s KeySel)> {
+        let at = set.0.checked_sub(1)?;
+        let word = self.bits[at as usize * self.words + i / 64];
+        (word & 1 << (i % 64) != 0).then(|| self.selections[i])
+    }
+
+    /// Fills `sets` in from `marks`, `words` words per written selection set
+    fn number(&mut self, marks: &[u64]) {
+        let mut seen: FxMap<&[u64], ContextSet> = FxMap::default();
+        let sets = marks.chunks_exact(self.words).map(|m| {
+            if m.iter().all(|&w| w == 0) {
+                return ContextSet::NONE;
+            }
+            let next = ContextSet(seen.len() as u32 + 1);
+            *seen.entry(m).or_insert_with(|| {
+                self.bits.extend_from_slice(m);
+                next
+            })
+        });
+        self.sets = sets.collect();
+    }
+}
+
+/// The context and selection of each @fromContext argument of a field the operation names
+#[cold]
+fn argument_selections<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
+    let mut out: Vec<(u32, &'s KeySel)> = Vec::new();
+    let mut keys: Vec<&(u32, SubgraphId)> = s.ctx_args.keys().collect();
+    keys.sort_unstable();
+    // the fields a @requires of a written field selects read contexts too
+    let mut required: Vec<u32> = Vec::new();
+    for (&(fd, _), sel) in &s.requires {
+        if op
+            .fields
+            .iter()
+            .any(|f| f.name == s.fields[fd as usize].name)
+        {
+            key_sel_names(sel, &mut required);
+        }
+    }
+    for k in keys {
+        let name = s.fields[k.0 as usize].name;
+        if !op.fields.iter().any(|f| f.name == name) && !required.contains(&name) {
+            continue;
+        }
+        for a in &s.ctx_args[k] {
+            if !out
+                .iter()
+                .any(|(c, sel)| *c == a.ctx && std::ptr::eq(*sel, &a.sel))
+            {
+                out.push((a.ctx, &a.sel));
+            }
+        }
+    }
+    out
+}
+
+/// `mark_ctx_sets`' walk
+struct ContextMarks {
+    /// the contexts read, sorted
+    contexts: Vec<u32>,
+    walked: Walked,
+    /// `ContextReads::words` words per written selection set
+    marks: Vec<u64>,
+}
+
 impl<'s, 'o> Planner<'s, 'o> {
     /// Does field `fd` read @fromContext arguments in `sg`? A planner-added one is then fetched
     /// apart, through an entity fetch that gets the context value (`req_field`)
@@ -20,73 +135,51 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn mark_ctx_sets(&mut self) {
-        let words = self.ctx_sels.len().div_ceil(64);
-        self.ctx_words = words;
-        // bits by set while marking, folded into `ctx_sets` / `ctx_masks` after
-        self.ctx_masks = vec![0; self.op.sets.len() * words];
-        let mut cxs: Vec<u32> = self.ctx_sels.iter().map(|x| x.0).collect();
-        cxs.sort_unstable();
-        cxs.dedup();
-        let ty = self.plan.root_ty();
-        let above = vec![NONE; cxs.len()];
-        let mut walked = FxMap::default();
-        self.mark_ctx_in(
-            self.op.root,
-            self.op.root,
-            ty,
-            ty,
-            &cxs,
-            &above,
-            &mut walked,
-        );
-        let bits = std::mem::take(&mut self.ctx_masks);
-        let mut ids: FxMap<&[u64], u32> = FxMap::default();
-        self.ctx_sets = bits
-            .chunks_exact(words)
-            .map(|m| {
-                if m.iter().all(|&w| w == 0) {
-                    return 0;
-                }
-                let next = ids.len() as u32 + 1;
-                *ids.entry(m).or_insert_with(|| {
-                    self.ctx_masks.extend_from_slice(m);
-                    next
-                })
-            })
-            .collect();
+        let mut contexts: Vec<u32> = self.ctx_reads.selections.iter().map(|x| x.0).collect();
+        contexts.sort_unstable();
+        contexts.dedup();
+        let above = vec![NONE; contexts.len()];
+        let mut m = ContextMarks {
+            contexts,
+            walked: FxMap::default(),
+            marks: vec![0; self.op.sets.len() * self.ctx_reads.words],
+        };
+        let (root, ty) = (self.op.root, self.plan.root_ty());
+        self.mark_ctx_in(&mut m, root, root, ty, ty, &above);
+        self.ctx_reads.number(&m.marks);
     }
 
-    /// Marks `ctx_sels`' entry for `a` as read at `set`
-    fn mark_ctx(&mut self, set: u32, a: &CtxArg) {
-        let Some(i) = self
-            .ctx_sels
+    /// Marks the selection `a` reads as read at `set`
+    fn mark_ctx(&self, m: &mut ContextMarks, set: u32, a: &CtxArg) {
+        let reads = &self.ctx_reads;
+        let Some(i) = reads
+            .selections
             .iter()
             .position(|&(c, sel)| c == a.ctx && std::ptr::eq(sel, &a.sel))
         else {
             return;
         };
-        self.ctx_masks[set as usize * self.ctx_words + i / 64] |= 1 << (i % 64);
+        m.marks[set as usize * reads.words + i / 64] |= 1 << (i % 64);
     }
 
     /// `set` is (part of) position `pos` of type `pos_ty`, read as `ty`; `above` has, per
     /// context, the nearest position strictly above `pos` that sets it. A fragment spread
     /// again with all of that the same marks nothing new (marks only turn on), so `walked`
     /// has the ones done: fragments that spread the next one twice stay linear.
-    #[allow(clippy::too_many_arguments)]
     fn mark_ctx_in(
-        &mut self,
+        &self,
+        m: &mut ContextMarks,
         set: u32,
         pos: u32,
         pos_ty: TypeId,
         ty: TypeId,
-        cxs: &[u32],
         above: &[u32],
-        walked: &mut Walked,
     ) {
         let s = self.s;
         let op = self.op;
         // what children of `pos` see above them
-        let here: Vec<u32> = cxs
+        let here: Vec<u32> = m
+            .contexts
             .iter()
             .zip(above)
             .map(|(&cx, &a)| {
@@ -110,23 +203,23 @@ impl<'s, 'o> Planner<'s, 'o> {
                     };
                     for ((_, _), args) in s.ctx_args.iter().filter(|((d, _), _)| *d == fd) {
                         for a in args {
-                            let Ok(k) = cxs.binary_search(&a.ctx) else {
+                            let Ok(k) = m.contexts.binary_search(&a.ctx) else {
                                 continue;
                             };
                             if above[k] != NONE {
-                                self.mark_ctx(above[k], a);
+                                self.mark_ctx(m, above[k], a);
                             }
                         }
                     }
                     // what its @requires selects can read a context too
                     if s.fields[fd as usize].flags & F_REQUIRES != 0 {
                         for ((_, _), sel) in s.requires.iter().filter(|((d, _), _)| *d == fd) {
-                            self.mark_req_ctx(ty, sel, cxs, above, &here);
+                            self.mark_req_ctx(m, ty, sel, above, &here);
                         }
                     }
                     if f.set != NONE {
                         let ret = s.fields[fd as usize].ret;
-                        self.mark_ctx_in(f.set, f.set, ret, ret, cxs, &here, walked);
+                        self.mark_ctx_in(m, f.set, f.set, ret, ret, &here);
                     }
                 }
                 Sel::Inline(iid) => {
@@ -135,14 +228,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                         .cond
                         .and_then(|c| s.type_by_name(op.text(c)))
                         .unwrap_or(ty);
-                    self.mark_ctx_in(inl.set, pos, pos_ty, t, cxs, above, walked);
+                    self.mark_ctx_in(m, inl.set, pos, pos_ty, t, above);
                 }
                 Sel::Spread(sid) => {
                     let fr = &op.frags[op.spreads[sid as usize].frag as usize];
                     let t = s.type_by_name(op.text(fr.cond)).unwrap_or(ty);
                     let key = (fr.set, pos, pos_ty, t, Box::from(above));
-                    if walked.insert(key, ()).is_none() {
-                        self.mark_ctx_in(fr.set, pos, pos_ty, t, cxs, above, walked);
+                    if m.walked.insert(key, ()).is_none() {
+                        self.mark_ctx_in(m, fr.set, pos, pos_ty, t, above);
                     }
                 }
             }
@@ -154,40 +247,47 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (`above`), from `ty`'s own position on for one deeper (`here`)
     #[cold]
     #[inline(never)]
-    fn mark_req_ctx(&mut self, ty: TypeId, sel: &KeySel, cxs: &[u32], at: &[u32], below: &[u32]) {
+    fn mark_req_ctx(
+        &self,
+        m: &mut ContextMarks,
+        ty: TypeId,
+        sel: &KeySel,
+        at: &[u32],
+        below: &[u32],
+    ) {
         let s = self.s;
         for (n, sub) in &sel.fields {
             let Some(fd) = s.field(ty, *n) else { continue };
             for ((_, _), args) in s.ctx_args.iter().filter(|((d, _), _)| *d == fd) {
                 for a in args {
-                    let Ok(k) = cxs.binary_search(&a.ctx) else {
+                    let Ok(k) = m.contexts.binary_search(&a.ctx) else {
                         continue;
                     };
                     if at[k] != NONE {
-                        self.mark_ctx(at[k], a);
+                        self.mark_ctx(m, at[k], a);
                     }
                 }
             }
             if !sub.fields.is_empty() || !sub.on.is_empty() {
-                self.mark_req_ctx(s.fields[fd as usize].ret, sub, cxs, below, below);
+                self.mark_req_ctx(m, s.fields[fd as usize].ret, sub, below, below);
             }
         }
         for (tn, sub) in &sel.on {
             if let Some(&t) = s.type_of_name.get(tn) {
-                self.mark_req_ctx(t, sub, cxs, at, below);
+                self.mark_req_ctx(m, t, sub, at, below);
             }
         }
     }
 
     /// A type that sets a context the operation reads: its selection goes
     /// right here (what this subgraph has, keys of whoever has the rest).
-    /// `mask`: which `ctx_sels` go in, see `ctx_sets`
+    /// `set`: which of them go in
     #[cold]
     #[inline(never)]
-    pub(super) fn ctx_select(&mut self, root: u32, ty: TypeId, sg: SubgraphId, mask: u32) {
+    pub(super) fn ctx_select(&mut self, root: u32, ty: TypeId, sg: SubgraphId, set: ContextSet) {
         let s = self.s;
         if s.is_object(ty) || s.ctx_of.contains_key(&ty) {
-            return self.ctx_select_at(root, ty, sg, mask);
+            return self.ctx_select_at(root, ty, sg, set);
         }
         // abstract: the objects here that set it, each under its own condition
         let (a, b) = self.possible_in(ty, sg);
@@ -199,19 +299,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         for o in objs {
             self.ensure(root, s.typename, &KeySel::default());
             let node = self.get_or_append_child(root, SelectionKind::On(o));
-            self.ctx_select_at(node, o, sg, mask);
+            self.ctx_select_at(node, o, sg, set);
         }
     }
 
-    fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId, mask: u32) {
+    fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId, set: ContextSet) {
         let s = self.s;
         let Some(cs) = s.ctx_of.get(&ty) else { return };
-        let at = (mask as usize - 1) * self.ctx_words;
-        for i in 0..self.ctx_sels.len() {
-            if self.ctx_masks[at + i / 64] & 1 << (i % 64) == 0 {
+        for i in 0..self.ctx_reads.selections.len() {
+            let Some((cx, sel)) = self.ctx_reads.selection_in(set, i) else {
                 continue;
-            }
-            let (cx, sel) = self.ctx_sels[i];
+            };
             if !cs.contains(&cx) {
                 continue;
             }

@@ -1314,11 +1314,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         scope: u32,
     ) -> (u32, (u32, u32)) {
         let on = NONE;
-        let ctx = if self.ctx_sets.is_empty() {
-            0
-        } else {
-            self.ctx_sets[set as usize]
-        };
+        let ctx = self.ctx_reads.at(set);
         // the same written content can be a context position in one place and not another
         let key = PieceKey {
             content: self.op.set_sig[set as usize],
@@ -1342,7 +1338,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             ..SelectionContext::new(sg, NONE, root, ty, 0)
         };
         self.walk_set(c, set);
-        if ctx != 0 {
+        if ctx != ContextSet::NONE {
             self.ctx_select(root, ty, sg, ctx);
         }
         // whoever reads the response needs the object type at an abstract position
@@ -1469,8 +1465,8 @@ pub(super) struct ReplayDone {
 pub(super) struct PieceKey {
     /// what's written in it
     content: u32,
-    /// the context selections that go in, see `ctx_sets`
-    ctx: u32,
+    /// the context selections that go in
+    ctx: ContextSet,
     sg: SubgraphId,
     ty: TypeId,
     prov: u32,
