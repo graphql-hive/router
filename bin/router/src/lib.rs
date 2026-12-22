@@ -218,11 +218,11 @@ async fn graphql_endpoint_handler(
         .capture_request(&request);
 
     // logged here rather than in `RequestSummaryMiddleware` because we want custom coorelations to be included as well
+    // without the query string: a GET request has its variables in it, and they're user data
     debug!(
         target: targets::HTTP_SERVER,
         method = request.method().as_str(),
         path = request.path(),
-        query_string = request.query_string(),
         content_type = obtain_header_value(request.headers(), &CONTENT_TYPE),
         accept = obtain_header_value(request.headers(), &ACCEPT),
         user_agent = obtain_header_value(request.headers(), &USER_AGENT),

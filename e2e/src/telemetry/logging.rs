@@ -602,7 +602,6 @@ async fn json_log_default_attrs() {
       "message": "http request started",
       "method": "POST",
       "path": "/graphql",
-      "query_string": "",
       "request_id": "[req_id]",
       "target": "router::http_server",
       "timestamp": "[timestamp]",
