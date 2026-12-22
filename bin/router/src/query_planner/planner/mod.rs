@@ -1,5 +1,5 @@
 //! The planner: plans an operation straight from its text (`plan`), and the plans as the router
-//! shows them (`plan_nodes`), made from it by `super::fast`.
+//! shows them (`plan_nodes`), made from it by `super::planning`.
 
 use std::collections::HashMap;
 

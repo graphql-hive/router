@@ -30,7 +30,7 @@ use crate::query_planner::{
 mod exposed;
 use self::exposed::*;
 
-/// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
+/// The supergraph as the planner reads it. It borrows the SDL it was loaded from.
 pub struct PlannerSchemas<'s> {
     /// the schema per set of progressive override labels that are on (bit i: label i of
     /// `schema.override_labels`), loaded the first time a request has that set
@@ -146,7 +146,7 @@ impl<'s> PlannerSchemas<'s> {
         ))
     }
 
-    /// The fast pipeline's program for `input`, or the reason it can't run it yet. Cached by
+    /// The program for `input`, or the reason there's none. Cached by
     /// the plan cache under `input.cache_key()`, see `plan_operation_with_cache`.
     ///
     /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the

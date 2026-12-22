@@ -243,7 +243,7 @@ fn operation_directives_are_nodes_with_their_condition_arguments() {
 #[test]
 fn records_current_graphql_js_parser_parity_reproductions() {
     // graphql-js 17.1.0 accepts these (see audits/graphql-parser-parity.md and
-    // its upstream parser-test.ts); the current fast parser rejects them.
+    // its upstream parser-test.ts); the current parser rejects them.
     for source in [
         "{ node { } }",
         r#"query ("desc" $foo: Int = 42 @dir) { field(foo: $foo) }"#,

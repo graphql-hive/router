@@ -1,8 +1,8 @@
-//! The new pipeline end to end, in process: the planner plans, fast-exec runs, subgraph bodies are
+//! The pipeline end to end, in process: the planner plans, the executor runs, subgraph bodies are
 //! recorded once from the in-process bench subgraphs and replayed.
 //!
 //! ```text
-//! cargo bench -p fast-exec --bench pipeline -- [filter] [--iters N]
+//! cargo bench -p hive-router --bench pipeline -- [filter] [--iters N]
 //! ```
 //!
 //! Checks the client output against `benches/fixtures/<workload>/output.json` (the current

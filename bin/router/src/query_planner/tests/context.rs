@@ -1224,7 +1224,7 @@ fn context_in_requires_selection_is_fetched_with_its_context() {
 
 #[test]
 fn context_is_unsatisfiable_without_an_ancestor_or_a_resolvable_selection() {
-    // the fast planner plans these, the spots show what it can't get
+    // the planner plans these, the spots show what it can't get
     let mut plans = String::new();
     for query in [
         // no ancestor with the context
@@ -1311,7 +1311,7 @@ fn context_requires_a_locally_resolvable_entity_key() {
     let supergraph = read_supergraph("fixture/tests/context-edge-cases.supergraph.graphql");
     let transaction =
         r#"type Transaction @join__type(graph: A, key: "id") @join__type(graph: B, key: "id")"#;
-    // the fast planner plans these, the spots show what it can't get
+    // the planner plans these, the spots show what it can't get
     let mut plans = String::new();
     for supergraph in [
         // no key

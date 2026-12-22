@@ -9,6 +9,8 @@
 //!   entity requests per alias the paths to the entity targets and how to write their
 //!   representations.
 //! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
+//!
+//! See also `docs/design/pipeline/README.md`.
 
 use crate::executor::json_writer::{json_key, json_string, quoted};
 use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};

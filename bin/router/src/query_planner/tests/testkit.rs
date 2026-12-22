@@ -59,7 +59,7 @@ pub struct QueryPlannerOptions {
     pub experimental_abstract_type_folding: bool,
 }
 
-/// The fast planner's plan, as text (see `crate::query_planner::planner::display`)
+/// The planner's plan, as text (see `crate::query_planner::planner::display`)
 #[derive(Debug)]
 pub struct QueryPlan(String);
 
@@ -107,7 +107,7 @@ pub fn build_query_plan_with_defaults(
     )
 }
 
-/// `@defer` plans read the same as any other: the fast plan's text shows each deferred part
+/// `@defer` plans read the same as any other: the plan's text shows each deferred part
 pub fn build_defer_display_plan(
     fixture_path: &str,
     query: String,

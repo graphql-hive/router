@@ -353,7 +353,7 @@ fn node_query_with_id_on_interface_field() -> Result<(), Box<dyn Error>> {
 
     // By definition @shareable means: QP can pick any field to resolve data, it shouldn't matter which one is used.
     // Performing type expansion and fetching data from two subgraphs breaks that rule.
-    // the old planner refused this one, the fast planner plans it
+    // the old planner refused this one, this one plans it
     insta::assert_snapshot!(query_plan?.to_string(), @r#"
     needs the full planner: 1 spots (1 distinct)
       no usable key at Chat.
@@ -394,7 +394,7 @@ fn node_query_with_multiple_type_fragments() -> Result<(), Box<dyn Error>> {
         document,
     );
 
-    // the old planner refused this one, the fast planner plans it
+    // the old planner refused this one, this one plans it
     insta::assert_snapshot!(query_plan?.to_string(), @r#"
     needs the full planner: 1 spots (1 distinct)
       no usable key at Chat.
@@ -441,7 +441,7 @@ fn node_query_with_id_and_cross_type_fragment_overlap() -> Result<(), Box<dyn Er
         document,
     );
 
-    // the old planner refused this one, the fast planner plans it
+    // the old planner refused this one, this one plans it
     insta::assert_snapshot!(query_plan?.to_string(), @r#"
     needs the full planner: 1 spots (1 distinct)
       no usable key at Account.
@@ -1231,7 +1231,7 @@ fn narrowed_plans(supergraph: &str, operations: &[&str]) -> Result<Vec<String>, 
         .collect()
 }
 
-/// `narrowed_plans`: the fast planner doesn't pick by subgraph name, so there's no second
+/// `narrowed_plans`: the planner doesn't pick by subgraph name, so there's no second
 /// naming to check against anymore
 pub(super) fn plans_under_both_namings(
     supergraph: &str,

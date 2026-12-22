@@ -1,15 +1,15 @@
-# The fast pipeline
+# The request pipeline
 
-How the router plans and runs an operation since the fast-pipeline port, and why it's built
+How the router plans and runs an operation since the port to the new planner, and why it's built
 this way. Read this before changing the planner (`query_planner/planner/`), the program
-(`fast_exec/`), the executor (`executor/execution/plan/`) or the response writer.
+(`executor/program/`), the executor (`executor/execution/plan/`) or the response writer.
 
 The port replaced the old planner, the old normalization step and the old execution engine with
 one path: the client's text is planned straight away, the plan is compiled into a program, and
 the program turns subgraph bodies into the client's bytes without building value trees. There
 is no gate and no fallback; this is the only pipeline.
 
-[`../new-pipeline.md`](../new-pipeline.md) is the original build plan and its day-by-day journal
+[`build-journal.md`](build-journal.md) is the original build plan and its day-by-day journal
 (Dec 4–5, 2026). It describes the prototype before the port and still names old crates and
 switches. Keep it as history; this doc is the current state.
 
@@ -61,7 +61,7 @@ client text
   │  authorization + plugin filters → rejected paths, rejected fields executor/operation_filter.rs
   ▼
 plan cache (text, operation, reuse, override labels, rejected fields) pipeline/query_plan.rs
-  │ miss: plan → print → build program                                query_planner/fast/
+  │ miss: plan → print → build program                                query_planner/planning/
   ▼
 run: condition bits → send ready requests → merge bodies → write     executor/execution/plan/
   │  the writer nulls rejected paths, applies plugin patches,         executor/projection/
@@ -80,8 +80,8 @@ same), so `git diff origin/main -- <file>` stays readable. Only the insides chan
 | Lexer, document, SDL, validator | `lib/graphql-tools` (0.6) | `lex`, `doc`, `sdl` and the validator. The old graphql-tools parser, AST, visitors and printer are gone. |
 | Parse stage | `pipeline/parser.rs` | One parse per new operation, shared by validation, planning, authorization, demand control and plugin views. |
 | Planner | `query_planner/planner/` | `plan/` (walk, root, select, requires, context, defer, escape, fetches), `print.rs` (subgraph texts), `cond.rs` (conditions), `check.rs`, `extract.rs`, `schema.rs`. |
-| Plan → program | `query_planner/fast/mod.rs` | `PlannerSchemas::program`: plan, print, build. `exposed.rs` builds the plan shown in `extensions.queryPlan`. |
-| Program | `fast_exec/program/` | `ExecutionProgram`: store classes, requests, conditions, entity reuse, request texts. Built once per cache entry. |
+| Plan → program | `query_planner/planning/mod.rs` | `PlannerSchemas::program`: plan, print, build. `exposed.rs` builds the plan shown in `extensions.queryPlan`. |
+| Program | `executor/program/` | `ExecutionProgram`: store classes, requests, conditions, entity reuse, request texts. Built once per cache entry. |
 | Run | `executor/execution/plan/` | `OperationRun`. `scheduler.rs` (what's ready), `prepare.rs` (representations), `merge.rs` (bodies in), `parts.rs` (@fromContext groups), `incremental.rs` (@defer), `subscription.rs`, `driver.rs` (transport). |
 | Body parser | `executor/response/subgraph_response.rs` | `parse_body`: a subgraph body into cells, keys looked up in the object's class. |
 | Writer | `executor/projection/` | Client bytes from layouts; `defer.rs` for parts. |
@@ -566,16 +566,16 @@ repo too.
 - **Cold**: the wfg query-1 normalize step took ~1.05 s and is gone; dropping the projection and
   check plans took a cold wfg query-1 request from 150 to 9 ms (9436578ec).
 - **Warm** (bench op, in process): 103.5 → ~52 µs, allocations 419 → 28–40, peak 201 → 94 KB.
-  Router CPU per request (release, 1 worker): 241 µs old pipeline, 172 µs fast.
+  Router CPU per request (release, 1 worker): 241 µs old pipeline, 172 µs new.
 - **Burst memory**: 500 connections, peak RSS 638 → 349 MB with hickory.
 
 ## Working on it
 
 - Tests: `cargo test_all`, `cargo test_e2e`, `cargo test_qp` (planner), `cargo test_qpe`
   (executor). Never plain `cargo test`.
-- Planner changes: run `qp_benches` and `fast_plan_benches` base vs changed, and the plan corpus;
+- Planner changes: run `qp_benches` base vs changed, and the plan corpus;
   no added requests, waves or fields.
 - Executor and pipeline changes: `pipeline` and `router_benches` benches, CPU per request and
   memory, base vs changed.
 - Debugging plans: the `hive-expose-query-plan` header shows the plan a request runs, and
-  `cargo dev --bin fast-qp plan <supergraph> '<operation>'` prints the plan for an operation.
+  `cargo dev --bin planner plan <supergraph> '<operation>'` prints the plan for an operation.

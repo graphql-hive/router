@@ -424,7 +424,7 @@ impl SubgraphExecutorMap {
             }
         }
 
-        // The fast pipeline reads bodies only, so a response that a plugin built or read is
+        // The executor reads bodies only, so a response that a plugin built or read is
         // written back into bytes.
         let unparsed = execution_request.unparsed_body;
         let scalar_paths = execution_request.custom_scalar_paths;

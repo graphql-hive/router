@@ -120,7 +120,7 @@ pub struct SubgraphExecutionRequest<'a> {
     pub query_hash: Option<(&'a str, &'a QueryHash)>,
     /// Only a query is sent again after an error, a mutation may have run already.
     pub is_query: bool,
-    /// A body the caller built (the fast pipeline): sent as it is, without APQ
+    /// A body the caller built (a planned request): sent as it is, without APQ
     pub(crate) body: Option<Vec<u8>>,
     /// Hand the response body back unread, in `SubgraphResponse::bytes`
     pub unparsed_body: bool,

@@ -1,7 +1,7 @@
 # A new request pipeline for the fast planner
 
 > History. This is the build plan and journal from before the port. For how the pipeline works
-> now and why, see [`fast-pipeline/README.md`](fast-pipeline/README.md).
+> now and why, see [`README.md`](README.md).
 
 Handoff doc. It says what to build, why, what to reuse from earlier work, in what order, and how
 to tell it's done. Read `docs/design/fast-planner/main.md` first for the background on the fast
