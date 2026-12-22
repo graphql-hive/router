@@ -3,16 +3,16 @@
 //! null cuts the output back to where its object started and nulls that object instead, up to
 //! the nearest nullable place.
 //!
-//! It writes one part of the response: the primary part, or a deferred part. Objects on the way
-//! to a deferred part's fields that an earlier part sent are walked for what this part adds
-//! below them, and each object a fragment applies to
+//! It writes one part of the response: the primary part (the whole response without `@defer`),
+//! or a deferred part. Objects on the way to a deferred part's fields that an earlier part sent
+//! are walked for what this part adds below them, and each object a fragment applies to
 //! (`ObjectLayout::anchors`) is announced as a part to come.
 //!
 //! The writer keeps the path from the root while it goes down. A null in a non-null place, or
 //! an invalid enum value, is recorded with that path; the field it's in and the objects above
 //! it are added on the way back up.
 
-use crate::executor::execution::plan::{OperationRun, PathSeg};
+use crate::executor::execution::plan::OperationRun;
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::defer::{DeferInstance, PartWriteResult};
 use crate::executor::projection::plan::layout::{Direct, EntryKind, FieldLayout, ObjectLayout};
@@ -85,6 +85,67 @@ enum FieldDelivery {
     Skip,
 }
 
+/// A step down: into a field, or into a list's item
+#[derive(Clone, Copy)]
+enum Step<'p> {
+    Field(&'p FieldLayout),
+    Item(u32),
+}
+
+/// Where the writer is: a step on the way down from where it started, linked to the step above
+/// it. The steps live in the stack frames of the walk, only a null or an announced part reads
+/// them.
+pub(super) struct Place<'a, 'p> {
+    step: Step<'p>,
+    /// The field's key, read the first time a path goes through here: reading it costs more than
+    /// the step, and every item of a list that announces a part has this step in its path
+    key: std::cell::Cell<Option<&'p str>>,
+    /// How many steps down it is, 0 for where the writer started
+    depth: usize,
+    up: Option<&'a Place<'a, 'p>>,
+}
+
+impl<'a, 'p> Place<'a, 'p> {
+    /// Where the writer starts. Its step isn't part of the path.
+    pub(super) fn start() -> Self {
+        Place {
+            step: Step::Item(0),
+            key: std::cell::Cell::new(None),
+            depth: 0,
+            up: None,
+        }
+    }
+
+    #[inline(always)]
+    fn down(&'a self, step: Step<'p>) -> Place<'a, 'p> {
+        Place {
+            step,
+            key: std::cell::Cell::new(None),
+            depth: self.depth + 1,
+            up: Some(self),
+        }
+    }
+
+    /// Adds the steps from where the writer started down to here
+    fn add_to(&self, path: &mut Vec<Seg>) {
+        let Some(up) = self.up else {
+            return;
+        };
+        up.add_to(path);
+        path.push(match self.step {
+            Step::Item(i) => Seg::Index(i as usize),
+            Step::Field(e) => {
+                let key = self.key.get().unwrap_or_else(|| {
+                    let key = e.response_key();
+                    self.key.set(Some(key));
+                    key
+                });
+                Seg::String(key.into())
+            }
+        });
+    }
+}
+
 pub(super) struct PartWriter<'r, 'p, 's> {
     pub(super) run: &'r OperationRun<'p, 's>,
     /// Fields written as null whatever the run has: authorization's and plugin filters'
@@ -93,8 +154,8 @@ pub(super) struct PartWriter<'r, 'p, 's> {
     part: Part,
     /// The parts written with data before this one: (block, its object)
     went_out: Option<&'r rustc_hash::FxHashSet<(u16, u32)>>,
-    /// Where the writer is, from the root: the keys and list indexes on the way down
-    pub(super) path: smallvec::SmallVec<[PathSeg<'r>; 16]>,
+    /// The path from the root to the object the writer starts at, empty for the root itself
+    pub(super) start: &'r [Seg],
     /// The parts nested in this one that it announced, only filled in when `announcing`
     found: Vec<DeferInstance>,
     /// Entries this part wrote so far. Only a deferred part counts them.
@@ -109,13 +170,14 @@ pub(super) struct PartWriter<'r, 'p, 's> {
     /// cost read don't.
     pub(super) announcing: bool,
     /// Every object gets its `__typename`, and nulls don't go up, see `typed_data`
-    cost_shape: bool,
+    pub(super) cost_shape: bool,
 }
 
 /// A null the part writer found, filled in while the writer goes back up
 struct OpenNull<'p> {
     found: Found<'p>,
-    /// The path length of the last object that added to it
+    /// How many steps down the last object that added to it is, or the null itself before any
+    /// did
     depth: usize,
     /// `found.field` won't change any more: it has been set, or the null is an invalid enum
     /// value, which has no field
@@ -143,7 +205,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             rejected,
             part,
             went_out,
-            path: Default::default(),
+            start: &[],
             found: Vec::new(),
             owned: 0,
             nulls: Vec::new(),
@@ -153,19 +215,28 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    pub(super) fn done(self) -> PartWriteResult<'p> {
+    /// The nulls it found, usually none
+    #[inline]
+    pub(super) fn nulls(self) -> Vec<Found<'p>> {
+        if self.nulls.is_empty() {
+            return Vec::new();
+        }
+        self.nulls.into_iter().map(|n| n.found).collect()
+    }
+
+    pub(super) fn done(mut self) -> PartWriteResult<'p> {
         PartWriteResult {
-            announced_parts: self.found,
-            nulls: self.nulls.into_iter().map(|n| n.found).collect(),
+            announced_parts: std::mem::take(&mut self.found),
+            nulls: self.nulls(),
         }
     }
 
     /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have. Only a
     /// null in a non-null place and an invalid enum value are recorded. The nulls that
     /// authorization and plugins put in aren't recorded: they aren't the writer's to explain.
-    fn origin(&mut self, non_null: bool, bad_enum: bool) {
+    fn origin(&mut self, place: &Place, non_null: bool, bad_enum: bool) {
         if non_null || bad_enum {
-            self.record(bad_enum);
+            self.record(place, bad_enum);
         }
     }
 
@@ -188,31 +259,39 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         self.owned = mark.owned;
     }
 
-    fn owned_path(&self) -> Vec<Seg> {
-        self.path
-            .iter()
-            .map(|&s| match s {
-                PathSeg::Key(k) => Seg::String(k.into()),
-                PathSeg::Index(i) => Seg::Index(i),
-            })
-            .collect()
+    /// The path from the root to `place`
+    fn owned_path(&self, place: &Place) -> Vec<Seg> {
+        let mut path = Vec::with_capacity(self.start.len() + place.depth);
+        // even an empty one costs a call, and the primary part announces every item of a list
+        if !self.start.is_empty() {
+            path.extend_from_slice(self.start);
+        }
+        place.add_to(&mut path);
+        path
     }
 
     #[cold]
-    fn record(&mut self, bad_enum: bool) {
+    fn record(&mut self, place: &Place, bad_enum: bool) {
         // the field and the objects it's in come on the way back up
         self.nulls.push(OpenNull {
             found: Found {
-                path: self.owned_path(),
+                path: self.owned_path(place),
                 field: None,
                 objects: Vec::new(),
             },
-            depth: usize::MAX,
+            // Its own place: an object in a later item of the same list is no parent of it. With
+            // `@defer` it still starts deeper than any object, and such an object's field can
+            // end up in its error.
+            depth: if self.announcing {
+                usize::MAX
+            } else {
+                place.depth
+            },
             settled: bad_enum,
         });
     }
 
-    /// A null under field `name` of the object at path length `depth` (its first cell `first`)
+    /// A null under field `name` of the object `depth` steps down (its first cell `first`)
     /// came back up: the ones still open get the object, and the field when it's the one they
     /// started in
     #[cold]
@@ -289,6 +368,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     /// The fragments in `object_layout` that make parts nested right in this one
     fn announce(
         &mut self,
+        place: &Place,
         object_layout: &ObjectLayout,
         layout: u32,
         ty: TypeId,
@@ -319,7 +399,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             if parent == self.part && !dup {
                 self.found.push(DeferInstance {
                     block: b,
-                    path: self.owned_path(),
+                    path: self.owned_path(place),
                     layout,
                     ty,
                     first,
@@ -330,12 +410,72 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
+    /// Writes `data`: the root object, or `null` when a null went up to it or there's no root
+    /// object. `patches`: what plugins changed in it.
+    pub(super) fn root(&mut self, patches: Option<&Patch>, out: &mut Vec<u8>) {
+        if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
+            out.extend_from_slice(b"null");
+            return;
+        }
+        let run = self.run;
+        let Cell::Object { first, .. } = run.root else {
+            out.extend_from_slice(b"null");
+            return;
+        };
+        let (layout, ty) = (run.program.root_layout, run.program.root_ty);
+        // plugins' changes, rejected fields, the cost shape and announcing parts take the full
+        // write
+        if patches.is_none()
+            && self.rejected.is_none()
+            && !self.cost_shape
+            && !self.announcing
+            && run.program.layouts[layout as usize].fixed
+        {
+            let mark = out.len();
+            if fixed_object(run, layout, first, out).is_some() {
+                return;
+            }
+            out.truncate(mark);
+        }
+        // without rejected fields or plugins' changes the writer is built without their checks
+        let written = if self.rejected.is_some() || patches.is_some() {
+            let at = self.rejected.map(|_| PathIndex::root());
+            self.object::<true, false>(&Place::start(), layout, ty, first, at, patches, out)
+        } else {
+            self.object::<false, false>(&Place::start(), layout, ty, first, None, None, out)
+        };
+        if matches!(written, Written::Null | Written::SentNull) {
+            out.extend_from_slice(b"null");
+        }
+    }
+
+    /// Whether root field `e`, its cell `cell`, would make `data` null. `at`: where it is in
+    /// the rejected paths. `scratch` takes what it writes.
+    pub(super) fn root_field_nulls_data(
+        &mut self,
+        e: &'p FieldLayout,
+        cell: Cell,
+        at: Option<PathIndex>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        scratch.clear();
+        let written = if self.rejected.is_some() {
+            self.value::<true, false>(&Place::start(), e, cell, 0, false, at, None, scratch)
+        } else {
+            self.value::<false, false>(&Place::start(), e, cell, 0, false, None, None, scratch)
+        };
+        written == Written::Null
+    }
+
     /// `at`: where the object is in the rejected paths, `None` when nothing under it is.
     /// `CHANGED`: rejected fields or plugin changes to follow; the usual write has neither and
     /// skips their checks. `DEFERRED`: a deferred part, whose way down can go through fields an
     /// earlier part sent; the primary part has no such fields and skips their checks.
+    // the writer's state as arguments: one call per object, a struct would cost more
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn object<const CHANGED: bool, const DEFERRED: bool>(
         &mut self,
+        place: &Place<'_, 'p>,
         layout: u32,
         ty: TypeId,
         first: u32,
@@ -350,12 +490,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         let object_layout: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
-        // the nulls that come back up to this object are deeper than this
-        let depth = self.path.len();
         if self.announcing {
             self.objects.push(first);
             if !object_layout.anchors.is_empty() {
-                self.announce(object_layout, layout, ty, first, at);
+                self.announce(place, object_layout, layout, ty, first, at);
             }
         }
         // a fragment segment names the object's own type
@@ -498,17 +636,21 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     continue;
                 }
             }
-            self.path.push(PathSeg::Key(e.response_key()));
-            let result =
-                self.value::<CHANGED, DEFERRED>(e, cell, 0, sent_field, below, changed, out);
-            self.path.truncate(depth);
+            let field = place.down(Step::Field(e));
+            let result = self
+                .value::<CHANGED, DEFERRED>(&field, e, cell, 0, sent_field, below, changed, out);
             if DEFERRED && result == Written::SentNull && !e.non_null(0) {
                 // the earlier part's null stopped at this field: nothing of this part under it
                 self.rollback(entry_mark, out);
                 continue;
             }
             if result != Written::Clean {
-                self.up(depth, ty, object_layout.field_name(entry_index, e), first);
+                self.up(
+                    place.depth,
+                    ty,
+                    object_layout.field_name(entry_index, e),
+                    first,
+                );
                 if matches!(result, Written::Null | Written::SentNull) {
                     self.leave(mark, found_mark, out);
                     return result;
@@ -582,7 +724,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     #[allow(clippy::too_many_arguments)]
     fn value<const CHANGED: bool, const DEFERRED: bool>(
         &mut self,
-        e: &FieldLayout,
+        place: &Place<'_, 'p>,
+        e: &'p FieldLayout,
         cell: Cell,
         level: u8,
         sent: bool,
@@ -606,7 +749,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         // a null that starts here, not one coming up from below. Only a non-null one gets
         // recorded
         let start = |w: &mut Self, out: &mut Vec<u8>| {
-            w.origin(non_null, false);
+            w.origin(place, non_null, false);
             null(out, false)
         };
         match (cell, e.kind) {
@@ -618,7 +761,6 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 let mark = out.len();
                 // the parts the items before a null announced go with it
                 let found_mark = self.found.len();
-                let path_len = self.path.len();
                 let mut dirty = false;
                 out.push(b'[');
                 for i in 0..len {
@@ -651,17 +793,27 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                             None => changed = Some(p),
                         }
                     }
-                    let item_mark = self.mark(out);
-                    self.path.push(PathSeg::Index(i as usize));
-                    let result =
-                        self.value::<CHANGED, DEFERRED>(e, item, level + 1, sent, at, changed, out);
-                    self.path.truncate(path_len);
+                    // only a deferred part goes back to it
+                    let item_mark = DEFERRED.then(|| self.mark(out));
+                    let at_item = place.down(Step::Item(i));
+                    let result = self.value::<CHANGED, DEFERRED>(
+                        &at_item,
+                        e,
+                        item,
+                        level + 1,
+                        sent,
+                        at,
+                        changed,
+                        out,
+                    );
                     match result {
                         Written::Clean => {}
                         Written::Dirty => dirty = true,
                         // the earlier part's null stopped at this item: it went out as null
-                        Written::SentNull if !e.non_null(level + 1) => {
-                            self.rollback(item_mark, out);
+                        Written::SentNull if DEFERRED && !e.non_null(level + 1) => {
+                            if let Some(item_mark) = item_mark {
+                                self.rollback(item_mark, out);
+                            }
                             out.extend_from_slice(b"null");
                         }
                         Written::Null | Written::SentNull if sent => return result,
@@ -685,7 +837,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     return start(self, out);
                 };
                 let mark = out.len();
-                match self.object::<CHANGED, DEFERRED>(layout, ty, first, at, patch, out) {
+                match self.object::<CHANGED, DEFERRED>(place, layout, ty, first, at, patch, out) {
                     Written::Null if !sent => {
                         out.truncate(mark);
                         null(out, true)
@@ -696,11 +848,53 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             _ => match write_leaf(self.run, e, cell, out) {
                 Leaf::Written => Written::Clean,
                 Leaf::BadEnum => {
-                    self.origin(non_null, true);
+                    self.origin(place, non_null, true);
                     null(out, true)
                 }
                 Leaf::Mismatch => start(self, out),
             },
         }
     }
+}
+
+/// A fixed selection needs no per-item type dispatch, guard evaluation or
+/// duplicate tracking. Leave unusual values and error paths to the full writer.
+fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) -> Option<()> {
+    let mark = out.len();
+    for e in &run.program.layouts[layout as usize].entries {
+        e.write_key(out);
+        // every entry of a fixed layout is `Direct`, so it has a cell
+        let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
+        match (e.direct, cell) {
+            (Direct::Scalar, Cell::Raw(span)) => put(out, run.arena.json(span)),
+            (Direct::Scalar, Cell::True) => out.extend_from_slice(b"true"),
+            (Direct::Scalar, Cell::False) => out.extend_from_slice(b"false"),
+            (_, Cell::Missing | Cell::Null) if !e.non_null(0) => out.extend_from_slice(b"null"),
+            (Direct::Object(child), Cell::Object { first, .. }) => {
+                fixed_object(run, child, first, out)?
+            }
+            (Direct::ObjectList(child), Cell::List { start, len }) => {
+                out.push(b'[');
+                for (i, &item) in run.arena.list(start, len).iter().enumerate() {
+                    if i != 0 {
+                        out.push(b',');
+                    }
+                    match item {
+                        Cell::Object { first, .. } => fixed_object(run, child, first, out)?,
+                        Cell::Null if !e.non_null(1) => out.extend_from_slice(b"null"),
+                        _ => return None,
+                    }
+                }
+                out.push(b']');
+            }
+            _ => return None,
+        }
+    }
+    if mark == out.len() {
+        out.push(b'{');
+    } else {
+        out[mark] = b'{';
+    }
+    out.push(b'}');
+    Some(())
 }

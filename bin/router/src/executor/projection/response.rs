@@ -1,21 +1,17 @@
-//! Writes the client response by walking the client layouts from the root: per object, its
-//! concrete type picks the layout, per entry a condition bit, the key, the cell. A non-null
-//! field that ends up null cuts the output back to where its object started and nulls that
-//! object instead, up to the nearest nullable place.
-//!
-//! Such a null gets an error at the place it started, unless an error already explains it.
-//! The writer keeps no path on the way down: the error starts with an empty one, and each key
-//! and list index it passes on the way back up is added to it. A response without such nulls
-//! pays a length check per field.
+//! The client response: `data` as the writer (`projection::writer`) writes it, and the errors
+//! of the nulls it wrote. A null in a non-null place gets an error at the place it started,
+//! unless an error already explains it. Also the pieces the writer and plugins share: entry
+//! cells, object types, leaves and plugins' changes.
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{Direct, EntryKind, FieldLayout, ObjectLayout};
+use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
+use crate::executor::projection::writer::PartWriter;
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
 };
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, NO_FIELD};
+use crate::fast_exec::program::{json_string, Part, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
@@ -65,23 +61,20 @@ pub(crate) fn data(
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
 ) -> NullErrors {
-    if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
-        out.extend_from_slice(b"null");
-        return NullErrors::default();
-    }
-    let mut w = Writer::new(run, rejected);
+    let mut w = PartWriter::new(run, rejected, Part::Primary, None);
     w.root(patches, out);
-    if w.open.is_empty() {
+    let nulls = w.nulls();
+    if nulls.is_empty() {
         return NullErrors::default();
     }
-    null_errors(run, &w.open)
+    null_errors(run, &nulls)
 }
 
 /// `data` with each object's `__typename` first, asked for or not: what the response-shape
 /// cost walk reads to tell which fragments apply. A null in a non-null place stays where it
 /// is: what's around it was fetched, and costs.
 pub(crate) fn typed_data(run: &OperationRun, rejected: Option<&Trie>, out: &mut Vec<u8>) {
-    let mut w = Writer::new(run, rejected);
+    let mut w = PartWriter::new(run, rejected, Part::Primary, None);
     w.cost_shape = true;
     w.root(None, out);
 }
@@ -115,42 +108,16 @@ impl Found<'_> {
     }
 }
 
-/// A null the writer found, its path growing while the writer goes back up
-struct Open<'p> {
-    /// From the null up
-    rev: Vec<Step<'p>>,
-    /// The field the null is in, set on the way up. `None` for an invalid enum value.
-    field: Option<(TypeId, &'p str)>,
-    /// `field` won't change any more: it has been set, or the null is an invalid enum value,
-    /// which has no field
-    named: bool,
-    /// The depth of the last place that added to the path
-    at: u16,
-}
-
-#[derive(Clone, Copy)]
-enum Step<'p> {
-    /// The key, and the first cell of the object it's in
-    Key(&'p str, u32),
-    Index(u32),
-}
-
 /// The errors for what the writer found: every enum value, and the nulls nothing explains
 #[cold]
-fn null_errors(run: &OperationRun, open: &[Open]) -> NullErrors {
+fn null_errors(run: &OperationRun, found: &[Found]) -> NullErrors {
     let errors = run_error_paths(run);
     let failed = failed_places(run);
     let mut out = Vec::new();
     let mut count = 0;
-    let mut path: Vec<Step> = Vec::new();
-    for o in open {
-        path.clear();
-        path.extend(o.rev.iter().rev());
-        let objects = path.iter().filter_map(|s| match *s {
-            Step::Key(_, first) => Some(first),
-            Step::Index(_) => None,
-        });
-        if o.field.is_some() && explained(&path, objects, &errors, &failed) {
+    for f in found {
+        let objects = f.objects.iter().copied();
+        if f.field.is_some() && explained(&f.path, objects, &errors, &failed) {
             continue;
         }
         if count > 0 {
@@ -158,7 +125,7 @@ fn null_errors(run: &OperationRun, open: &[Open]) -> NullErrors {
         }
         count += 1;
         // the same JSON `Found::error` makes, without building it first
-        match o.field {
+        match f.field {
             Some((ty, name)) => {
                 out.extend_from_slice(b"{\"message\":\"Cannot return null for non-nullable field ");
                 out.extend_from_slice(run.schema.type_name(ty).as_bytes());
@@ -169,17 +136,17 @@ fn null_errors(run: &OperationRun, open: &[Open]) -> NullErrors {
             None => out
                 .extend_from_slice(b"{\"message\":\"Value is not a valid enum value\",\"path\":["),
         }
-        for (n, s) in path.iter().enumerate() {
+        for (n, s) in f.path.iter().enumerate() {
             if n > 0 {
                 out.push(b',');
             }
-            match *s {
-                Step::Key(k, _) => json_string(&mut out, k),
-                Step::Index(i) => out.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),
+            match s {
+                Seg::String(k) => json_string(&mut out, k),
+                Seg::Index(i) => out.extend_from_slice(itoa::Buffer::new().format(*i).as_bytes()),
             }
         }
         out.push(b']');
-        if o.field.is_some() {
+        if f.field.is_some() {
             out.extend_from_slice(b",\"extensions\":{\"code\":\"NON_NULL_VIOLATION\"}");
         }
         out.push(b'}');
@@ -272,63 +239,24 @@ pub(crate) fn failed_places(run: &OperationRun) -> FailedPlaces {
 /// A null is explained by an error at its path, above it or below it, or by a failed request
 /// that would have filled the place it's in
 /// `objects`: the objects it's in (where their cells start)
-pub(crate) fn explained<P: PathItem, E: AsRef<[Seg]>>(
-    path: &[P],
+pub(crate) fn explained<E: AsRef<[Seg]>>(
+    path: &[Seg],
     mut objects: impl Iterator<Item = u32>,
     errors: &[E],
     failed: &FailedPlaces,
 ) -> bool {
-    let same = |a: &P, b: &Seg| match b {
-        Seg::String(k) => a.key() == Some(k),
-        Seg::Index(i) => a.index() == Some(*i),
-    };
-    let overlaps = |e: &E| path.iter().zip(e.as_ref()).all(|(a, b)| same(a, b));
+    let overlaps = |e: &E| path.iter().zip(e.as_ref()).all(|(a, b)| a == b);
     let under = |r: &Vec<Option<String>>| {
         r.len() <= path.len()
-            && r.iter().zip(path).all(|(want, s)| match want {
-                None => s.index().is_some(),
-                Some(k) => s.key() == Some(k),
+            && r.iter().zip(path).all(|(want, s)| match (want, s) {
+                (None, Seg::Index(_)) => true,
+                (Some(k), Seg::String(s)) => k == s,
+                _ => false,
             })
     };
     objects.any(|o| failed.objects.binary_search(&o).is_ok())
         || errors.iter().any(overlaps)
         || failed.regions.iter().any(under)
-}
-
-/// A step of a path, owned or borrowed
-pub(crate) trait PathItem {
-    fn key(&self) -> Option<&str>;
-    fn index(&self) -> Option<usize>;
-}
-
-impl PathItem for Seg {
-    fn key(&self) -> Option<&str> {
-        match self {
-            Seg::String(k) => Some(k),
-            Seg::Index(_) => None,
-        }
-    }
-    fn index(&self) -> Option<usize> {
-        match self {
-            Seg::String(_) => None,
-            Seg::Index(i) => Some(*i),
-        }
-    }
-}
-
-impl PathItem for Step<'_> {
-    fn key(&self) -> Option<&str> {
-        match self {
-            Step::Key(k, _) => Some(k),
-            Step::Index(_) => None,
-        }
-    }
-    fn index(&self) -> Option<usize> {
-        match self {
-            Step::Key(..) => None,
-            Step::Index(i) => Some(*i as usize),
-        }
-    }
 }
 
 /// What plugins changed in the data, as a tree of response keys and list indexes. The writer
@@ -524,7 +452,7 @@ pub(crate) fn root_is_null(
     rejected: Option<&Trie>,
     done: impl Fn(u16) -> bool,
 ) -> bool {
-    let mut w = Writer::new(run, rejected);
+    let mut w = PartWriter::new(run, rejected, Part::Primary, None);
     let object_layout = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
     for e in object_layout.entries.iter() {
@@ -549,63 +477,11 @@ pub(crate) fn root_is_null(
             Some((child, false)) => Some(child),
             None => None,
         };
-        scratch.clear();
-        if w.value::<false>(e, cell, 0, at, None, 0, &mut scratch) == Written::Null {
+        if w.root_field_nulls_data(e, cell, at, &mut scratch) {
             return true;
         }
     }
     false
-}
-
-/// A fixed selection needs no per-item type dispatch, guard evaluation or
-/// duplicate tracking. Leave unusual values and error paths to the full writer.
-fn fixed_object(run: &OperationRun, layout: u32, first: u32, out: &mut Vec<u8>) -> Option<()> {
-    let mark = out.len();
-    for e in &run.program.layouts[layout as usize].entries {
-        e.write_key(out);
-        // every entry of a fixed layout is `Direct`, so it has a cell
-        let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
-        match (e.direct, cell) {
-            (Direct::Scalar, Cell::Raw(span)) => put(out, run.arena.json(span)),
-            (Direct::Scalar, Cell::True) => out.extend_from_slice(b"true"),
-            (Direct::Scalar, Cell::False) => out.extend_from_slice(b"false"),
-            (_, Cell::Missing | Cell::Null) if !e.non_null(0) => out.extend_from_slice(b"null"),
-            (Direct::Object(child), Cell::Object { first, .. }) => {
-                fixed_object(run, child, first, out)?
-            }
-            (Direct::ObjectList(child), Cell::List { start, len }) => {
-                out.push(b'[');
-                for (i, &item) in run.arena.list(start, len).iter().enumerate() {
-                    if i != 0 {
-                        out.push(b',');
-                    }
-                    match item {
-                        Cell::Object { first, .. } => fixed_object(run, child, first, out)?,
-                        Cell::Null if !e.non_null(1) => out.extend_from_slice(b"null"),
-                        _ => return None,
-                    }
-                }
-                out.push(b']');
-            }
-            _ => return None,
-        }
-    }
-    if mark == out.len() {
-        out.push(b'{');
-    } else {
-        out[mark] = b'{';
-    }
-    out.push(b'}');
-    Some(())
-}
-
-struct Writer<'r, 'p, 's> {
-    run: &'r OperationRun<'p, 's>,
-    rejected: Option<&'r Trie<'r>>,
-    /// The nulls in non-null places and invalid enum values so far, see the module docs
-    open: Vec<Open<'p>>,
-    /// every object gets its `__typename` and nulls don't bubble up, see `typed_data`
-    cost_shape: bool,
 }
 
 /// How a value went
@@ -617,345 +493,10 @@ pub(crate) enum Written {
     /// Null where the type says non-null: the parent has to be null. It may have errors
     /// under it too
     Null,
-    /// Only from the part writer: an earlier part's non-null field came back null, so that
-    /// part wrote null above here. This part goes up to the nullable place that null stopped
-    /// at, and writes nothing there.
+    /// Only in a deferred part: an earlier part's non-null field came back null, so that part
+    /// wrote null above here. This part goes up to the nullable place that null stopped at,
+    /// and writes nothing there.
     SentNull,
-}
-
-impl<'r, 'p, 's> Writer<'r, 'p, 's> {
-    fn new(run: &'r OperationRun<'p, 's>, rejected: Option<&'r Trie<'r>>) -> Self {
-        Writer {
-            run,
-            rejected,
-            open: Vec::new(),
-            cost_shape: false,
-        }
-    }
-
-    fn root(&mut self, patches: Option<&Patch>, out: &mut Vec<u8>) {
-        let run = self.run;
-        let Cell::Object { first, .. } = run.root else {
-            out.extend_from_slice(b"null");
-            return;
-        };
-        let (layout, ty) = (run.program.root_layout, run.program.root_ty);
-        if patches.is_none()
-            && self.rejected.is_none()
-            && !self.cost_shape
-            && run.program.layouts[layout as usize].fixed
-        {
-            let mark = out.len();
-            if fixed_object(run, layout, first, out).is_some() {
-                return;
-            }
-            out.truncate(mark);
-        }
-        let at = self.rejected.map(|_| PathIndex::root());
-        // without patches the writer is built without their checks
-        let written = match patches {
-            Some(_) => self.object::<true>(layout, ty, first, at, patches, 0, out),
-            None => self.object::<false>(layout, ty, first, at, None, 0, out),
-        };
-        if written == Written::Null {
-            out.extend_from_slice(b"null");
-        }
-    }
-
-    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have
-    #[cold]
-    fn origin(&mut self, bad_enum: bool) {
-        self.open.push(Open {
-            rev: Vec::new(),
-            field: None,
-            named: bad_enum,
-            at: u16::MAX,
-        });
-    }
-
-    /// The errors deeper than `depth` (the last ones, the writer goes depth first) are under
-    /// this place: they get `step` added, and the field's name when it's the first key
-    fn up(&mut self, depth: u16, step: Step<'p>, field: Option<(TypeId, &'p str)>) {
-        for o in self.open.iter_mut().rev() {
-            if o.at <= depth {
-                break;
-            }
-            o.at = depth;
-            if !o.named && field.is_some() {
-                o.named = true;
-                o.field = field;
-            }
-            o.rev.push(step);
-        }
-    }
-
-    /// The errors under entry `entry_index` of an object of type `ty`
-    #[cold]
-    #[inline(never)]
-    fn up_key(
-        &mut self,
-        depth: u16,
-        object_layout: &'p ObjectLayout,
-        entry_index: usize,
-        ty: TypeId,
-        first: u32,
-    ) {
-        let e = &object_layout.entries[entry_index];
-        let field = Some((ty, object_layout.field_name(entry_index, e)));
-        self.up(depth, Step::Key(e.response_key(), first), field);
-    }
-
-    /// The errors under list item `i`
-    #[cold]
-    #[inline(never)]
-    fn up_index(&mut self, depth: u16, i: u32) {
-        self.up(depth, Step::Index(i), None);
-    }
-
-    // the writer's state as arguments: one call per value, a struct would cost more
-    #[allow(clippy::too_many_arguments)]
-    fn object<const PATCHED: bool>(
-        &mut self,
-        layout: u32,
-        ty: TypeId,
-        first: u32,
-        // where this object is in `rejected`, `None` when nothing under it is
-        at: Option<PathIndex>,
-        // what plugins changed under this object
-        patch: Option<&Patch>,
-        // how deep it is, see `Open::at`
-        depth: u16,
-        out: &mut Vec<u8>,
-    ) -> Written {
-        let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
-        // a fragment segment names the object's own type
-        let typed = match (self.rejected, at) {
-            (Some(trie), Some(at)) => trie
-                .find_segment_at_position(at, PathSegment::Fragment(self.run.schema.type_name(ty)))
-                .map(|(i, _)| i),
-            _ => None,
-        };
-        let object_layout: &ObjectLayout = &program.layouts[layout as usize];
-        let mark = out.len();
-        if self.cost_shape {
-            out.extend_from_slice(b",\"__typename\":\"");
-            out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
-            out.push(b'"');
-        }
-        let mut dirty = false;
-        let mut dups = 0u64;
-        // more than 64 repeated keys: a bit per key in a vector (rare, so it allocates)
-        let mut wide = if object_layout.duplicate_slot_count > 64 {
-            vec![0u64; (object_layout.duplicate_slot_count as usize).div_ceil(64)]
-        } else {
-            Vec::new()
-        };
-        for (entry_index, e) in object_layout.entries.iter().enumerate() {
-            // The plan has already checked the guards and duplicate rules.
-            // Preserve the full path for masks, patches and null propagation.
-            if !PATCHED && self.rejected.is_none() && e.direct == Direct::Scalar {
-                // a `Direct` entry always has a cell
-                let cell = &self.run.arena.cells[(first + e.cell_index as u32) as usize];
-                if let Cell::Raw(span) = cell {
-                    e.write_key(out);
-                    put(out, self.run.arena.json(*span));
-                    continue;
-                }
-            }
-            if !e.holds(&self.run.buffers.cond_ok) || !e.applies_to(&program.guards, ty) {
-                continue;
-            }
-            if let Some(slot) = e.duplicate_slot() {
-                let bit = 1u64 << (slot & 63);
-                let word = if wide.is_empty() {
-                    &mut dups
-                } else {
-                    &mut wide[slot as usize / 64]
-                };
-                if *word & bit != 0 {
-                    continue;
-                }
-                *word |= bit;
-            }
-            e.write_key(out);
-            if e.kind == EntryKind::Typename {
-                put_typename(self.run, ty, out);
-                continue;
-            }
-            let cell = entry_cell(self.run, e, first);
-            let mut below = None;
-            // authorization or a plugin nulled it: it has an error, or needs none
-            let mut forced = false;
-            if let (Some(trie), Some(at)) = (self.rejected, at) {
-                let key = e.response_key();
-                for pos in [Some(at), typed].into_iter().flatten() {
-                    match trie.find_segment_at_position(pos, PathSegment::Field(key)) {
-                        Some((_, true)) => forced = true,
-                        Some((child, false)) => below = Some(child),
-                        None => {}
-                    }
-                }
-            }
-            let mut changed = None;
-            if let Some(p) = patch
-                .filter(|_| PATCHED)
-                .and_then(|p| p.key(e.response_key()))
-            {
-                match &p.change {
-                    Some(Change::Null) => forced = true,
-                    Some(Change::Json(json)) => {
-                        out.extend_from_slice(json);
-                        continue;
-                    }
-                    None => changed = Some(p),
-                }
-            }
-            if forced {
-                out.extend_from_slice(b"null");
-                // the cost shape keeps the object around it, like any null there
-                if e.non_null(0) && !self.cost_shape {
-                    out.truncate(mark);
-                    return Written::Null;
-                }
-                continue;
-            }
-            // most entries: a scalar the subgraph sent, copied as it is
-            if let Cell::Raw(span) = cell {
-                if e.kind.is_scalar() && e.list_depth == 0 {
-                    put(out, self.run.arena.json(span));
-                    continue;
-                }
-            }
-            let written = self.value::<PATCHED>(e, cell, 0, below, changed, depth + 1, out);
-            if written != Written::Clean {
-                self.up_key(depth, object_layout, entry_index, ty, first);
-                if written == Written::Null {
-                    out.truncate(mark);
-                    return Written::Null;
-                }
-                dirty = true;
-            }
-        }
-        // the first key's comma is the object's `{`
-        if out.len() == mark {
-            out.push(b'{');
-        } else {
-            out[mark] = b'{';
-        }
-        out.push(b'}');
-        if dirty {
-            Written::Dirty
-        } else {
-            Written::Clean
-        }
-    }
-
-    /// Writes `cell` at list level `level` of entry `e`.
-    // the writer's state as arguments: one call per value, a struct would cost more
-    #[allow(clippy::too_many_arguments)]
-    fn value<const PATCHED: bool>(
-        &mut self,
-        e: &FieldLayout,
-        cell: Cell,
-        level: u8,
-        at: Option<PathIndex>,
-        patch: Option<&Patch>,
-        depth: u16,
-        out: &mut Vec<u8>,
-    ) -> Written {
-        let non_null = e.non_null(level) && !self.cost_shape;
-        // a null from below stopped here when this is nullable: errors under it may want their
-        // path, so it's dirty
-        let null = |out: &mut Vec<u8>| {
-            out.extend_from_slice(b"null");
-            if non_null {
-                Written::Null
-            } else {
-                Written::Dirty
-            }
-        };
-        // a null that starts here, not one coming up from below
-        let start = |w: &mut Self, out: &mut Vec<u8>| {
-            out.extend_from_slice(b"null");
-            if non_null {
-                w.origin(false);
-                Written::Null
-            } else {
-                Written::Clean
-            }
-        };
-        match (cell, e.kind) {
-            (Cell::Missing | Cell::Null, _) => start(self, out),
-            (Cell::List { start: first, len }, _) if level < e.list_depth => {
-                let mark = out.len();
-                let mut dirty = false;
-                out.push(b'[');
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    let item = self.run.arena.items[(first + i) as usize];
-                    let mut changed = None;
-                    if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.index(i)) {
-                        match &p.change {
-                            // a plugin nulled it: no error of ours
-                            Some(Change::Null) if e.non_null(level + 1) => {
-                                out.truncate(mark);
-                                return null(out);
-                            }
-                            Some(Change::Null) => {
-                                out.extend_from_slice(b"null");
-                                continue;
-                            }
-                            Some(Change::Json(json)) => {
-                                out.extend_from_slice(json);
-                                continue;
-                            }
-                            None => changed = Some(p),
-                        }
-                    }
-                    let written =
-                        self.value::<PATCHED>(e, item, level + 1, at, changed, depth + 1, out);
-                    if written != Written::Clean {
-                        self.up_index(depth, i);
-                        if written == Written::Null {
-                            out.truncate(mark);
-                            return null(out);
-                        }
-                        dirty = true;
-                    }
-                }
-                out.push(b']');
-                if dirty {
-                    Written::Dirty
-                } else {
-                    Written::Clean
-                }
-            }
-            _ if level < e.list_depth => start(self, out),
-            (Cell::Object { class, first }, EntryKind::Object(children)) => {
-                let Some((layout, ty)) = object_type(self.run, children, class, first) else {
-                    return start(self, out);
-                };
-                let mark = out.len();
-                match self.object::<PATCHED>(layout, ty, first, at, patch, depth + 1, out) {
-                    Written::Null => {
-                        out.truncate(mark);
-                        null(out)
-                    }
-                    w => w,
-                }
-            }
-            _ => match write_leaf(self.run, e, cell, out) {
-                Leaf::Written => Written::Clean,
-                Leaf::BadEnum => {
-                    self.origin(true);
-                    null(out)
-                }
-                Leaf::Mismatch => start(self, out),
-            },
-        }
-    }
 }
 
 /// Appends a short slice without a memcpy call: two overlapping word copies. Most keys and
@@ -1002,6 +543,9 @@ pub(crate) fn put_typename(run: &OperationRun, ty: TypeId, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::read_run_errors;
+    use crate::executor::execution::plan::OperationRun;
+    use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
+    use crate::query_planner::planner::doc::Parsed;
 
     #[test]
     fn run_errors_read_back() {
@@ -1014,5 +558,104 @@ mod tests {
     #[cfg_attr(debug_assertions, should_panic(expected = "don't read back as JSON"))]
     fn unreadable_run_errors_are_left_out() {
         assert!(read_run_errors(br#"{"message":"#).is_empty());
+    }
+
+    fn planned(
+        fast: &PlannerSchemas,
+        query: &str,
+        defer: bool,
+    ) -> std::sync::Arc<crate::fast_exec::program::ExecutionProgram> {
+        let input = PlanningInput {
+            parsed: &Parsed::new(query.into()).unwrap(),
+            name: None,
+            labels: 0,
+            rejected: &[],
+            reuse: false,
+            defer,
+        };
+        fast.program(&input, None, |_| usize::MAX, None).unwrap()
+    }
+
+    fn answer_all(run: &mut OperationRun, answer: &'static str) {
+        let mut out = Vec::new();
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = bytes::Bytes::from_static(answer.as_bytes());
+                run.complete(prepared.ticket, body);
+            }
+        }
+    }
+
+    /// The response for `query` when the subgraph answers `answer`
+    fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = planned(&fast, query, false);
+        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        answer_all(&mut run, answer);
+        String::from_utf8(run.finish().0).unwrap()
+    }
+
+    const GRID: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { grid: [[Cell]] }
+interface Node @join__type(graph: A) { box: Box }
+type Cell implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A) { box: Box }
+type Box @join__type(graph: A) { size: Int name: String! tags: [[String!]] }
+"#;
+
+    // The writer only makes a null's path once it finds the null: by then it's below two lists,
+    // an alias, a fragment and a key two selections share. Every step has to be the one it took.
+    #[test]
+    fn a_nulls_path_is_made_below_lists_aliases_and_merged_keys() {
+        let query = "{ rows: grid { b: box { size } ... on Node { b: box { title: name } } b: box { labels: tags } } }";
+        let response = respond(
+            GRID,
+            query,
+            r#"{"data":{"rows":[[],[null,{"__typename":"Cell","b":{"size":1,"title":"t","labels":[["x"],["y",null]]}},{"__typename":"Cell","b":{"size":2,"title":null,"labels":null}}]]}}"#,
+        );
+        insta::assert_snapshot!(response, @r#"{"data":{"rows":[[],[null,{"b":{"size":1,"title":"t","labels":[["x"],null]}},{"b":null}]]},"errors":[{"message":"Cannot return null for non-nullable field Box.tags.","path":["rows",1,1,"b","labels",1,1],"extensions":{"code":"NON_NULL_VIOLATION"}},{"message":"Cannot return null for non-nullable field Box.name.","path":["rows",1,2,"b","title"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}"#);
+    }
+
+    // The null item stops at the inner list, so the walk goes on to the next items. Their objects
+    // aren't its parents: it keeps its own field, not the first one that fails after it.
+    #[test]
+    fn a_null_item_isnt_blamed_on_a_later_items_field() {
+        let sdl = GRID
+            .replace("[[Cell]]", "[[Cell!]]")
+            .replace("box: Box }", "box: Box! }");
+        let response = respond(
+            &sdl,
+            "{ grid { box { name } } }",
+            r#"{"data":{"grid":[[null],[{"box":null}]]}}"#,
+        );
+        insta::assert_snapshot!(response, @r#"{"data":{"grid":[null,null]},"errors":[{"message":"Cannot return null for non-nullable field Query.grid.","path":["grid",0,0],"extensions":{"code":"NON_NULL_VIOLATION"}},{"message":"Cannot return null for non-nullable field Cell.box.","path":["grid",1,0,"box"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}"#);
+    }
+
+    // a deferred part's path starts at its object: the steps to it, then the ones below it
+    #[test]
+    fn a_deferred_parts_path_is_made_below_lists_and_aliases() {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let query = r#"{ rows: grid { b: box { size ... @defer(label: "d") { labels: tags } } ... @defer(label: "e") { c: box { title: name } } } }"#;
+        let fast = PlannerSchemas::new(GRID).unwrap();
+        let program = planned(&fast, query, true);
+        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        answer_all(
+            &mut run,
+            r#"{"data":{"rows":[[],[null,{"__typename":"Cell","b":{"size":1,"labels":[["x"],["y",null]]},"c":{"title":null}}]]}}"#,
+        );
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let mut payloads = Vec::new();
+        while !parts.step(&mut run, None, &mut payloads) {}
+        let payloads: Vec<String> = payloads
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect();
+        insta::assert_snapshot!(payloads.join("\n"), @r#"
+        {"data":{"rows":[[],[null,{"b":{"size":1}}]]},"pending":[{"id":"0","path":["rows",1,1],"label":"e"},{"id":"1","path":["rows",1,1,"b"],"label":"d"}],"hasNext":true}
+        {"incremental":[{"id":"0","data":{"c":null},"errors":[{"message":"Cannot return null for non-nullable field Box.name.","path":["rows",1,1,"c","title"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1","data":{"labels":[["x"],null]},"errors":[{"message":"Cannot return null for non-nullable field Box.tags.","path":["rows",1,1,"b","labels",1,1],"extensions":{"code":"NON_NULL_VIOLATION"}}]}],"completed":[{"id":"0"},{"id":"1"}],"hasNext":false}
+        "#);
     }
 }

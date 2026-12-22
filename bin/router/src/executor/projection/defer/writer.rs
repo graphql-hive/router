@@ -12,25 +12,7 @@ pub(crate) fn primary<'p>(
 ) -> PartWriteResult<'p> {
     let mut w = PartWriter::new(run, rejected, Part::Primary, None);
     w.announcing = true;
-    if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
-        out.extend_from_slice(b"null");
-        return w.done();
-    }
-    match run.root {
-        Cell::Object { first, .. } => {
-            let (layout, ty) = (run.program.root_layout, run.program.root_ty);
-            let at = rejected.map(|_| PathIndex::root());
-            let written = if rejected.is_some() || patches.is_some() {
-                w.object::<true, false>(layout, ty, first, at, patches, out)
-            } else {
-                w.object::<false, false>(layout, ty, first, None, None, out)
-            };
-            if matches!(written, Written::Null | Written::SentNull) {
-                out.extend_from_slice(b"null");
-            }
-        }
-        _ => out.extend_from_slice(b"null"),
-    }
+    w.root(patches, out);
     w.done()
 }
 
@@ -59,19 +41,24 @@ pub(crate) fn part<'p>(
 ) -> Result<PartWriteResult<'p>, Failed<'p>> {
     let mut w = PartWriter::new(run, rejected, Part::Deferred(at.block), Some(went_out));
     w.announcing = true;
-    w.path.extend(at.path.iter().map(|s| match s {
-        Seg::String(k) => PathSeg::Key(k),
-        Seg::Index(i) => PathSeg::Index(*i),
-    }));
+    w.start = &at.path;
     // the objects above the part's own, its own goes on when it's written
     w.objects
         .extend_from_slice(&at.objects[..at.objects.len().saturating_sub(1)]);
     let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
     let written = if rejected.is_some() || patch.is_some() {
-        w.object::<true, true>(at.layout, at.ty, at.first, at.rejected_at, patch, out)
+        w.object::<true, true>(
+            &Place::start(),
+            at.layout,
+            at.ty,
+            at.first,
+            at.rejected_at,
+            patch,
+            out,
+        )
     } else {
-        w.object::<false, true>(at.layout, at.ty, at.first, None, None, out)
+        w.object::<false, true>(&Place::start(), at.layout, at.ty, at.first, None, None, out)
     };
     if matches!(written, Written::Null | Written::SentNull) {
         out.truncate(mark);

@@ -5,13 +5,10 @@
 //! announced as a pending part.
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::{OperationRun, PathSeg};
-use crate::executor::projection::response::{
-    explained, failed_places, Change, Found, Patch, Written,
-};
-use crate::executor::projection::writer::PartWriter;
+use crate::executor::execution::plan::OperationRun;
+use crate::executor::projection::response::{explained, failed_places, Found, Patch, Written};
+use crate::executor::projection::writer::{PartWriter, Place};
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
-use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{json_string, ExecutionProgram, Part};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};

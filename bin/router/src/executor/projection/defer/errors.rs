@@ -247,7 +247,7 @@ impl<'a> Incremental<'a> {
                 f.field.is_none()
                     || (!local.overlaps(&f.path)
                         && !shared.paths.overlaps(&f.path)
-                        && !explained::<Seg, &[Seg]>(&f.path, objects, &[], failed))
+                        && !explained::<&[Seg]>(&f.path, objects, &[], failed))
             })
             .map(|f| f.error(run))
             .collect()
