@@ -2,9 +2,27 @@
 
 #[cfg(test)]
 mod variables_coercion_e2e_tests {
+    use std::sync::Mutex;
+
     use futures::StreamExt;
     use hive_router::executor::executors::{
         graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+    };
+    use hive_router::{
+        async_trait,
+        plugins::{
+            hooks::{
+                on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
+                on_graphql_params::{
+                    OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult,
+                },
+                on_graphql_validation::{
+                    OnGraphQLValidationStartHookPayload, OnGraphQLValidationStartHookResult,
+                },
+                on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+            },
+            plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
+        },
     };
     use ntex::http;
     use reqwest::StatusCode;
@@ -13,7 +31,7 @@ mod variables_coercion_e2e_tests {
 
     use crate::testkit::{
         some_header_map, sort_json_keys, ClientResponseExt, ResponseLike, Started, TestRouter,
-        TestSubgraphs,
+        TestRouterBuilder, TestSubgraphs,
     };
 
     const SUPERGRAPH: &str = "../bin/router/fixture/variables_coercion/supergraph.graphql";
@@ -21,6 +39,14 @@ mod variables_coercion_e2e_tests {
     /// Starts a mock `test` subgraph that answers every request with empty data, and a router
     /// on the variable coercion supergraph, with `extra_config` appended to its config.
     async fn start(extra_config: &str) -> (TestSubgraphs<Started>, TestRouter<Started>) {
+        start_with(extra_config, |router| router).await
+    }
+
+    /// `start`, with plugins registered by `plugins`
+    async fn start_with(
+        extra_config: &str,
+        plugins: impl FnOnce(TestRouterBuilder) -> TestRouterBuilder,
+    ) -> (TestSubgraphs<Started>, TestRouter<Started>) {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(|_| {
                 Some(ResponseLike::new(
@@ -36,11 +62,33 @@ mod variables_coercion_e2e_tests {
             .with_subgraphs(&subgraphs)
             .inline_config(format!(
                 "supergraph:\n  source: file\n  path: {SUPERGRAPH}\n{extra_config}"
-            ))
-            .build()
-            .start()
-            .await;
+            ));
+        let router = plugins(router).build().start().await;
         (subgraphs, router)
+    }
+
+    /// Sends `body` as it's written here, so repeated keys, key order and number spellings
+    /// reach the router. Returns the body the subgraph got.
+    async fn forwarded(body: &str) -> String {
+        let (subgraphs, router) = start("").await;
+        let response = router
+            .serv()
+            .post(router.graphql_path())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .send_body(body.to_string())
+            .await
+            .expect("failed to send request");
+        assert_eq!(response.status(), 200, "{}", response.string_body().await);
+        only_subgraph_body(&subgraphs)
+    }
+
+    /// Asserts the subgraph request `body` has exactly `variables`, byte for byte.
+    #[track_caller]
+    fn assert_variables(body: &str, variables: &str) {
+        assert!(
+            body.contains(&format!(r#""variables":{variables}"#)),
+            "expected variables {variables}, got {body}"
+        );
     }
 
     /// The JSON bodies the `test` subgraph received, with keys sorted.
@@ -666,5 +714,309 @@ mod variables_coercion_e2e_tests {
         }
         "#);
         insta::assert_snapshot!(serde_json::to_string(&subgraph_requests(&subgraphs)).unwrap(), @"[]");
+    }
+
+    /// A repeated key in `variables`: the last value wins.
+    #[ntex::test]
+    async fn last_of_repeated_variables_wins() {
+        let body = forwarded(
+            r#"{"query":"query ($v: Int) { int(input: $v) }","variables":{"v":1,"v":2}}"#,
+        )
+        .await;
+        assert_variables(&body, r#"{"v":2}"#);
+    }
+
+    /// Repeated keys inside a value are the subgraph's to judge: the value goes on as sent.
+    #[ntex::test]
+    async fn repeated_keys_inside_a_value_are_forwarded() {
+        let body = forwarded(
+            r#"{"query":"query ($v: ExampleInputObject) { exampleInput(input: $v) }","variables":{"v":{"b":1,"a":"x","b":2}}}"#,
+        )
+        .await;
+        assert_variables(&body, r#"{"v":{"b":1,"a":"x","b":2}}"#);
+    }
+
+    /// Numbers and strings keep their value. Their spelling is the router's own, and sonic-rs
+    /// reads `-0.0` as `0.0`.
+    #[ntex::test]
+    async fn numbers_and_strings_are_forwarded_with_their_value() {
+        let body = forwarded(
+            r#"{"query":"query ($v: JSONScalar) { fieldWithJSONScalarInput(input: $v) }","variables":{"v":{"f":1.0,"e":1e3,"u":18446744073709551615,"i":-9223372036854775808,"z":-0.0,"s":"a\"\\\n\u00e9\ud83d\ude00"}}}"#,
+        )
+        .await;
+        assert_variables(
+            &body,
+            r#"{"v":{"f":1.0,"e":1000.0,"u":18446744073709551615,"i":-9223372036854775808,"z":0.0,"s":"a\"\\\né😀"}}"#,
+        );
+    }
+
+    /// The operation's variables in the order it defines them, then the ones the router made
+    /// from hard-coded arguments, whatever order the client sent.
+    #[ntex::test]
+    async fn variables_are_sent_in_definition_order() {
+        let body = forwarded(
+            r#"{"query":"query ($z: Int, $a: Int = 2, $m: Int) { one: int(input: $a) two: int(input: 7) three: int(input: $m) four: int(input: $z) }","variables":{"m":4,"z":3}}"#,
+        )
+        .await;
+        assert_variables(&body, r#"{"z":3,"a":2,"m":4,"_v0":7}"#);
+    }
+
+    /// `$_v0` is the router's name for a hard-coded argument: a client's undeclared `_v0`
+    /// can't replace it.
+    #[ntex::test]
+    async fn client_cannot_set_a_hard_coded_argument() {
+        let body = forwarded(r#"{"query":"{ int(input: 5) }","variables":{"_v0":9}}"#).await;
+        assert_variables(&body, r#"{"_v0":5}"#);
+    }
+
+    /// A client's own `$_v0` keeps its name and value, the router picks the next one.
+    #[ntex::test]
+    async fn client_variable_named_like_the_routers() {
+        let body = forwarded(
+            r#"{"query":"query ($_v0: Int) { a: int(input: $_v0) b: int(input: 5) }","variables":{"_v0":9}}"#,
+        )
+        .await;
+        assert_variables(&body, r#"{"_v0":9,"_v1":5}"#);
+    }
+
+    #[derive(Default)]
+    struct SkipValidationPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SkipValidationPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_skip_validation"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_validation<'exec>(
+            &'exec self,
+            mut payload: OnGraphQLValidationStartHookPayload<'exec>,
+        ) -> OnGraphQLValidationStartHookResult<'exec> {
+            payload.errors = Some(std::sync::Arc::new(Vec::new()));
+            payload.proceed()
+        }
+    }
+
+    /// With validation skipped by a plugin, a bad hard-coded argument fails in coercion. The
+    /// error names the argument the client wrote, not `$_v0`, and a bad variable of the
+    /// client's own comes first.
+    #[ntex::test]
+    async fn invalid_inline_value_past_skipped_validation() {
+        let (subgraphs, router) = start_with(
+            "plugins:\n  test_skip_validation:\n    enabled: true\n",
+            |router| router.register_plugin::<SkipValidationPlugin>(),
+        )
+        .await;
+
+        for (query, variables, message) in [
+            (
+                r#"{ int(input: "x") }"#,
+                json!({}),
+                r#"Argument "Query.int(input:)" has invalid value: Int cannot represent non-integer value: "x""#,
+            ),
+            (
+                r#"query ($v: Int) { a: int(input: "x") b: int(input: $v) }"#,
+                json!({ "v": "y" }),
+                r#"Variable "$v" has invalid value: Int cannot represent non-integer value: "y""#,
+            ),
+        ] {
+            let response = router
+                .send_graphql_request(query, Some(variables), None)
+                .await;
+            assert_eq!(response.status(), 400);
+            let body = response.json_body().await;
+            assert_eq!(body["errors"][0]["message"].as_str(), Some(message));
+            assert_eq!(
+                body["errors"][0]["extensions"]["code"].as_str(),
+                Some("BAD_USER_INPUT")
+            );
+        }
+        assert_no_subgraph_request(&subgraphs);
+    }
+
+    /// Changes the request's variables before the router coerces them.
+    #[derive(Default)]
+    struct EditVariablesPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for EditVariablesPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_edit_variables"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_params<'exec>(
+            &'exec self,
+            payload: OnGraphQLParamsStartHookPayload<'exec>,
+        ) -> OnGraphQLParamsStartHookResult<'exec> {
+            payload.on_end(|mut payload| {
+                let variables = &mut payload.graphql_params.variables;
+                variables.insert("changed".to_string(), json!(2));
+                variables.insert("added".to_string(), json!(3));
+                variables.remove("removed");
+                payload.proceed()
+            })
+        }
+    }
+
+    /// What a plugin does to the variables in `on_graphql_params` is what gets coerced: a
+    /// removed variable falls back to its default.
+    #[ntex::test]
+    async fn plugin_changes_to_variables_are_coerced() {
+        let (subgraphs, router) = start_with(
+            "plugins:\n  test_edit_variables:\n    enabled: true\n",
+            |router| router.register_plugin::<EditVariablesPlugin>(),
+        )
+        .await;
+
+        let response = router
+            .send_graphql_request(
+                "query ($changed: Int, $added: Int, $removed: Int = 4) { a: int(input: $changed) b: int(input: $added) c: int(input: $removed) }",
+                Some(json!({ "changed": 1, "removed": 1 })),
+                None,
+            )
+            .await;
+
+        assert_eq!(response.status(), 200);
+        assert_variables(
+            &only_subgraph_body(&subgraphs),
+            r#"{"changed":2,"added":3,"removed":4}"#,
+        );
+    }
+
+    /// The coerced variables `ReadVariablesPlugin` saw, as `name=value`, sorted. Only one test
+    /// uses it.
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    #[derive(Default)]
+    struct ReadVariablesPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for ReadVariablesPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_read_variables"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_analysis<'exec>(
+            &'exec self,
+            payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
+        ) -> OnGraphqlAnalysisHookResult {
+            let mut seen: Vec<String> = payload
+                .coerced_variables()
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            seen.sort();
+            for name in ["_v0", "absent", "undeclared"] {
+                let found = payload.coerced_variable(name).is_some();
+                seen.push(format!("{name}: {found}"));
+            }
+            *SEEN.lock().unwrap() = seen;
+            OnGraphqlAnalysisHookResult::Proceed
+        }
+    }
+
+    /// Plugins see every variable with a value: sent, null, defaulted, and the ones the router
+    /// made from hard-coded arguments. Not the absent ones, nor undeclared ones.
+    #[ntex::test]
+    async fn plugins_read_the_coerced_variables() {
+        let (_subgraphs, router) = start_with(
+            "plugins:\n  test_read_variables:\n    enabled: true\n",
+            |router| router.register_plugin::<ReadVariablesPlugin>(),
+        )
+        .await;
+
+        let response = router
+            .send_graphql_request(
+                "query ($sent: Int, $null: Int, $default: Int = 5, $absent: Int) { a: int(input: $sent) b: int(input: $null) c: int(input: $default) d: int(input: $absent) e: int(input: 7) }",
+                Some(json!({ "sent": 1, "null": null, "undeclared": 1 })),
+                None,
+            )
+            .await;
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            [
+                "_v0=7",
+                "default=5",
+                "null=null",
+                "sent=1",
+                "_v0: true",
+                "absent: false",
+                "undeclared: false",
+            ]
+        );
+    }
+
+    /// A list size costs the same however the request gives it: sent, from the variable's
+    /// default, or hard-coded.
+    #[ntex::test]
+    async fn list_size_costs_the_same_from_every_source() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                  source: file
+                  path: supergraph_demand_control.graphql
+                demand_control:
+                  enabled: true
+                  operation_cost:
+                    max: 100000
+                    mode: measure
+                    expose_headers:
+                      estimated: true
+                  subgraphs_budget:
+                    mode: measure
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let with_variable =
+            "query ($limit: Int! = 3) { newestAdditions(limit: $limit) { title author { name } } }";
+        let mut costs = Vec::new();
+        for (query, variables) in [
+            (with_variable, json!({ "limit": 3 })),
+            (with_variable, json!({})),
+            (
+                "{ newestAdditions(limit: 3) { title author { name } } }",
+                json!({}),
+            ),
+            (with_variable, json!({ "limit": 6 })),
+        ] {
+            let response = router
+                .send_graphql_request(query, Some(variables), None)
+                .await;
+            costs.push(
+                response
+                    .cost_header("x-cost-estimated")
+                    .expect("an estimated cost"),
+            );
+        }
+        assert_eq!(costs[1], costs[0], "from the default");
+        assert_eq!(costs[2], costs[0], "hard-coded");
+        assert!(costs[3] > costs[0], "the size counts: {costs:?}");
     }
 }

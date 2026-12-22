@@ -14,6 +14,9 @@
 //!   starts. This isolates the router's own variable work.
 //! - `raw/<workload>` starts from the request's variables JSON, so decoding it into the map is
 //!   measured too, like the router's body parsing does it.
+//!
+//! `event/<workload>` is one subscription event: every event is a run of its own, which reads
+//! the variables coerced once when the client subscribed.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
@@ -159,6 +162,55 @@ type Query @join__type(graph: SEARCH) {
   ): [Product]
 }
 "#;
+
+/// A subscription whose events need an entity request, with a variable in both requests
+const SUBSCRIPTION_SUPERGRAPH: &str = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
+  query: Query
+  subscription: Subscription
+}
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar join__FieldSet
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+enum join__Graph {
+  SEARCH @join__graph(name: "search", url: "http://0.0.0.0:4200/search")
+  STOCK @join__graph(name: "stock", url: "http://0.0.0.0:4200/stock")
+}
+
+scalar JSON @join__type(graph: SEARCH) @join__type(graph: STOCK)
+
+type Product @join__type(graph: SEARCH, key: "id") @join__type(graph: STOCK, key: "id") {
+  id: ID!
+  name: String @join__field(graph: SEARCH)
+  stock(warehouse: ID): Int @join__field(graph: STOCK)
+}
+
+type Query @join__type(graph: SEARCH) @join__type(graph: STOCK) {
+  product(id: ID!): Product @join__field(graph: SEARCH)
+}
+
+type Subscription @join__type(graph: SEARCH) {
+  matched(filter: JSON): Product @join__field(graph: SEARCH)
+}
+"#;
+
+const SUBSCRIPTION: &str = "subscription ($filter: JSON, $warehouse: ID) { matched(filter: $filter) { id name stock(warehouse: $warehouse) } }";
+
+const EVENT: &[u8] = br#"{"data":{"matched":{"__typename":"Product","id":"p1","name":"chair"}}}"#;
+const ENTITY: &[u8] = br#"{"data":{"_entities":[{"stock":1}]}}"#;
 
 struct Workload {
     name: &'static str,
@@ -438,6 +490,80 @@ fn print_allocations(
     );
 }
 
+/// The variables of a subscription, as JSON: a filter of `conditions` conditions
+fn event_variables(conditions: usize) -> String {
+    let conditions: Vec<String> = (0..conditions)
+        .map(|i| format!(r#"{{"field":"f{i}","op":"EQ","value":"some text {i}","weight":{i}.5}}"#))
+        .collect();
+    format!(
+        r#"{{"filter":{{"all":[{}]}},"warehouse":"w1"}}"#,
+        conditions.join(",")
+    )
+}
+
+/// One event of `SUBSCRIPTION`: a run of its own, answered with the event, then the entity
+/// request it leads to. Returns the bytes written.
+fn event(program: &ExecutionProgram, s: &schema::Schema, variables: &[u8]) -> usize {
+    let mut run = OperationRun::new(program, s, variables);
+    let mut out = Vec::new();
+    let mut written = 0;
+    for answer in [EVENT, ENTITY] {
+        run.prepare_ready_requests(&mut out);
+        let request = out
+            .pop()
+            .expect("the subscription, then its entity request");
+        written += request.body.len();
+        run.complete(request.ticket, bytes::Bytes::from_static(answer));
+    }
+    // gives the run's buffers back to the thread's pool, like the router does
+    written + run.finish().0.len()
+}
+
+fn event_benchmark(c: &mut Criterion) {
+    let s = schema::load(SUBSCRIPTION_SUPERGRAPH).unwrap();
+    let consumer_schema = ConsumerSchema::new(SUBSCRIPTION_SUPERGRAPH, false).unwrap();
+    let metadata = consumer_schema.schema_metadata();
+    let o = op::parse(SUBSCRIPTION, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let program = hive_router::fast_exec::build(&s, &p, &print::requests(&p));
+    let doc = fast::parse(SUBSCRIPTION).unwrap();
+    let definitions =
+        VariableDefinition::of_doc(&doc, None, &metadata, ValidationOptions::default());
+
+    let mut group = c.benchmark_group("variables");
+    // about 100 bytes, 6 KB and 600 KB of variables
+    for (name, conditions) in [("small", 1), ("medium", 100), ("large", 10_000)] {
+        let mut sent = decode(Some(event_variables(conditions).as_bytes()));
+        let coerced = collect_variables_with_options(
+            &definitions,
+            &mut sent,
+            &metadata,
+            ValidationOptions::default(),
+        )
+        .unwrap();
+        let variables = sonic_rs::to_vec(&coerced).unwrap();
+
+        // the first event fills the thread's pool, the rest are counted
+        event(&program, &s, &variables);
+        ALLOCS.store(0, Ordering::Relaxed);
+        BYTES.store(0, Ordering::Relaxed);
+        COUNTING.store(true, Ordering::Relaxed);
+        black_box(event(&program, &s, &variables));
+        COUNTING.store(false, Ordering::Relaxed);
+        println!(
+            "event/{name}: {} allocations, {} bytes per event ({} bytes of variables)",
+            ALLOCS.load(Ordering::Relaxed),
+            BYTES.load(Ordering::Relaxed),
+            variables.len(),
+        );
+
+        group.bench_function(format!("event/{name}"), |b| {
+            b.iter(|| black_box(event(&program, &s, &variables)))
+        });
+    }
+    group.finish();
+}
+
 fn variables_benchmark(c: &mut Criterion) {
     let s = schema::load(SUPERGRAPH).unwrap();
     let consumer_schema = ConsumerSchema::new(SUPERGRAPH, false).unwrap();
@@ -480,5 +606,5 @@ fn variables_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, variables_benchmark);
+criterion_group!(benches, variables_benchmark, event_benchmark);
 criterion_main!(benches);

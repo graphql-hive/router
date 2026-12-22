@@ -1287,6 +1287,110 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
         assert_eq!(creates(&null), 1, "{null:#?}");
     }
 
+    // a program's first variables are the ones the operation defines, in the same order: a
+    // variable's id is its place among the definitions. The rest are the router's own
+    // (`none_of`) and undeclared ones.
+    #[test]
+    fn variable_ids_follow_the_definitions() {
+        use crate::executor::introspection::schema::SchemaMetadata;
+        use crate::executor::variables::VariableDefinition;
+        use crate::query_planner::planner::doc::OpKind;
+        use crate::query_planner::planner::extract::extract;
+
+        let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
+        let state = read_supergraph_state(path);
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        // the variables after the defined ones: whether each is one the router works out
+        let check = |query: &str, name: Option<&str>, expected: &[&str]| -> Vec<bool> {
+            // hard-coded arguments become variables first, as in normalization
+            let client = parse(query);
+            let op = client.doc().operation(name).unwrap();
+            let root = match op.kind {
+                OpKind::Mutation => "Mutation",
+                _ => "Query",
+            };
+            let extracted = extract(client.doc(), op, root, &state).map(|e| parse(&e.text));
+            let planned = extracted.as_ref().unwrap_or(&client);
+            let definitions = VariableDefinition::of_doc(
+                planned.doc(),
+                name,
+                &SchemaMetadata::default(),
+                Default::default(),
+            );
+            let defined: Vec<&str> = definitions.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(defined, expected, "{query}");
+            let planning = PlanningInput {
+                name,
+                ..input(planned, &[], true)
+            };
+            let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+            let (own, rest) = program.vars.split_at(expected.len());
+            let ids: Vec<&str> = own.iter().map(|v| &*v.name).collect();
+            assert_eq!(ids, expected, "{query}");
+            assert!(own.iter().all(|v| v.none_of.is_none()), "{query}");
+            rest.iter().map(|v| v.none_of.is_some()).collect()
+        };
+
+        // not in the order they're used
+        let rest = check(
+            "mutation ($n: String!, $by: Int!) { multiply(by: $by) create(name: $n) { id } }",
+            None,
+            &["n", "by"],
+        );
+        assert!(rest.is_empty());
+        // an unused one keeps its place, a hard-coded argument comes last
+        check(
+            r#"mutation ($unused: Int, $by: Int!) { create(name: "x") { id } multiply(by: $by) }"#,
+            None,
+            &["unused", "by", "_v0"],
+        );
+        // the client's own `$_v0`
+        check(
+            "mutation ($_v0: Int!) { a: multiply(by: 5) b: multiply(by: $_v0) }",
+            None,
+            &["_v0", "_v1"],
+        );
+        // the operation the request picks, not the first one
+        check(
+            "query A($a: Boolean!) { ping @include(if: $a) } mutation B($x: String!, $y: Int!) { multiply(by: $y) create(name: $x) { id } }",
+            Some("B"),
+            &["x", "y"],
+        );
+        let rest = check(
+            "mutation ($by: Int!) { ping: __typename @include(if: $nope) multiply(by: $by) }",
+            None,
+            &["by"],
+        );
+        assert_eq!(rest, [false], "an undeclared variable comes after");
+        let rest = check(
+            r#"mutation ($d: Boolean = false, $b: Boolean!) {
+                create(name: "x") @include(if: $d) @skip(if: $b) { id }
+                createMaybe(name: "y") { id ... @defer(if: $d) { isExpensive } }
+                create(name: "x") { id }
+            }"#,
+            None,
+            &["d", "b", "_v0", "_v1"],
+        );
+        assert!(rest.contains(&true), "the router's own come after");
+    }
+
+    // validation rejects an undeclared variable. Past it, one in a condition is never true.
+    #[test]
+    fn an_undeclared_condition_variable_is_never_true() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") }
+type Query @join__type(graph: A) { a: Int b: Int c: Int }
+"#;
+        let (response, _) = run_with(
+            sdl,
+            "{ a b @include(if: $nope) c @skip(if: $nope) }",
+            |_| r#"{"data":{"a":1,"b":2,"c":3}}"#,
+        );
+        assert_eq!(response, r#"{"data":{"a":1,"c":3}}"#);
+    }
+
     // deferred fields of a list the primary part selects too come by the items' key: the
     // subgraph can send the list in another order the second time, a body still lands on
     // its own review
