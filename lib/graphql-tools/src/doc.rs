@@ -8,8 +8,9 @@ use crate::lex::{Lex, Tk};
 use std::fmt::{self, Write as _};
 
 /// Some of a table's entries (`Doc::sels`, `Doc::args`, ...), or a piece of the text: from `start`
-/// up to `end`
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// up to `end`. What a node doesn't have is an empty range at the place it would be: ask
+/// `is_empty`, never compare the numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Range {
     pub start: u32,
     pub end: u32,
@@ -18,6 +19,10 @@ pub struct Range {
 impl Range {
     pub fn new(start: u32, end: u32) -> Self {
         Range { start, end }
+    }
+    /// Nothing, at `at`
+    pub fn empty(at: u32) -> Self {
+        Range::new(at, at)
     }
     pub fn is_empty(self) -> bool {
         self.start == self.end
@@ -149,7 +154,7 @@ pub struct Field<'a> {
     pub args: Range,
     pub dirs: Range,
     pub set: Range,
-    /// the text of `(...)`, `0..0` without arguments
+    /// the text of `(...)`, empty without arguments
     pub args_span: Range,
     /// the text of the directives, empty without them
     pub dirs_span: Range,
@@ -430,14 +435,9 @@ impl<'a> Parser<'a> {
         if self.lexer.tk == Tk::Punct(b'{') {
             let pos = self.at();
             let set = self.selection_set()?;
-            self.push_op(
-                OpKind::Shorthand,
-                pos,
-                None,
-                Range::default(),
-                Range::default(),
-                set,
-            );
+            let vars = Range::empty(self.doc.vars.len() as u32);
+            let dirs = Range::empty(self.doc.dirs.len() as u32);
+            self.push_op(OpKind::Shorthand, pos, None, vars, dirs, set);
             return Ok(());
         }
         let kind = match self.lexer.text() {
@@ -507,7 +507,7 @@ impl<'a> Parser<'a> {
     fn var_defs(&mut self) -> Result<Range, String> {
         let start = self.doc.vars.len() as u32;
         if self.lexer.tk != Tk::Punct(b'(') {
-            return Ok(Range::new(start, start));
+            return Ok(Range::empty(start));
         }
         self.open(b'(')?;
         loop {
@@ -569,7 +569,7 @@ impl<'a> Parser<'a> {
     fn arguments(&mut self) -> Result<Range, String> {
         let start = self.doc.args.len() as u32;
         if self.lexer.tk != Tk::Punct(b'(') {
-            return Ok(Range::new(start, start));
+            return Ok(Range::empty(start));
         }
         self.open(b'(')?;
         loop {
@@ -651,8 +651,8 @@ impl<'a> Parser<'a> {
         };
         let args_start = self.at();
         let args = self.arguments()?;
-        let args_span = if args.is_empty() && self.lexer.start as u32 == args_start {
-            Range::default()
+        let args_span = if args.is_empty() {
+            Range::empty(args_start)
         } else {
             Range::new(args_start, self.lexer.prev_end() as u32)
         };
@@ -660,7 +660,7 @@ impl<'a> Parser<'a> {
         let set = if self.lexer.tk == Tk::Punct(b'{') {
             self.selection_set()?
         } else {
-            Range::default()
+            Range::empty(self.doc.sels.len() as u32)
         };
         self.stack.push(Sel::Field(self.doc.fields.len() as u32));
         self.doc.fields.push(Field {
