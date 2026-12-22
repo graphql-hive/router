@@ -45,6 +45,44 @@ pub enum SelectionKind {
     NoneOf(u32),        // `... @include(if: $__none_k)`: on unless every atom of `nones[k]` holds
 }
 
+/// What a selection is planned under: `kind`, in the size of a `Span`
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Guard(Span);
+
+#[derive(Clone, Copy)]
+enum GuardKind {
+    /// a list of directives, as written
+    Dirs(Span),
+    /// on unless every atom of `Plan::nones`' entry holds
+    NoneOf(u32),
+}
+
+impl Guard {
+    fn dirs(dirs: Span) -> Self {
+        debug_assert!(dirs.0 != NONE, "it reads as `none_of`");
+        Guard(dirs)
+    }
+
+    fn none_of(k: u32) -> Self {
+        Guard((NONE, k))
+    }
+
+    fn kind(self) -> GuardKind {
+        match self.0 {
+            (NONE, k) => GuardKind::NoneOf(k),
+            dirs => GuardKind::Dirs(dirs),
+        }
+    }
+
+    /// The node for what's under it
+    fn wrapper(self) -> SelectionKind {
+        match self.kind() {
+            GuardKind::Dirs(dirs) => SelectionKind::Cond(dirs),
+            GuardKind::NoneOf(k) => SelectionKind::NoneOf(k),
+        }
+    }
+}
+
 /// Where each written field and selection set sits, for `key_shared`
 pub(crate) struct SetLinks {
     /// field -> the set it's written in
@@ -1290,7 +1328,8 @@ pub struct Plan<'s, 'o> {
     pub paths: Paths,
     pub spots: Vec<PlanningIssue>,
     pub stats: Stats,
-    pub conds: Vec<(Span, u32)>,
+    /// (guard, the entry of the one around it), `NONE` for none
+    pub conds: Vec<(Guard, u32)>,
     /// What `SelectionKind::NoneOf(k)` waits on: on unless all of `nones[k]` hold. The router works
     /// each one out per request and sends it as the `Boolean!` variable `cond::none_name(k)`
     pub nones: Vec<Vec<cond::Atom<'o>>>,

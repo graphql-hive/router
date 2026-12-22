@@ -290,28 +290,25 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn under_dirs(&mut self, c: SelectionContext, dirs: Span) -> SelectionContext {
         let mut conds = c.conds;
         for span in cond_dirs(self.op, dirs) {
-            conds = self.push_cond(span, conds);
+            conds = self.push_cond(Guard::dirs(span), conds);
         }
         SelectionContext { conds, ..c }
     }
 
-    pub(super) fn find_cond(&mut self, parent: u32, span: Span) -> u32 {
-        // (NONE, k): a `SelectionKind::NoneOf(k)` (`defer_if`)
-        if span.0 == NONE {
-            return self.get_or_append_child(parent, SelectionKind::NoneOf(span.1));
-        }
-        if let Some(c) = self.cond_child(parent, span) {
+    pub(super) fn find_cond(&mut self, parent: u32, guard: Guard) -> u32 {
+        if let Some(c) = self.cond_child(parent, guard) {
             return c;
         }
-        self.append_node(parent, SelectionKind::Cond(span))
+        self.append_node(parent, guard.wrapper())
     }
 
-    /// The child of `parent` for condition `span` (written the same), if there is one
-    pub(super) fn cond_child(&self, parent: u32, span: Span) -> Option<u32> {
-        let want = |kind| match (kind, span) {
-            (SelectionKind::NoneOf(k), (NONE, j)) => k == j,
-            (SelectionKind::Cond(sp), (s0, _)) if s0 != NONE => {
-                super::super::cond::same_dir(self.op.text(sp), self.op.text(span))
+    /// The child of `parent` for `guard` (directives written the same), if there is one
+    pub(super) fn cond_child(&self, parent: u32, guard: Guard) -> Option<u32> {
+        let guard = guard.kind();
+        let want = |kind| match (kind, guard) {
+            (SelectionKind::NoneOf(k), GuardKind::NoneOf(j)) => k == j,
+            (SelectionKind::Cond(a), GuardKind::Dirs(b)) => {
+                super::super::cond::same_dir(self.op.text(a), self.op.text(b))
             }
             _ => false,
         };
@@ -322,19 +319,19 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// `node`, under the conditions of the field required fields are fetched for
     pub(super) fn under_req_conds(&mut self, mut node: u32) -> u32 {
-        for span in self.cond_list(self.req.conds) {
-            node = self.find_cond(node, span);
+        for guard in self.cond_list(self.req.conds) {
+            node = self.find_cond(node, guard);
         }
         if self.req.dirs.0 != self.req.dirs.1 {
             for span in cond_dirs(self.op, self.req.dirs) {
-                node = self.find_cond(node, span);
+                node = self.find_cond(node, Guard::dirs(span));
             }
         }
         node
     }
 
-    pub(super) fn push_cond(&mut self, span: Span, parent: u32) -> u32 {
-        self.plan.conds.push((span, parent));
+    pub(super) fn push_cond(&mut self, guard: Guard, parent: u32) -> u32 {
+        self.plan.conds.push((guard, parent));
         self.plan.conds.len() as u32 - 1
     }
 
@@ -342,13 +339,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         if e == NONE {
             return base;
         }
-        let (span, parent) = self.plan.conds[e as usize];
+        let (guard, parent) = self.plan.conds[e as usize];
         let p = self.chain_onto(parent, base);
-        self.push_cond(span, p)
+        self.push_cond(guard, p)
     }
 
     /// Outermost first.
-    pub(super) fn cond_list(&self, mut e: u32) -> Vec<Span> {
+    pub(super) fn cond_list(&self, mut e: u32) -> Vec<Guard> {
         let mut v = Vec::new();
         while e != NONE {
             v.push(self.plan.conds[e as usize].0);

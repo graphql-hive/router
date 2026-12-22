@@ -132,7 +132,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let conds = if inl.dirs.0 == inl.dirs.1 || deferred && self.bare_defer(inl.dirs) {
             c.conds
         } else {
-            self.push_cond(inl.dirs, c.conds)
+            self.push_cond(Guard::dirs(inl.dirs), c.conds)
         };
         let Some(cs) = inl.cond else {
             if deferred {
@@ -279,7 +279,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let node = self.wrap(c.node, dirs);
             return SelectionContext { node, conds, ..c };
         }
-        let local_guards = self.push_cond(dirs, c.local_guards);
+        let local_guards = self.push_cond(Guard::dirs(dirs), c.local_guards);
         SelectionContext {
             local_guards,
             conds,
@@ -294,8 +294,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.has_here(c.node, c.ty, fid) {
             return None;
         }
-        for span in self.cond_list(c.local_guards) {
-            c.node = self.find_cond(c.node, span);
+        for guard in self.cond_list(c.local_guards) {
+            c.node = self.find_cond(c.node, guard);
         }
         c.local_guards = NONE;
         Some(c)
@@ -324,7 +324,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let conds = if sp.dirs.0 == sp.dirs.1 {
             c.conds
         } else {
-            self.push_cond(sp.dirs, c.conds)
+            self.push_cond(Guard::dirs(sp.dirs), c.conds)
         };
         if c.defer != NONE {
             // The spread guards apply to both local and deferred fields.

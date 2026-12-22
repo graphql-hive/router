@@ -200,8 +200,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 held.entry((ef, unit)).or_insert(f);
                 let root = self.plan.fetches[f as usize].root;
                 let mut node = self.get_or_append_child(root, SelectionKind::On(ty));
-                for span in self.cond_list(conds) {
-                    node = self.find_cond(node, span);
+                for guard in self.cond_list(conds) {
+                    node = self.find_cond(node, guard);
                 }
                 if !self
                     .plan.children(node)

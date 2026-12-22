@@ -73,10 +73,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         let (off, on) = self.defer_off_on(v);
         let prev = std::mem::replace(&mut self.defer_walk.off, id);
         let node = self.get_or_append_child(c.node, SelectionKind::NoneOf(off));
-        let conds = self.push_cond((NONE, off), c.conds);
+        let conds = self.push_cond(Guard::none_of(off), c.conds);
         walk(self, SelectionContext { node, conds, ..c });
         self.defer_walk.off = prev;
-        let conds = self.push_cond((NONE, on), c.conds);
+        let conds = self.push_cond(Guard::none_of(on), c.conds);
         SelectionContext { conds, ..c }
     }
 
@@ -149,7 +149,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         &mut self,
         fid: u32,
         fd: u32,
-        wraps: &[Span],
+        wraps: &[Guard],
     ) -> (u32, Option<(u32, usize)>) {
         let b = self.defer_walk.cur;
         let set = self.op.fields[fid as usize].set;
@@ -254,7 +254,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     fn field_under(
         &self,
         f: u32,
-        wraps: &[Span],
+        wraps: &[Guard],
         fid: u32,
         ok: impl Fn(u32) -> bool,
     ) -> Option<(u32, u32, usize)> {
@@ -282,7 +282,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// the root or below conditions of `wraps`. The deferred copy is written from the primary's
     /// data, there's nothing to plan. Pieces are shared, so nothing goes in there anyway. `ty`
     /// is the type `fid` returns
-    pub(super) fn primary_has(&self, fid: u32, ty: TypeId, wraps: &[Span]) -> bool {
+    pub(super) fn primary_has(&self, fid: u32, ty: TypeId, wraps: &[Guard]) -> bool {
         let copies = std::cell::RefCell::new(Vec::new());
         for &f in self.root_memo.values() {
             let mut at = self.plan.fetches[f as usize].root;

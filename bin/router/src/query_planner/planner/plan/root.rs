@@ -76,7 +76,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         &mut self,
         set: u32,
         root_ty: TypeId,
-        wraps: &mut Vec<Span>,
+        wraps: &mut Vec<Guard>,
         conds: u32,
         last_root: &mut u32,
     ) {
@@ -130,8 +130,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let mut conds = if self.bare_defer(dirs) {
                     conds
                 } else {
-                    wraps.push(dirs);
-                    self.push_cond(dirs, conds)
+                    wraps.push(Guard::dirs(dirs));
+                    self.push_cond(Guard::dirs(dirs), conds)
                 };
                 // `@defer(if: $v)`: the deferred copy only when `$v`, and a copy in the part
                 // it's written in unless `$v`, walked after the deferred one (so that one
@@ -143,16 +143,16 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if let Some(v) = if_var.filter(|_| !self.defers_inside(inner)) {
                     let (k_off, k_on) = self.defer_off_on(v);
                     let mut off_wraps = wraps.clone();
-                    off_wraps.push((NONE, k_off));
+                    off_wraps.push(Guard::none_of(k_off));
                     off = Some(DeferredRoot {
                         id: NONE,
                         set: inner,
                         wraps: off_wraps,
-                        conds: self.push_cond((NONE, k_off), conds),
+                        conds: self.push_cond(Guard::none_of(k_off), conds),
                         parent: self.defer_walk.cur,
                     });
-                    conds = self.push_cond((NONE, k_on), conds);
-                    wraps.push((NONE, k_on));
+                    conds = self.push_cond(Guard::none_of(k_on), conds);
+                    wraps.push(Guard::none_of(k_on));
                 }
                 self.defer_walk.later.push(DeferredRoot {
                     id,
@@ -164,8 +164,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 self.defer_walk.later.extend(off);
                 continue;
             }
-            let conds = self.push_cond(dirs, conds);
-            wraps.push(dirs);
+            let conds = self.push_cond(Guard::dirs(dirs), conds);
+            wraps.push(Guard::dirs(dirs));
             self.root_set(inner, root_ty, wraps, conds, last_root);
             wraps.pop();
         }
@@ -175,7 +175,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         &mut self,
         fid: u32,
         root_ty: TypeId,
-        wraps: &[Span],
+        wraps: &[Guard],
         conds: u32,
         last_root: &mut u32,
     ) {
@@ -320,12 +320,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         };
         let mut node = self.plan.fetches[fetch as usize].root;
-        for &d in wraps {
-            let kind = match d {
-                (NONE, k) => SelectionKind::NoneOf(k),
-                d => SelectionKind::Cond(d),
-            };
-            node = self.root_guard(node, kind);
+        for guard in wraps {
+            node = self.root_guard(node, guard.wrapper());
         }
         if !op.mutation {
             // another block's root fetch: what's below it in that block's fetches is read by
@@ -342,8 +338,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let dirs = op.fields[fid as usize].dirs;
         let mine: Vec<Span> = wraps
             .iter()
-            .chain([&dirs])
-            .flat_map(|&d| cond_dirs(op, d))
+            .filter_map(|guard| match guard.kind() {
+                GuardKind::Dirs(dirs) => Some(dirs),
+                // made for `@defer` only, which a mutation's root doesn't have
+                GuardKind::NoneOf(_) => None,
+            })
+            .chain([dirs])
+            .flat_map(|dirs| cond_dirs(op, dirs))
             .collect();
         let Some(i) = seen else {
             let mut key = MutationKey {
@@ -382,7 +383,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let k = self.none_of(atoms, false);
                 for (l, c) in leaves.iter_mut() {
                     *l = self.root_guard(*l, SelectionKind::NoneOf(k));
-                    *c = self.push_cond((NONE, k), *c);
+                    *c = self.push_cond(Guard::none_of(k), *c);
                 }
                 continue;
             }
@@ -392,7 +393,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     let (mut n, mut c) = (l, lc);
                     for &d in &o[..j] {
                         n = self.root_guard(n, SelectionKind::Cond(d));
-                        c = self.push_cond(d, c);
+                        c = self.push_cond(Guard::dirs(d), c);
                     }
                     let n = self.root_guard(n, SelectionKind::Not(o[j]));
                     next.push((n, self.not_cond(o[j], c)));
@@ -422,7 +423,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         i: usize,
         p: usize,
         fid: u32,
-        wraps: &[Span],
+        wraps: &[Guard],
         at: Option<u32>,
         root_ty: TypeId,
     ) {
@@ -439,7 +440,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // the copies right after it at the root go next to it when they're reached: they're
         // the first ones listed after it
         let run = at.map_or(0..0, |a| a + 1..seq.run_end[a as usize]);
-        let later: Vec<(u32, u32, Vec<Span>)> = copies
+        let later: Vec<(u32, u32, Vec<Guard>)> = copies
             .iter()
             .enumerate()
             .skip(start)
@@ -469,14 +470,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Where a copy under fragments `wraps` goes in `place`, and the conditions it's under
-    fn in_place(&mut self, (_, node, dirs, conds): Place, wraps: &[Span]) -> (u32, u32) {
+    fn in_place(&mut self, (_, node, dirs, conds): Place, wraps: &[Guard]) -> (u32, u32) {
         let (mut node, mut conds) = (node, conds);
-        for d in cond_dirs(self.op, dirs)
-            .into_iter()
-            .chain(wraps.iter().copied())
-        {
-            node = self.root_guard(node, SelectionKind::Cond(d));
-            conds = self.push_cond(d, conds);
+        let own = cond_dirs(self.op, dirs).into_iter().map(Guard::dirs);
+        for guard in own.chain(wraps.iter().copied()) {
+            node = self.root_guard(node, guard.wrapper());
+            conds = self.push_cond(guard, conds);
         }
         (node, conds)
     }
@@ -489,7 +488,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             return conds;
         }
         let k = self.none_of(atoms, false);
-        self.push_cond((NONE, k), conds)
+        self.push_cond(Guard::none_of(k), conds)
     }
 
     /// The `nones` entry for `atoms`, shared by equal ones made the same way (`defer`: by
@@ -1065,9 +1064,9 @@ pub(super) struct RootSeq {
     /// directives of the fragments it's in) once, with its position in `fields` (NONE inside
     /// a fragment with directives). A fragment spread twice under other directives is two
     /// copies of its fields.
-    copies: FxMap<u32, Vec<(u32, Vec<Span>, u32)>>,
+    copies: FxMap<u32, Vec<(u32, Vec<Guard>, u32)>>,
     /// a copy's spot in its key's `copies`
-    copy_at: FxMap<(u32, Vec<Span>), u32>,
+    copy_at: FxMap<(u32, Vec<Guard>), u32>,
 }
 
 impl RootSeq {
@@ -1090,7 +1089,7 @@ impl RootSeq {
         seq
     }
 
-    fn collect(&mut self, op: &Op, set: u32, wraps: &mut Vec<Span>) {
+    fn collect(&mut self, op: &Op, set: u32, wraps: &mut Vec<Guard>) {
         for &sel in op.set(set) {
             let (dirs, inner) = match sel {
                 Sel::Field(f) => {
@@ -1122,7 +1121,7 @@ impl RootSeq {
             if wraps.is_empty() {
                 self.fields.push(NONE);
             }
-            wraps.push(dirs);
+            wraps.push(Guard::dirs(dirs));
             self.collect(op, inner, wraps);
             wraps.pop();
         }
@@ -1174,8 +1173,8 @@ pub(super) struct DeferredRoot {
     /// itself
     id: u32,
     set: u32,
-    /// the directives wrapping it
-    wraps: Vec<Span>,
+    /// what wraps it
+    wraps: Vec<Guard>,
     conds: u32,
     /// the block it's written in
     parent: u32,

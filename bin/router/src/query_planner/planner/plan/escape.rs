@@ -796,12 +796,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         // fields under `@include`/`@skip` merge with the ones next to them: clashes are
         // looked for at this level, not in the condition's node
         let level = node;
-        for span in if here {
+        let guards = if here {
             Vec::new()
         } else {
             self.cond_list(e.conds)
-        } {
-            node = self.find_cond(node, span);
+        };
+        for guard in guards {
+            node = self.find_cond(node, guard);
         }
         // The escaped field is planned once per (field, subgraph, type) like a
         // fragment; here we only point at it and replay its own escapes.
@@ -1311,8 +1312,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.ensure(fnode, s.typename, &KeySel::default());
             n = self.append_node(fnode, SelectionKind::On(child.ty));
         }
-        for span in self.cond_list(child.conds) {
-            n = self.find_cond(n, span);
+        for guard in self.cond_list(child.conds) {
+            n = self.find_cond(n, guard);
         }
         let (u, range) = self.unit(child.field, c.sg, child.ty, false);
         self.append_node(n, SelectionKind::Unit(u, child.ty));
@@ -1345,8 +1346,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         let (u, range) = self.escape_unit(Item::chain(ci), g, c.ty);
         // under the @skip/@include the field sits in, same as where it was written
         let mut node = self.plan.fetches[f as usize].root;
-        for span in self.cond_list(c.conds) {
-            node = self.find_cond(node, span);
+        for guard in self.cond_list(c.conds) {
+            node = self.find_cond(node, guard);
         }
         if self.same_field.insert((node, u | 1 << 30), u).is_some() {
             return;

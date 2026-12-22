@@ -452,7 +452,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             {
                 Some(
                     dirs.into_iter()
-                        .fold(t, |node, span| self.find_cond(node, span)),
+                        .fold(t, |node, d| self.find_cond(node, Guard::dirs(d))),
                 )
             }
             t => t,
@@ -972,7 +972,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if p.req != NONE {
             // for @requires: only fetched when the field that needs them is
             for sp in cond_dirs(self.op, p.dirs) {
-                target = self.find_cond(target, sp);
+                target = self.find_cond(target, Guard::dirs(sp));
             }
         }
         self.ensure(target, s.typename, &KeySel::default());
