@@ -4395,6 +4395,26 @@ type Bio @join__type(graph: B) { text: String lang: String }
         assert!(!bodies.contains("@skip(if:$a){amount"), "{bodies}");
     }
 
+    /// The nearest object that sets a context is found below a type condition on a union too.
+    #[test]
+    fn a_context_is_read_from_the_nearest_object_below_a_union() {
+        let sdl =
+            std::fs::read_to_string("fixture/tests/context-basic.supergraph.graphql").unwrap();
+        let query =
+            "{ viewer { ... on User { ... @defer { child { wrapper { txs { amount } } } } } } }";
+        let (_, sent) = run_deferred(&sdl, query, b"{}", |body| {
+            if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"child":{"currency":"EUR","wrapper":{"txs":[{"__typename":"Transaction","id":"1"}]}}}]}}"#
+            } else {
+                r#"{"data":{"viewer":{"__typename":"User","id":"1","currency":"USD"}}}"#
+            }
+        });
+        assert!(
+            sent.iter().any(|body| body.contains("\"EUR\"")),
+            "{sent:#?}"
+        );
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

@@ -2096,12 +2096,21 @@ impl<'s, 'o> Plan<'s, 'o> {
             return NONE;
         }
         let s = self.s;
-        let fd = self
-            .op
-            .fields
-            .iter()
-            .filter(|f| f.key == key)
-            .find_map(|f| s.field(pt, f.name));
-        fd.map_or(NONE, |f| s.fields[f as usize].ret)
+        let on = |t: TypeId| {
+            let mut written = self.op.fields.iter().filter(|f| f.key == key);
+            let fd = written.find_map(|f| s.field(t, f.name))?;
+            Some(s.fields[fd as usize].ret)
+        };
+        if let Some(t) = on(pt) {
+            return t;
+        }
+        // written under a type condition the path doesn't carry: the type its members agree on
+        let mut members = s.possible_all(pt).iter().filter_map(|&t| on(t));
+        let first = members.next().unwrap_or(NONE);
+        if members.all(|t| t == first) {
+            first
+        } else {
+            NONE
+        }
     }
 }
