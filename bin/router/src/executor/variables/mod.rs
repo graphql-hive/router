@@ -44,6 +44,22 @@ pub enum VariableCoercionError {
     },
 }
 
+impl VariableCoercionError {
+    /// Which value is wrong, for logs: the variable or argument, and the path inside it. The
+    /// message itself can quote the value, which is user data.
+    pub(crate) fn place(&self) -> String {
+        match self {
+            Self::InvalidValue { name, path, .. } => format!("variable \"${name}\"{path}"),
+            Self::InvalidArgumentValue { argument, path, .. } => {
+                format!("argument \"{argument}\"{path}")
+            }
+            Self::InvalidDefaultValue { name, path, .. } => {
+                format!("default of variable \"${name}\"{path}")
+            }
+        }
+    }
+}
+
 /// Why a value cannot be coerced to its expected type.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum InvalidValueReason {

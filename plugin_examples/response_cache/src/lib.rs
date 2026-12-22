@@ -64,19 +64,16 @@ impl RouterPlugin for ResponseCachePlugin {
             payload.operation().print(),
             payload.variable_values
         );
+        // the key holds the variables' values, so it stays out of the logs
         if let Ok(mut conn) = self.redis.get() {
-            trace!("Checking cache for key: {}", key);
+            trace!("Checking cache");
             let cache_result: Result<Vec<u8>, redis::RedisError> = conn.get(&key);
             match cache_result {
                 Ok(body) => {
                     if body.is_empty() {
-                        trace!("Cache miss for key: {}", key);
+                        trace!("Cache miss");
                     } else {
-                        trace!(
-                            "Cache hit for key: {} -> {}",
-                            key,
-                            String::from_utf8_lossy(&body)
-                        );
+                        trace!("Cache hit, {} bytes", body.len());
                         let mut headers = HeaderMap::new();
                         headers.insert(
                             "X-Cache-Status",
@@ -92,7 +89,7 @@ impl RouterPlugin for ResponseCachePlugin {
                     }
                 }
                 Err(err) => {
-                    trace!("Error accessing cache for key {}: {}", key, err);
+                    trace!("Error accessing cache: {}", err);
                 }
             }
             return payload.on_end(move |mut payload: OnExecuteEndHookPayload<'exec>| {
@@ -105,7 +102,7 @@ impl RouterPlugin for ResponseCachePlugin {
                 let mut body = b"{\"data\":".to_vec();
                 body.extend_from_slice(&payload.data.to_json());
                 body.push(b'}');
-                trace!("Caching response for key: {}", key);
+                trace!("Caching response");
 
                 // the longest ttl of the types in the response
                 let ttl_per_type = self.ttl_per_type.load();
@@ -120,7 +117,7 @@ impl RouterPlugin for ResponseCachePlugin {
                 if max_ttl == 0 {
                     max_ttl = self.default_ttl_seconds;
                 }
-                trace!("Using TTL of {} seconds for key: {}", max_ttl, key);
+                trace!("Using TTL of {} seconds", max_ttl);
 
                 // Insert the ttl into extensions for client awareness
                 payload.add_extension("response_cache_ttl", max_ttl);
@@ -128,9 +125,9 @@ impl RouterPlugin for ResponseCachePlugin {
                 // Set the cache with the decided ttl
                 let result = conn.set_ex::<&str, Vec<u8>, ()>(&key, body, max_ttl);
                 if let Err(err) = result {
-                    trace!("Failed to set cache for key {}: {}", key, err);
+                    trace!("Failed to set cache: {}", err);
                 } else {
-                    trace!("Cached response for key: {} with TTL: {}", key, max_ttl);
+                    trace!("Cached response with TTL: {}", max_ttl);
                 }
                 payload.proceed()
             });
