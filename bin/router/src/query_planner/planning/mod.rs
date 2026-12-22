@@ -4337,6 +4337,31 @@ type Bio @join__type(graph: B) { text: String lang: String }
         }
     }
 
+    /// A deferred copy of a root field that gets more from the first part's request: a @fromContext
+    /// argument below it still has its value selected.
+    #[test]
+    fn a_deferred_copy_of_a_root_field_selects_the_context_below_it() {
+        let sdl =
+            std::fs::read_to_string("fixture/tests/context-basic.supergraph.graphql").unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let program = fast
+            .program(
+                &input(
+                    &parse(
+                        "{ ... @defer { users { wrapper { txs { required } } } } users { id } }",
+                    ),
+                    &[],
+                    true,
+                ),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+            .unwrap();
+        let first = String::from_utf8_lossy(&program.requests[0].body_prefix).into_owned();
+        assert!(first.contains("currency"), "{first}");
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

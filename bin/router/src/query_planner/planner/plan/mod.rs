@@ -1544,6 +1544,8 @@ struct Planner<'s, 'o> {
     /// unit whose escapes are being replayed
     cur_unit: u32,
     ctx_reads: ContextReads<'s>,
+    /// a piece's root -> the context selections in it, only for pieces that have some
+    context_pieces: FxMap<u32, ContextSet>,
     /// by field: it has @include/@skip and its response key is written elsewhere too
     cond_twins: Vec<bool>,
     /// where planner-added fields went whose names some sibling types type differently: see
@@ -1644,6 +1646,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             path_units: FxMap::default(),
             sel_keys: false,
             ctx_reads: ContextReads::new(s, op),
+            context_pieces: FxMap::default(),
             cur_unit: NONE,
             branches: Branches::default(),
             s,

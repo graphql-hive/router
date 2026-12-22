@@ -37,7 +37,23 @@ impl<'s, 'o> Planner<'s, 'o> {
             },
             set,
         );
+        // the field isn't planned as a piece here (`set_piece`), so what's below reads its
+        // context values from this selection
+        let ctx = self.ctx_reads.at(set);
+        if ctx != ContextSet::NONE && !self.piece_reads(node, ctx) {
+            self.ctx_select(node, ty, c.sg, ctx);
+        }
         true
+    }
+
+    /// Is there a piece right below `node` with the context selections of `ctx` in it already?
+    fn piece_reads(&self, node: u32, ctx: ContextSet) -> bool {
+        self.plan
+            .children(node)
+            .any(|n| match self.plan.nodes[n as usize].kind {
+                SelectionKind::Shared(r, _) => self.context_pieces.get(&r) == Some(&ctx),
+                _ => false,
+            })
     }
 
     /// `... @defer` (no `if: false`; other directives on it go along) with no other type

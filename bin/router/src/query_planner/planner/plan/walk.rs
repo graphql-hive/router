@@ -1329,6 +1329,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.walk_set(c, set);
         if ctx != ContextSet::NONE {
             self.ctx_select(root, ty, sg, ctx);
+            self.context_pieces.insert(root, ctx);
         }
         // whoever reads the response needs the object type at an abstract position
         let first = self.plan.nodes[root as usize].first_child;
