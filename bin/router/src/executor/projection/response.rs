@@ -192,16 +192,41 @@ fn run_error_paths(run: &OperationRun) -> Vec<Vec<Seg>> {
     if run.buffers.errors.is_empty() {
         return Vec::new();
     }
-    let mut array = Vec::with_capacity(run.buffers.errors.len() + 2);
-    array.push(b'[');
-    array.extend_from_slice(&run.buffers.errors);
-    array.push(b']');
-    let errors: Vec<GraphQLError> =
-        sonic_rs::from_slice(&array).expect("the run's errors are JSON the router wrote");
-    errors
+    read_run_errors(&run.buffers.errors)
         .into_iter()
         .filter_map(|e| e.path.map(|p| p.segments))
         .collect()
+}
+
+/// The run's errors, JSON objects with commas between them, read back as a list
+pub(crate) fn read_run_errors(errors: &[u8]) -> Vec<GraphQLError> {
+    let mut array = Vec::with_capacity(errors.len() + 2);
+    array.push(b'[');
+    array.extend_from_slice(errors);
+    array.push(b']');
+    let err = match sonic_rs::from_slice(&array) {
+        Ok(list) => return list,
+        Err(err) => err,
+    };
+    // The router wrote this text, but what's in it came from the subgraphs. If it doesn't
+    // read back, that's a router bug: debug builds stop here. A release build logs it and
+    // goes on without these errors, since a failed request must not cost the client its
+    // response. The log leaves out the error's text, which quotes the errors: they can hold
+    // subgraph data.
+    debug_assert!(
+        false,
+        "the run's errors don't read back as JSON: {:?}",
+        err.classify()
+    );
+    tracing::error!(
+        target: crate::telemetry::logging::targets::GRAPHQL_EXECUTION,
+        category = ?err.classify(),
+        line = err.line(),
+        column = err.column(),
+        length = errors.len(),
+        "the run's errors don't read back as JSON, they are left out"
+    );
+    Vec::new()
 }
 
 /// Where the failed requests would have put their data: the objects entity requests were
@@ -972,4 +997,22 @@ pub(crate) fn put_typename(run: &OperationRun, ty: TypeId, out: &mut Vec<u8>) {
     out.push(b'"');
     out.extend_from_slice(run.schema.type_name(ty).as_bytes());
     out.push(b'"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_run_errors;
+
+    #[test]
+    fn run_errors_read_back() {
+        let errors = read_run_errors(br#"{"message":"a"},{"message":"b","path":["x",0]}"#);
+        assert_eq!(errors.len(), 2);
+    }
+
+    // debug builds stop at the bug, release builds go on without the errors
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "don't read back as JSON"))]
+    fn unreadable_run_errors_are_left_out() {
+        assert!(read_run_errors(br#"{"message":"#).is_empty());
+    }
 }
