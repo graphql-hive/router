@@ -167,18 +167,8 @@ pub(super) fn plan_nodes(
 
         let service_name = s.sg_names[r.sg as usize].to_string();
         let node = if !r.entity {
-            let parsed = doc::parse_printed(&r.text).map_err(|_| UNREADABLE)?;
-            let root = supergraph.expect_root_type_name(Some(&kind(&parsed)));
-            let mut fetch = fetch_node(
-                id(i),
-                service_name,
-                &r.text,
-                root,
-                &[],
-                depends_on,
-                supergraph,
-            )
-            .ok_or(UNREADABLE)?;
+            let mut fetch = fetch_node(id(i), service_name, &r.text, &[], depends_on, supergraph)
+                .ok_or(UNREADABLE)?;
             fetch.run_if = fetch_run_if(p, &r.aliases[0].fetches);
             if at_root && p.op.subscription {
                 // first in the plan: the executor runs what follows it on each event
@@ -194,16 +184,8 @@ pub(super) fn plan_nodes(
             }
         } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
             let own = [p.reps_name().into_owned()];
-            let mut fetch = fetch_node(
-                id(i),
-                service_name,
-                &r.text,
-                "",
-                &own,
-                depends_on,
-                supergraph,
-            )
-            .ok_or(UNREADABLE)?;
+            let mut fetch = fetch_node(id(i), service_name, &r.text, &own, depends_on, supergraph)
+                .ok_or(UNREADABLE)?;
             fetch.requires = Some(requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?);
             fetch.run_if = fetch_run_if(p, &r.aliases[0].fetches);
             fetch.input_rewrites = input_rewrites(p, &r.aliases[0].fetches);
@@ -220,7 +202,7 @@ pub(super) fn plan_nodes(
                 r.text.clone()
             };
             let own: Vec<String> = (0..r.aliases.len()).map(|a| p.batch_reps_name(a)).collect();
-            let fetch = fetch_node(id(i), service_name, &text, "", &own, depends_on, supergraph)
+            let fetch = fetch_node(id(i), service_name, &text, &own, depends_on, supergraph)
                 .ok_or(UNREADABLE)?;
             let mut aliases = Vec::with_capacity(r.aliases.len());
             for (a, alias) in r.aliases.iter().enumerate() {
@@ -598,13 +580,12 @@ pub(super) fn kind(document: &doc::Doc) -> OperationKind {
     }
 }
 
-/// A fetch that sends `text`. `root` is the type it starts at, empty for an entity call.
-/// `own` are the router's variables (representations), left out of the variable usages.
+/// A fetch that sends `text`. `own` are the router's variables (representations), left out of
+/// the variable usages: an entity call has some, a root request none.
 pub(super) fn fetch_node(
     id: FetchId,
     service_name: String,
     text: &str,
-    root: &str,
     own: &[String],
     depends_on: FetchIdList,
     supergraph: &SupergraphState,
@@ -618,13 +599,16 @@ pub(super) fn fetch_node(
         .filter(|name| !own.iter().any(|o| o == name))
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>();
-    let root = (!root.is_empty()).then_some(root);
+    let kind = kind(&document);
+    let root = own
+        .is_empty()
+        .then(|| supergraph.expect_root_type_name(Some(&kind)));
     let custom_scalar_paths = custom_scalar_paths_for_document(&document, root, supergraph);
     Some(FetchNode {
         id,
         service_name,
         variable_usages: (!variable_usages.is_empty()).then_some(variable_usages),
-        operation_kind: Some(kind(&document)),
+        operation_kind: Some(kind),
         operation: SubgraphFetchOperation::from_text(text),
         custom_scalar_paths,
         requires: None,
