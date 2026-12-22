@@ -3,8 +3,8 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use crate::pipeline::progressive_override::RequestOverrideContext;
-use crate::query_planner::fast::PlannerSchemas;
 use crate::query_planner::state::supergraph_state::SupergraphState;
+use crate::query_planner::PlannerSchemas;
 
 /// Fixed scale for override percentages: 100% is this much
 const PERCENTAGE_SCALE: f64 = 100_000_000.0;

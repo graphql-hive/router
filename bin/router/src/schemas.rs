@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use crate::pipeline::validation::fast::Schema as ValidationSchema;
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::fast::PlannerSchemas;
 use crate::query_planner::state::supergraph_state::SupergraphState;
+use crate::query_planner::PlannerSchemas;
 
 #[derive(Default)]
 pub struct SchemaOptions {

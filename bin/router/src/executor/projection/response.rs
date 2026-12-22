@@ -545,8 +545,8 @@ pub(crate) fn put_typename(run: &OperationRun, ty: TypeId, out: &mut Vec<u8>) {
 mod tests {
     use super::read_run_errors;
     use crate::executor::execution::plan::OperationRun;
-    use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
     use crate::query_planner::planner::doc::Parsed;
+    use crate::query_planner::{PlannerSchemas, PlanningInput};
 
     #[test]
     fn run_errors_read_back() {

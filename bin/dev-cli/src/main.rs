@@ -2,8 +2,8 @@ use std::env;
 use std::process;
 
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
-use hive_router::query_planner::fast::PlannerSchemas;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
+use hive_router::query_planner::PlannerSchemas;
 
 fn main() {
     let args: Vec<String> = env::args().collect();

@@ -834,10 +834,10 @@ mod tests {
     use crate::executor::program::Var;
     use crate::executor::response::value::Value;
     use crate::query_planner::{
-        fast::PlannerSchemas,
         planner::plan_nodes::planning::PlanNode,
         state::supergraph_state::SupergraphState,
         tests::testkit::{read_supergraph, read_supergraph_state},
+        PlannerSchemas,
     };
 
     /// The variables the operations here use, in the order of `CoercedVariables::unchecked`

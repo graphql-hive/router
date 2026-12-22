@@ -875,9 +875,9 @@ mod tests {
     use graphql_tools::sdl::{self, Def, Kind as TypeKind};
 
     use super::{is_kept_directive, is_spec, Anonymizer, Kind, KEPT_TYPES};
-    use crate::query_planner::fast::PlannerSchemas;
     use crate::query_planner::tests::testkit::build_query_plan_from_sdl;
     use crate::query_planner::utils::parsing::parse_operation;
+    use crate::query_planner::PlannerSchemas;
 
     fn anonymizer(byte: u8) -> Anonymizer {
         Anonymizer::new([byte; 32])

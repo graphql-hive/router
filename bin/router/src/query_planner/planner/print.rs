@@ -1810,7 +1810,7 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
 
     /// The body sent for `Offer.price` when `query` runs against `CTX_SDL`
     fn price_request(query: &str) -> String {
-        use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
+        use crate::query_planner::{PlannerSchemas, PlanningInput};
         let fast = PlannerSchemas::new(CTX_SDL).unwrap();
         let parsed = crate::query_planner::planner::doc::Parsed::new(query.into()).unwrap();
         let input = PlanningInput {

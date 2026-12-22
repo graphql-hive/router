@@ -7,9 +7,10 @@ pub mod federation_spec;
 pub mod utils;
 
 pub mod planner;
-pub mod planning;
-pub use planning as fast;
+mod planning;
 pub mod state;
+
+pub use planning::{PlannerSchemas, PlanningInput, ProgramError};
 
 #[cfg(test)]
 pub(crate) mod tests;

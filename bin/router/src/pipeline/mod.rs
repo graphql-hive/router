@@ -5,7 +5,7 @@ use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError,
 };
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::query_planner::{fast::PlanningInput, utils::cancellation::CancellationToken};
+use crate::query_planner::{utils::cancellation::CancellationToken, PlanningInput};
 use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
     logging::{summary, targets},

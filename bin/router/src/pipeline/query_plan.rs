@@ -13,8 +13,8 @@ use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, Pipelin
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::pipeline::validation::ValidationError;
-use crate::query_planner::fast::{PlanningInput, ProgramError};
 use crate::query_planner::utils::cancellation::CancellationToken;
+use crate::query_planner::{PlanningInput, ProgramError};
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
 use tracing::Instrument;

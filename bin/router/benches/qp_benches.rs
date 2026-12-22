@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, measurement::WallTime, Bencher, Criterion};
-use hive_router::query_planner::fast::PlannerSchemas;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
+use hive_router::query_planner::PlannerSchemas;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -164,8 +164,8 @@ fn slow_query_plans(c: &mut Criterion) {
 /// path (parse, plan, print, build), which is what the router caches. Planning benches above
 /// don't time either.
 fn request_path(c: &mut Criterion) {
-    use hive_router::query_planner::fast::PlanningInput;
     use hive_router::query_planner::planner::{doc::Parsed, op, plan, print, schema};
+    use hive_router::query_planner::PlanningInput;
 
     let mut group = c.benchmark_group("request_path");
     for (name, schema_path, operation_path) in [

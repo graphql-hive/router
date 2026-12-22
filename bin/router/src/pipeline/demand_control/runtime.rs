@@ -512,8 +512,8 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_planner::fast::{PlannerSchemas, PlanningInput};
     use crate::query_planner::planner::doc::Parsed;
+    use crate::query_planner::{PlannerSchemas, PlanningInput};
 
     const SDL: &str = r#"
 schema { query: Query }

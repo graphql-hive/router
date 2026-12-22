@@ -10,7 +10,6 @@ use hive_router::{
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
-        fast::PlannerSchemas,
         federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
         planner::{
             doc::{ParseError, Parsed},
@@ -22,6 +21,7 @@ use hive_router::{
         },
         state::supergraph_state::SupergraphState,
         utils::cancellation::CancellationToken,
+        PlannerSchemas,
     },
     Blake3Hasher,
 };
