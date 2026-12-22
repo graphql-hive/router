@@ -1526,7 +1526,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             sg,
             ty,
         };
-        if let Some(&u) = self.unit_memo.get(&key) {
+        if let Some(&u) = self.planned.units.get(&key) {
             return u;
         }
         let root = self.append_node(NONE, SelectionKind::Root);
@@ -1562,7 +1562,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let start = self.escapes.len() as u32;
         self.escapes.extend(self.rec.drain(mark..));
         let u = (root, (start, self.escapes.len() as u32));
-        self.unit_memo.insert(key, u);
+        self.planned.units.insert(key, u);
         u
     }
 }
@@ -1673,7 +1673,7 @@ impl Chains {
     }
 }
 
-/// What an escape fetches, planned on its own (`unit`), and `unit_memo`'s key
+/// What an escape fetches, planned on its own (`unit`), and `Planned::units`' key
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct UnitKey {
     /// a written field's subtree signature, any other item as a number

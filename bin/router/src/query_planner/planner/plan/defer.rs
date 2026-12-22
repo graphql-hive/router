@@ -895,13 +895,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if !self.leads_to(piece.0, node) {
             return piece;
         }
-        let pieces = std::mem::take(&mut self.piece_memo);
-        let units = std::mem::take(&mut self.unit_memo);
-        let variants = std::mem::take(&mut self.variant_memo);
+        let planned = std::mem::take(&mut self.planned);
         let copy = plan(self);
-        self.piece_memo = pieces;
-        self.unit_memo = units;
-        self.variant_memo = variants;
+        self.planned = planned;
         self.defer_walk.copies.insert((node, piece.0), copy);
         copy
     }

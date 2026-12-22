@@ -807,7 +807,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             prov,
             scope,
         };
-        if let Some(&v) = self.variant_memo.get(&key) {
+        if let Some(&v) = self.planned.variants.get(&key) {
             self.plan.stats.frag_reused += 1;
             return v;
         }
@@ -838,7 +838,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             empty,
         });
         let v = self.plan.variants.len() as u32 - 1;
-        self.variant_memo.insert(key, v);
+        self.planned.variants.insert(key, v);
         v
     }
 
@@ -1313,7 +1313,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             prov,
             scope,
         };
-        if let Some(&p) = self.piece_memo.get(&key) {
+        if let Some(&p) = self.planned.pieces.get(&key) {
             self.plan.stats.pieces_reused += 1;
             return p;
         }
@@ -1341,7 +1341,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let start = self.escapes.len() as u32;
         self.escapes.extend(self.rec.drain(mark..));
         let p = (root, (start, self.escapes.len() as u32));
-        self.piece_memo.insert(key, p);
+        self.planned.pieces.insert(key, p);
         p
     }
 
@@ -1449,7 +1449,7 @@ pub(super) struct ReplayDone {
 }
 
 /// A selection set planned in a subgraph (`set_piece`): the same one again, in the same place,
-/// comes back from `piece_memo` as (root node, escapes)
+/// comes back from `Planned::pieces` as (root node, escapes)
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PieceKey {
     /// what's written in it
@@ -1462,7 +1462,7 @@ pub(super) struct PieceKey {
     scope: u32,
 }
 
-/// A fragment's copy for a subgraph and position (`variant`), and `variant_memo`'s key
+/// A fragment's copy for a subgraph and position (`variant`), and `Planned::variants`' key
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct VariantKey {
     frag: u32,

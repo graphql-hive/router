@@ -139,6 +139,17 @@ impl AtNode {
     }
 }
 
+/// What's planned once and referenced from everywhere it's needed
+#[derive(Default)]
+struct Planned {
+    /// selection sets: (root node, escapes)
+    pieces: FxMap<PieceKey, (u32, (u32, u32))>,
+    /// what escapes fetch: (root node, escapes)
+    units: FxMap<UnitKey, (u32, (u32, u32))>,
+    /// fragments, by index in `Plan::variants`
+    variants: FxMap<VariantKey, u32>,
+}
+
 /// Where each written field and selection set sits, for `key_shared`
 pub(crate) struct SetLinks {
     /// field -> the set it's written in
@@ -1452,7 +1463,6 @@ struct Planner<'s, 'o> {
     unit_top: u32,
     extra_ids: FxMap<String, u32>,
     at_node: AtNode,
-    unit_memo: FxMap<UnitKey, (u32, (u32, u32))>,
     chains: Chains,
     /// (escape, conditions above it) -> its copy under them, or for a list the conditions
     /// its escapes are under, see `keyless_conds`
@@ -1465,12 +1475,11 @@ struct Planner<'s, 'o> {
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     deep: DeepPass,
-    piece_memo: FxMap<PieceKey, (u32, (u32, u32))>,
+    planned: Planned,
     same_spread: FxSet<(u32, u32, u32)>,
     /// pieces whose only children are fragment spreads: if those fragments still print
     /// nothing once planning is done, the piece gets a `__typename` (`node {}` isn't valid)
     spread_only: Vec<u32>,
-    variant_memo: FxMap<VariantKey, u32>,
     /// (other subgraphs that could fetch the object, members left at a union field), see
     /// `child_scope`
     scopes: Vec<(Vec<SubgraphId>, Option<Vec<TypeId>>)>,
@@ -1622,7 +1631,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             unit_root: NONE,
             unit_top: NONE,
             extra_ids: FxMap::default(),
-            variant_memo: FxMap::default(),
             scopes: Vec::new(),
             narrow_memo: FxMap::default(),
             branch_memo: FxMap::default(),
@@ -1630,14 +1638,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             prov_ids: FxMap::default(),
             // sized from the operation: these grow with every replay
             at_node: AtNode(map_for(op.fields.len() * 12)),
-            unit_memo: FxMap::default(),
             chains: Chains::default(),
             cond_copies: FxMap::default(),
             stashed: FxMap::default(),
             root_issues: FxMap::default(),
             keyless: 0,
             deep: DeepPass::Greedy,
-            piece_memo: FxMap::default(),
+            planned: Planned::default(),
             same_spread: FxSet::default(),
             spread_only: Vec::new(),
             made: FetchMemos::default(),
