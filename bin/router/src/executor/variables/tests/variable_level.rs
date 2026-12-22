@@ -248,6 +248,53 @@ mod defaults {
             r#"{"v":{"deepObject":{"foo":3},"foo":1,"nested":{"bar":null,"foo":2}},"w":["a","b"]}"#,
         );
     }
+
+    /// Objects inside a list are sorted too, and the list keeps its order.
+    #[test]
+    fn default_list_of_objects_is_sorted_inside_each_object() {
+        assert_forwarded(
+            r#"query ($v: Wrappers = { nested: [{ b: 2, a: "z" }, { b: 1, a: "y" }], list: [3, 1], inner: { b: 0, a: null } }) { wrappers(input: $v) }"#,
+            "{}",
+            r#"{"v":{"inner":{"a":null,"b":0},"list":[3,1],"nested":[{"a":"z","b":2},{"a":"y","b":1}]}}"#,
+        );
+    }
+
+    /// Many fields, so an order that isn't fixed can't pass by luck. A custom scalar takes any
+    /// object.
+    #[test]
+    fn default_of_many_fields_is_sorted() {
+        assert_forwarded(
+            r#"query ($v: JSONScalar = { j: 1, c: 2, h: 3, a: 4, f: 5, d: 6, i: 7, b: 8, g: 9, e: 10 }) { fieldWithJSONScalarInput(input: $v) }"#,
+            "{}",
+            r#"{"v":{"a":4,"b":8,"c":2,"d":6,"e":10,"f":5,"g":9,"h":3,"i":7,"j":1}}"#,
+        );
+    }
+
+    /// Strings, escapes, floats and enums go through the same text.
+    #[test]
+    fn default_scalars_keep_their_values() {
+        assert_forwarded(
+            "query ($v: Float = -0.0) { float(input: $v) }",
+            "{}",
+            r#"{"v":-0.0}"#,
+        );
+        // inside an object sonic-rs reads `-0.0` as `0.0`, like in a value the client sends
+        assert_forwarded(
+            r#"query ($v: JSONScalar = { s: "a\"b\\c\n\u00e9😀", f: 1.5, z: -0.0, n: -7, e: RED, t: true, l: [], o: {} }) { fieldWithJSONScalarInput(input: $v) }"#,
+            "{}",
+            r#"{"v":{"e":"RED","f":1.5,"l":[],"n":-7,"o":{},"s":"a\"b\\c\né😀","t":true,"z":0.0}}"#,
+        );
+    }
+
+    /// Validation rejects a repeated field; past it, the last one wins.
+    #[test]
+    fn repeated_field_in_a_default_keeps_the_last() {
+        assert_forwarded(
+            "query ($v: ExampleInputObject = { b: 1, a: null, b: 2 }) { exampleInput(input: $v) }",
+            "{}",
+            r#"{"v":{"a":null,"b":2}}"#,
+        );
+    }
 }
 
 /// Coercion loops over the operation's variable definitions, not over the provided keys.

@@ -235,7 +235,8 @@ fn type_node(ty: &Ty) -> TypeNode {
     }
 }
 
-/// A default value as JSON. Object fields sorted by name, the last one wins on repeats.
+/// A default value as JSON, once per operation. Object fields sorted by name, the last one wins
+/// on repeats.
 fn json(doc: &Doc, value: &DocValue) -> Value {
     match value {
         DocValue::Var(_) | DocValue::Null => Value::new_null(),
@@ -251,14 +252,15 @@ fn json(doc: &Doc, value: &DocValue) -> Value {
             }
             list
         }
+        // parsed from its text, so the fields stay sorted: an object built with `insert` is a
+        // hash map with a random seed
         DocValue::Object(fields) => {
-            let fields: std::collections::BTreeMap<&str, &DocValue> =
-                fields.iter().map(|(k, v)| (&**k, v)).collect();
-            let mut object = Value::new_object_with(fields.len());
-            for (k, v) in fields {
-                object.insert(k, json(doc, v));
-            }
-            object
+            let fields: std::collections::BTreeMap<&str, Value> =
+                fields.iter().map(|(k, v)| (&**k, json(doc, v))).collect();
+            // can't fail: this is JSON, and the document's parser allows less nesting than JSON's
+            sonic_rs::to_string(&fields)
+                .and_then(|text| sonic_rs::from_str(&text))
+                .unwrap_or_else(|_| Value::new_null())
         }
     }
 }
