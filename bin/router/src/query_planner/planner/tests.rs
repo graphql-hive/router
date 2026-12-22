@@ -1252,3 +1252,77 @@ fn many_aliases_compile_in_linear_time() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     assert!(program.too_large().is_none());
 }
+
+const CHAIN: &str = r#"
+type Query @join__type(graph: A) { node: Node }
+type Mutation @join__type(graph: A) { a: Int }
+type Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+  next: Node @join__field(graph: B)
+}
+"#;
+
+fn compared(query: &str) -> usize {
+    let src = format!("{HEAD}{CHAIN}");
+    let s = schema::load(&src).unwrap();
+    let o = op::parse(query, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    assert!(p.spots.is_empty());
+    p.stats.compared
+}
+
+// `next` is written twice in every fragment: 4^10 pairs of paths to compare for fields that
+// can't merge, but only a few pairs of selections
+#[test]
+fn a_pair_of_selections_is_compared_once() {
+    let mut query = "{ node { next { ...F0 } next { other: name ...F0 } } }".to_string();
+    for i in 0..10 {
+        let next = i + 1;
+        query += &format!(
+            " fragment F{i} on Node {{ next {{ ...F{next} }} next {{ n{i}: name ...F{next} }} }}"
+        );
+    }
+    query += " fragment F10 on Node { name }";
+    let n = compared(&query);
+    assert!(n > 0 && n < 1000, "{n}");
+}
+
+// two fragments spread by both fragments above them: 2^8 ways to the last ones
+#[test]
+fn a_fragment_is_compared_once_per_selection() {
+    let mut query = "{ node { next { ...F0 } next { other: name ...F0 } } }".to_string();
+    for i in 0..8 {
+        let next = i + 1;
+        for f in ["F", "G"] {
+            query += &format!(" fragment {f}{i} on Node {{ {f}{i}: name ...F{next} ...G{next} }}");
+        }
+    }
+    query += " fragment F8 on Node { name } fragment G8 on Node { id }";
+    let n = compared(&query);
+    assert!(n > 0 && n < 1000, "{n}");
+}
+
+// the pair that clashes is reached through type conditions, below selections already compared
+#[test]
+fn a_clash_between_type_conditions_is_found() {
+    let sdl = r#"
+type Query @join__type(graph: A) { node: Node }
+type Mutation @join__type(graph: A) { a: Int }
+type Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  pet: Pet @join__field(graph: B)
+}
+union Pet @join__type(graph: B) @join__unionMember(graph: B, member: "Cat") @join__unionMember(graph: B, member: "Dog") = Cat | Dog
+type Cat @join__type(graph: B) { owner: Owner lives: Int }
+type Dog @join__type(graph: B) { owner: Owner lives: Int }
+type Owner @join__type(graph: B) { name: String email: String }
+"#;
+    let src = format!("{HEAD}{sdl}");
+    let s = schema::load(&src).unwrap();
+    let query = "{ node { ...P pet { ...Q ... on Cat { lives } } } }
+        fragment P on Node { pet { ...Q } }
+        fragment Q on Pet { ... on Cat { owner { x: name } } ... on Dog { owner { x: email } } }";
+    let o = op::parse(query, &s).unwrap();
+    assert!(plan::plan(&s, &o).stats.second_pass);
+}

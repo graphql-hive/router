@@ -1070,6 +1070,8 @@ pub struct Stats {
     pub recorded: usize,
     pub pieces: usize,
     pub pieces_reused: usize,
+    /// fields `Planner::clashes` compared
+    pub compared: usize,
     /// planned twice: some entity paths needed their type conditions
     pub second_pass: bool,
 }
@@ -1545,7 +1547,7 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    fn past_deadline(&mut self) -> bool {
+    pub(super) fn past_deadline(&mut self) -> bool {
         self.late = self
             .deadline
             .is_some_and(|d| std::time::Instant::now() >= d);

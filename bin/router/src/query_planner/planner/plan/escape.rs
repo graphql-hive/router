@@ -1436,24 +1436,33 @@ impl<'s, 'o> Planner<'s, 'o> {
         if let Some(&r) = self.clash.memo.get(&k) {
             return r;
         }
-        let r = self.clashes(a, b);
+        let r = self.clashes(a, b, &mut FxSet::default());
         self.clash.memo.insert(k, r);
         r
     }
 
     /// Can't the two planned selections share one selection set: some
     /// response key is used by different fields (name, arguments, directives),
-    /// here or below fields both select?
-    fn clashes(&self, a: u32, b: u32) -> bool {
+    /// here or below fields both select? `seen`: the pairs looked at so far. The first clash
+    /// ends the search, so a pair met again has none. Out of time the answer doesn't matter,
+    /// the plan is thrown away
+    fn clashes(&mut self, a: u32, b: u32, seen: &mut FxSet<(u32, u32)>) -> bool {
+        if !seen.insert((a.min(b), a.max(b))) {
+            return false;
+        }
+        if self.late || seen.len() & 1023 == 0 && self.past_deadline() {
+            return false;
+        }
         let (mut fa, mut fb) = (Vec::new(), Vec::new());
         self.fields_of(a, &mut fa);
         self.fields_of(b, &mut fb);
+        self.plan.stats.compared += fa.len() + fb.len();
         for &(ka, na) in &fa {
             for &(kb, nb) in &fb {
                 if ka != kb {
                     continue;
                 }
-                if !self.same_field(na, nb) || self.clashes(na, nb) {
+                if !self.same_field(na, nb) || self.clashes(na, nb, seen) {
                     return true;
                 }
             }
@@ -1464,16 +1473,25 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (response key, node) for the fields selected right under `n`, through
     /// shared pieces, fragments and type conditions.
     pub(super) fn fields_of(&self, n: u32, out: &mut Vec<(u32, u32)>) {
+        self.fields_below(n, &mut FxSet::default(), out);
+    }
+
+    /// `fields_of`, each piece and fragment once however often it's referenced (`seen`)
+    fn fields_below(&self, n: u32, seen: &mut FxSet<u32>, out: &mut Vec<(u32, u32)>) {
         for c in self.plan.children(n) {
-            match self.plan.nodes[c as usize].kind {
-                SelectionKind::Field(fid) => out.push((self.op.fields[fid as usize].key, c)),
-                SelectionKind::Typed(..) => {} // its own response key
-                SelectionKind::Added(_) | SelectionKind::Req(_) => {}
-                SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => self.fields_of(r, out),
-                SelectionKind::Spread(v, _) => {
-                    self.fields_of(self.plan.variants[v as usize].root, out)
+            let below = match self.plan.nodes[c as usize].kind {
+                SelectionKind::Field(fid) => {
+                    out.push((self.op.fields[fid as usize].key, c));
+                    continue;
                 }
-                _ => self.fields_of(c, out),
+                SelectionKind::Typed(..) => continue, // its own response key
+                SelectionKind::Added(_) | SelectionKind::Req(_) => continue,
+                SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => r,
+                SelectionKind::Spread(v, _) => self.plan.variants[v as usize].root,
+                _ => c,
+            };
+            if seen.insert(below) {
+                self.fields_below(below, seen, out);
             }
         }
     }
