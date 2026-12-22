@@ -1326,3 +1326,31 @@ type Owner @join__type(graph: B) { name: String email: String }
     let o = op::parse(query, &s).unwrap();
     assert!(plan::plan(&s, &o).stats.second_pass);
 }
+
+// two fragments per level, each with an `inner` that spreads the next two: 2^14 ways to the
+// deferred field's place, which is looked for in each selection once
+#[test]
+fn a_deferred_fields_place_is_looked_for_once_per_selection() {
+    let sdl = r#"
+type Query @join__type(graph: A) { box: Box }
+type Mutation @join__type(graph: A) { a: Int }
+type Box @join__type(graph: A) { size: Int inner: Box product: Product }
+type Product @join__type(graph: A, key: "id") { id: ID! name: String next: Product }
+"#;
+    let src = format!("{HEAD}{sdl}");
+    let s = schema::load(&src).unwrap();
+    let mut query = "{ box { ...F0 ...G0 } }".to_string();
+    for i in 0..14 {
+        let next = i + 1;
+        for f in ["F", "G"] {
+            query += &format!(
+                " fragment {f}{i} on Box {{ inner {{ {f}{i}: size ...F{next} ...G{next} }} }}"
+            );
+        }
+    }
+    query += " fragment F14 on Box { product { name ... @defer { next { name } } } }";
+    query += " fragment G14 on Box { size }";
+    let o = op::parse(&query, &s).unwrap();
+    let n = plan::plan(&s, &o).stats.searched;
+    assert!(n > 0 && n < 2000, "{n}");
+}

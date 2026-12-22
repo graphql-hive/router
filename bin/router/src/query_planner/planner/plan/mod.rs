@@ -1072,6 +1072,8 @@ pub struct Stats {
     pub pieces_reused: usize,
     /// fields `Planner::clashes` compared
     pub compared: usize,
+    /// selections `Planner::list_below` looked through
+    pub searched: usize,
     /// planned twice: some entity paths needed their type conditions
     pub second_pass: bool,
 }

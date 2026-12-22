@@ -937,7 +937,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (fetch, node, field node) of `fid`'s list at `e`'s place: in the part's entity fetch,
     /// else in the first sibling block's that has it
     fn list_owner(
-        &self,
+        &mut self,
         c: SelectionContext,
         e: &Escape,
         path: u32,
@@ -997,8 +997,11 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// `node`, the shared pieces right in it, and the fragments and type conditions in it
     /// that always apply to a `place` object (no directives, a type that covers it), and so on
-    /// down
+    /// down. Each once: a fragment can be spread by many others
     fn level(&self, node: u32, place: TypeId, out: &mut Vec<u32>) {
+        if out.contains(&node) {
+            return;
+        }
         out.push(node);
         for n in self.plan.children(node) {
             match self.plan.nodes[n as usize].kind {
@@ -1061,7 +1064,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Replaying a shared piece keeps the context of the field it's in, the escape can sit
     /// deeper: then it's looked up from `c`'s node down
     fn local_list(
-        &self,
+        &mut self,
         c: SelectionContext,
         rel: u32,
         place: TypeId,
@@ -1077,21 +1080,32 @@ impl<'s, 'o> Planner<'s, 'o> {
         {
             return None;
         }
-        let (n, x) = self.list_below(c.node, c.ty, &want[have.len()..], place, fid)?;
+        let (want, mut tried) = (&want[have.len()..], FxSet::default());
+        let (n, x) = self.list_below(c.node, c.ty, want, place, fid, &mut tried)?;
         Some((c.fetch, n, x))
     }
 
     /// `local_list` from `node` (of type `ty`) down the path `want`. Plain field nodes only
     /// (no `@include`), through fragments that always apply. Every field with the key is
-    /// tried, a later copy of the parent can be the one with the list
+    /// tried, a later copy of the parent can be the one with the list. `tried`: (node, steps
+    /// left, type) looked at so far. The first list found ends the search, so a place reached
+    /// again has none. Out of time the answer doesn't matter, the plan is thrown away
     fn list_below(
-        &self,
+        &mut self,
         node: u32,
         ty: TypeId,
         want: &[(u32, u8, TypeId)],
         place: TypeId,
         fid: u32,
+        tried: &mut FxSet<(u32, usize, TypeId)>,
     ) -> Option<(u32, u32)> {
+        if !tried.insert((node, want.len(), ty)) {
+            return None;
+        }
+        if self.late || tried.len() & 1023 == 0 && self.past_deadline() {
+            return None;
+        }
+        self.plan.stats.searched += 1;
         let Some((&(key, _, on), rest)) = want.split_first() else {
             return self.find_in_level(node, place, |y| self.same_written(y, fid));
         };
@@ -1100,6 +1114,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         let here = if on != NONE { on } else { ty };
         let mut nodes = Vec::new();
         self.level(node, here, &mut nodes);
+        self.plan.stats.searched += nodes.len();
+        let mut steps = Vec::new();
         for n in nodes {
             for x in self.plan.children(n) {
                 let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
@@ -1116,12 +1132,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let ty = s
                     .field(here, f.name)
                     .map_or(NONE, |fd| s.fields[fd as usize].ret);
-                if let Some(found) = self.list_below(x, ty, rest, place, fid) {
-                    return Some(found);
-                }
+                steps.push((x, ty));
             }
         }
-        None
+        steps
+            .into_iter()
+            .find_map(|(x, ty)| self.list_below(x, ty, rest, place, fid, tried))
     }
 
     /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)
