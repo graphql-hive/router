@@ -4,7 +4,7 @@ use super::*;
 
 impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn walk_set(&mut self, c: SelectionContext, set: u32) {
-        let mark = self.pending.len();
+        let mark = self.pending_keys.len();
         let held = self.held.len();
         let outer_set = std::mem::replace(&mut self.cur_set, set);
         for &sel in self.op.set(set) {
@@ -464,7 +464,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if c.fetch == NONE {
             // inside another fragment: keep a reference, don't copy the list
             self.plan.stats.recorded += 1;
-            self.rec.push(Escape {
+            self.recording.push(Escape {
                 rel: c.path,
                 conds,
                 outer: c.outer,
@@ -538,7 +538,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     pub(super) fn replay_held(&mut self, mark: usize) {
-        let pending = self.pending.len();
+        let pending = self.pending_keys.len();
         for h in self.held.split_off(mark) {
             let from = self.replays.filters.len();
             self.replays.filters.extend(h.filters);
@@ -730,8 +730,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if e.keyless() {
                     return; // fetched through its parent, see `lift`
                 }
-                if e.pend != NONE && !e.multi {
-                    let p = self.pends[e.pend as usize];
+                if e.parked != NONE && !e.multi {
+                    let p = self.parked_keys[e.parked as usize];
                     self.add_keys(p);
                 }
                 let defer = if e.defer != NONE { e.defer } else { c.defer };
@@ -816,7 +816,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.plan.stats.object_variants += 1;
         }
         let root = self.append_node(NONE, SelectionKind::Root);
-        let mark = self.rec.len();
+        let mark = self.recording.len();
         let c = SelectionContext {
             outer,
             prov,
@@ -826,7 +826,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         self.walk_set(c, self.op.frags[frag as usize].set);
         let start = self.escapes.len() as u32;
-        self.escapes.extend(self.rec.drain(mark..));
+        self.escapes.extend(self.recording.drain(mark..));
         let empty = self.plan.nodes[root as usize].first_child == NONE;
         self.plan.variants.push(FragmentVariant {
             frag,
@@ -951,7 +951,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if self.resolves(c, o, fo) {
                 let alias = self.typed_here(c.sg, fid, fo);
                 let on = self.get_or_append_child(c.node, SelectionKind::On(o));
-                let mark = self.pending.len();
+                let mark = self.pending_keys.len();
                 self.local(
                     SelectionContext {
                         node: on,
@@ -970,7 +970,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             {
                 // what it requires is provided right here
                 let on = self.get_or_append_child(c.node, SelectionKind::On(o));
-                let mark = self.pending.len();
+                let mark = self.pending_keys.len();
                 self.local_provided(
                     SelectionContext {
                         node: on,
@@ -1040,7 +1040,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         if c.fetch == NONE {
             self.plan.stats.recorded += 1;
-            self.rec.push(Escape {
+            self.recording.push(Escape {
                 rel: path,
                 conds: c.conds,
                 root_obj: c.root_obj,
@@ -1319,7 +1319,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         self.plan.stats.pieces += 1;
         let root = self.append_node(NONE, SelectionKind::Root);
-        let mark = self.rec.len();
+        let mark = self.recording.len();
         let c = SelectionContext {
             prov,
             on,
@@ -1339,7 +1339,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.spread_only.push(root);
         }
         let start = self.escapes.len() as u32;
-        self.escapes.extend(self.rec.drain(mark..));
+        self.escapes.extend(self.recording.drain(mark..));
         let p = (root, (start, self.escapes.len() as u32));
         self.planned.pieces.insert(key, p);
         p

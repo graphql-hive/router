@@ -758,9 +758,9 @@ pub struct Escape {
     /// a field of the root query type below the root: a root query of its
     /// own owner, merged in at the path (`query_fetch`)
     query: bool,
-    /// keys to add at the escape's position (index into `pends`), added only
+    /// keys to add at the escape's position (index into `parked_keys`), added only
     /// when the escape is actually planned somewhere
-    pend: u32,
+    parked: u32,
     /// object type the escape sits on, to drop it at spreads where that type
     /// can't show up (NONE: an abstract position, never dropped that way)
     at: TypeId,
@@ -790,7 +790,7 @@ impl Escape {
             req: false,
             hop: false,
             query: false,
-            pend: NONE,
+            parked: NONE,
             at: NONE,
             root_obj: NONE,
             multi: false,
@@ -1524,10 +1524,13 @@ struct Planner<'s, 'o> {
     root_need: Vec<SubgraphId>,
     possible: FxMap<(TypeId, SubgraphId), (u32, u32)>,
     possible_pool: Vec<TypeId>,
-    pending: Vec<PendingKeySelection>,
+    /// keys to add once the selection being walked is done
+    pending_keys: Vec<PendingKeySelection>,
     multi_q: Vec<(SelectionContext, Escape)>,
-    pends: Vec<PendingKeySelection>,
-    rec: Vec<Escape>,
+    /// keys to add where an escape is planned (`Escape::parked`)
+    parked_keys: Vec<PendingKeySelection>,
+    /// the escapes of the piece, unit or fragment being planned, moved to `escapes` when done
+    recording: Vec<Escape>,
     tmp: Vec<TypeId>,
     mut_keys: Vec<MutationKey>,
     root_seq: RootSeq,
@@ -1676,10 +1679,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             root_need: Vec::new(),
             possible: FxMap::default(),
             possible_pool: Vec::new(),
-            pending: Vec::new(),
+            pending_keys: Vec::new(),
             multi_q: Vec::new(),
-            pends: Vec::new(),
-            rec: Vec::new(),
+            parked_keys: Vec::new(),
+            recording: Vec::new(),
             tmp: Vec::new(),
             mut_keys: Vec::new(),
             root_seq: RootSeq::default(),

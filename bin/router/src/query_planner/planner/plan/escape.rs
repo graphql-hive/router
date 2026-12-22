@@ -80,14 +80,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                 // keyless here: `lift` takes it to the root field from its owner
                 self.escapes.push(Escape {
                     key: NONE,
-                    pend: NONE,
+                    parked: NONE,
                     multi: false,
                     ..e
                 });
                 continue;
             }
             let ci = self.chains.add(fid, i, g);
-            self.rec.push(Escape {
+            self.recording.push(Escape {
                 conds: c.conds,
                 at,
                 root_obj: c.root_obj,
@@ -138,7 +138,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.escapes.push(Escape {
                 sg: g,
                 key: NONE,
-                pend: NONE,
+                parked: NONE,
                 multi: false,
                 ..e
             });
@@ -458,7 +458,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if req {
                 self.check_required(o, fd, g, c.sg);
             }
-            let pend = PendingKeySelection {
+            let keys = PendingKeySelection {
                 node: c.node,
                 node_ty: c.ty,
                 o,
@@ -476,7 +476,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 rel: c.path,
                 conds: c.conds,
                 key,
-                pend: self.keys_for_escape(pend, c.fetch == NONE),
+                parked: self.keys_for_escape(keys, c.fetch == NONE),
                 req,
                 hop: true,
                 at,
@@ -509,7 +509,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if c.fetch == NONE && !self.s.has_req(fd, owners[0]) {
                 let at = s.object_or_none(o);
                 self.keyless += 1;
-                self.rec.push(Escape {
+                self.recording.push(Escape {
                     rel: c.path,
                     conds: c.conds,
                     at,
@@ -526,7 +526,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.check_required(o, fd, g, c.sg);
         }
         let req_fd = if req { fd } else { NONE };
-        let pend = PendingKeySelection {
+        let keys = PendingKeySelection {
             node: c.node,
             node_ty: c.ty,
             o,
@@ -549,7 +549,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             rel: c.path,
             conds: c.conds,
             key,
-            pend: self.keys_for_escape(pend, c.fetch == NONE || multi),
+            parked: self.keys_for_escape(keys, c.fetch == NONE || multi),
             req,
             at,
             root_obj: if c.path == 0 { NONE } else { c.root_obj },
@@ -688,7 +688,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.record_issue(IssueKind::UnresolvableInterfaceObject, i, NONE);
             return;
         };
-        let pend = PendingKeySelection {
+        let keys = PendingKeySelection {
             node: c.node,
             node_ty: i,
             o: i,
@@ -706,7 +706,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             rel: c.path,
             conds: c.conds,
             key,
-            pend: self.keys_for_escape(pend, c.fetch == NONE),
+            parked: self.keys_for_escape(keys, c.fetch == NONE),
             root_obj,
             ..Escape::new(i, g, unit)
         };
@@ -739,7 +739,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn escape_at(&mut self, c: SelectionContext, e: Escape) {
         if c.fetch == NONE {
             self.plan.stats.recorded += 1;
-            self.rec.push(e);
+            self.recording.push(e);
             return;
         }
         if e.multi {
@@ -972,7 +972,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let Some((g, key)) = picked else {
                 if c.fetch == NONE {
                     self.keyless += 1;
-                    self.rec.push(e);
+                    self.recording.push(e);
                 } else {
                     self.record_issue(IssueKind::NoUsableKey, child.ty, NONE);
                 }
@@ -980,7 +980,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             };
             e.sg = g;
             e.key = key;
-            let pend = PendingKeySelection {
+            let keys = PendingKeySelection {
                 node: c.node,
                 node_ty: c.ty,
                 o: c.ty,
@@ -993,7 +993,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 hop: false,
                 dirs: (0, 0),
             };
-            e.pend = self.keys_for_escape(pend, c.fetch == NONE);
+            e.parked = self.keys_for_escape(keys, c.fetch == NONE);
             self.escape_at(c, e);
         }
     }
@@ -1047,7 +1047,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         for (o, g, key) in picks {
             let ci = self.chains.add(fid, k, g);
-            let pend = PendingKeySelection {
+            let keys = PendingKeySelection {
                 node: c.node,
                 node_ty: c.ty,
                 o,
@@ -1064,25 +1064,25 @@ impl<'s, 'o> Planner<'s, 'o> {
                 rel: c.path,
                 conds: c.conds,
                 key,
-                pend: self.keys_for_escape(pend, true),
+                parked: self.keys_for_escape(keys, true),
                 at: o,
                 root_obj: if c.path == 0 { NONE } else { c.root_obj },
                 ..Escape::new(o, g, Item::chain(ci))
             };
-            self.rec.push(e);
+            self.recording.push(e);
         }
         true
     }
 
     /// The keys an escape needs at its position. They go in once the selection there is walked,
     /// so written key fields win: the one being walked, or with `park` (in a fragment, or no
-    /// owner picked yet) whichever the escape ends up planned in. Gives `Escape::pend`.
+    /// owner picked yet) whichever the escape ends up planned in. Gives `Escape::parked`.
     fn keys_for_escape(&mut self, keys: PendingKeySelection, park: bool) -> u32 {
         if park {
-            self.pends.push(keys);
-            self.pends.len() as u32 - 1
+            self.parked_keys.push(keys);
+            self.parked_keys.len() as u32 - 1
         } else {
-            self.pending.push(keys);
+            self.pending_keys.push(keys);
             NONE
         }
     }
@@ -1168,7 +1168,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let pfd = e
                 .field
                 .written()
-                .filter(|_| e.pend != NONE)
+                .filter(|_| e.parked != NONE)
                 .and_then(|f| s.field(e.ty, self.op.fields[f as usize].name));
             let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
                 vec![child.sg]
@@ -1192,7 +1192,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 self.keyed_after(e, k, child, ef, node);
                 continue;
             };
-            let p = self.pends[e.pend as usize];
+            let p = self.parked_keys[e.parked as usize];
             self.add_keys(PendingKeySelection {
                 key_type: e.ty,
                 key,
@@ -1215,7 +1215,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     req: false,
                     hop: false,
                     query: false,
-                    pend: NONE,
+                    parked: NONE,
                     multi: false,
                     ..*e
                 },
@@ -1282,7 +1282,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 req: false,
                 hop: false,
                 query: false,
-                pend: NONE,
+                parked: NONE,
                 multi: false,
                 conds: NONE,
                 ..*e
@@ -1314,7 +1314,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let (u, range) = self.unit(child.field, c.sg, child.ty, false);
         self.append_node(n, SelectionKind::Unit(u, child.ty));
         if range.0 != range.1 {
-            self.rec.push(Escape {
+            self.recording.push(Escape {
                 rel: path,
                 ..Escape::list(child.ty, c.sg, range, pfid)
             });
@@ -1530,8 +1530,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             return u;
         }
         let root = self.append_node(NONE, SelectionKind::Root);
-        let mark = self.rec.len();
-        let pmark = self.pending.len();
+        let mark = self.recording.len();
+        let pmark = self.pending_keys.len();
         let c = SelectionContext::new(sg, NONE, root, ty, 0);
         match kind {
             ItemKind::Chain(ci) => self.chain_unit(c, ci),
@@ -1560,7 +1560,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         self.finish_pending(pmark);
         let start = self.escapes.len() as u32;
-        self.escapes.extend(self.rec.drain(mark..));
+        self.escapes.extend(self.recording.drain(mark..));
         let u = (root, (start, self.escapes.len() as u32));
         self.planned.units.insert(key, u);
         u

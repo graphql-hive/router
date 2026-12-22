@@ -860,7 +860,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.plan.fetches[pf as usize].defer != self.plan.fetches[c.fetch as usize].defer {
             self.defer_walk.reader = b;
         }
-        let mark = self.pending.len();
+        let mark = self.pending_keys.len();
         // the owner's field can sit in a piece other places share, or in a unit
         self.defer_walk.wrote_in_piece = true;
         self.defer_below(dc, fid);

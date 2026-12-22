@@ -292,8 +292,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             .unwrap();
         let mut seen = vec![Visit::Field(fd, e.sg)];
         let outer = self.apart_owner;
-        if e.pend != NONE && !e.multi {
-            let p = self.pends[e.pend as usize];
+        if e.parked != NONE && !e.multi {
+            let p = self.parked_keys[e.parked as usize];
             self.req.at = if p.node_ty == p.o {
                 p.node
             } else {
@@ -417,16 +417,16 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// all have: those come from hops below the parent's selection.
     fn below_parent(&mut self, c: SelectionContext, e: &Escape, sel: &KeySel, deps: &mut Vec<u32>) {
         // planned right in a fetch (a deferred root field in the primary's fetch): the keys
-        // wait in `pending`, not `pends`
-        let p = if e.pend != NONE {
-            Some(self.pends[e.pend as usize])
+        // wait in `pending_keys`, not `parked_keys`
+        let p = if e.parked != NONE {
+            Some(self.parked_keys[e.parked as usize])
         } else if e.req {
             let fd = self
                 .s
                 .field(e.ty, self.op.fields[e.field.field_id() as usize].name);
             let fd = fd.unwrap_or(NONE);
             let found = self
-                .pending
+                .pending_keys
                 .iter()
                 .rev()
                 .find(|p| p.req == fd && p.target == e.sg);
@@ -950,8 +950,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     pub(super) fn finish_pending(&mut self, mark: usize) {
-        while self.pending.len() > mark {
-            let p = self.pending.pop().unwrap();
+        while self.pending_keys.len() > mark {
+            let p = self.pending_keys.pop().unwrap();
             self.add_keys(p);
         }
     }

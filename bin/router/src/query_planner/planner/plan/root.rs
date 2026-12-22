@@ -531,7 +531,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             defer,
             ..SelectionContext::new(sg, fetch, node, root_ty, 0)
         };
-        let mark = self.pending.len();
+        let mark = self.pending_keys.len();
         if defer == NONE || !self.defer_below(c, fid) {
             self.walk_field(c, fid);
         }
@@ -825,7 +825,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 );
                 continue;
             };
-            let mut p = self.pends[e.pend as usize];
+            let mut p = self.parked_keys[e.parked as usize];
             p.key = key;
             p.target = g;
             self.add_keys(p);
