@@ -977,22 +977,25 @@ impl<'s, 'o> Planner<'s, 'o> {
         path: u32,
         parent: u32,
     ) -> impl Iterator<Item = u32> + '_ {
-        let plain = self.fetch_memo.get(&(sg, path, parent, 0)).copied();
-        let req = (0..).map_while(move |v| {
-            self.fetch_memo
-                .get(&(sg, path, parent | 1 << 31, v))
-                .copied()
-        });
+        let plain = self.made.plain(sg, path, parent);
+        let req = (0..).map_while(move |v| self.made.entity(sg, path, parent, Nth::new(true, v)));
         plain.into_iter().chain(req)
     }
 
     /// Block `b`'s entity fetches of `sg` at `path`: the plain one, then the ones for
     /// `@requires` fields and hop keys (see `block_fetch`)
     fn block_fetches(&self, b: u32, sg: SubgraphId, path: u32) -> impl Iterator<Item = u32> + '_ {
-        let memo = &self.defer_walk.memo;
-        let plain = memo.get(&(b, sg, path, 0)).copied();
-        let req = (0..).map_while(move |v| memo.get(&(b, sg, path, v << 1 | 1)).copied());
-        plain.into_iter().chain(req)
+        let get = move |nth| {
+            let key = BlockKey {
+                block: b,
+                sg,
+                path,
+                nth,
+            };
+            self.made.blocks.get(&key).copied()
+        };
+        let req = (0..).map_while(move |v| get(Nth::new(true, v)));
+        get(Nth::PLAIN).into_iter().chain(req)
     }
 
     /// `node`, the shared pieces right in it, and the fragments and type conditions in it
@@ -1257,17 +1260,22 @@ impl<'s, 'o> Planner<'s, 'o> {
         // in it, as `entity_fetch_v` does: entities under another branch aren't sent for
         let typed = path;
         let path = self.fetch_path(path);
-        let key = (self.defer_walk.cur, sg, path, v << 1 | req as u32);
+        let key = BlockKey {
+            block: self.defer_walk.cur,
+            sg,
+            path,
+            nth: Nth::new(req, v),
+        };
         let part = |p: u32| match p {
             NONE => NONE,
             p => self.plan.fetches[p as usize].defer,
         };
-        let f = match self.defer_walk.memo.get(&key) {
+        let f = match self.made.blocks.get(&key) {
             // reached from another part's fetch: that one's objects may never come (skipped,
             // or not there yet), so these get a fetch of their own
             Some(&f) if part(self.plan.fetches[f as usize].parent) != part(parent) => {
                 let apart = (key, part(parent));
-                match self.defer_walk.apart.get(&apart) {
+                match self.made.apart.get(&apart) {
                     Some(&f) => {
                         self.widen(f, typed);
                         self.wait_for_parent(f, parent);
@@ -1276,7 +1284,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     None => {
                         let f = self.new_fetch(sg, parent, typed, req);
                         self.plan.fetches[f as usize].defer = self.defer_walk.cur;
-                        self.defer_walk.apart.insert(apart, f);
+                        self.made.apart.insert(apart, f);
                         f
                     }
                 }
@@ -1289,7 +1297,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             None => {
                 let f = self.new_fetch(sg, parent, typed, req);
                 self.plan.fetches[f as usize].defer = self.defer_walk.cur;
-                self.defer_walk.memo.insert(key, f);
+                self.made.blocks.insert(key, f);
                 f
             }
         };
@@ -1308,19 +1316,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 }
 
-/// (block, subgraph, path, parent) of a deferred entity fetch
-type MemoKey = (u32, SubgraphId, u32, u32);
-
 /// The `@defer` walk
 pub(super) struct DeferWalk {
     /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
     pub(super) off: u32,
     /// (inline fragment, enclosing block) -> block
     ids: FxMap<(u32, u32), u32>,
-    /// (block, subgraph, path) -> fetch
-    pub(super) memo: FxMap<MemoKey, u32>,
-    /// (memo key, parent's part) -> fetch: `memo`'s for a parent in another part
-    pub(super) apart: FxMap<(MemoKey, u32), u32>,
     /// block the entity fetches made right now go to (see `defer_fetch`)
     pub(super) cur: u32,
     /// The first root fetch of a root-level `... @defer` block, per subgraph
@@ -1360,8 +1361,6 @@ impl Default for DeferWalk {
         DeferWalk {
             off: NONE,
             ids: FxMap::default(),
-            memo: FxMap::default(),
-            apart: FxMap::default(),
             cur: NONE,
             roots: FxMap::default(),
             later: Vec::new(),

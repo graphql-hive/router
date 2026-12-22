@@ -253,9 +253,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 }
             }
         }
-        self.fetch_memo.retain(|_, f| !dead[*f as usize]);
-        self.defer_walk.memo.retain(|_, f| !dead[*f as usize]);
-        self.defer_walk.apart.retain(|_, f| !dead[*f as usize]);
+        self.made.retain(|f| !dead[f as usize]);
         self.unit_keys.clear();
         self.path_units.clear();
         // place again what went into them, now keyed by typed paths
@@ -332,9 +330,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 *d = id[*d as usize];
             }
         }
-        self.fetch_memo.clear();
-        self.defer_walk.memo.clear();
-        self.defer_walk.apart.clear();
+        self.made = FetchMemos::default();
     }
 
     pub(super) fn new_fetch(&mut self, sg: SubgraphId, parent: u32, path: u32, req: bool) -> u32 {
@@ -443,9 +439,14 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let typed = path;
         let path = self.fetch_path(path);
-        let key = (sg, path, parent | if req { 1 << 31 } else { 0 }, v);
+        let key = FetchKey {
+            sg,
+            path,
+            parent,
+            nth: Nth::new(req, v),
+        };
         let narrow = self.plan.paths.plain[typed as usize] != typed;
-        if let Some(&f) = self.fetch_memo.get(&key) {
+        if let Some(&f) = self.made.entities.get(&key) {
             self.widen(f, typed);
             if narrow {
                 self.replays.narrowed.push(f);
@@ -455,7 +456,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // keyed by the plain path, but while only one branch is in it the type conditions
         // stay: entities under another branch's same field aren't sent for
         let f = self.new_fetch(sg, parent, typed, req);
-        self.fetch_memo.insert(key, f);
+        self.made.entities.insert(key, f);
         if narrow {
             self.replays.narrowed.push(f);
         }
@@ -473,12 +474,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// A root query to `sg` merged in at `path`, below `parent`.
     pub(super) fn query_fetch(&mut self, sg: SubgraphId, path: u32, parent: u32) -> u32 {
         let path = self.fetch_path(path);
-        if let Some(&f) = self.query_memo.get(&(sg, path, parent)) {
+        if let Some(&f) = self.made.queries.get(&(sg, path, parent)) {
             return f;
         }
         let f = self.new_fetch(sg, parent, path, false);
         self.plan.fetches[f as usize].is_nested_query = true;
-        self.query_memo.insert((sg, path, parent), f);
+        self.made.queries.insert((sg, path, parent), f);
         f
     }
 
@@ -1209,6 +1210,80 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         }
         false
+    }
+}
+
+/// The fetches made so far, by where they are: asked for again, it's the same fetch
+#[derive(Default)]
+pub(super) struct FetchMemos {
+    entities: FxMap<FetchKey, u32>,
+    /// (subgraph, path, parent) of a root query merged in below the root
+    queries: FxMap<(SubgraphId, u32, u32), u32>,
+    /// the entity fetches of `@defer` blocks
+    pub(super) blocks: FxMap<BlockKey, u32>,
+    /// `blocks`' for a parent in another part: (key, the parent's part)
+    pub(super) apart: FxMap<(BlockKey, u32), u32>,
+}
+
+/// An entity fetch outside any `@defer` block
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FetchKey {
+    sg: SubgraphId,
+    path: u32,
+    parent: u32,
+    nth: Nth,
+}
+
+/// An entity fetch of a `@defer` block, whichever fetch it's below
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BlockKey {
+    pub(super) block: u32,
+    pub(super) sg: SubgraphId,
+    pub(super) path: u32,
+    pub(super) nth: Nth,
+}
+
+/// Which of a subgraph's entity fetches at one place: the plain one, or one of those for fields
+/// with `@requires` or a key other subgraphs give (see `requires_fetch`)
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Nth(u32);
+
+impl Nth {
+    pub(super) const PLAIN: Self = Nth(0);
+
+    /// `v`: which one of those with `req`, 0 without
+    pub(super) fn new(req: bool, v: u32) -> Self {
+        debug_assert!(req || v == 0);
+        if req {
+            Nth(v + 1)
+        } else {
+            Self::PLAIN
+        }
+    }
+}
+
+impl FetchMemos {
+    /// The entity fetch of `sg` at `path` below `parent`, the one without `@requires`
+    pub(super) fn plain(&self, sg: SubgraphId, path: u32, parent: u32) -> Option<u32> {
+        self.entity(sg, path, parent, Nth::PLAIN)
+    }
+
+    pub(super) fn entity(&self, sg: SubgraphId, path: u32, parent: u32, nth: Nth) -> Option<u32> {
+        let key = FetchKey {
+            sg,
+            path,
+            parent,
+            nth,
+        };
+        self.entities.get(&key).copied()
+    }
+
+    /// Forgets the fetches `keep` is false for
+    fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+        self.entities.retain(|_, f| keep(*f));
+        self.queries.retain(|_, f| keep(*f));
+        self.blocks.retain(|_, f| keep(*f));
+        self.apart.retain(|_, f| keep(*f));
     }
 }
 

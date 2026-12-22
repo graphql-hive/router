@@ -23,6 +23,7 @@ mod walk;
 use self::context::{ContextReads, ContextSet};
 use self::defer::DeferWalk;
 use self::escape::{Chains, DeepPass, UnitKey};
+use self::fetches::{BlockKey, FetchMemos, Nth};
 use self::requires::ReqSite;
 use self::root::{DeferredRoot, MutationKey, RootSeq};
 use self::select::Found;
@@ -1396,7 +1397,6 @@ struct Planner<'s, 'o> {
     unit_top: u32,
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
-    query_memo: FxMap<(SubgraphId, u32, u32), u32>,
     unit_memo: FxMap<UnitKey, (u32, (u32, u32))>,
     chains: Chains,
     /// (escape, conditions above it) -> its copy under them, or for a list the conditions
@@ -1423,8 +1423,7 @@ struct Planner<'s, 'o> {
     branch_memo: FxMap<u32, bool>,
     provs: Vec<&'s KeySel>,
     prov_ids: FxMap<usize, u32>,
-    /// (subgraph, path, parent with bit 31 for requires fetches, variant)
-    fetch_memo: FxMap<(SubgraphId, u32, u32, u32), u32>,
+    made: FetchMemos,
     root_memo: FxMap<SubgraphId, u32>,
     /// Subgraphs a root field can only come from: a root field with a choice goes to one
     root_need: Vec<SubgraphId>,
@@ -1586,8 +1585,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             piece_memo: FxMap::default(),
             same_spread: FxSet::default(),
             spread_only: Vec::new(),
-            fetch_memo: FxMap::default(),
-            query_memo: FxMap::default(),
+            made: FetchMemos::default(),
             root_memo: FxMap::default(),
             root_need: Vec::new(),
             possible: FxMap::default(),
