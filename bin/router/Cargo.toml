@@ -79,6 +79,11 @@ name = "connector_benches"
 harness = false
 
 [[bench]]
+name = "connector_mapping_benches"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "demand_control_benches"
 harness = false
 

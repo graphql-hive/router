@@ -39,3 +39,49 @@ pub(crate) trait SelectionExt {
     /// `__typename`, so callers must still project it onto the requested fields.
     fn prune(&self, fields: &FieldSet) -> Self;
 }
+
+/// The mapping runtime for `benches/connector_mapping_benches.rs`, which can't see crate internals.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod bench {
+    use std::hint::black_box;
+
+    use sonic_rs::Value;
+
+    use super::{At, Documents, Selection, SelectionExt};
+    use hive_federation_composition::connectors::ConnectVersion::V0_4;
+
+    pub struct Variables(super::Variables<'static, 'static>);
+
+    impl Variables {
+        /// Leaks the values, which live as long as the benchmark anyway.
+        pub fn new<const N: usize>(values: [(&'static str, Value); N]) -> Self {
+            let mut variables = super::Variables::new(Box::leak(Box::default()));
+            for (name, value) in values {
+                variables.insert(name, At::Doc(Box::leak(Box::new(value))));
+            }
+            Self(variables)
+        }
+    }
+
+    pub struct Mapping(Selection);
+
+    impl Mapping {
+        pub fn parse(text: &str) -> Self {
+            Self(Selection::parse(text, V0_4).unwrap_or_else(|err| panic!("{text}: {err}")))
+        }
+
+        /// Evaluates the mapping and drops the output. Returns whether there was any.
+        pub fn apply(
+            &self,
+            input: &Value,
+            variables: &Variables,
+            problems: &mut usize,
+        ) -> Result<bool, &'static str> {
+            let documents = Documents::new();
+            let variables = variables.0.overlay(&documents);
+            let output = self.0.apply(At::Doc(input), &variables, problems)?;
+            Ok(black_box(output).is_some())
+        }
+    }
+}
