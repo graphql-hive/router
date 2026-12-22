@@ -11,8 +11,8 @@ use sonic_rs::Value as Json;
 
 use super::doc::{Def, Doc, Op, OpKind, Range, Sel, Ty, Value};
 use super::lex::{Lex, Tk};
-use crate::pipeline::validation::fast::fmt::vars_in;
 use crate::query_planner::state::supergraph_state::SupergraphState;
+use graphql_tools::validation::fmt::vars_in;
 
 /// A hard-coded argument value turned into a variable
 #[derive(Debug, Clone)]

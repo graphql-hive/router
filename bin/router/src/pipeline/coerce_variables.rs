@@ -52,7 +52,7 @@ mod tests {
     use super::*;
     use crate::executor::introspection::schema::SchemaMetadata;
     use crate::executor::variables::VariableDefinition;
-    use crate::pipeline::validation::fast;
+    use graphql_tools::validation;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -86,7 +86,7 @@ mod tests {
     fn coerce(query: &str, variables: &str) -> Result<(), ClientPipelineError> {
         let metadata = SchemaMetadata::default();
         let options = ValidationOptions::default();
-        let doc = fast::parse(query).unwrap();
+        let doc = validation::parse(query).unwrap();
         let definitions =
             Arc::new(VariableDefinition::of_doc(&doc, None, &metadata, options).into());
         let mut variables = sonic_rs::from_str(variables).unwrap();

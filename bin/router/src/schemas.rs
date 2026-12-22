@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
-use crate::pipeline::validation::fast::Schema as ValidationSchema;
 use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::PlannerSchemas;
+use graphql_tools::validation::Schema as ValidationSchema;
 
 #[derive(Default)]
 pub struct SchemaOptions {
@@ -23,7 +23,7 @@ pub struct Schemas<'s> {
     pub consumer_schema: ConsumerSchema<'s>,
     pub metadata: SchemaMetadata<'s>,
     pub planner: PlannerSchemas<'s>,
-    pub fast_validation: ValidationSchema<'s>,
+    pub validation_schema: ValidationSchema<'s>,
 }
 
 impl<'s> Schemas<'s> {
@@ -43,13 +43,13 @@ impl<'s> Schemas<'s> {
         };
         let planner =
             PlannerSchemas::new(text)?.with_abstract_type_folding(options.abstract_type_folding);
-        let fast_validation = ValidationSchema::new(consumer_schema.sdl());
+        let validation_schema = ValidationSchema::new(consumer_schema.sdl());
         Ok(Schemas {
             supergraph_state,
             consumer_schema,
             metadata,
             planner,
-            fast_validation,
+            validation_schema,
         })
     }
 }

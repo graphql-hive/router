@@ -10,13 +10,13 @@ use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata}
 use crate::executor::variables::{
     CoercedVariables, ValidationOptions, VariableCoercionError, VariableDefinition,
 };
-use crate::pipeline::validation::fast;
 use crate::query_planner::consumer_schema::ConsumerSchema;
+use graphql_tools::validation;
 
 struct TestSchema {
     metadata: SchemaMetadata<'static>,
     /// the consumer schema as the router's validator reads it
-    validation_schema: fast::Schema<'static>,
+    validation_schema: validation::Schema<'static>,
 }
 
 static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
@@ -28,7 +28,7 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
     let metadata = consumer_schema.schema_metadata();
     // leaked once for the whole test run, the schema borrows its names from the text
     let sdl: &'static str = consumer_schema.sdl().to_string().leak();
-    let validation_schema = fast::Schema::new(&crate::sdl::parse(sdl).unwrap());
+    let validation_schema = validation::Schema::new(&crate::sdl::parse(sdl).unwrap());
 
     TestSchema {
         metadata,
@@ -55,7 +55,7 @@ pub(super) fn coerce_with_options(
     variables: &str,
     options: ValidationOptions,
 ) -> Outcome {
-    let doc = fast::parse(operation)
+    let doc = validation::parse(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
     let definitions =
         Arc::new(VariableDefinition::of_doc(&doc, None, &SCHEMA.metadata, options).into());
@@ -156,9 +156,13 @@ pub(super) fn assert_rejected(operation: &str, variables: &str, expected: &str) 
 /// (an error code, e.g. `ValuesOfCorrectType`).
 #[track_caller]
 pub(super) fn assert_rejected_by_validation(operation: &str, rule: &str) {
-    let doc = fast::parse(operation)
+    let doc = validation::parse(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
-    let errors = fast::validate(&SCHEMA.validation_schema, &doc, &fast::Options::default());
+    let errors = validation::validate(
+        &SCHEMA.validation_schema,
+        &doc,
+        &validation::Options::default(),
+    );
     assert!(
         errors.iter().any(|error| error.code == rule),
         "expected a {rule} validation error\noperation: {operation}\nerrors: {errors:#?}"

@@ -24,13 +24,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use graphql_tools::validation;
 use hive_router::executor::execution::plan::OperationRun;
 use hive_router::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use hive_router::executor::program::ExecutionProgram;
 use hive_router::executor::variables::{
     CoercedVariables, ValidationOptions, VariableDefinition, VariableDefinitions,
 };
-use hive_router::pipeline::validation::fast;
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::planner::{op, plan, print, schema};
 use sonic_rs::Value;
@@ -387,7 +387,7 @@ fn decode(raw: Option<&[u8]>) -> HashMap<String, Value> {
 }
 
 fn prepare(workload: &Workload, s: &schema::Schema, metadata: &SchemaMetadata) -> Prepared {
-    let doc = fast::parse(&workload.query).unwrap();
+    let doc = validation::parse(&workload.query).unwrap();
     let definitions = Arc::new(
         VariableDefinition::of_doc(&doc, None, metadata, ValidationOptions::default()).into(),
     );
@@ -524,7 +524,7 @@ fn event_benchmark(c: &mut Criterion) {
     let o = op::parse(SUBSCRIPTION, &s).unwrap();
     let p = plan::plan(&s, &o);
     let program = hive_router::executor::program::build(&s, &p, &print::requests(&p));
-    let doc = fast::parse(SUBSCRIPTION).unwrap();
+    let doc = validation::parse(SUBSCRIPTION).unwrap();
     let definitions = Arc::new(
         VariableDefinition::of_doc(&doc, None, &metadata, ValidationOptions::default()).into(),
     );

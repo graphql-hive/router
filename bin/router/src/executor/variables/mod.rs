@@ -1,7 +1,7 @@
 use std::fmt;
 
-use crate::pipeline::validation::fast::doc::{Doc, Ty, Value as DocValue};
 use crate::query_planner::state::supergraph_state::TypeNode;
+use graphql_tools::doc::{Doc, Ty, Value as DocValue};
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};

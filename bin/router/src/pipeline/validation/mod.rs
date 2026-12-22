@@ -17,7 +17,7 @@ use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
-pub use graphql_tools::validation as fast;
+use graphql_tools::validation;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -117,7 +117,7 @@ pub async fn validate_operation_with_cache(
                     .validate_cache
                     .entry(cache_key)
                     .or_insert_with(async {
-                        Arc::new(fast_validation(supergraph, app_state, doc))
+                        Arc::new(validate_document(supergraph, app_state, doc))
                     })
                     .await
                     .into_value_with_hit_miss(|r| match r {
@@ -198,7 +198,7 @@ pub async fn validate_operation_with_cache(
 
         // a plugin can stand in for the validation, but not for what the walks after it need
         if errors.is_empty() && (overridden || had_end_callbacks) {
-            if let Err(why) = fast::walkable(doc) {
+            if let Err(why) = validation::walkable(doc) {
                 let e = why.error();
                 errors = Arc::new(vec![ValidationError {
                     locations: Vec::new(),
@@ -223,30 +223,27 @@ pub async fn validate_operation_with_cache(
 
 /// Validates `doc` against the supergraph's validation schema with the configured limits.
 /// The errors are the ones graphql-tools gives, in the router's error type.
-fn fast_validation(
+fn validate_document(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
-    doc: &crate::pipeline::validation::fast::doc::Doc,
+    doc: &graphql_tools::doc::Doc,
 ) -> Vec<ValidationError> {
-    let schema = &supergraph.snapshot.schemas().fast_validation;
+    let schema = &supergraph.snapshot.schemas().validation_schema;
     let config = app_state.router_config;
     let limits = &config.limits;
-    let options = crate::pipeline::validation::fast::Options {
+    let options = validation::Options {
         disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
-        max_depth: limits
-            .max_depth
-            .as_ref()
-            .map(|c| crate::pipeline::validation::fast::MaxDepth {
-                n: c.n,
-                ignore_introspection: c.ignore_introspection,
-                flatten_fragments: c.flatten_fragments,
-            }),
+        max_depth: limits.max_depth.as_ref().map(|c| validation::MaxDepth {
+            n: c.n,
+            ignore_introspection: c.ignore_introspection,
+            flatten_fragments: c.flatten_fragments,
+        }),
         max_directives: limits.max_directives.as_ref().map(|c| c.n),
         defer: config.defer.enabled,
         max_defers: limits.max_defers.as_ref().map(|c| c.n),
         max_aliases: limits.max_aliases.as_ref().map(|c| c.n),
     };
-    crate::pipeline::validation::fast::validate(schema, doc, &options)
+    validation::validate(schema, doc, &options)
         .into_iter()
         .map(|e| ValidationError {
             locations: e
