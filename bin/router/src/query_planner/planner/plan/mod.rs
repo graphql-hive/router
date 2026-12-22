@@ -1904,7 +1904,7 @@ pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut lx = Lex::new(text);
     let mut out = Vec::new();
     while lx.tk != Tk::Eof {
-        if lx.tk != Tk::P(b'@') {
+        if lx.tk != Tk::Punct(b'@') {
             lx.bump();
             continue;
         }
@@ -1912,7 +1912,7 @@ pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
         lx.bump();
         let cond = lx.is("include") || lx.is("skip");
         lx.bump();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             lx.skip_group();
         }
         if cond {

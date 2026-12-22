@@ -257,7 +257,7 @@ fn conds_of(text: &str) -> Option<Vec<(bool, Value<'_>)>> {
 pub(crate) fn parse_dir(text: &str) -> Option<(bool, Value<'_>)> {
     use graphql_tools::lex::{Lex, Tk};
     let mut lx = Lex::new(text);
-    if lx.tk != Tk::P(b'@') {
+    if lx.tk != Tk::Punct(b'@') {
         return None;
     }
     lx.bump();
@@ -266,20 +266,20 @@ pub(crate) fn parse_dir(text: &str) -> Option<(bool, Value<'_>)> {
         return None;
     }
     lx.bump();
-    if lx.tk != Tk::P(b'(') {
+    if lx.tk != Tk::Punct(b'(') {
         return None;
     }
     lx.bump();
     while lx.tk == Tk::Name {
         let arg = lx.is("if");
         lx.bump();
-        if lx.tk != Tk::P(b':') {
+        if lx.tk != Tk::Punct(b':') {
             return None;
         }
         lx.bump();
         if arg {
             return match lx.tk {
-                Tk::P(b'$') => {
+                Tk::Punct(b'$') => {
                     lx.bump();
                     (lx.tk == Tk::Name).then(|| (include, Value::Var(lx.text())))
                 }

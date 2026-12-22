@@ -466,9 +466,9 @@ fn push_entries(out: &mut String, inner: &str, entries: &mut Vec<(usize, usize)>
     let (mut depth, mut prev) = (0u32, 0);
     while lx.tk != Tk::Eof {
         match lx.tk {
-            Tk::P(b'(' | b'[' | b'{') => depth += 1,
-            Tk::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-            Tk::P(b':') if depth == 0 => entries.push((prev, inner.len())),
+            Tk::Punct(b'(' | b'[' | b'{') => depth += 1,
+            Tk::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            Tk::Punct(b':') if depth == 0 => entries.push((prev, inner.len())),
             _ => {}
         }
         prev = lx.start;
@@ -499,7 +499,7 @@ fn push_value(out: &mut String, text: &str, entries: &mut Vec<(usize, usize)>) {
     let mut lx = Lex::new(text);
     let mut last = Gap::Punct;
     while lx.tk != Tk::Eof {
-        if lx.tk != Tk::P(b'{') {
+        if lx.tk != Tk::Punct(b'{') {
             push_token(out, &text[lx.start..lx.end], lx.tk, &mut last);
             lx.bump();
             continue;
@@ -508,8 +508,8 @@ fn push_value(out: &mut String, text: &str, entries: &mut Vec<(usize, usize)>) {
         let mut depth = 0u32;
         loop {
             match lx.tk {
-                Tk::P(b'(' | b'[' | b'{') => depth += 1,
-                Tk::P(b')' | b']' | b'}') => depth -= 1,
+                Tk::Punct(b'(' | b'[' | b'{') => depth += 1,
+                Tk::Punct(b')' | b']' | b'}') => depth -= 1,
                 Tk::Eof => return,
                 _ => {}
             }
@@ -538,16 +538,16 @@ enum Gap {
 fn push_tokens(out: &mut String, text: &str, last: &mut Gap) {
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {
-        if lx.tk == Tk::P(b'@') {
+        if lx.tk == Tk::Punct(b'@') {
             lx.bump();
             if !plan_dir(&lx) {
                 lx.bump();
-                if lx.tk == Tk::P(b'(') {
+                if lx.tk == Tk::Punct(b'(') {
                     lx.skip_group();
                 }
                 continue;
             }
-            push_token(out, "@", Tk::P(b'@'), last);
+            push_token(out, "@", Tk::Punct(b'@'), last);
         }
         push_token(out, &text[lx.start..lx.end], lx.tk, last);
         lx.bump();
@@ -615,7 +615,7 @@ fn plan_dirs(src: &str, dirs: Span) -> Span {
     let mut lx = Lex::new(text);
     let mut kept: Option<(usize, usize)> = None;
     while lx.tk != Tk::Eof {
-        if lx.tk != Tk::P(b'@') {
+        if lx.tk != Tk::Punct(b'@') {
             lx.bump();
             continue;
         }
@@ -623,7 +623,7 @@ fn plan_dirs(src: &str, dirs: Span) -> Span {
         lx.bump();
         let plan = plan_dir(&lx);
         lx.bump();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             lx.skip_group();
         }
         let always = || {

@@ -73,7 +73,8 @@ pub enum Tk {
     Name,
     Str,
     Num,
-    P(u8),
+    /// Any other character, by its first byte
+    Punct(u8),
     Spread,
     Eof,
 }
@@ -188,11 +189,11 @@ impl<'a> Lex<'a> {
                     .next()
                     .map_or(1, char::len_utf8);
                 self.pos += len;
-                Tk::P(c)
+                Tk::Punct(c)
             }
             _ => {
                 self.pos += 1;
-                Tk::P(c)
+                Tk::Punct(c)
             }
         };
         self.end = self.pos;
@@ -222,7 +223,7 @@ impl<'a> Lex<'a> {
     }
 
     pub fn expect(&mut self, p: u8) -> Result<(), String> {
-        if self.tk != Tk::P(p) {
+        if self.tk != Tk::Punct(p) {
             return Err(self.err(&format!("expected '{}'", p as char)));
         }
         self.bump();
@@ -249,7 +250,7 @@ impl<'a> Lex<'a> {
         match self.tk {
             Tk::Eof => "the end of the document".into(),
             Tk::Str => "a string".into(),
-            Tk::Name | Tk::Num | Tk::Spread | Tk::P(_) => {
+            Tk::Name | Tk::Num | Tk::Spread | Tk::Punct(_) => {
                 format!("`{}`", &self.src[self.start..self.end])
             }
         }
@@ -264,8 +265,8 @@ impl<'a> Lex<'a> {
         let mut depth = 0i32;
         loop {
             match self.tk {
-                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
-                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
+                Tk::Punct(b'(') | Tk::Punct(b'[') | Tk::Punct(b'{') => depth += 1,
+                Tk::Punct(b')') | Tk::Punct(b']') | Tk::Punct(b'}') => depth -= 1,
                 Tk::Eof => return,
                 _ => {}
             }

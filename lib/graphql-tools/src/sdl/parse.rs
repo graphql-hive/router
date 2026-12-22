@@ -31,7 +31,7 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn eat(&mut self, c: u8) -> bool {
-        if self.lexer.tk != Tk::P(c) {
+        if self.lexer.tk != Tk::Punct(c) {
             return false;
         }
         self.lexer.bump();

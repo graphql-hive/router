@@ -308,9 +308,9 @@ fn value_spans(src: &str, (start, end): Range) -> Vec<(usize, usize)> {
         lx.bump();
         let from = at + lx.start;
         match lx.tk {
-            Tk::P(b'[') | Tk::P(b'{') => lx.skip_group(),
+            Tk::Punct(b'[') | Tk::Punct(b'{') => lx.skip_group(),
             // `$ x` is legal
-            Tk::P(b'$') => {
+            Tk::Punct(b'$') => {
                 lx.bump();
                 lx.bump();
             }
@@ -334,19 +334,19 @@ fn header(doc: &Doc<'_>, op: &Op<'_>, definitions: &str) -> Option<(usize, usize
     if lx.tk == Tk::Name {
         lx.bump();
     }
-    if lx.tk != Tk::P(b'(') {
+    if lx.tk != Tk::Punct(b'(') {
         let end = at + lx.prev_end();
         return Some((end, end, format!("({definitions})")));
     }
     let mut depth = 0;
     loop {
         match lx.tk {
-            Tk::P(b'(') => depth += 1,
-            Tk::P(b')') if depth == 1 => {
+            Tk::Punct(b'(') => depth += 1,
+            Tk::Punct(b')') if depth == 1 => {
                 let close = at + lx.start;
                 return Some((close, close, format!(", {definitions}")));
             }
-            Tk::P(b')') => depth -= 1,
+            Tk::Punct(b')') => depth -= 1,
             Tk::Eof => return None,
             _ => {}
         }

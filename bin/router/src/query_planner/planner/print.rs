@@ -314,7 +314,7 @@ pub(crate) fn has_defer(text: &str) -> bool {
     }
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {
-        let at = lx.tk == Tk::P(b'@');
+        let at = lx.tk == Tk::Punct(b'@');
         lx.bump();
         if at && lx.is("defer") {
             return true;
@@ -329,14 +329,14 @@ pub(crate) fn has_defer(text: &str) -> bool {
 pub(crate) fn no_defer(text: &str) -> String {
     let mut out = String::new();
     let mut lx = Lex::new(text);
-    while lx.tk == Tk::P(b'@') {
+    while lx.tk == Tk::Punct(b'@') {
         let start = lx.start;
         lx.bump();
         let name = lx.text();
         lx.bump();
         // `@ name` is legal: the name ends where its token does
         let mut end = lx.prev_end();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             end = lx.group_span().1 as usize;
         }
         if name != "defer" {
@@ -1476,14 +1476,14 @@ pub fn count_fields(text: &str) -> usize {
         let (tk, t) = (lx.tk, lx.text());
         lx.bump();
         match tk {
-            Tk::P(b'(') => paren += 1,
-            Tk::P(b')') => paren -= 1,
-            Tk::P(b'{') if paren == 0 => brace += 1,
-            Tk::P(b'}') if paren == 0 => brace -= 1,
+            Tk::Punct(b'(') => paren += 1,
+            Tk::Punct(b')') => paren -= 1,
+            Tk::Punct(b'{') if paren == 0 => brace += 1,
+            Tk::Punct(b'}') if paren == 0 => brace -= 1,
             Tk::Name if paren == 0 && brace > 0 => {
                 let after_spread = prev == Tk::Spread || (prev == Tk::Name && prev_text == "on");
-                let directive = prev == Tk::P(b'@');
-                if !after_spread && !directive && lx.tk != Tk::P(b':') {
+                let directive = prev == Tk::Punct(b'@');
+                if !after_spread && !directive && lx.tk != Tk::Punct(b':') {
                     count += 1;
                 }
             }

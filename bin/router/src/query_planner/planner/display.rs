@@ -380,8 +380,8 @@ fn body_at(text: &str) -> Option<usize> {
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {
         match lx.tk {
-            Tk::P(b'(') => lx.skip_group(),
-            Tk::P(b'{') => return Some(lx.start),
+            Tk::Punct(b'(') => lx.skip_group(),
+            Tk::Punct(b'{') => return Some(lx.start),
             _ => lx.bump(),
         }
     }
@@ -396,15 +396,15 @@ fn entities_at(text: &str, alias: Option<usize>) -> Option<usize> {
     let mut i = 0;
     while lx.tk == Tk::Name {
         lx.bump();
-        if lx.tk == Tk::P(b':') {
+        if lx.tk == Tk::Punct(b':') {
             lx.bump();
             lx.bump();
         }
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             lx.skip_group();
         }
         if alias.is_none_or(|a| a == i) {
-            return (lx.tk == Tk::P(b'{')).then_some(body + lx.start);
+            return (lx.tk == Tk::Punct(b'{')).then_some(body + lx.start);
         }
         skip_set(&mut lx);
         i += 1;
@@ -418,17 +418,17 @@ fn for_var_defs<'t>(text: &'t str, mut f: impl FnMut(&'t str, usize)) {
     while lx.tk == Tk::Name {
         lx.bump();
     }
-    if lx.tk != Tk::P(b'(') {
+    if lx.tk != Tk::Punct(b'(') {
         return;
     }
     lx.bump();
-    while lx.tk == Tk::P(b'$') {
+    while lx.tk == Tk::Punct(b'$') {
         let at = lx.start;
         lx.bump();
         f(lx.text(), at);
         // past the type and default, to the next `$`
-        while !matches!(lx.tk, Tk::P(b'$') | Tk::P(b')') | Tk::Eof) {
-            if matches!(lx.tk, Tk::P(b'{') | Tk::P(b'[')) {
+        while !matches!(lx.tk, Tk::Punct(b'$') | Tk::Punct(b')') | Tk::Eof) {
+            if matches!(lx.tk, Tk::Punct(b'{') | Tk::Punct(b'[')) {
                 lx.skip_group();
             } else {
                 lx.bump();
@@ -454,11 +454,14 @@ fn write_decl(out: &mut String, text: &str, at: usize) {
     let _ = write!(out, "${}: ", lx.text());
     lx.bump();
     lx.bump(); // ':'
-    while matches!(lx.tk, Tk::Name | Tk::P(b'[') | Tk::P(b']') | Tk::P(b'!')) {
+    while matches!(
+        lx.tk,
+        Tk::Name | Tk::Punct(b'[') | Tk::Punct(b']') | Tk::Punct(b'!')
+    ) {
         out.push_str(lx.text());
         lx.bump();
     }
-    if lx.tk == Tk::P(b'=') {
+    if lx.tk == Tk::Punct(b'=') {
         lx.bump();
         out.push_str(" = ");
         value(out, &mut lx);
@@ -470,7 +473,7 @@ fn fragments(out: &mut String, text: &str, ind: &str) {
     let mut lx = Lex::new(text);
     while lx.tk != Tk::Eof {
         if !lx.is("fragment") {
-            if matches!(lx.tk, Tk::P(b'{') | Tk::P(b'(')) {
+            if matches!(lx.tk, Tk::Punct(b'{') | Tk::Punct(b'(')) {
                 lx.skip_group();
             } else {
                 lx.bump();
@@ -535,7 +538,7 @@ fn sel(out: &mut String, src: &str, at: usize, braces: bool, ind: &str, lead: &[
 fn children(out: &mut String, src: &str, at: usize, ind: &str, depth: usize) {
     let mut lx = lex_at(src, at);
     lx.bump(); // '{'
-    while lx.tk != Tk::P(b'}') && lx.tk != Tk::Eof {
+    while lx.tk != Tk::Punct(b'}') && lx.tk != Tk::Eof {
         let c = at + lx.start;
         skip_item(&mut lx);
         item_lines(out, src, c, ind, depth);
@@ -558,7 +561,7 @@ fn item_lines(out: &mut String, src: &str, at: usize, ind: &str, depth: usize) {
     out.truncate(line);
     let mut lx = lex_at(src, at);
     head(out, &mut lx);
-    if lx.tk != Tk::P(b'{') {
+    if lx.tk != Tk::Punct(b'{') {
         out.push('\n');
         return;
     }
@@ -579,7 +582,7 @@ fn set_one(out: &mut String, lx: &mut Lex) {
 fn inner_one(out: &mut String, lx: &mut Lex) {
     lx.bump(); // '{'
     let mut first = true;
-    while lx.tk != Tk::P(b'}') && lx.tk != Tk::Eof {
+    while lx.tk != Tk::Punct(b'}') && lx.tk != Tk::Eof {
         if !first {
             out.push(' ');
         }
@@ -591,7 +594,7 @@ fn inner_one(out: &mut String, lx: &mut Lex) {
 
 fn item_one(out: &mut String, lx: &mut Lex) {
     head(out, lx);
-    if lx.tk == Tk::P(b'{') {
+    if lx.tk == Tk::Punct(b'{') {
         out.push(' ');
         set_one(out, lx);
     }
@@ -609,26 +612,26 @@ fn skip_item(lx: &mut Lex) {
         }
     } else if lx.tk == Tk::Name {
         lx.bump();
-        if lx.tk == Tk::P(b':') {
+        if lx.tk == Tk::Punct(b':') {
             lx.bump();
             lx.bump();
         }
     }
-    while lx.tk == Tk::P(b'(') || lx.tk == Tk::P(b'@') {
-        if lx.tk == Tk::P(b'@') {
+    while lx.tk == Tk::Punct(b'(') || lx.tk == Tk::Punct(b'@') {
+        if lx.tk == Tk::Punct(b'@') {
             lx.bump();
             lx.bump();
         } else {
             lx.skip_group();
         }
     }
-    if lx.tk == Tk::P(b'{') {
+    if lx.tk == Tk::Punct(b'{') {
         lx.skip_group();
     }
 }
 
 fn skip_set(lx: &mut Lex) {
-    if lx.tk == Tk::P(b'{') {
+    if lx.tk == Tk::Punct(b'{') {
         lx.skip_group();
     }
 }
@@ -652,22 +655,22 @@ fn head(out: &mut String, lx: &mut Lex) {
     } else {
         out.push_str(lx.text());
         lx.bump();
-        if lx.tk == Tk::P(b':') {
+        if lx.tk == Tk::Punct(b':') {
             lx.bump();
             out.push_str(": ");
             out.push_str(lx.text());
             lx.bump();
         }
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             args(out, lx);
         }
     }
-    while lx.tk == Tk::P(b'@') {
+    while lx.tk == Tk::Punct(b'@') {
         lx.bump();
         out.push_str(" @");
         out.push_str(lx.text());
         lx.bump();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             args(out, lx);
         }
     }
@@ -684,7 +687,7 @@ fn args(out: &mut String, lx: &mut Lex) {
 /// `a: 1, b: 2` up to and past `close`.
 fn pairs(out: &mut String, lx: &mut Lex, close: u8) {
     let mut first = true;
-    while lx.tk != Tk::P(close) && lx.tk != Tk::Eof {
+    while lx.tk != Tk::Punct(close) && lx.tk != Tk::Eof {
         if !first {
             out.push_str(", ");
         }
@@ -700,17 +703,17 @@ fn pairs(out: &mut String, lx: &mut Lex, close: u8) {
 
 fn value(out: &mut String, lx: &mut Lex) {
     match lx.tk {
-        Tk::P(b'$') => {
+        Tk::Punct(b'$') => {
             lx.bump();
             out.push('$');
             out.push_str(lx.text());
             lx.bump();
         }
-        Tk::P(b'[') => {
+        Tk::Punct(b'[') => {
             lx.bump();
             out.push('[');
             let mut first = true;
-            while lx.tk != Tk::P(b']') && lx.tk != Tk::Eof {
+            while lx.tk != Tk::Punct(b']') && lx.tk != Tk::Eof {
                 if !first {
                     out.push_str(", ");
                 }
@@ -720,7 +723,7 @@ fn value(out: &mut String, lx: &mut Lex) {
             lx.bump();
             out.push(']');
         }
-        Tk::P(b'{') => {
+        Tk::Punct(b'{') => {
             lx.bump();
             out.push('{');
             pairs(out, lx, b'}');

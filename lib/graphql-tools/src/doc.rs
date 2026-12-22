@@ -405,7 +405,7 @@ impl<'a> Parser<'a> {
     }
 
     fn definition(&mut self) -> Result<(), String> {
-        if self.lexer.tk == Tk::P(b'{') {
+        if self.lexer.tk == Tk::Punct(b'{') {
             let pos = self.at();
             let set = self.selection_set()?;
             self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
@@ -477,7 +477,7 @@ impl<'a> Parser<'a> {
 
     fn var_defs(&mut self) -> Result<Range, String> {
         let start = self.doc.vars.len() as u32;
-        if self.lexer.tk != Tk::P(b'(') {
+        if self.lexer.tk != Tk::Punct(b'(') {
             return Ok((start, start));
         }
         self.open(b'(')?;
@@ -492,7 +492,7 @@ impl<'a> Parser<'a> {
             let name = self.lexer.name()?;
             self.lexer.expect(b':')?;
             let ty = self.values.ty(&mut self.lexer)?;
-            let default = if self.lexer.tk == Tk::P(b'=') {
+            let default = if self.lexer.tk == Tk::Punct(b'=') {
                 self.lexer.bump();
                 Some(self.values.value(&mut self.lexer, true)?)
             } else {
@@ -505,7 +505,7 @@ impl<'a> Parser<'a> {
                 default,
                 span: (dollar, self.lexer.prev_end() as u32),
             });
-            if self.lexer.tk == Tk::P(b')') {
+            if self.lexer.tk == Tk::Punct(b')') {
                 break;
             }
         }
@@ -521,7 +521,7 @@ impl<'a> Parser<'a> {
     fn directives_spanned(&mut self) -> Result<(Range, Range), String> {
         let start = self.doc.dirs.len() as u32;
         let text_start = self.at();
-        while self.lexer.tk == Tk::P(b'@') {
+        while self.lexer.tk == Tk::Punct(b'@') {
             let pos = self.at();
             self.lexer.bump();
             let name = self.lexer.name()?;
@@ -539,7 +539,7 @@ impl<'a> Parser<'a> {
 
     fn arguments(&mut self) -> Result<Range, String> {
         let start = self.doc.args.len() as u32;
-        if self.lexer.tk != Tk::P(b'(') {
+        if self.lexer.tk != Tk::Punct(b'(') {
             return Ok((start, start));
         }
         self.open(b'(')?;
@@ -548,7 +548,7 @@ impl<'a> Parser<'a> {
             self.lexer.expect(b':')?;
             let value = self.values.value(&mut self.lexer, false)?;
             self.doc.args.push(Arg { name, value });
-            if self.lexer.tk == Tk::P(b')') {
+            if self.lexer.tk == Tk::Punct(b')') {
                 break;
             }
         }
@@ -561,7 +561,7 @@ impl<'a> Parser<'a> {
         let mark = self.stack.len();
         loop {
             self.selection()?;
-            if self.lexer.tk == Tk::P(b'}') {
+            if self.lexer.tk == Tk::Punct(b'}') {
                 break;
             }
         }
@@ -614,7 +614,7 @@ impl<'a> Parser<'a> {
     fn field(&mut self) -> Result<(), String> {
         let pos = self.at();
         let first = self.lexer.name()?;
-        let (alias, name) = if self.lexer.tk == Tk::P(b':') {
+        let (alias, name) = if self.lexer.tk == Tk::Punct(b':') {
             self.lexer.bump();
             (Some(first), self.lexer.name()?)
         } else {
@@ -628,7 +628,7 @@ impl<'a> Parser<'a> {
             (args_start, self.lexer.prev_end() as u32)
         };
         let (dirs, dirs_span) = self.directives_spanned()?;
-        let set = if self.lexer.tk == Tk::P(b'{') {
+        let set = if self.lexer.tk == Tk::Punct(b'{') {
             self.selection_set()?
         } else {
             (0, 0)
@@ -698,7 +698,7 @@ impl ValueReader {
 
     #[inline]
     pub fn ty<'a>(&mut self, lexer: &mut Lex<'a>) -> Result<Ty<'a>, String> {
-        let t = if lexer.tk == Tk::P(b'[') {
+        let t = if lexer.tk == Tk::Punct(b'[') {
             self.open(lexer, b'[')?;
             let t = self.ty(lexer)?;
             self.close(lexer, b']')?;
@@ -706,7 +706,7 @@ impl ValueReader {
         } else {
             Ty::Named(lexer.name()?)
         };
-        if lexer.tk != Tk::P(b'!') {
+        if lexer.tk != Tk::Punct(b'!') {
             return Ok(t);
         }
         lexer.bump();
@@ -737,14 +737,14 @@ impl ValueReader {
                 Ok(v)
             }
             Tk::Str => Ok(Value::Str(self.string(lexer)?)),
-            Tk::P(b'$') if !const_only => {
+            Tk::Punct(b'$') if !const_only => {
                 lexer.bump();
                 Ok(Value::Var(lexer.name()?))
             }
-            Tk::P(b'[') => {
+            Tk::Punct(b'[') => {
                 self.open(lexer, b'[')?;
                 let mut items = Vec::new();
-                while lexer.tk != Tk::P(b']') {
+                while lexer.tk != Tk::Punct(b']') {
                     if lexer.tk == Tk::Eof {
                         return Err(lexer.err("expected ']'"));
                     }
@@ -753,10 +753,10 @@ impl ValueReader {
                 self.close(lexer, b']')?;
                 Ok(Value::List(items))
             }
-            Tk::P(b'{') => {
+            Tk::Punct(b'{') => {
                 self.open(lexer, b'{')?;
                 let mut fields = Vec::new();
-                while lexer.tk != Tk::P(b'}') {
+                while lexer.tk != Tk::Punct(b'}') {
                     let name = lexer.name()?;
                     lexer.expect(b':')?;
                     fields.push((name, self.value(lexer, const_only)?));

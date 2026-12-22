@@ -22,7 +22,7 @@ pub fn minify(text: &str) -> String {
     while lexer.tk != Tk::Eof {
         let token = &text[lexer.start..lexer.end];
         match lexer.tk {
-            Tk::P(_) | Tk::Spread => out.punct(token),
+            Tk::Punct(_) | Tk::Spread => out.punct(token),
             _ => out.word(token),
         }
         lexer.bump();

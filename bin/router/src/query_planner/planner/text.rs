@@ -93,7 +93,7 @@ fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
     let mut dirs = 0;
     let mut found = None;
     while lx.tk != Tk::Eof {
-        if lx.tk != Tk::P(b'@') {
+        if lx.tk != Tk::Punct(b'@') {
             lx.bump();
             continue;
         }
@@ -108,7 +108,7 @@ fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
         if !defer || found.is_some() {
             continue;
         }
-        if lx.tk != Tk::P(b'(') {
+        if lx.tk != Tk::Punct(b'(') {
             found = Some((None, None));
             continue;
         }
@@ -117,7 +117,7 @@ fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
         while lx.tk == Tk::Name {
             let name = lx.text();
             lx.bump();
-            if lx.tk != Tk::P(b':') {
+            if lx.tk != Tk::Punct(b':') {
                 return None;
             }
             lx.bump();
@@ -126,7 +126,7 @@ fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
                     label = Some(graphql_tools::unquote(&text[lx.start..lx.end]).into())
                 }
                 ("if", Tk::Name) if lx.is("false") => return None,
-                ("if", Tk::P(b'$')) => {
+                ("if", Tk::Punct(b'$')) => {
                     lx.bump();
                     var = Some(lx.text());
                 }

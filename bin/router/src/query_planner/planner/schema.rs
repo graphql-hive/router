@@ -310,22 +310,22 @@ struct Dir<'a> {
 
 fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) -> Result<(), String> {
     out.clear();
-    while lx.tk == Tk::P(b'@') {
+    while lx.tk == Tk::Punct(b'@') {
         lx.bump();
         let name = lx.text();
         lx.bump();
         let mut args = DirArgs::default();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             lx.bump();
             while lx.tk == Tk::Name {
                 let an = lx.text();
                 lx.bump();
                 lx.bump(); // ':'
                 let (vt, v, start) = (lx.tk, lx.text(), lx.start);
-                if an == "contextArguments" && lx.tk == Tk::P(b'[') {
+                if an == "contextArguments" && lx.tk == Tk::Punct(b'[') {
                     let (a, b) = lx.group_span();
                     args.ctx_args = Some(&lx.src[a as usize..b as usize]);
-                } else if matches!(lx.tk, Tk::P(b'[') | Tk::P(b'{')) {
+                } else if matches!(lx.tk, Tk::Punct(b'[') | Tk::Punct(b'{')) {
                     lx.skip_group();
                 } else {
                     lx.bump();
@@ -517,18 +517,18 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                     "directive" => {
                         lx.expect(b'@')?;
                         lx.name()?;
-                        if lx.tk == Tk::P(b'(') {
+                        if lx.tk == Tk::Punct(b'(') {
                             lx.skip_group();
                         }
                         if lx.is("repeatable") {
                             lx.bump();
                         }
                         lx.name()?; // on
-                        if lx.tk == Tk::P(b'|') {
+                        if lx.tk == Tk::Punct(b'|') {
                             lx.bump();
                         }
                         lx.name()?;
-                        while lx.tk == Tk::P(b'|') {
+                        while lx.tk == Tk::Punct(b'|') {
                             lx.bump();
                             lx.name()?;
                         }
@@ -544,11 +544,11 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                         };
                         if (kw == "type" || kw == "interface") && lx.is("implements") {
                             lx.bump();
-                            if lx.tk == Tk::P(b'&') {
+                            if lx.tk == Tk::Punct(b'&') {
                                 lx.bump();
                             }
                             lx.name()?;
-                            while lx.tk == Tk::P(b'&') {
+                            while lx.tk == Tk::Punct(b'&') {
                                 lx.bump();
                                 lx.name()?;
                             }
@@ -560,7 +560,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                         type_dirs(&mut s, &mut p, &graph_ids, tid, &dirs);
                         match kw {
                             "type" | "interface" => {
-                                if lx.tk == Tk::P(b'{') {
+                                if lx.tk == Tk::Punct(b'{') {
                                     parse_fields(
                                         &mut lx, &mut s, &mut p, &graph_ids, tid, &mut dirs,
                                     )?;
@@ -576,24 +576,24 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                                         p.members.push((d.args.member.unwrap_or(""), tid, g));
                                     }
                                 }
-                                if lx.tk == Tk::P(b'=') {
+                                if lx.tk == Tk::Punct(b'=') {
                                     lx.bump();
-                                    if lx.tk == Tk::P(b'|') {
+                                    if lx.tk == Tk::Punct(b'|') {
                                         lx.bump();
                                     }
                                     lx.name()?;
-                                    while lx.tk == Tk::P(b'|') {
+                                    while lx.tk == Tk::Punct(b'|') {
                                         lx.bump();
                                         lx.name()?;
                                     }
                                 }
                             }
-                            "enum" if lx.tk == Tk::P(b'{') => {
+                            "enum" if lx.tk == Tk::Punct(b'{') => {
                                 let values = enum_values(&mut lx, &mut dirs)?;
                                 s.enums.insert(tid, values);
                             }
                             _ => {
-                                if lx.tk == Tk::P(b'{') {
+                                if lx.tk == Tk::Punct(b'{') {
                                     lx.skip_group();
                                 }
                             }
@@ -945,13 +945,13 @@ fn parse_fields<'a>(
             break;
         }
         let fname = lx.name()?;
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             lx.skip_group();
         }
         lx.expect(b':')?;
         let mut written = String::new();
         let mut depth = 0u8;
-        while lx.tk == Tk::P(b'[') {
+        while lx.tk == Tk::Punct(b'[') {
             written.push('[');
             depth = depth.saturating_add(1);
             lx.bump();
@@ -963,8 +963,8 @@ fn parse_fields<'a>(
         let list = depth > 0;
         let ret = lx.name()?;
         written.push_str(ret);
-        while matches!(lx.tk, Tk::P(b'!') | Tk::P(b']')) {
-            written.push(if lx.tk == Tk::P(b'!') { '!' } else { ']' });
+        while matches!(lx.tk, Tk::Punct(b'!') | Tk::Punct(b']')) {
+            written.push(if lx.tk == Tk::Punct(b'!') { '!' } else { ']' });
             lx.bump();
         }
         parse_dirs(lx, dirs)?;
@@ -1141,7 +1141,7 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
     let mut lx = Lex::new(text);
     let (mut ctx, mut name, mut ty, mut sel) = ("", "", "", "");
     while lx.tk != Tk::Eof {
-        if lx.tk == Tk::P(b'}') {
+        if lx.tk == Tk::Punct(b'}') {
             out.push(CtxArg {
                 ctx: s.names.intern(ctx),
                 name,
@@ -1257,7 +1257,7 @@ fn read_field_set<'l, 'a>(
     mut name_of: impl FnMut(&mut Interner<'a>, &'l str) -> Result<u32, String>,
 ) -> Result<KeySel, String> {
     let mut lx = Lex::new(text);
-    let wrapped = braced && lx.tk == Tk::P(b'{');
+    let wrapped = braced && lx.tk == Tk::Punct(b'{');
     if wrapped {
         lx.bump();
     }
@@ -1371,7 +1371,7 @@ fn parse_key_sel<'l, 'a>(
         if lx.tk == Tk::Spread {
             lx.bump();
             // `... { }` with no type condition: its fields are right here
-            if lx.tk == Tk::P(b'{') {
+            if lx.tk == Tk::Punct(b'{') {
                 lx.bump();
                 let sub = parse_key_sel(s, lx, name_of)?;
                 lx.expect(b'}')?;
@@ -1397,14 +1397,14 @@ fn parse_key_sel<'l, 'a>(
         }
         let n = name_of(&mut s.names, lx.name()?)?;
         let mut args = String::new();
-        if lx.tk == Tk::P(b'(') {
+        if lx.tk == Tk::Punct(b'(') {
             let (a, b) = lx.group_span();
             args = lx.src[a as usize..b as usize].to_string();
             out.args = true;
         }
         out.fargs.push(args);
         let mut sub = KeySel::default();
-        if lx.tk == Tk::P(b'{') {
+        if lx.tk == Tk::Punct(b'{') {
             lx.bump();
             sub = parse_key_sel(s, lx, name_of)?;
             lx.expect(b'}')?;
