@@ -1312,6 +1312,20 @@ struct DeferArgs<'t> {
 
 #[cfg(test)]
 mod tests {
+    // `innermost` reads a condition's block from its last atom, so blocks sort after variables
+    #[test]
+    fn blocks_sort_after_variables() {
+        use super::Atom;
+        let var = Atom::Var {
+            id: u16::MAX,
+            want: true,
+        };
+        assert!(var < Atom::Deferred(0));
+        let mut atoms = vec![Atom::Deferred(3), var, Atom::Deferred(1)];
+        atoms.sort_unstable();
+        assert_eq!(atoms.last(), Some(&Atom::Deferred(3)));
+    }
+
     #[test]
     fn uses_var_skips_strings() {
         use super::text::uses_var;

@@ -127,6 +127,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn intern_cond(&mut self, atoms: &mut Vec<Atom>) -> u32 {
         atoms.sort_unstable();
         atoms.dedup();
+        debug_assert!(
+            self.blocks_on_one_chain(atoms),
+            "a condition's blocks nest, innermost last: {atoms:?}"
+        );
         // `$a` and `!$a` never both hold
         let contradicts = |w: &[Atom]| matches!((w[0], w[1]), (Atom::Var { id: a, .. }, Atom::Var { id: b, .. }) if a == b);
         if atoms.windows(2).any(contradicts) {
@@ -139,6 +143,32 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.conds.push(atoms.clone().into());
         self.scratch.cond_ids.insert(atoms.clone(), id);
         id
+    }
+
+    /// Whether the blocks among sorted `atoms` nest, each one inside the one before it. The
+    /// run and the writers take a condition's last atom as its innermost block (`innermost`)
+    /// and its other blocks as that block's parents, so a field whose last block isn't
+    /// deferred is in the primary part only when none of the others is either.
+    fn blocks_on_one_chain(&self, atoms: &[Atom]) -> bool {
+        let mut blocks = atoms.iter().filter_map(|a| match *a {
+            Atom::Deferred(block) => Some(block),
+            Atom::Var { .. } => None,
+        });
+        let Some(mut outer) = blocks.next() else {
+            return true;
+        };
+        for inner in blocks {
+            let mut ancestor = self.blocks[inner as usize].parent;
+            loop {
+                match ancestor {
+                    Part::Deferred(b) if b == outer => break,
+                    Part::Deferred(b) => ancestor = self.blocks[b as usize].parent,
+                    Part::Primary => return false,
+                }
+            }
+            outer = inner;
+        }
+        true
     }
 
     /// `a` and `b`
