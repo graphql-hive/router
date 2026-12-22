@@ -23,6 +23,7 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response_data::DataKind;
 use crate::executor::utils::consts::TYPENAME_FIELD_NAME;
+use crate::executor::variables::CoercedVariables;
 use crate::query_planner::planner::doc::{
     Dir as DocDir, Doc, Field as DocField, Op as DocOp, OpKind, Range as DocRange, Sel as DocSel,
     Ty as DocTy, Value as DocValue, VarDef as DocVarDef,
@@ -30,7 +31,24 @@ use crate::query_planner::planner::doc::{
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::sdl::Document as SdlDocument;
 
-type VariablesMap = HashMap<String, sonic_rs::Value>;
+/// The variables an operation is read with
+#[derive(Clone, Copy)]
+pub(crate) enum Variables<'a> {
+    None,
+    /// As the request has them, before coercion
+    Sent(&'a HashMap<String, sonic_rs::Value>),
+    Coerced(&'a CoercedVariables),
+}
+
+impl<'a> Variables<'a> {
+    fn get(self, name: &str) -> Option<&'a sonic_rs::Value> {
+        match self {
+            Self::None => None,
+            Self::Sent(variables) => variables.get(name),
+            Self::Coerced(variables) => variables.get(name),
+        }
+    }
+}
 
 /// What kind of operation it is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +87,7 @@ impl<'a> OperationView<'a> {
         doc: &'a Doc<'a>,
         operation_name: Option<&str>,
         schema: &'a SchemaMetadata,
-        variables: Option<&'a VariablesMap>,
+        variables: Variables<'a>,
         without_introspection: bool,
     ) -> Option<Self> {
         let op = doc.operation(operation_name)?;
@@ -97,7 +115,7 @@ impl<'a> OperationView<'a> {
         doc: &'a Doc<'a>,
         operation_name: Option<&str>,
         schema: &'a SchemaMetadata,
-        variables: Option<&'a VariablesMap>,
+        variables: Variables<'a>,
     ) -> Option<Self> {
         graphql_tools::validation::walkable(doc).ok()?;
         Self::parsed(doc, operation_name, schema, variables, false)
@@ -110,7 +128,7 @@ impl<'a> OperationView<'a> {
             source: None,
             ctx: Ctx {
                 schema,
-                variables: None,
+                variables: Variables::None,
                 doc: None,
                 vars: &[],
                 without_introspection: true,
@@ -159,7 +177,7 @@ impl<'a> OperationView<'a> {
 
     /// The value of the variable `name`: coerced in `on_execute`, as sent before that
     pub fn variable(&self, name: &str) -> Option<InputValueRef<'a>> {
-        let value = self.ctx.variables?.get(name)?;
+        let value = self.ctx.variables.get(name)?;
         Some(InputValueRef::json(self.ctx.variables, value))
     }
 
@@ -233,7 +251,7 @@ impl<'a> VariableDefinitionRef<'a> {
         let sent = self
             .ctx
             .variables
-            .and_then(|variables| variables.get(self.name()))
+            .get(self.name())
             .map(|value| InputValueRef::json(self.ctx.variables, value));
         sent.or_else(|| {
             let default = self.definition.default.as_ref()?;
@@ -433,7 +451,7 @@ impl<'a> Iterator for Fields<'a> {
 /// argument, a default). Enum values read as strings.
 #[derive(Clone, Copy)]
 pub struct InputValueRef<'a> {
-    variables: Option<&'a VariablesMap>,
+    variables: Variables<'a>,
     inner: Inner<'a>,
     /// The variable the operation passed here, when it passed one
     variable: Option<&'a str>,
@@ -464,7 +482,7 @@ impl<'a> Strings<'a> {
 }
 
 impl<'a> InputValueRef<'a> {
-    fn json(variables: Option<&'a VariablesMap>, value: &'a sonic_rs::Value) -> Self {
+    fn json(variables: Variables<'a>, value: &'a sonic_rs::Value) -> Self {
         Self {
             variables,
             inner: Inner::Json(value),
@@ -474,12 +492,12 @@ impl<'a> InputValueRef<'a> {
 
     /// A value written in the schema, no variables in it
     pub(crate) fn schema(schema: &'a SdlDocument<'a>, value: &'a DocValue<'a>) -> Self {
-        Self::doc(None, Strings::Schema(schema), value)
+        Self::doc(Variables::None, Strings::Schema(schema), value)
     }
 
     /// A value from the router's parse of the client's text, a variable in it read from
     /// `variables`
-    fn doc(variables: Option<&'a VariablesMap>, doc: Strings<'a>, value: &'a DocValue<'a>) -> Self {
+    fn doc(variables: Variables<'a>, doc: Strings<'a>, value: &'a DocValue<'a>) -> Self {
         let (inner, variable) = match value {
             DocValue::Var(name) => (Self::variable_value(variables, name), Some(*name)),
             value => (Inner::Doc(doc, value), None),
@@ -491,10 +509,8 @@ impl<'a> InputValueRef<'a> {
         }
     }
 
-    fn variable_value(variables: Option<&'a VariablesMap>, name: &str) -> Inner<'a> {
-        variables
-            .and_then(|variables| variables.get(name))
-            .map_or(Inner::Null, Inner::Json)
+    fn variable_value(variables: Variables<'a>, name: &str) -> Inner<'a> {
+        variables.get(name).map_or(Inner::Null, Inner::Json)
     }
 
     /// The variable's name when the operation passed `$name` here instead of writing the value
@@ -633,7 +649,7 @@ impl<'a> InputValueRef<'a> {
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     schema: &'a SchemaMetadata<'a>,
-    variables: Option<&'a VariablesMap>,
+    variables: Variables<'a>,
     /// The router's parse of the client's text, for `Source::Parsed`
     doc: Option<&'a Doc<'a>>,
     /// The operation's variable definitions, for the defaults of the ones not sent
@@ -660,8 +676,7 @@ impl<'a> Ctx<'a> {
                 let mut value = &arg.value;
                 // a variable not sent reads as its default
                 if let DocValue::Var(name) = value {
-                    let sent = self.variables.is_some_and(|v| v.contains_key(*name));
-                    if !sent {
+                    if self.variables.get(name).is_none() {
                         value = self
                             .vars
                             .iter()
@@ -701,9 +716,12 @@ mod tests {
         let schema = ConsumerSchema::new(SCHEMA, false)
             .unwrap()
             .schema_metadata();
-        let variables: Option<VariablesMap> = Some(sonic_rs::from_str(variables).unwrap());
+        let variables = CoercedVariables::unchecked(variables);
         let doc = crate::query_planner::planner::doc::parse(operation).unwrap();
-        check(OperationView::parsed(&doc, None, &schema, variables.as_ref(), true).unwrap());
+        check(
+            OperationView::parsed(&doc, None, &schema, Variables::Coerced(&variables), true)
+                .unwrap(),
+        );
     }
 
     // a subscription on a schema without one has no view: walking its fields can't panic
@@ -713,7 +731,7 @@ mod tests {
             .unwrap()
             .schema_metadata();
         let doc = crate::query_planner::planner::doc::parse("subscription { tick }").unwrap();
-        assert!(OperationView::parsed(&doc, None, &schema, None, true).is_none());
+        assert!(OperationView::parsed(&doc, None, &schema, Variables::None, true).is_none());
     }
 
     // before validation: a fragment cycle through a field, or a chain past the depth cap, has
@@ -725,7 +743,7 @@ mod tests {
             .schema_metadata();
         let cycle = "{ node(id: 1) { ...F } } fragment F on User { friends { ...F } }";
         let doc = crate::query_planner::planner::doc::parse(cycle).unwrap();
-        let view = OperationView::unvalidated(&doc, None, &schema, None);
+        let view = OperationView::unvalidated(&doc, None, &schema, Variables::None);
         // the old view walked this until the stack ran out
         view.inspect(|view| view.walk_fields(|_| {}));
         assert!(view.is_none());
@@ -739,7 +757,7 @@ mod tests {
         }
         deep.push_str(" fragment F2000 on User { id }");
         let doc = crate::query_planner::planner::doc::parse(&deep).unwrap();
-        assert!(OperationView::unvalidated(&doc, None, &schema, None).is_none());
+        assert!(OperationView::unvalidated(&doc, None, &schema, Variables::None).is_none());
     }
 
     // two fragments of one name: the view reads the last one, like the cycle check does, so a
@@ -756,7 +774,7 @@ mod tests {
              fragment G on User { id }",
         )
         .unwrap();
-        let view = OperationView::unvalidated(&doc, None, &schema, None).unwrap();
+        let view = OperationView::unvalidated(&doc, None, &schema, Variables::None).unwrap();
         let mut seen = Vec::new();
         view.walk_fields(|field| seen.push(format!("{}.{}", field.parent_type(), field.name())));
         assert_eq!(seen, ["Query.node", "User.friends", "User.id"]);
@@ -891,12 +909,12 @@ mod tests {
             .unwrap()
             .schema_metadata();
         let doc = crate::query_planner::planner::doc::parse(document).unwrap();
-        let variables: VariablesMap = sonic_rs::from_str(variables).unwrap();
+        let variables = sonic_rs::from_str(variables).unwrap();
         check(OperationView::parsed(
             &doc,
             operation_name,
             &schema,
-            Some(&variables),
+            Variables::Sent(&variables),
             false,
         ));
     }

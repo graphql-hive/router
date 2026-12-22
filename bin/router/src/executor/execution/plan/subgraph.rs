@@ -7,7 +7,7 @@ pub(super) fn response_cost(
     demand_control: &DemandControlExecutionContext,
     index: usize,
     bytes: &Bytes,
-    variables: &Option<VariablesMap>,
+    variables: &CoercedVariables,
 ) -> u64 {
     let CompiledActualCostPlan::BySubgraph(plans) = demand_control.actual.cost_plan.as_ref() else {
         return 0;

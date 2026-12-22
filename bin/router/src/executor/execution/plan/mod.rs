@@ -48,6 +48,7 @@ use crate::executor::response::subgraph_response::ParsedSubgraphBody;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
+use crate::executor::variables::CoercedVariables;
 use crate::fast_exec::program::{
     Alias, Atom, CtxVar, ExecutionProgram, Part, Path, RequestKind, RunConditions, Step, TypeSplit,
     GROUP_WAVES, NO_FIELD, NO_SET,
@@ -81,29 +82,6 @@ use self::subgraph::*;
 pub(crate) use self::subscription::*;
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
-
-#[derive(Clone, Debug, Default)]
-pub struct CoerceVariablesPayload {
-    pub variables_map: Option<VariablesMap>,
-}
-
-impl CoerceVariablesPayload {
-    /// All coerced variables, including any defaults applied during coercion.
-    pub fn variables(&self) -> Option<&VariablesMap> {
-        self.variables_map.as_ref()
-    }
-
-    /// The coerced value of `name`, including any default applied during coercion.
-    pub fn variable(&self, name: &str) -> Option<&sonic_rs::Value> {
-        self.variables().and_then(|vars| vars.get(name))
-    }
-
-    pub fn variable_equals_true(&self, name: &str) -> bool {
-        self.variable(name)
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-    }
-}
 
 pub struct PlanSubscriptionOutput {
     pub body: BoxStream<'static, Vec<u8>>,
@@ -483,7 +461,7 @@ impl Executed<'_, '_> {
     pub(crate) fn actual_cost(
         &self,
         demand_control: &DemandControlExecutionContext,
-        variables: &Option<VariablesMap>,
+        variables: &CoercedVariables,
         rejected: Option<&crate::pipeline::trie::Trie<'_>>,
     ) -> u64 {
         actual_cost(
@@ -579,7 +557,7 @@ pub(crate) struct RunInputs {
     pub(crate) operation_span: GraphQLOperationSpan,
     /// The fetches follow the subgraph budgets, and the actual cost is reported
     pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
-    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
+    pub(crate) variable_payload: Arc<CoercedVariables>,
 }
 
 /// What an incremental (`@defer`) response runs with, owned by its stream

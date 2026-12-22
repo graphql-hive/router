@@ -3,7 +3,7 @@ use crate::executor::execution::demand_control::DemandControlEvaluation;
 use crate::executor::execution::demand_control::{
     demand_control_definition_cost, gather, DocFields, DocFragments, SetLevel,
 };
-use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
+use crate::executor::variables::CoercedVariables;
 use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
@@ -101,11 +101,11 @@ impl SliceArg {
         }
     }
 
-    fn resolve(&self, variable_payload: &CoerceVariablesPayload) -> Option<u64> {
+    fn resolve(&self, variable_payload: &CoercedVariables) -> Option<u64> {
         match self {
             Self::Known(n) => Some(*n),
             Self::Var(name, path) => {
-                let value = variable_payload.variables_map.as_ref()?.get(name)?;
+                let value = variable_payload.get(name)?;
                 resolve_integer_from_json_value(value, path)
             }
             Self::Unknown => None,
@@ -157,11 +157,10 @@ impl InputCost {
         }
     }
 
-    pub(crate) fn eval(&self, schema: &SupergraphState, variables: &Option<VariablesMap>) -> u64 {
+    pub(crate) fn eval(&self, schema: &SupergraphState, variables: &CoercedVariables) -> u64 {
         self.vars.iter().fold(self.constant, |total, (name, ty)| {
             let cost = variables
-                .as_ref()
-                .and_then(|v| v.get(name))
+                .get(name)
                 .map(|json| json_input_cost(json, ty, schema))
                 .unwrap_or(0);
             total.saturating_add(cost)
@@ -324,7 +323,7 @@ pub(crate) struct FormulaFetchNode {
 pub(crate) fn evaluate_formula_plan(
     formula_plan: &DemandControlFormulaPlan,
     supergraph_state: &SupergraphState,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
 ) -> Result<DemandControlEvaluation, PipelineError> {
     let mut per_subgraph = BTreeMap::new();
     let mut estimation = 0;
@@ -346,7 +345,7 @@ pub(crate) fn evaluate_formula_plan(
 fn evaluate_formula_plan_node(
     node: &FormulaPlanNode,
     supergraph_state: &SupergraphState,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
     per_subgraph: &mut BTreeMap<String, u64>,
     estimated_cost: &mut u64,
 ) -> Result<(), PipelineError> {
@@ -442,8 +441,8 @@ impl CostVariable {
         }
     }
 
-    pub(crate) fn holds(&self, vars: &Option<VariablesMap>) -> bool {
-        let value = |name: &str| vars.as_ref().and_then(|v| v.get(name));
+    pub(crate) fn holds(&self, vars: &CoercedVariables) -> bool {
+        let value = |name: &str| vars.get(name);
         match self {
             Self::Client(name) => value(name).is_some_and(|v| v.as_bool() == Some(true)),
             Self::DefaultTrue(name) => value(name).is_none_or(|v| v.as_bool() == Some(true)),
@@ -482,7 +481,7 @@ impl fmt::Display for CostVariable {
 fn eval_cost_expr(
     expr: &CostExpr,
     supergraph_state: &SupergraphState,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
 ) -> Result<u64, PipelineError> {
     match expr {
         CostExpr::Const(n) => Ok(*n),
@@ -504,7 +503,7 @@ fn eval_cost_expr(
             if_true,
             if_false,
         } => {
-            if variable.holds(&variable_payload.variables_map) {
+            if variable.holds(variable_payload) {
                 eval_cost_expr(if_true, supergraph_state, variable_payload)
             } else {
                 eval_cost_expr(if_false, supergraph_state, variable_payload)
@@ -514,7 +513,7 @@ fn eval_cost_expr(
             if groups.iter().any(|group| {
                 group
                     .iter()
-                    .all(|(var, wanted)| var.holds(&variable_payload.variables_map) == *wanted)
+                    .all(|(var, wanted)| var.holds(variable_payload) == *wanted)
             }) {
                 eval_cost_expr(expr, supergraph_state, variable_payload)
             } else {
@@ -567,9 +566,7 @@ fn eval_cost_expr(
                 Ok(max_value.unwrap_or(*default as u64))
             }
         }
-        CostExpr::InputArgCost(cost) => {
-            Ok(cost.eval(supergraph_state, &variable_payload.variables_map))
-        }
+        CostExpr::InputArgCost(cost) => Ok(cost.eval(supergraph_state, variable_payload)),
     }
 }
 
@@ -994,7 +991,7 @@ mod tests {
             (r#"{"d":false}"#, (false, false)),
             (r#"{"d":true}"#, (true, true)),
         ] {
-            let vars = Some(sonic_rs::from_str(json).unwrap());
+            let vars = CoercedVariables::unchecked(json);
             assert_eq!(
                 (default.holds(&vars), defer.holds(&vars)),
                 expected,

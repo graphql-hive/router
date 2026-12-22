@@ -16,6 +16,7 @@ use crate::executor::plugin_trait::{
 use crate::executor::request_context::RequestContextPluginApi;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response_data::ResponseData;
+use crate::executor::variables::CoercedVariables;
 use http::{HeaderName, HeaderValue};
 
 type RequestContextApi = RequestContextPluginApi<super::OnExecute>;
@@ -92,7 +93,7 @@ pub struct OnExecuteStartHookPayload<'exec> {
     /// Coerced variable values for the execution
     /// This includes all the variables from the request that have been coerced according to the variable definitions in the GraphQL document.
     /// [Learn more about coercion](https://graphql.org/learn/execution/#scalar-coercion)
-    pub variable_values: &'exec Option<HashMap<String, sonic_rs::Value>>,
+    pub variable_values: &'exec CoercedVariables,
 
     pub dedupe_subgraph_requests: bool,
 

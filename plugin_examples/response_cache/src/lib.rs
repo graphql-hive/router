@@ -60,9 +60,10 @@ impl RouterPlugin for ResponseCachePlugin {
         payload: OnExecuteStartHookPayload<'exec>,
     ) -> OnExecuteStartHookResult<'exec> {
         let key = format!(
-            "response_cache:{}:{:?}",
+            "response_cache:{}:{}",
             payload.operation().print(),
-            payload.variable_values
+            hive_router::sonic_rs::to_string(payload.variable_values)
+                .expect("coerced variables serialize to JSON")
         );
         // the key holds the variables' values, so it stays out of the logs
         if let Ok(mut conn) = self.redis.get() {

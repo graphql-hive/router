@@ -22,11 +22,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use hive_router::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use hive_router::executor::variables::{
-    collect_variables_with_options, ValidationOptions, VariableDefinition,
+    CoercedVariables, ValidationOptions, VariableDefinition, VariableDefinitions,
 };
 use hive_router::fast_exec::{ExecutionProgram, OperationRun};
 use hive_router::pipeline::validation::fast;
@@ -366,7 +367,7 @@ fn workloads() -> Vec<Workload> {
 
 /// What a request reads, prepared once like the router's caches do
 struct Prepared {
-    definitions: Vec<VariableDefinition>,
+    definitions: Arc<VariableDefinitions>,
     program: ExecutionProgram,
     /// The variables JSON texts as bytes, `None` when the request has none
     raw: Vec<Option<Vec<u8>>>,
@@ -387,8 +388,9 @@ fn decode(raw: Option<&[u8]>) -> HashMap<String, Value> {
 
 fn prepare(workload: &Workload, s: &schema::Schema, metadata: &SchemaMetadata) -> Prepared {
     let doc = fast::parse(&workload.query).unwrap();
-    let definitions =
-        VariableDefinition::of_doc(&doc, None, metadata, ValidationOptions::default());
+    let definitions = Arc::new(
+        VariableDefinition::of_doc(&doc, None, metadata, ValidationOptions::default()).into(),
+    );
     let o = op::parse(&workload.query, s).unwrap();
     let p = plan::plan(s, &o);
     let reqs = print::requests(&p);
@@ -415,16 +417,17 @@ fn request(
     metadata: &SchemaMetadata,
     variables: &mut HashMap<String, Value>,
 ) -> usize {
-    let coerced = collect_variables_with_options(
+    let coerced = CoercedVariables::coerce(
         &prepared.definitions,
         variables,
         metadata,
         ValidationOptions::default(),
     )
     .unwrap();
-    let bytes = match &coerced {
-        Some(map) => sonic_rs::to_vec(map).unwrap(),
-        None => Vec::new(),
+    let bytes = if coerced.is_empty() {
+        Vec::new()
+    } else {
+        sonic_rs::to_vec(&coerced).unwrap()
     };
     let mut run = OperationRun::new(&prepared.program, s, &bytes);
     let mut out = Vec::new();
@@ -527,14 +530,15 @@ fn event_benchmark(c: &mut Criterion) {
     let p = plan::plan(&s, &o);
     let program = hive_router::fast_exec::build(&s, &p, &print::requests(&p));
     let doc = fast::parse(SUBSCRIPTION).unwrap();
-    let definitions =
-        VariableDefinition::of_doc(&doc, None, &metadata, ValidationOptions::default());
+    let definitions = Arc::new(
+        VariableDefinition::of_doc(&doc, None, &metadata, ValidationOptions::default()).into(),
+    );
 
     let mut group = c.benchmark_group("variables");
     // about 100 bytes, 6 KB and 600 KB of variables
     for (name, conditions) in [("small", 1), ("medium", 100), ("large", 10_000)] {
         let mut sent = decode(Some(event_variables(conditions).as_bytes()));
-        let coerced = collect_variables_with_options(
+        let coerced = CoercedVariables::coerce(
             &definitions,
             &mut sent,
             &metadata,

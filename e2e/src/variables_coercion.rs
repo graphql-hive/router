@@ -920,8 +920,7 @@ mod variables_coercion_e2e_tests {
         ) -> OnGraphqlAnalysisHookResult {
             let mut seen: Vec<String> = payload
                 .coerced_variables()
-                .into_iter()
-                .flatten()
+                .iter()
                 .map(|(name, value)| format!("{name}={value}"))
                 .collect();
             seen.sort();

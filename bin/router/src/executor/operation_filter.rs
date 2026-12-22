@@ -1,9 +1,9 @@
 use ahash::HashMap;
 use std::collections::hash_map::Entry;
 
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::variables::CoercedVariables;
 use crate::query_planner::planner::doc::{Dir as DocDir, Doc, Sel as DocSel, Value as DocValue};
 use sonic_rs::JsonValueTrait;
 
@@ -130,7 +130,7 @@ pub enum SkippedSelections {
 pub fn filter_doc<'exec>(
     schema_metadata: &'exec SchemaMetadata<'exec>,
     target: FilterTarget<'exec>,
-    variable_payload: &'exec CoerceVariablesPayload,
+    variable_payload: &'exec CoercedVariables,
     skipped: SkippedSelections,
     mut visitor: impl FnMut(&Selection<'exec>) -> FilterDecision,
 ) -> Result<OperationFilterOutput<'exec>, OperationFilterError> {
@@ -181,7 +181,7 @@ pub fn filter_doc<'exec>(
 struct DocContext<'exec> {
     schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
-    variable_payload: &'exec CoerceVariablesPayload,
+    variable_payload: &'exec CoercedVariables,
     /// whether `@defer` defers at all
     defer: bool,
     decisions: HashMap<(&'exec str, &'exec str), FilterDecision>,
@@ -591,7 +591,7 @@ impl<'exec> DocContext<'exec> {
         let arg = self.doc.args(dir.args).iter().find(|a| a.name == "if")?;
         match &arg.value {
             DocValue::Bool(b) => Some(*b),
-            DocValue::Var(v) => Some(self.variable_payload.variable_equals_true(v)),
+            DocValue::Var(v) => Some(self.variable_payload.is_true(v)),
             _ => None,
         }
     }
@@ -617,7 +617,7 @@ impl<'exec> DocContext<'exec> {
             Some(DocValue::Bool(b)) => *b,
             Some(DocValue::Var(v)) => self
                 .variable_payload
-                .variable(v)
+                .get(v)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             Some(_) => true,

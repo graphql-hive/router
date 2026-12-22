@@ -1,4 +1,5 @@
 use crate::config::authorization::UnauthorizedMode;
+use crate::executor::variables::CoercedVariables;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError,
@@ -20,8 +21,8 @@ use crate::{
                 OperationDetails, PathParams,
             },
             plan::{
-                CoerceVariablesPayload, PlanExecutionOutput, PlanPartsOutput,
-                PlanSubscriptionOutput, QueryPlanExecutionResult,
+                PlanExecutionOutput, PlanPartsOutput, PlanSubscriptionOutput,
+                QueryPlanExecutionResult,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -698,7 +699,7 @@ async fn execute_pipeline<'exec>(
     mut client_request_details: MutableClientRequestDetails<'exec>,
     graphql_params: &GraphQLParams,
     normalize_payload: &Arc<GraphQLNormalizationPayload>,
-    variable_payload: CoerceVariablesPayload,
+    variable_payload: CoercedVariables,
     supergraph: &SelectedSupergraph,
     shared_state: &Arc<RouterSharedState>,
     schema_state: &Arc<SchemaState>,
@@ -819,10 +820,7 @@ async fn execute_pipeline<'exec>(
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         plugin_req_state.is_some().then(|| {
-            client_operation.view(
-                &supergraph.snapshot.schemas().metadata,
-                &variable_payload.variables_map,
-            )
+            client_operation.view(&supergraph.snapshot.schemas().metadata, &variable_payload)
         }),
     )
     .await?;
@@ -900,7 +898,7 @@ fn publish_required_policies(
     shared_state: &RouterSharedState,
     normalize_payload: &GraphQLNormalizationPayload,
     supergraph: &SelectedSupergraph,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
     request_context: &SharedRequestContext,
 ) -> Result<(), PipelineError> {
     let required_policies = collect_required_policies(
@@ -962,7 +960,7 @@ async fn analyze_with_plugins<'a>(
     graphql_params: &'a GraphQLParams,
     normalize_payload: &'a GraphQLNormalizationPayload,
     supergraph: &'a SelectedSupergraph,
-    variable_payload: &'a CoerceVariablesPayload,
+    variable_payload: &'a CoercedVariables,
 ) -> Result<ControlFlow<PlanExecutionOutput, Filtered>, PipelineError> {
     let metadata = &supergraph.snapshot.schemas().metadata;
     let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
@@ -971,7 +969,7 @@ async fn analyze_with_plugins<'a>(
         plugin_req_state
             .request_context
             .for_plugin::<hooks::OnGraphqlAnalysis>(),
-        client_operation.view(metadata, &variable_payload.variables_map),
+        client_operation.view(metadata, variable_payload),
         client_request_details.clone(),
         graphql_params,
         metadata,
@@ -1121,7 +1119,7 @@ fn authorize(
     normalize_payload: &GraphQLNormalizationPayload,
     auth_metadata: &crate::pipeline::authorization::metadata::AuthorizationMetadata,
     schema_metadata: &crate::executor::introspection::schema::SchemaMetadata,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
     // who sent the request (what the `jwt` module found, or what a plugin or a coprocessor set)
     // and the `@policy` decisions
     request_context: &SharedRequestContext,

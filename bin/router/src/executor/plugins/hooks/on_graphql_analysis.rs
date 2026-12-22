@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::executor::operation_view::OperationView;
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
-use crate::executor::execution::plan::{CoerceVariablesPayload, PlanExecutionOutput, VariablesMap};
+use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_filter::{
@@ -11,6 +11,7 @@ use crate::executor::operation_filter::{
 };
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::request_context::RequestContextPluginApi;
+use crate::executor::variables::CoercedVariables;
 
 type RequestContextApi = RequestContextPluginApi<super::OnGraphqlAnalysis>;
 
@@ -29,7 +30,7 @@ pub struct OnGraphqlAnalysisHookPayload<'exec> {
     pub client_request_details: Arc<ClientRequestDetails<'exec>>,
     pub graphql_params: &'exec GraphQLParams,
     schema_metadata: &'exec SchemaMetadata<'exec>,
-    variable_payload: &'exec CoerceVariablesPayload,
+    variable_payload: &'exec CoercedVariables,
     /// What `filter_operation` walks: the client's text as parsed, the operation in it and the
     /// type its root fields are on, and whether `@defer` defers
     filter_target: FilterTarget<'exec>,
@@ -46,7 +47,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
         client_request_details: Arc<ClientRequestDetails<'exec>>,
         graphql_params: &'exec GraphQLParams,
         schema_metadata: &'exec SchemaMetadata<'exec>,
-        variable_payload: &'exec CoerceVariablesPayload,
+        variable_payload: &'exec CoercedVariables,
         filter_target: FilterTarget<'exec>,
     ) -> Self {
         Self {
@@ -70,13 +71,13 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
     }
 
     /// All variables of the operation, after defaults and input coercion.
-    pub fn coerced_variables(&self) -> Option<&VariablesMap> {
-        self.variable_payload.variables()
+    pub fn coerced_variables(&self) -> &'exec CoercedVariables {
+        self.variable_payload
     }
 
     /// The value of the variable `name`, after defaults and input coercion.
     pub fn coerced_variable(&self, name: &str) -> Option<&sonic_rs::Value> {
-        self.variable_payload.variable(name)
+        self.variable_payload.get(name)
     }
 
     /// Register a visitor that decides per-field and per-inline-fragment

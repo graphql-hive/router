@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::executor::variables::{
-    collect_variables_with_options, VariableCoercionError, VariableDefinition,
-};
+use crate::executor::variables::{CoercedVariables, VariableCoercionError};
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLVariableCoercionSpan;
 use sonic_rs::Value;
@@ -20,18 +17,15 @@ pub fn coerce_request_variables(
     variables: &mut HashMap<String, Value>,
     normalized_operation: &GraphQLNormalizationPayload,
     validation_options: ValidationOptions,
-) -> Result<CoerceVariablesPayload, PipelineError> {
+) -> Result<CoercedVariables, PipelineError> {
     let span = GraphQLVariableCoercionSpan::new();
     let _guard = span.span.enter();
     let definitions = &normalized_operation.variable_definitions;
     let metadata = &supergraph.schemas().metadata;
-    let values =
-        collect_variables_with_options(definitions, variables, metadata, validation_options)
-            .map_err(rejected)?;
-    log_coerced(definitions, values.as_ref());
-    Ok(CoerceVariablesPayload {
-        variables_map: values,
-    })
+    let coerced = CoercedVariables::coerce(definitions, variables, metadata, validation_options)
+        .map_err(rejected)?;
+    log_coerced(&coerced);
+    Ok(coerced)
 }
 
 /// Logs which value is wrong, never the value: it's user data. The client's error has both.
@@ -45,14 +39,10 @@ fn rejected(err: VariableCoercionError) -> ClientPipelineError {
 }
 
 /// Logs the names of the variables that have a value, never the values: they're user data.
-fn log_coerced(definitions: &[VariableDefinition], values: Option<&HashMap<String, Value>>) {
+fn log_coerced(coerced: &CoercedVariables) {
     debug!(
         target: targets::COERCE_VARIABLES,
-        variables = ?definitions
-            .iter()
-            .map(|definition| definition.name.as_str())
-            .filter(|&name| values.is_some_and(|values| values.contains_key(name)))
-            .collect::<Vec<_>>(),
+        variables = ?coerced.iter().map(|(name, _)| name).collect::<Vec<_>>(),
         "successfully collected variables from incoming request",
     );
 }
@@ -61,6 +51,7 @@ fn log_coerced(definitions: &[VariableDefinition], values: Option<&HashMap<Strin
 mod tests {
     use super::*;
     use crate::executor::introspection::schema::SchemaMetadata;
+    use crate::executor::variables::VariableDefinition;
     use crate::pipeline::validation::fast;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -96,12 +87,12 @@ mod tests {
         let metadata = SchemaMetadata::default();
         let options = ValidationOptions::default();
         let doc = fast::parse(query).unwrap();
-        let definitions = VariableDefinition::of_doc(&doc, None, &metadata, options);
+        let definitions =
+            Arc::new(VariableDefinition::of_doc(&doc, None, &metadata, options).into());
         let mut variables = sonic_rs::from_str(variables).unwrap();
-        let values =
-            collect_variables_with_options(&definitions, &mut variables, &metadata, options)
-                .map_err(rejected)?;
-        log_coerced(&definitions, values.as_ref());
+        let coerced = CoercedVariables::coerce(&definitions, &mut variables, &metadata, options)
+            .map_err(rejected)?;
+        log_coerced(&coerced);
         Ok(())
     }
 

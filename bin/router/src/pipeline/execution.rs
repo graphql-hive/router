@@ -7,9 +7,9 @@ use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
-    defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
-    CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
-    RunInputs, RunOptions, SubscriptionRun,
+    defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request, DeferRun,
+    Executed, PlanExecutionOutput, QueryPlanExecutionResult, RunInputs, RunOptions,
+    SubscriptionRun,
 };
 use crate::executor::execution::plan::{
     record_found_errors, with_query_plan, OperationRun, RecordedErrors,
@@ -26,7 +26,7 @@ use crate::executor::introspection::resolve::{
     resolve_introspection, subgraph_root_keys, IntrospectionContext,
 };
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::operation_view::{OperationType, OperationView};
+use crate::executor::operation_view::{OperationType, OperationView, Variables};
 use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestState};
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
@@ -34,6 +34,7 @@ use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::projection::response::Patch;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response_data::ResponseData;
+use crate::executor::variables::CoercedVariables;
 use crate::fast_exec::program::Atom;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::limiter::Permit;
@@ -49,7 +50,7 @@ pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-
 
 pub struct PlannedRequest<'req> {
     pub program: Arc<crate::fast_exec::ExecutionProgram>,
-    pub variable_payload: Arc<CoerceVariablesPayload>,
+    pub variable_payload: Arc<CoercedVariables>,
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     /// The plan the client asked to see, see `EXPOSE_QUERY_PLAN_HEADER`
@@ -203,7 +204,7 @@ fn has_deferred_fragment(planned: &PlannedRequest<'_>) -> bool {
     let program = &planned.program;
     let value = |v: u16| {
         let var = &program.vars[v as usize];
-        match planned.variable_payload.variable(&var.name) {
+        match planned.variable_payload.get(&var.name) {
             Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
             None => var.default_bool,
         }
@@ -294,9 +295,10 @@ async fn run_plan(
     }
     let request_extensions = jwt_request_extensions(app_state, planned)?;
     // The coerced values, defaults included
-    let variables = match &planned.variable_payload.variables_map {
-        Some(map) => sonic_rs::to_vec(map).expect("coerced variables serialize to JSON"),
-        None => Vec::new(),
+    let variables = if planned.variable_payload.is_empty() {
+        Vec::new()
+    } else {
+        sonic_rs::to_vec(&*planned.variable_payload).expect("coerced variables serialize to JSON")
     };
     // Plugins don't see subscriptions yet. A subscription whose request doesn't run (its root
     // field is skipped) has nothing to subscribe to, so it's answered once, like a query.
@@ -497,7 +499,7 @@ async fn run_single(
             demand_control: planned
                 .demand_control
                 .as_deref()
-                .map(|dc| (dc, &planned.variable_payload.variables_map)),
+                .map(|dc| (dc, &*planned.variable_payload)),
             dedupe: started
                 .as_ref()
                 .map_or(!planned.program.kind.is_mutation(), |(start, _)| {
@@ -567,7 +569,7 @@ fn report_actual_cost(
     rejected: Option<&Trie<'_>>,
     span: &GraphQLOperationSpan,
 ) -> DemandControlCost {
-    let variables = &planned.variable_payload.variables_map;
+    let variables = &planned.variable_payload;
     let actual = executed.actual_cost(dc, variables, rejected);
     let name = planned.client_request_details.operation.name;
     dc.apply_expose_headers(&mut executed.response_headers, actual);
@@ -601,16 +603,13 @@ fn finish_without_plugins(
 pub(crate) fn start_payload<'exec>(
     state: &'exec PluginRequestState<'exec>,
     operation: &'exec ClientOperation,
-    variables: &'exec CoerceVariablesPayload,
+    variables: &'exec CoercedVariables,
     supergraph: &'exec SelectedSupergraph,
     demand_control_estimate: Option<DemandControlEstimatedCost>,
     // what authorization and the plugins' filters left out: plugins may read or drop them
     errors: Vec<GraphQLError>,
 ) -> OnExecuteStartHookPayload<'exec> {
-    let operation = operation.view(
-        &supergraph.snapshot.schemas().metadata,
-        &variables.variables_map,
-    );
+    let operation = operation.view(&supergraph.snapshot.schemas().metadata, variables);
     OnExecuteStartHookPayload {
         router_http_request: &state.router_http_request,
         context: &state.context,
@@ -618,7 +617,7 @@ pub(crate) fn start_payload<'exec>(
         operation,
         errors,
         extensions: HashMap::new(),
-        variable_values: &variables.variables_map,
+        variable_values: variables,
         dedupe_subgraph_requests: operation.operation_type() == OperationType::Query,
         demand_control_estimate,
     }
@@ -636,13 +635,13 @@ impl ClientOperation {
     pub(crate) fn view<'a>(
         &'a self,
         schema: &'a crate::executor::introspection::schema::SchemaMetadata,
-        variables: &'a Option<HashMap<String, sonic_rs::Value>>,
+        variables: &'a CoercedVariables,
     ) -> OperationView<'a> {
         OperationView::parsed(
             self.parsed.doc(),
             self.name.as_deref(),
             schema,
-            variables.as_ref(),
+            Variables::Coerced(variables),
             true,
         )
         .unwrap_or_else(|| OperationView::empty(schema))
@@ -704,7 +703,7 @@ pub(crate) fn on_execute_output(
 pub(crate) struct DeferredHookContext {
     pub(crate) state: OwnedPluginRequestState,
     pub(crate) operation: ClientOperation,
-    pub(crate) variables: Arc<CoerceVariablesPayload>,
+    pub(crate) variables: Arc<CoercedVariables>,
     pub(crate) estimate: Option<DemandControlEstimatedCost>,
 }
 
@@ -1052,7 +1051,7 @@ pub(crate) fn plugin_errors(
 pub(crate) fn introspection_body(
     payload: &GraphQLNormalizationPayload,
     supergraph: &SelectedSupergraph,
-    variables: Arc<CoerceVariablesPayload>,
+    variables: Arc<CoercedVariables>,
 ) -> Option<bytes::Bytes> {
     let ctx = IntrospectionContext {
         schema: &supergraph.snapshot.schemas().consumer_schema,

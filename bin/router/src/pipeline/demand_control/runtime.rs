@@ -12,9 +12,9 @@ use crate::executor::execution::demand_control::{
     DemandControlExecutionActualCostContext, DemandControlExecutionContext,
     DemandControlExecutionOperationContext, DemandControlExecutionSubgraphsContext,
 };
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
+use crate::executor::variables::CoercedVariables;
 use crate::fast_exec::program::{Atom, RequestKind, RequestTemplate, RunConditions};
 use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::planner::cond::RunWhen;
@@ -95,7 +95,7 @@ impl DemandControlRuntime {
     pub fn evaluate<'exec>(
         &self,
         supergraph: &'exec SupergraphSnapshot,
-        variable_payload: &'exec CoerceVariablesPayload,
+        variable_payload: &'exec CoercedVariables,
         compiled_plan: &'exec DemandControlFormulaPlan,
         operation_identity: GraphQLSpanOperationIdentity<'exec>,
     ) -> Result<DemandControlExecutionContext, PipelineError> {
@@ -552,9 +552,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
         let runtime =
             DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
         let plan = runtime.compile_program(&program, parsed.doc(), None, "Query", &state);
-        let variables = CoerceVariablesPayload {
-            variables_map: None,
-        };
+        let variables = CoercedVariables::default();
         let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
         // node and 56 nexts, one each
         assert_eq!(cost.estimated_cost, 57);
@@ -595,9 +593,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
             assert_eq!(requests.len(), 1);
             requests[0].body_prefix = body.into();
             let plan = runtime.compile_program(&program, parsed.doc(), None, "Query", &state);
-            let variables = CoerceVariablesPayload {
-                variables_map: None,
-            };
+            let variables = CoercedVariables::default();
             let cost = evaluate_formula_plan(&plan, &state, &variables).unwrap();
             assert_eq!(
                 cost.estimated_cost,
@@ -632,9 +628,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
         variables
             .iter()
             .map(|v| {
-                let variables = CoerceVariablesPayload {
-                    variables_map: Some(sonic_rs::from_str(v).unwrap()),
-                };
+                let variables = CoercedVariables::unchecked(v);
                 evaluate_formula_plan(&plan, &state, &variables)
                     .unwrap()
                     .estimated_cost
@@ -762,7 +756,7 @@ type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             r#"{"_entities":[{"__typename":"User","posts":[{"id":"1"},{"id":"2"}],"score":1}]}"#,
         )
         .unwrap();
-        let variables = Some(sonic_rs::from_str(r#"{"a":false}"#).unwrap());
+        let variables = CoercedVariables::unchecked(r#"{"a":false}"#);
         let cost = crate::executor::execution::demand_control::estimate_actual_subgraph_response_cost_with_compiled_plan(
             &plans[&(index as u64)],
             &crate::executor::response::value::Value::from(json.as_ref()),

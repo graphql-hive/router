@@ -4,6 +4,7 @@ use hive_router::executor::execution::demand_control::{
     compile_actual_subgraph_cost_plan, estimate_actual_subgraph_response_cost_with_compiled_plan,
 };
 use hive_router::executor::response::value::Value;
+use hive_router::executor::variables::CoercedVariables;
 use hive_router::query_planner::planner::doc;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use hive_router::sdl::parse as parse_schema;
@@ -58,10 +59,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         }"#,
     )
     .unwrap();
-    let nested_variable_values = Some(std::collections::HashMap::from([(
-        "includeDetails".to_string(),
-        sonic_rs::json!(true),
-    )]));
+    let nested_variable_values = CoercedVariables::unchecked(r#"{"includeDetails":true}"#);
 
     c.bench_function("demand_control/nested_lists/compiled", |b| {
         b.iter(|| {
@@ -116,7 +114,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
             black_box(estimate_actual_subgraph_response_cost_with_compiled_plan(
                 black_box(&entities_compiled_plan),
                 black_box(&entities_response),
-                black_box(&None::<std::collections::HashMap<String, sonic_rs::Value>>),
+                black_box(&CoercedVariables::default()),
                 black_box(&entities_supergraph_state),
             ))
         });
@@ -172,7 +170,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
             black_box(estimate_actual_subgraph_response_cost_with_compiled_plan(
                 black_box(&batch_compiled_plan),
                 black_box(&batch_response),
-                black_box(&None::<std::collections::HashMap<String, sonic_rs::Value>>),
+                black_box(&CoercedVariables::default()),
                 black_box(&batch_supergraph_state),
             ))
         });

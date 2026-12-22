@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_view::OperationView;
+use crate::executor::operation_view::{OperationView, Variables};
 use crate::executor::schema_view::SchemaView;
 
 use crate::pipeline::validation::ValidationError;
@@ -67,7 +67,7 @@ impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
             self.doc,
             self.operation_name,
             self.metadata,
-            Some(self.variables),
+            Variables::Sent(self.variables),
         )
     }
 

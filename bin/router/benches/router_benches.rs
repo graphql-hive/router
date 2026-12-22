@@ -1,10 +1,9 @@
 use std::{hint::black_box, sync::Arc};
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use hive_router::executor::execution::{
-    client_request_details::JwtRequestDetails, plan::CoerceVariablesPayload,
-};
+use hive_router::executor::execution::client_request_details::JwtRequestDetails;
 use hive_router::executor::introspection::schema::SchemaWithMetadata;
+use hive_router::executor::variables::CoercedVariables;
 use hive_router::pipeline::authorization::{
     filter_unauthorized, metadata::AuthorizationMetadata, user_auth_context::UserAuthContext,
 };
@@ -25,9 +24,7 @@ fn authorization_benchmark(c: &mut Criterion) {
     let consumer_schema = ConsumerSchema::new(get_supergraph_sdl(), false).unwrap();
     let metadata = consumer_schema.schema_metadata();
     let authorization = AuthorizationMetadata::build(&supergraph_state, &metadata).unwrap();
-    let variables = CoerceVariablesPayload {
-        variables_map: None,
-    };
+    let variables = CoercedVariables::default();
 
     let cases: &[Case] = &[
         (

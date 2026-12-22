@@ -1,14 +1,14 @@
 //! Runs an operation and its JSON variables through the same steps the router pipeline uses
-//! before coercion (parse, normalize, partition), then calls the real `collect_variables`.
+//! before coercion (parse, normalize, partition), then calls the real `CoercedVariables::coerce`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use sonic_rs::Value;
 
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use crate::executor::variables::{
-    collect_variables_with_options, ValidationOptions, VariableCoercionError, VariableDefinition,
+    CoercedVariables, ValidationOptions, VariableCoercionError, VariableDefinition,
 };
 use crate::pipeline::validation::fast;
 use crate::query_planner::consumer_schema::ConsumerSchema;
@@ -57,13 +57,19 @@ pub(super) fn coerce_with_options(
 ) -> Outcome {
     let doc = fast::parse(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
-    let definitions = VariableDefinition::of_doc(&doc, None, &SCHEMA.metadata, options);
+    let definitions =
+        Arc::new(VariableDefinition::of_doc(&doc, None, &SCHEMA.metadata, options).into());
 
     let mut variables: HashMap<String, Value> = sonic_rs::from_str(variables)
         .unwrap_or_else(|err| panic!("variables must be a JSON object: {err}\n{variables}"));
 
-    match collect_variables_with_options(&definitions, &mut variables, &SCHEMA.metadata, options) {
-        Ok(coerced) => Outcome::Coerced(coerced.unwrap_or_default().into_iter().collect()),
+    match CoercedVariables::coerce(&definitions, &mut variables, &SCHEMA.metadata, options) {
+        Ok(coerced) => Outcome::Coerced(
+            coerced
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
+        ),
         Err(err) => Outcome::Rejected(messages(&err)),
     }
 }

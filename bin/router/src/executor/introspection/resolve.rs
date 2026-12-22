@@ -8,36 +8,25 @@ use crate::query_planner::planner::doc::{
 use crate::sdl::{self, DirectiveDef, EnumValue, Field, InputValue, Kind, Ty, TypeDef};
 use sonic_rs::JsonValueTrait;
 
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::value::Value;
+use crate::executor::variables::CoercedVariables;
 
 pub struct IntrospectionContext<'s> {
     pub schema: &'s ConsumerSchema<'s>,
     pub metadata: &'s SchemaMetadata<'s>,
-    pub variables: Arc<CoerceVariablesPayload>,
+    pub variables: Arc<CoercedVariables>,
 }
 
-fn resolve_boolean_variable(
-    var_name: &str,
-    variables: &Arc<CoerceVariablesPayload>,
-) -> Option<bool> {
-    variables
-        .variables_map
-        .as_ref()
-        .and_then(|map| map.get(var_name))
-        .and_then(|value| value.as_bool())
+fn resolve_boolean_variable(var_name: &str, variables: &Arc<CoercedVariables>) -> Option<bool> {
+    variables.get(var_name).and_then(|value| value.as_bool())
 }
 
 fn resolve_str_variable<'a>(
     var_name: &str,
-    variables: &'a Arc<CoerceVariablesPayload>,
+    variables: &'a Arc<CoercedVariables>,
 ) -> Option<&'a str> {
-    variables
-        .variables_map
-        .as_ref()
-        .and_then(|map| map.get(var_name))
-        .and_then(|value| value.as_str())
+    variables.get(var_name).and_then(|value| value.as_str())
 }
 
 /// A string argument of a directive, as text

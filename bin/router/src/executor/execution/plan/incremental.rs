@@ -130,7 +130,7 @@ pub(crate) async fn defer_query_plan(
             }
             let expose = |run: &OperationRun, headers: &mut ResponseHeaderAggregator| {
                 let dc = d.inputs.demand_control.as_deref()?;
-                let vars = &d.inputs.variable_payload.variables_map;
+                let vars = &d.inputs.variable_payload;
                 let actual = actual_cost(run, cost, dc, vars, rejected);
                 cost_so_far.store(actual, std::sync::atomic::Ordering::Relaxed);
                 dc.apply_expose_headers(headers, actual);
@@ -229,7 +229,7 @@ pub(crate) async fn defer_query_plan(
                     .inputs
                     .demand_control
                     .as_deref()
-                    .map(|dc| (dc, &d.inputs.variable_payload.variables_map)),
+                    .map(|dc| (dc, &*d.inputs.variable_payload)),
                 progress: Some(&mut progress),
                 dedupe,
                 errors_before,
@@ -308,8 +308,7 @@ pub(crate) async fn defer_query_plan(
             // the deferred fields' conditions were false for the primary part
             let buffers = &mut executed.run.buffers;
             buffers.cond_ok.copy_from_slice(&buffers.cond_vars);
-            let actual =
-                executed.actual_cost(dc, &d.inputs.variable_payload.variables_map, rejected);
+            let actual = executed.actual_cost(dc, &d.inputs.variable_payload, rejected);
             dc.report_telemetry(actual, operation_name, &d.inputs.operation_span);
         }
     };

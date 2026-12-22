@@ -1,10 +1,11 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::executor::variables::{ValidationOptions, VariableDefinition};
+use crate::executor::variables::{
+    CoercedVariables, ValidationOptions, VariableDefinition, VariableDefinitions,
+};
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
 use crate::query_planner::planner::extract::{dropped_operations, extract};
 use crate::query_planner::state::supergraph_state::OperationKind;
@@ -49,7 +50,7 @@ pub struct GraphQLNormalizationPayload {
     pub operation_identity: OperationIdentity,
     /// What coercion checks the request's variables against. The hard-coded arguments
     /// `rewritten_document` has as variables come last, with their values.
-    pub variable_definitions: Arc<[VariableDefinition]>,
+    pub variable_definitions: Arc<VariableDefinitions>,
     /// Whether some `@defer` in the operation can be turned on by the variables. Always false
     /// when `@defer` support is off in the config.
     pub may_defer: bool,
@@ -71,7 +72,7 @@ pub struct GraphQLNormalizationPayload {
 impl GraphQLNormalizationPayload {
     /// Whether a `@defer` is on with these variables: its `if:` isn't false, under no
     /// `@skip`/`@include` that leaves it out
-    pub fn defer_enabled_for(&self, variables: &CoerceVariablesPayload) -> bool {
+    pub fn defer_enabled_for(&self, variables: &CoercedVariables) -> bool {
         self.defer_guards.any_holds(self.doc(), variables)
     }
 
@@ -283,7 +284,7 @@ fn summarize(
             operation_type: operation_kind,
             client_document_hash: parser_payload.cache_key_string.clone(),
         },
-        variable_definitions: variable_definitions.into(),
+        variable_definitions: Arc::new(variable_definitions.into()),
         may_defer: !defer_guards.is_empty(),
         defer_guards,
         has_introspection,
@@ -436,14 +437,12 @@ impl DeferGuards {
         self.terms.is_empty()
     }
 
-    fn any_holds(&self, doc: &Doc<'_>, variables: &CoerceVariablesPayload) -> bool {
+    fn any_holds(&self, doc: &Doc<'_>, variables: &CoercedVariables) -> bool {
         let holds = |guard: &Guard| {
             let Value::Var(v) = doc.args[guard.arg as usize].value else {
                 return true;
             };
-            let value = variables
-                .variable(v)
-                .and_then(sonic_rs::JsonValueTrait::as_bool);
+            let value = variables.get(v).and_then(sonic_rs::JsonValueTrait::as_bool);
             guard.expect.holds(value)
         };
         self.terms.iter().any(|term| term.iter().all(holds))
@@ -605,9 +604,7 @@ mod tests {
     fn defer_on(text: &str, vars: &str) -> bool {
         let doc = crate::query_planner::planner::doc::parse(text).unwrap();
         let op = select_operation(&doc, None).unwrap();
-        let variables = CoerceVariablesPayload {
-            variables_map: Some(sonic_rs::from_str(vars).unwrap()),
-        };
+        let variables = CoercedVariables::unchecked(vars);
         DeferGuards::of(&doc, op).any_holds(&doc, &variables)
     }
 

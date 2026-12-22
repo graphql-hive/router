@@ -19,12 +19,12 @@ use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::utils::StrByAddr;
 
 use crate::config::HiveRouterConfig;
-use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_filter::{
     filter_doc, FilterTarget, OperationFilterOutput, Selection, SkippedSelections,
 };
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::variables::CoercedVariables;
 use crate::pipeline::authorization::metadata::{AuthorizationMetadata, AuthorizationRule};
 use ahash::HashMap;
 
@@ -169,7 +169,7 @@ pub fn collect_required_policies(
     normalized_payload: &GraphQLNormalizationPayload,
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &SchemaMetadata,
-    variable_payload: &CoerceVariablesPayload,
+    variable_payload: &CoercedVariables,
 ) -> Result<HashSet<String>, PipelineError> {
     if !router_config.authorization.directives.enabled || !auth_metadata.has_policies() {
         return Ok(HashSet::new());
@@ -224,7 +224,7 @@ pub fn filter_unauthorized<'op>(
     normalized_payload: &'op GraphQLNormalizationPayload,
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &'op SchemaMetadata,
-    variable_payload: &'op CoerceVariablesPayload,
+    variable_payload: &'op CoercedVariables,
     // who sent the request, and the `@policy` policies a coprocessor or a plugin granted
     user_context: &UserAuthContext,
     // `false` skips `@authenticated`/`@requiresScopes`; `@policy` stays enforced either way

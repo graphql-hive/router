@@ -52,7 +52,7 @@ pub(crate) struct RunOptions<'a, 'g, 'p> {
     pub request_extensions: Option<&'a [u8]>,
     pub plugin_req_state: Option<&'a PluginRequestState<'a>>,
     /// With the coerced variables, to price input objects
-    pub demand_control: Option<(&'a DemandControlExecutionContext, &'a Option<VariablesMap>)>,
+    pub demand_control: Option<(&'a DemandControlExecutionContext, &'a CoercedVariables)>,
     /// A subscription's event: the answer of its own request, which isn't sent
     pub event: Option<&'a SubgraphResponse<'a>>,
     /// `@defer`: pending hands a payload to the stream. Ready(true) ends the run.
@@ -363,7 +363,7 @@ pub(super) fn actual_cost(
     run: &OperationRun<'_, '_>,
     subgraph_cost: u64,
     demand_control: &DemandControlExecutionContext,
-    variables: &Option<VariablesMap>,
+    variables: &CoercedVariables,
     rejected: Option<&crate::pipeline::trie::Trie<'_>>,
 ) -> u64 {
     let CompiledActualCostPlan::ByResponseShape(plan) = demand_control.actual.cost_plan.as_ref()

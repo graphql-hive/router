@@ -5,7 +5,7 @@ use crate::cache_state::{CacheHitMiss, EntryValueHitMissExt};
 use crate::executor::hooks::on_graphql_validation::{
     OnGraphQLValidationEndHookPayload, OnGraphQLValidationStartHookPayload,
 };
-use crate::executor::operation_view::OperationView;
+use crate::executor::operation_view::{OperationView, Variables};
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
@@ -147,7 +147,7 @@ pub async fn validate_operation_with_cache(
                     doc,
                     operation_name,
                     &supergraph.snapshot.schemas().metadata,
-                    Some(variables),
+                    Variables::Sent(variables),
                 )
             })
             .flatten();

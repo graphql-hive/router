@@ -1,12 +1,10 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
 use crate::executor::plugins::hooks::on_supergraph_load::SupergraphSnapshot;
+use crate::executor::variables::CoercedVariables;
 use crate::fast_exec::ExecutionProgram;
 use crate::pipeline::demand_control::formula::{
     client_conditions, is_input_object_typed, CostGroup, CostVariable, InputCost,
@@ -352,7 +350,7 @@ pub fn compile_actual_subgraph_cost_plan(
 pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
     plan: &CompiledSubgraphActualCostPlan,
     response_data: &Value<'_>,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
     match &plan.root {
@@ -432,7 +430,7 @@ pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
 pub fn estimate_actual_response_shape_cost_with_compiled_plan(
     plan: &CompiledResponseShapeActualCostPlan,
     response_data: &Value<'_>,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
     evaluate_selection_set_actual_cost_plan(&plan.root, response_data, variable_values, supergraph)
@@ -727,7 +725,7 @@ pub(crate) fn doc_conditions(doc: &Doc, dirs: &[DocDir]) -> Option<ConditionGrou
 fn evaluate_selection_set_actual_cost_plan(
     plan: &CompiledSelectionSetActualCostPlan,
     parent_value: &Value<'_>,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
     let mut total_cost = 0_u64;
@@ -763,7 +761,7 @@ fn evaluate_selection_set_actual_cost_plan(
 fn evaluate_field_actual_cost_plan(
     field: &CompiledFieldActualCostPlan,
     parent_value: &Value<'_>,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
     if !field
@@ -822,7 +820,7 @@ fn evaluate_list_items_actual_cost(
     field: &CompiledFieldActualCostPlan,
     items: &[Value<'_>],
     depth: usize,
-    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    variable_values: &CoercedVariables,
     supergraph: &SupergraphState,
 ) -> u64 {
     items.iter().fold(0_u64, |total, item| {
@@ -884,7 +882,7 @@ pub fn demand_control_definition_cost(supergraph_state: &SupergraphState, type_n
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::executor::variables::CoercedVariables;
 
     use super::{
         compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
@@ -912,7 +910,7 @@ mod tests {
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's operation
     fn response_shape_cost(query: &str) -> u64 {
         let supergraph = read_supergraph_state(FIXTURE);
-        let variables = Some(HashMap::from([("v".to_string(), sonic_rs::json!(true))]));
+        let variables = CoercedVariables::unchecked(r#"{"v":true}"#);
         let json: sonic_rs::Value = sonic_rs::from_str(
             r#"{"products":[
               {"__typename":"Book","dimensions":{"size":"1"}},
@@ -932,7 +930,7 @@ mod tests {
     /// operation and with the subgraph's
     fn actual_costs(query: &str) -> (u64, u64) {
         let supergraph = read_supergraph_state(FIXTURE);
-        let variables = Some(HashMap::from([("v".to_string(), sonic_rs::json!(true))]));
+        let variables = CoercedVariables::unchecked(r#"{"v":true}"#);
         let json: sonic_rs::Value = sonic_rs::from_str(
             r#"{"products":[
               {"__typename":"Book","dimensions":{"size":"1"}},
@@ -1018,7 +1016,7 @@ mod tests {
             estimate_actual_response_shape_cost_with_compiled_plan(
                 &plan,
                 &Value::from(json.as_ref()),
-                &None,
+                &CoercedVariables::default(),
                 &supergraph,
             )
         };
@@ -1042,7 +1040,7 @@ mod tests {
             estimate_actual_subgraph_response_cost_with_compiled_plan(
                 &plan,
                 &Value::from(json.as_ref()),
-                &None,
+                &CoercedVariables::default(),
                 &supergraph,
             )
         };
@@ -1078,11 +1076,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
             .unwrap(),
         );
         // `$a` false, `$b` true: every fragment below is off. `$c` true
-        let variables = Some(HashMap::from([
-            ("a".to_string(), sonic_rs::json!(false)),
-            ("b".to_string(), sonic_rs::json!(true)),
-            ("c".to_string(), sonic_rs::json!(true)),
-        ]));
+        let variables = CoercedVariables::unchecked(r#"{"a":false,"b":true,"c":true}"#);
         let cost = |plan: &dyn Fn(&crate::query_planner::planner::doc::Doc) -> u64, text: &str| {
             plan(&crate::query_planner::planner::doc::parse(text).unwrap())
         };
@@ -1194,7 +1188,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
             estimate_actual_response_shape_cost_with_compiled_plan(
                 &plan,
                 &Value::from(json.as_ref()),
-                &None,
+                &CoercedVariables::default(),
                 &supergraph,
             )
         };

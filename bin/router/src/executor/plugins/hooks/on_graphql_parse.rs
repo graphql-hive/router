@@ -6,7 +6,7 @@ use crate::executor::{
     execution::plan::VariablesMap,
     hooks::on_graphql_params::GraphQLParams,
     hooks::on_supergraph_load::SupergraphSnapshot,
-    operation_view::OperationView,
+    operation_view::{OperationView, Variables},
     plugin_context::{PluginContext, RouterHttpRequest},
     plugin_trait::{CacheHint, EndHookPayload, EndHookResult, StartHookPayload, StartHookResult},
     request_context::RequestContextPluginApi,
@@ -74,7 +74,7 @@ impl OnGraphQLParseEndHookPayload {
             self.parsed.doc(),
             self.operation_name.as_deref(),
             &self.supergraph.schemas().metadata,
-            Some(&self.variables),
+            Variables::Sent(&self.variables),
         )
     }
 }

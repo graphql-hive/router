@@ -166,13 +166,15 @@ impl SupergraphTestData {
                 operation_type: operation_kind,
                 client_document_hash: "".to_string(),
             },
-            variable_definitions: VariableDefinition::of_doc(
-                parsed.doc(),
-                None,
-                &self.schema_metadata,
-                Default::default(),
-            )
-            .into(),
+            variable_definitions: Arc::new(
+                VariableDefinition::of_doc(
+                    parsed.doc(),
+                    None,
+                    &self.schema_metadata,
+                    Default::default(),
+                )
+                .into(),
+            ),
             may_defer: false,
             defer_guards: Default::default(),
             has_introspection: false,

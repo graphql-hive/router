@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::pipeline::validation::fast::doc::{Doc, Ty, Value as DocValue};
@@ -6,6 +5,9 @@ use crate::query_planner::state::supergraph_state::TypeNode;
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};
+
+mod coerced;
+pub use coerced::{CoercedVariables, VariableDefinitions};
 
 /// How strictly variable values are checked
 #[derive(Debug, Clone, Copy, Default)]
@@ -265,6 +267,15 @@ impl VariableDefinition {
         };
     }
 
+    /// A definition that takes any value, for tests and benches
+    fn unchecked(name: String) -> Self {
+        VariableDefinition {
+            name,
+            ty: TypeNode::Named("Any".to_string()),
+            source: ValueSource::Request,
+        }
+    }
+
     fn check(
         &self,
         value: &Value,
@@ -311,69 +322,6 @@ fn json(doc: &Doc, value: &DocValue) -> Value {
                 .and_then(|text| sonic_rs::from_str(&text))
                 .unwrap_or_else(|_| Value::new_null())
         }
-    }
-}
-
-#[inline]
-pub fn collect_variables_with_options(
-    variable_definitions: &[VariableDefinition],
-    variables_map: &mut HashMap<String, Value>,
-    schema_metadata: &SchemaMetadata,
-    options: ValidationOptions,
-) -> Result<Option<HashMap<String, Value>>, VariableCoercionError> {
-    let mut variable_values: HashMap<String, Value> =
-        HashMap::with_capacity(variable_definitions.len());
-
-    for variable_definition in variable_definitions {
-        let variable_name = variable_definition.name.as_str();
-        let variable_type = &variable_definition.ty;
-
-        // the request doesn't set these: a variable it sends under the same name is undeclared
-        match &variable_definition.source {
-            ValueSource::Fixed(value) => {
-                variable_values.insert(variable_name.to_string(), value.clone());
-                continue;
-            }
-            ValueSource::InvalidFixed(err) => return Err((**err).clone()),
-            _ => {}
-        }
-
-        if let Some(variable_value) = variables_map.remove(variable_name) {
-            variable_definition
-                .check(&variable_value, schema_metadata, options)
-                .map_err(|(path, reason)| VariableCoercionError::InvalidValue {
-                    name: variable_name.to_string(),
-                    path,
-                    reason,
-                })?;
-            variable_values.insert(variable_name.to_string(), variable_value);
-            continue;
-        }
-
-        match &variable_definition.source {
-            ValueSource::RequestOr(default) => {
-                variable_values.insert(variable_name.to_string(), default.clone());
-                continue;
-            }
-            ValueSource::RequestOrInvalid(err) => return Err((**err).clone()),
-            _ => {}
-        }
-
-        if variable_type.is_non_null() {
-            return Err(VariableCoercionError::InvalidValue {
-                name: variable_name.to_string(),
-                path: ValuePath::default(),
-                reason: Box::new(InvalidValueReason::MissingNonNullValue {
-                    type_name: variable_type.to_string(),
-                }),
-            });
-        }
-    }
-
-    if variable_values.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(variable_values))
     }
 }
 
