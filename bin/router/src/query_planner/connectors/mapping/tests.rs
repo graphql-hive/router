@@ -152,7 +152,9 @@ fn reading_a_list_for_every_row_is_not_charged_as_a_copy() {
 #[test]
 fn work_that_copies_nothing_is_bounded() {
     let ids: Vec<_> = (0..20_000).collect();
-    let input = json!({"ids": ids, "text": "x".repeat(1 << 20), "rows": vec![ids; 2]});
+    let list = format!("[0{}]", ",0".repeat(500));
+    let input =
+        json!({"ids": ids, "text": "x".repeat(1 << 20), "list": list, "rows": vec![ids; 2]});
     for text in [
         "$.ids->filter($.ids->contains(-1))",
         "$.ids->filter(@->eq(-1)->or(@->in($.ids->slice(1))))",
@@ -162,6 +164,9 @@ fn work_that_copies_nothing_is_bounded() {
         "$.ids->filter($.text->size->eq(0))",
         "$.ids->filter($.text->trim->eq(''))",
         "$.ids->filter($.text->jsonParse ?? false)",
+        "$.ids->filter($.text->gt($.text))",
+        "$.ids->filter($.ids->slice(1)->size->eq(0))",
+        "$.ids->filter($.list->jsonParse->size->eq(0))",
     ] {
         let selection = Selection::parse(text, V0_4).unwrap();
         let result = selection.apply_to(&input, &variables([]), &mut 0);
@@ -527,21 +532,6 @@ fn method_problems_do_not_replace_successful_results() {
 
 #[test]
 fn public_method_failures() {
-    for method in [
-        "jsonParse",
-        "jsonStringify",
-        "eq",
-        "ne",
-        "in",
-        "contains",
-        "gt",
-        "gte",
-        "lt",
-        "lte",
-    ] {
-        let selection = Selection::parse(&format!("$->{method}(true, false)"), V0_4).unwrap();
-        assert_eq!(selection.output_shape(), OutputShape::Missing);
-    }
     for (text, expected, count) in [
         ("1->as(@)", Some(json!(1)), 1),
         ("1->echo()", None, 1),
@@ -874,5 +864,73 @@ fn repeated_lookups_in_a_list_agree_with_a_single_one() {
         ),
     ] {
         assert_eq!(apply_to_text(mapping, input), (Some(output.to_owned()), 0), "{mapping}");
+    }
+}
+
+#[test]
+fn repeated_lookups_in_a_large_object_agree_with_a_single_one() {
+    // the last key is there twice, and only its first value counts
+    let fields: Vec<_> = (0..100).map(|i| format!(r#""k{i}": {i}"#)).collect();
+    let input = format!(
+        r#"{{"keys": ["k0", "k99", "none"], "byKey": {{{}, "k99": -1}}}}"#,
+        fields.join(", ")
+    );
+    let once = "$.keys->map(@->as($key)->echo($.byKey->get($key) ?? null))";
+    let expected = "[0,99,null]";
+    assert_eq!(apply_to_text(once, &input).0.unwrap(), expected);
+    let repeated = format!("[{}]", vec![once; 10].join(", "));
+    let expected = format!("[{}]", [expected; 10].join(","));
+    assert_eq!(apply_to_text(&repeated, &input).0.unwrap(), expected);
+}
+
+#[test]
+fn accepted_method_calls_evaluate() {
+    // a call that composes but always fails would only show up at runtime
+    for (methods, input, arg) in [
+        ("as", "1", "$x"),
+        ("echo map", "[1]", "@"),
+        ("match", "1", "[1, 2]"),
+        ("first last size get slice", "[1]", "0"),
+        (
+            "entries keysToCamelCase keysToCamelCaseDeep",
+            "{ a: 1 }",
+            "0",
+        ),
+        ("joinNotNull", "[1]", "','"),
+        ("filter find and or not", "true", "true"),
+        ("eq ne gt gte lt lte add sub mul div mod toString", "2", "1"),
+        ("in", "1", "[1]"),
+        ("contains", "[1]", "1"),
+        ("parseInt", "'1'", "10"),
+        ("jsonParse jsonStringify encode decode", "'1'", "'json'"),
+        ("split trim trimStart trimEnd", "'ab'", "'b'"),
+        ("withError withWarning", "1", "'x'"),
+    ] {
+        for method in methods.split(' ') {
+            for args in [
+                "",
+                "()",
+                &format!("({arg})"),
+                &format!("({arg}, {arg}, {arg})"),
+            ] {
+                // apollo also composes `jsonParse()` and fails it at runtime. a `match` without
+                // arms matches nothing
+                if args == "()" && matches!(method, "jsonParse" | "jsonStringify" | "match") {
+                    continue;
+                }
+                let text = format!("$({input})->{method}{args}");
+                let selection = Selection::parse(&text, V0_4).unwrap();
+                let Expr::Path(_, steps, _) = &selection.0 else {
+                    unreachable!()
+                };
+                let [Step::Method(method, args)] = steps.as_slice() else {
+                    unreachable!()
+                };
+                if method.accepts(args.as_deref()) {
+                    let output = selection.apply_to(&Value::Null, &variables([]), &mut 0);
+                    assert!(output.unwrap().is_some(), "{text}");
+                }
+            }
+        }
     }
 }

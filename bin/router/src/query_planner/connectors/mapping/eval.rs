@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 
-use sonic_rs::{JsonContainerTrait, Value, ValueRef};
+use ahash::HashMap;
+use sonic_rs::{JsonContainerTrait, Object, Value, ValueRef};
 
-use super::value::{At, Documents, Json, ObjectBuilder, Val, View};
+use super::value::{At, Documents, Fields, Json, ObjectBuilder, Val, View};
 use super::{prune, Coalesce, Expr, FieldSet, Head, Member, Method, Selection, SelectionExt, Step};
 
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
@@ -60,6 +61,7 @@ impl SelectionExt for Selection {
             depth: 0,
             problems: 0,
             scanned: (&[], None),
+            searched: HashMap::default(),
         };
         let value = eval.value(&self.0, Scope::root(input));
         *problems += eval.problems;
@@ -133,7 +135,17 @@ pub(super) struct Eval<'a, 'v> {
     /// The list that `contains` last searched for a number, and its numbers once that happens
     /// again. A filter usually looks up every item in the same list.
     pub(super) scanned: (&'v [Value], Option<Vec<f64>>),
+    /// How often each large object was searched, and its fields by name once that's worth it.
+    searched: HashMap<*const Object, (usize, SearchIndex<'v>)>,
 }
+
+type SearchIndex<'v> = Option<HashMap<&'v str, &'v Value>>;
+
+/// Objects up to this size are always scanned.
+const SCANNED_FIELDS: usize = 64;
+
+/// How often a larger object is scanned before its fields are indexed, which takes about as long.
+const SCANS_BEFORE_INDEX: usize = 8;
 
 /// The size of the contents of a value, or `None` if they are nested more than `levels` deep.
 fn document_size(value: &Value, levels: usize) -> Option<usize> {
@@ -486,6 +498,7 @@ impl<'e, 'v> Eval<'e, 'v> {
                     self.filter(items.iter(), args, scope)?
                 } else {
                     let (start, end) = self.bounds(args, items.len(), scope);
+                    self.spend(end - start)?;
                     items.iter().skip(start).take(end - start).collect()
                 };
                 (items.len(), list)
@@ -579,10 +592,40 @@ impl<'e, 'v> Eval<'e, 'v> {
         self.steps(output, rest, fields, scope)
     }
 
+    /// Looks up a field. A document object scans its fields, which is slow for large ones that are
+    /// used as a map, such as `$.rows->map(@->as($row)->echo($.byId->get($row.id)))`.
+    #[inline]
+    pub(super) fn get<'a>(&mut self, fields: Fields<'a, 'v>, key: &str) -> Option<At<'a, 'v>> {
+        match fields {
+            Fields::Doc(object) if object.len() > SCANNED_FIELDS => {
+                self.get_from_large(object, key).map(At::Doc)
+            }
+            _ => fields.get(key),
+        }
+    }
+
+    #[inline(never)]
+    fn get_from_large(&mut self, object: &'v Object, key: &str) -> Option<&'v Value> {
+        let (searches, index) = self.searched.entry(object).or_default();
+        *searches += 1;
+        if *searches <= SCANS_BEFORE_INDEX {
+            return object.get(&key);
+        }
+        let index = index.get_or_insert_with(|| {
+            let mut index = HashMap::default();
+            for (key, value) in object.iter() {
+                // like a scan, which finds the first of repeated keys
+                index.entry(key).or_insert(value);
+            }
+            index
+        });
+        index.get(key).copied()
+    }
+
     fn key<'a>(&mut self, input: Val<'a, 'v>, key: &str, optional: bool) -> Option<Val<'a, 'v>> {
         let (result, is_object) = match input {
             Val::Doc(value) => match value.as_object() {
-                Some(fields) => (fields.get(&key).map(Val::Doc), true),
+                Some(fields) => (self.get(Fields::Doc(fields), key).map(Val::from), true),
                 None => match value.as_array() {
                     Some(items) => return self.key_of_items(items.iter().map(At::Doc), key),
                     None => (None, false),
@@ -590,7 +633,7 @@ impl<'e, 'v> Eval<'e, 'v> {
             },
             Val::Built(value) => match value.at().view() {
                 View::Array(items) => return self.key_of_items(items.iter(), key),
-                View::Object(fields) => (fields.get(key).map(Val::from), true),
+                View::Object(fields) => (self.get(fields, key).map(Val::from), true),
                 _ => (None, false),
             },
             Val::Owned(Json::Array(items)) => {

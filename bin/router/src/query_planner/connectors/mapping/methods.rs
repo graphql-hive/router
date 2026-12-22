@@ -233,9 +233,10 @@ impl<'e, 'v> Eval<'e, 'v> {
                             .filter(|char| !char.is_empty())
                             .map(|char| self.string(char))
                     }
-                    View::Object(fields) => {
-                        key.as_str().and_then(|key| fields.get(key)).map(Val::from)
-                    }
+                    View::Object(fields) => key
+                        .as_str()
+                        .and_then(|key| self.get(fields, key))
+                        .map(Val::from),
                     _ => None,
                 };
                 return result.or_else(|| self.fail());
@@ -393,7 +394,16 @@ impl<'e, 'v> Eval<'e, 'v> {
                 self.spend(text.len())?;
                 let text = match (method, codec) {
                     (JsonParse | Decode, "json") => {
-                        self.spend(DOCUMENT_COST)?;
+                        // the document is kept, and can take far more memory than its text. each
+                        // of its keys and values but the first follows one of these
+                        let is_delimiter = |b: &u8| matches!(b, b'[' | b'{' | b',' | b':') as u8;
+                        // counting in bytes, 255 at a time, compiles to simd
+                        let delimiters: usize = text
+                            .as_bytes()
+                            .chunks(255)
+                            .map(|chunk| chunk.iter().map(is_delimiter).sum::<u8>() as usize)
+                            .sum();
+                        self.spend(DOCUMENT_COST + delimiters * size_of::<Value>())?;
                         return match sonic_rs::from_str(text) {
                             Ok(value) => Some(Val::Doc(keep(self.variables.documents, value))),
                             Err(_) => self.fail(),
@@ -512,6 +522,7 @@ impl<'e, 'v> Eval<'e, 'v> {
         let ordering = if let (Some(left), Some(right)) = (data.as_number(), other.as_number()) {
             left.as_f64()?.partial_cmp(&right.as_f64()?)?
         } else if let (Some(left), Some(right)) = (data.as_str(), other.as_str()) {
+            self.spend(left.len().min(right.len()) / 16)?;
             left.cmp(right)
         } else {
             return self.fail();
