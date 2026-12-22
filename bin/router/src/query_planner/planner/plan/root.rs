@@ -623,6 +623,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Subgraphs the escapes in a list (and what they escape in turn) go
     /// to, added to `used`: of several owners, one already in it.
     fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut SgSet) {
+        if self.step_out_of_time() {
+            return;
+        }
         for i in a..b {
             let e = self.escapes[i as usize];
             if e.field == Item::LIST {
@@ -668,6 +671,9 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// Escaped fields in a list, and in turn what each of them escapes.
     fn deep_escapes(&mut self, (a, b): (u32, u32)) -> usize {
+        if self.step_out_of_time() {
+            return 0;
+        }
         let mut n = 0;
         for i in a..b {
             let e = self.escapes[i as usize];
@@ -690,7 +696,7 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// About how many fetches the escapes of a list make: per relative path,
     /// the fewest subgraphs that cover what escapes there (greedy).
-    fn escape_fetches(&self, range: (u32, u32), g: SubgraphId) -> usize {
+    fn escape_fetches(&mut self, range: (u32, u32), g: SubgraphId) -> usize {
         let mut at: Vec<(u32, Vec<SubgraphId>)> = Vec::new();
         let mut providers = 0;
         self.escape_owners(range, g, &mut at, &mut providers);
@@ -722,15 +728,18 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Owners per escape, and how many required fields need something `g`
     /// can't resolve fetched first (a provider fetch each).
     fn escape_owners(
-        &self,
+        &mut self,
         (a, b): (u32, u32),
         g: SubgraphId,
         out: &mut Vec<(u32, Vec<SubgraphId>)>,
         providers: &mut usize,
     ) {
+        if self.step_out_of_time() {
+            return;
+        }
         let s = self.s;
         for i in a..b {
-            let e = &self.escapes[i as usize];
+            let e = self.escapes[i as usize];
             if e.field == Item::LIST {
                 self.escape_owners(e.range, g, out, providers);
                 continue;
@@ -761,7 +770,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Keyless escapes at the root of a list, those nobody can fetch worth more.
-    fn keyless_cost(&self, range: (u32, u32)) -> usize {
+    fn keyless_cost(&mut self, range: (u32, u32)) -> usize {
         if self.keyless == 0 {
             return 0;
         }
@@ -796,6 +805,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mut takes: FxMap<(u32, u32, SubgraphId), u32> = FxMap::default();
         let mut i = 0;
         while i < self.multi_q.len() {
+            // each one looks at all the others
+            if self.late || i & 63 == 63 && self.past_deadline() {
+                break;
+            }
             let (c, e) = self.multi_q[i];
             i += 1;
             let fd = self

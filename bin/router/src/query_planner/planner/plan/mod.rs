@@ -1074,6 +1074,9 @@ pub struct Stats {
     pub compared: usize,
     /// selections `Planner::list_below` looked through
     pub searched: usize,
+    /// escapes replayed and lists of them looked through: far more than fields when a list is
+    /// at many paths
+    pub steps: usize,
     /// planned twice: some entity paths needed their type conditions
     pub second_pass: bool,
 }
@@ -1545,6 +1548,14 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline]
     pub(super) fn out_of_time(&mut self) -> bool {
         self.late || (self.plan.stats.visited & 1023 == 0 && self.past_deadline())
+    }
+
+    /// `out_of_time` for the loops over escapes, which don't walk fields. What they leave out
+    /// doesn't matter, the plan is thrown away
+    #[inline]
+    pub(super) fn step_out_of_time(&mut self) -> bool {
+        self.plan.stats.steps += 1;
+        self.late || (self.plan.stats.steps & 1023 == 0 && self.past_deadline())
     }
 
     #[cold]

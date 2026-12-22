@@ -1354,3 +1354,98 @@ type Product @join__type(graph: A, key: "id") { id: ID! name: String next: Produ
     let n = plan::plan(&s, &o).stats.searched;
     assert!(n > 0 && n < 2000, "{n}");
 }
+
+// picking owners looks at the clock too: with the time up it stops, it doesn't place all of them
+#[test]
+fn picking_owners_stops_at_the_deadline() {
+    let sdl = r#"
+type Query @join__type(graph: A) { node: Node }
+type Mutation @join__type(graph: A) { a: Int }
+type Node
+  @join__type(graph: A, key: "id")
+  @join__type(graph: B, key: "id")
+  @join__type(graph: C, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B) @join__field(graph: C)
+}
+"#;
+    let src = format!("{HEAD}{sdl}");
+    let s = schema::load(&src).unwrap();
+    // fewer fields than the walk takes to look at the clock itself
+    let fields: String = (0..500).map(|i| format!(" n{i}: name")).collect();
+    let query = format!("{{ node {{{fields} }} }}");
+    let o = op::parse(&query, &s).unwrap();
+    let units = |deadline| {
+        let p = plan::plan_by(&s, &o, false, true, deadline);
+        let unit = |n: &&plan::SelectionNode| matches!(n.kind, plan::SelectionKind::Unit(..));
+        p.nodes.iter().filter(unit).count()
+    };
+    assert_eq!(units(None), 500);
+    assert!(units(Some(std::time::Instant::now())) < 100);
+}
+
+/// (fetches, `Stats::steps`) of `query`, without a deadline and with one that's over
+fn with_and_without_time(sdl: &str, query: &str) -> [(usize, usize); 2] {
+    let src = format!("{HEAD}{sdl}");
+    let s = schema::load(&src).unwrap();
+    let o = op::parse(query, &s).unwrap();
+    [None, Some(std::time::Instant::now())].map(|deadline| {
+        let p = plan::plan_by(&s, &o, false, true, deadline);
+        let timed_out = matches!(
+            p.spots[..],
+            [plan::PlanningIssue {
+                kind: plan::IssueKind::TimedOut,
+                ..
+            }]
+        );
+        assert_eq!(timed_out, deadline.is_some());
+        (p.fetches.len(), p.stats.steps)
+    })
+}
+
+// two aliases per level: 2^11 places for the last field, from a few dozen fields. Too few for the
+// walk to look at the clock
+#[test]
+fn replaying_a_list_stops_at_the_deadline() {
+    let mut query = "{ node { ...F0 } }".to_string();
+    for i in 0..11 {
+        let next = i + 1;
+        query += &format!(
+            " fragment F{i} on Node {{ a: next {{ ...F{next} }} b: next {{ ...F{next} }} }}"
+        );
+    }
+    query += " fragment F11 on Node { name }";
+    let sdl = CHAIN.replace(
+        "next: Node @join__field(graph: B)",
+        "next: Node @join__field(graph: A)",
+    );
+    let [all, timed] = with_and_without_time(&sdl, &query);
+    assert!(all.0 > 2000, "{all:?}");
+    assert!(timed.0 < 1100, "{timed:?}");
+}
+
+// the root field has two owners to choose from: what's below it is looked through for each, once per
+// path to it
+#[test]
+fn choosing_a_root_owner_stops_at_the_deadline() {
+    let sdl = r#"
+type Query @join__type(graph: A) @join__type(graph: B) { node: Node }
+type Mutation @join__type(graph: A) { a: Int }
+type Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  next: Node @join__field(graph: A) @join__field(graph: B)
+  name: String @join__field(graph: C)
+}
+"#;
+    let mut query = "{ node { ...F0 } }".to_string();
+    for i in 0..12 {
+        let next = i + 1;
+        query += &format!(
+            " fragment F{i} on Node {{ next {{ ...F{next} }} next {{ x{i}: id ...F{next} }} }}"
+        );
+    }
+    query += " fragment F12 on Node { name }";
+    let [all, timed] = with_and_without_time(sdl, &query);
+    assert!(all.1 > 8000, "{all:?}");
+    assert!(timed.1 < 1100, "{timed:?}");
+}

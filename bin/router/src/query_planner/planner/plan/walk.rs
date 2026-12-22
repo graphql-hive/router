@@ -716,6 +716,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         from: usize,
         on: TypeId,
     ) {
+        if self.step_out_of_time() {
+            return;
+        }
         {
             let e = self.escapes[i as usize];
             let at_root = e.rel == 0;

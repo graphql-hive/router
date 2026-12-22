@@ -245,6 +245,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         up: &mut Vec<(u32, TypeId)>,
         tops: &mut Vec<(u32, u32, SubgraphId)>,
     ) -> Option<(u32, u32)> {
+        if self.step_out_of_time() {
+            return None;
+        }
         let s = self.s;
         let mut out: Vec<Escape> = Vec::with_capacity((b - a) as usize);
         let mut changed = false;
@@ -1132,6 +1135,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// @skip/@include comes back as a copy with those conditions on top of its
     /// own, so whatever fetches it is under them too.
     fn keyless_conds(&mut self, (a, b): (u32, u32), conds: u32, out: &mut Vec<u32>) {
+        if self.step_out_of_time() {
+            return;
+        }
         for i in a..b {
             let e = self.escapes[i as usize];
             let list = e.field == Item::LIST;
@@ -1176,9 +1182,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// Keyless escapes right at the root of an escape list.
-    pub(super) fn keyless_in(&self, (a, b): (u32, u32), out: &mut Vec<u32>) {
+    pub(super) fn keyless_in(&mut self, (a, b): (u32, u32), out: &mut Vec<u32>) {
+        if self.step_out_of_time() {
+            return;
+        }
         for i in a..b {
-            let e = &self.escapes[i as usize];
+            let e = self.escapes[i as usize];
             if e.rel != 0 {
                 continue;
             }
