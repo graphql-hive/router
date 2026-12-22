@@ -1664,3 +1664,21 @@ fn deferred_selection_holds_the_selection_it_reads_from() -> Result<(), Box<dyn 
     ");
     Ok(())
 }
+
+/// Every fragment spreads the next one twice, so there are 2^40 ways down to the last one:
+/// whether a subgraph has all of a deferred field is worked out once per fragment.
+#[test]
+fn deferred_chain_of_fragments_spread_twice_is_planned() -> Result<(), Box<dyn Error>> {
+    let mut query = "{ product { ...F0 ... @defer { related { nodes { ...F0 } } } } }".to_string();
+    for i in 0..40 {
+        let next = i + 1;
+        query += &format!(
+            " fragment F{i} on Product {{ related {{ nodes {{
+                ...F{next} ... @defer {{ related {{ nodes {{ ...F{next} }} }} }}
+            }} }} }}"
+        );
+    }
+    query += " fragment F40 on Product { related { total } }";
+    assert!(connection_plan(&query)?.contains("total"));
+    Ok(())
+}

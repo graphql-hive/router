@@ -647,7 +647,21 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// Can subgraph `sg` get every field of `set` at `t`: its own, or from an owner it can
     /// jump to with a key it selects (or gets through another subgraph), all the way down? A fragment goes by its own type
+    ///
+    /// Answered once per place: a fragment spread twice in each of a chain of fragments would
+    /// be walked twice as often at every level.
     fn reach(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
+        let key = (sg, t, set);
+        if let Some(&known) = self.defer_walk.reached.borrow().get(&key) {
+            return known;
+        }
+        let reached = self.reach_set(sg, t, set);
+        self.defer_walk.reached.borrow_mut().insert(key, reached);
+        reached
+    }
+
+    /// `reach`, worked out
+    fn reach_set(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
         let (s, op) = (self.s, self.op);
         op.set(set).iter().all(|&sel| match sel {
             Sel::Field(fid) => {
@@ -1305,6 +1319,9 @@ pub(super) struct DeferWalk {
     pub(super) wrote_in_piece: bool,
     /// (node, piece) -> the copy of the piece that goes there instead (`Planner::without_loop`)
     copies: FxMap<(u32, u32), (u32, (u32, u32))>,
+    /// (subgraph, type, selection set) -> `Planner::reach`'s answer. It reads only the schema
+    /// and the operation, so an answer holds for the whole planning
+    reached: std::cell::RefCell<FxMap<(SubgraphId, TypeId, u32), bool>>,
 }
 
 impl DeferWalk {
@@ -1336,6 +1353,7 @@ impl Default for DeferWalk {
             classes: FxMap::default(),
             wrote_in_piece: false,
             copies: FxMap::default(),
+            reached: Default::default(),
         }
     }
 }
