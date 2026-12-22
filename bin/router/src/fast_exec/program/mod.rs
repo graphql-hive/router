@@ -25,7 +25,7 @@ mod conditions;
 mod requests;
 mod reuse;
 mod text;
-mod waits;
+pub(crate) mod waits;
 pub use self::text::*;
 
 pub const NO_FIELD: u16 = u16::MAX;

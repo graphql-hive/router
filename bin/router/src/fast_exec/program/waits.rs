@@ -8,19 +8,19 @@
 use super::*;
 use crate::executor::projection::plan::layout::EntryKind;
 use crate::query_planner::planner::cond::{none_var, push_dirs, Atom as Guard, Chain};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 /// How far a request's fetch is at the object being read
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Writer<'o> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Writer {
     request: u32,
     at: WriterAt,
-    /// what its fields there are under
-    guards: Chain<'o>,
+    /// what its fields there are under, an id of `Chains`
+    guards: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum WriterAt {
     /// above the fetch's path, this many steps of it taken
     Above { fetch: u32, steps: u32 },
@@ -28,29 +28,127 @@ enum WriterAt {
     Selection(u32),
 }
 
+/// A request has a field at an object: response key (an id of `Op::keys`), whether it writes it or
+/// only goes on below it, and the request there
+type Found = (u32, bool, Writer);
+
+/// A type condition the walk of an object went by, and whether the object's type is one of it
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Test {
+    /// of a fragment or a path
+    On(TypeId, bool),
+    /// of a field in a layout, one of the program's `guards`
+    Guard(u32, bool),
+}
+
+/// Lists of `T`, by id
+struct Lists<T> {
+    lists: Vec<Rc<[T]>>,
+    ids: FxHashMap<Rc<[T]>, u32>,
+}
+
+impl<T: Copy + Eq + std::hash::Hash> Lists<T> {
+    fn new() -> Self {
+        Lists {
+            lists: Vec::new(),
+            ids: FxHashMap::default(),
+        }
+    }
+
+    fn id(&mut self, list: &[T]) -> u32 {
+        if let Some(&id) = self.ids.get(list) {
+            return id;
+        }
+        let (id, list) = (self.lists.len() as u32, Rc::<[T]>::from(list));
+        self.lists.push(list.clone());
+        self.ids.insert(list, id);
+        id
+    }
+}
+
+/// A response key at an object: the requests that write it with the conditions they do it under,
+/// and those that have something below it. Ids of `Walk::writes` and `Walk::writers`.
+struct Slot {
+    key: u32,
+    writes: u32,
+    below: u32,
+}
+
+/// Lists of conditions, by id
+struct Chains<'o>(Lists<Guard<'o>>);
+
+/// The empty list's id in `Chains`
+const ALWAYS: u32 = 0;
+
+impl<'o> Chains<'o> {
+    fn new() -> Self {
+        let mut lists = Lists::new();
+        lists.id(&[]);
+        Chains(lists)
+    }
+
+    fn get(&self, list: u32) -> &[Guard<'o>] {
+        &self.0.lists[list as usize]
+    }
+
+    /// The conditions of `list` and `more`
+    fn and(&mut self, list: u32, more: Chain<'o>) -> u32 {
+        if more.is_empty() {
+            return list;
+        }
+        let mut all = more;
+        all.extend(self.get(list));
+        all.sort_unstable();
+        all.dedup();
+        self.0.id(&all)
+    }
+}
+
 /// A field a part reads, and who writes it
-#[derive(PartialEq, Eq, Hash, Clone)]
-struct Read<'o> {
+struct Read {
     part: usize,
-    guards: Chain<'o>,
-    writers: Vec<(u32, Chain<'o>)>,
+    /// the condition it's read under, one of the program's
+    cond: usize,
+    /// requests, and what they write it under
+    writers: Rc<[(u32, u32)]>,
 }
 
 /// More variables than this around one field: it waits for every request that may write it
 const MAX_VARS: usize = 8;
 
-impl<'o> Read<'o> {
+/// Steps the walk may take. Conditions on fragments that spread each other can make a small
+/// operation take any number of them, and the planning deadline is over by now. Past this every
+/// part waits for every request, which is always right.
+const MAX_STEPS: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the next walks may take instead of `MAX_STEPS`, and those the last one took
+    pub(crate) static STEPS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((MAX_STEPS, 0)) };
+}
+
+/// Finds the requests a read has to wait for
+struct Missing<'w, 'o> {
+    program: &'w ExecutionProgram,
+    p: &'w Plan<'w, 'o>,
+    chains: Chains<'o>,
+    /// the router's own variables: each stands for some of the client's
+    own: Vec<&'o str>,
+}
+
+impl<'o> Missing<'_, 'o> {
     /// The requests to wait for besides the `ready` ones. A field can be written under `$a` by one
     /// and under `!$a` by another (`@defer(if: $a)` is planned so), so this goes through the values
     /// the variables can have. For each one request that writes the field is enough.
-    fn missing(&self, p: &Plan<'_, 'o>, ready: &[bool]) -> Vec<u32> {
-        // the router's own variables stand for some of the client's
-        let own: Vec<&str> = (0..p.nones.len() as u32)
-            .map(|k| none_var(p.op, k))
-            .collect();
-        let none_of = |g: &Guard| own.iter().position(|&n| n == g.var).map(|k| &p.nones[k]);
+    fn of(&self, read: &Read, ready: &[u64]) -> Vec<u32> {
+        let none_of = |g: &Guard| {
+            let k = self.own.iter().position(|&n| n == g.var);
+            k.map(|k| &self.p.nones[k])
+        };
+        let list = |w: &(u32, u32)| self.chains.get(w.1);
         let mut vars: Vec<&str> = Vec::new();
-        for g in self.writers.iter().flat_map(|w| &w.1) {
+        for g in read.writers.iter().flat_map(list) {
             match none_of(g) {
                 Some(atoms) => vars.extend(atoms.iter().map(|a| a.var)),
                 None => vars.push(g.var),
@@ -61,35 +159,48 @@ impl<'o> Read<'o> {
         let mut out = Vec::new();
         if vars.len() > MAX_VARS {
             out.extend(
-                self.writers
-                    .iter()
+                (read.writers.iter())
                     .map(|w| w.0)
-                    .filter(|&w| !ready[w as usize]),
+                    .filter(|&w| !has(ready, w)),
             );
             return out;
         }
+        let guards = self.read_under(read.cond);
         for values in 0..1u32 << vars.len() {
             let is = |g: &Guard| {
                 let at = vars.iter().position(|&v| v == g.var);
                 at.is_none_or(|i| (values >> i & 1 == 1) == g.want)
             };
-            if !self.guards.iter().all(is) {
+            if !guards.iter().all(is) {
                 continue;
             }
             let holds = |g: &Guard| match none_of(g) {
                 Some(atoms) => atoms.iter().all(is) != g.want,
                 None => is(g),
             };
-            let mut writers = self.writers.iter().filter(|w| w.1.iter().all(holds));
-            if writers
-                .clone()
-                .any(|w| ready[w.0 as usize] || out.contains(&w.0))
-            {
+            let mut writers = read.writers.iter().filter(|w| list(w).iter().all(holds));
+            if (writers.clone()).any(|w| has(ready, w.0) || out.contains(&w.0)) {
                 continue;
             }
             out.extend(writers.next().map(|w| w.0));
         }
         out
+    }
+
+    /// The client's variables in condition `cond` of the program
+    fn read_under(&self, cond: usize) -> Chain<'o> {
+        let mut guards = Chain::new();
+        for atom in self.program.conds[cond].iter() {
+            if let Atom::Var { id, want } = *atom {
+                // the operation's own text, it outlives the program
+                let op = self.p.op;
+                let names = (op.vars.iter()).map(|v| op.text(v.0).trim_start_matches('$'));
+                let name = &*self.program.vars[id as usize].name;
+                let var = names.into_iter().find(|&n| n == name);
+                guards.extend(var.map(|var| Guard { var, want }));
+            }
+        }
+        guards
     }
 }
 
@@ -97,14 +208,30 @@ struct Walk<'w, 's, 'o> {
     s: &'w Schema<'s>,
     p: &'w Plan<'s, 'o>,
     program: &'w ExecutionProgram,
-    /// per request, whether a block has it
-    deferred: Vec<bool>,
     /// per fetch, the steps of its path
     paths: Vec<Vec<(u32, u8, TypeId)>>,
-    /// (layout, object type, writers) walked already
-    seen: FxHashSet<(u32, TypeId, Rc<[Writer<'o>]>)>,
-    reads: Vec<Read<'o>>,
-    known: FxHashSet<Read<'o>>,
+    writers: Lists<Writer>,
+    writes: Lists<(u32, u32)>,
+    /// (layout, type of the position, id of `writers`) walked already
+    seen: FxHashSet<(u32, TypeId, u32)>,
+    chains: Chains<'o>,
+    /// what's found at the current object
+    found: Vec<Found>,
+    /// the type conditions looked at for the current object
+    tests: Vec<Test>,
+    /// fragments gone into at the current object: request, fragment, conditions
+    pieces: FxHashSet<(u32, u32, u32)>,
+    reads: Vec<Read>,
+    /// (condition, id of `writes`) in `reads` already
+    known: FxHashSet<(u32, u32)>,
+    /// per layout, the requests some part that reads something in it or below doesn't wait for
+    missed: Sets,
+    /// the layouts `missed` is worked out for
+    missed_known: Vec<bool>,
+    /// per part, the primary part first: the requests that are done when it goes out
+    ready: Sets,
+    /// what's left of `MAX_STEPS`
+    steps: usize,
 }
 
 /// Makes `program`'s parts wait for every request that writes a field they read.
@@ -115,10 +242,6 @@ pub(super) fn wait_for_writers(
     requests: &[Printed],
     program: &mut ExecutionProgram,
 ) {
-    let mut deferred = vec![false; requests.len()];
-    for d in &program.deferred_requests {
-        deferred[d.request as usize] = true;
-    }
     let mut writers = Vec::new();
     for (request, r) in requests.iter().enumerate() {
         for &fetch in r.aliases.iter().flat_map(|a| &a.fetches) {
@@ -129,82 +252,149 @@ pub(super) fn wait_for_writers(
         s,
         p,
         program,
-        deferred,
         paths: (p.fetches.iter())
             .map(|f| p.paths.segments(f.path))
             .collect(),
+        writers: Lists::new(),
+        writes: Lists::new(),
         seen: FxHashSet::default(),
+        chains: Chains::new(),
+        found: Vec::new(),
+        tests: Vec::new(),
+        pieces: FxHashSet::default(),
         reads: Vec::new(),
         known: FxHashSet::default(),
+        missed: Sets::new(program.layouts.len(), requests.len()),
+        missed_known: vec![false; program.layouts.len()],
+        ready: ready(program),
+        steps: MAX_STEPS,
     };
-    let writers = (writers.into_iter())
+    #[cfg(test)]
+    {
+        walk.steps = STEPS.get().0;
+    }
+    let writers: Rc<[Writer]> = (writers.into_iter())
         .map(|(request, fetch)| Writer {
             request,
             at: walk.at(fetch, 0),
-            guards: Vec::new(),
+            guards: ALWAYS,
         })
         .collect();
-    walk.object(program.root_layout, program.root_ty, writers);
-    let mut reads = walk.reads;
+    walk.find_missed(program.root_layout);
+    if walk.may_miss(program.root_layout, &writers) {
+        walk.object(program.root_layout, program.root_ty, &writers);
+    }
+    let (mut reads, mut ready) = (walk.reads, walk.ready);
+    #[cfg(test)]
+    STEPS.set((STEPS.get().0, STEPS.get().0 - walk.steps));
+    if walk.steps == 0 {
+        program.deferred_requests = Box::new([]);
+        return;
+    }
     if reads.is_empty() {
         return;
     }
-    // the primary part first, then the blocks after their parents: what a part waits for is in
-    // before the parts nested in it
-    reads.sort_by_key(|r| r.part);
-    let mut waits = std::mem::take(&mut program.deferred_requests).into_vec();
-    for read in reads {
-        let needed = read.missing(p, &program.ready_for(read.part, &waits));
-        if needed.is_empty() {
-            continue;
+    let missing = Missing {
+        program,
+        p,
+        chains: walk.chains,
+        own: (0..p.nones.len() as u32)
+            .map(|k| none_var(p.op, k))
+            .collect(),
+    };
+    // the primary part first, then the blocks after their parents (those have lower ids): what a
+    // part waits for is in before the parts nested in it. In a part, the fields with the least
+    // choice first: what they need may do for the others.
+    reads.sort_by_key(|r| (r.part, r.writers.len()));
+    let mut reads = reads.iter().peekable();
+    let mut moved = Sets::new(1, requests.len());
+    while let Some(read) = reads.next_if(|r| r.part == 0) {
+        for request in missing.of(read, ready.get(0)) {
+            add_with_deps(program, moved.get_mut(0), request);
+            add_with_deps(program, ready.get_mut(0), request);
         }
-        if read.part == 0 {
-            // the primary part's from now on, with what they need themselves
-            let needed = program.with_deps(needed);
-            waits.retain(|d| !needed[d.request as usize]);
-            continue;
-        }
-        for request in needed {
-            let entry = RequestBlock {
-                request,
-                block: read.part as u32 - 1,
-            };
-            if !waits.contains(&entry) {
-                waits.push(entry);
+    }
+    // the primary part's from now on, with what they need themselves
+    let mut waits = program.deferred_requests.to_vec();
+    waits.retain(|d| !has(moved.get(0), d.request));
+    for part in 1..=program.blocks.len() {
+        ready.add_all(part, program.blocks[part - 1].parent.slot());
+        while let Some(read) = reads.next_if(|r| r.part == part) {
+            for request in missing.of(read, ready.get(part)) {
+                add_with_deps(program, ready.get_mut(part), request);
+                waits.push(RequestBlock {
+                    request,
+                    block: part as u32 - 1,
+                });
             }
         }
     }
     program.deferred_requests = waits.into();
 }
 
-impl ExecutionProgram {
-    /// Per request, whether it's one of `requests` or has to be done before one of them
-    fn with_deps(&self, mut requests: Vec<u32>) -> Vec<bool> {
-        let mut out = vec![false; self.requests.len()];
-        while let Some(r) = requests.pop() {
-            if !std::mem::replace(&mut out[r as usize], true) {
-                requests.extend(self.requests[r as usize].deps.iter());
-            }
+/// Sets of small numbers, a bit each, all in one allocation
+struct Sets {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl Sets {
+    fn new(sets: usize, size: usize) -> Sets {
+        let words = size.div_ceil(64);
+        Sets {
+            words,
+            bits: vec![0; sets * words],
         }
-        out
     }
 
-    /// Per request, whether it's done when the part at `slot` goes out
-    fn ready_for(&self, slot: usize, waits: &[RequestBlock]) -> Vec<bool> {
-        let mut parts = vec![false; self.blocks.len() + 1];
-        let mut at = slot;
-        while at != 0 {
-            parts[at] = true;
-            at = self.blocks[at - 1].parent.slot();
-        }
-        let mut primary = vec![true; self.requests.len()];
-        for w in waits {
-            primary[w.request as usize] = false;
-        }
-        let own = waits.iter().filter(|w| parts[w.block as usize + 1]);
-        let primary = (0..primary.len() as u32).filter(|&r| primary[r as usize]);
-        self.with_deps(primary.chain(own.map(|w| w.request)).collect())
+    fn get(&self, set: usize) -> &[u64] {
+        &self.bits[set * self.words..][..self.words]
     }
+
+    fn get_mut(&mut self, set: usize) -> &mut [u64] {
+        &mut self.bits[set * self.words..][..self.words]
+    }
+
+    /// Adds what's in set `from` to set `to`
+    fn add_all(&mut self, to: usize, from: usize) {
+        for word in 0..self.words {
+            self.bits[to * self.words + word] |= self.bits[from * self.words + word];
+        }
+    }
+}
+
+fn has(set: &[u64], i: u32) -> bool {
+    set[i as usize / 64] >> (i % 64) & 1 == 1
+}
+
+/// Adds request `request` and those it comes after
+fn add_with_deps(program: &ExecutionProgram, set: &mut [u64], request: u32) {
+    if has(set, request) {
+        return;
+    }
+    set[request as usize / 64] |= 1 << (request % 64);
+    for &dep in program.requests[request as usize].deps.iter() {
+        add_with_deps(program, set, dep);
+    }
+}
+
+/// Per part, the primary part first, the requests that are done when it goes out: its own, those of
+/// the parts it's nested in, and what they all come after
+fn ready(program: &ExecutionProgram) -> Sets {
+    let requests = program.requests.len();
+    let mut deferred = vec![false; requests];
+    let mut ready = Sets::new(program.blocks.len() + 1, requests);
+    for w in &program.deferred_requests {
+        deferred[w.request as usize] = true;
+        add_with_deps(program, ready.get_mut(w.block as usize + 1), w.request);
+    }
+    for request in (0..requests).filter(|&r| !deferred[r]) {
+        add_with_deps(program, ready.get_mut(0), request as u32);
+    }
+    for (block, b) in program.blocks.iter().enumerate() {
+        ready.add_all(block + 1, b.parent.slot());
+    }
+    ready
 }
 
 impl<'o> Walk<'_, '_, 'o> {
@@ -216,172 +406,260 @@ impl<'o> Walk<'_, '_, 'o> {
         }
     }
 
+    fn part(&self, cond: Option<std::num::NonZeroU32>) -> usize {
+        self.program.innermost_blocks[cond.map_or(0, |c| c.get() as usize)].slot()
+    }
+
+    /// Works out `missed` for `layout` and those below it
+    fn find_missed(&mut self, layout: u32) {
+        let program = self.program;
+        if std::mem::replace(&mut self.missed_known[layout as usize], true) {
+            return;
+        }
+        for e in program.layouts[layout as usize].entries.iter() {
+            let ready = self.ready.get(self.part(e.cond));
+            let missed = self.missed.get_mut(layout as usize).iter_mut();
+            missed.zip(ready).for_each(|(m, r)| *m |= !r);
+            if let Some(children) = e.kind.children() {
+                let children = &program.children[children as usize];
+                if children.ty != NONE {
+                    self.find_missed(children.layout);
+                    self.missed
+                        .add_all(layout as usize, children.layout as usize);
+                }
+            }
+        }
+    }
+
+    /// Can a part that reads something in `layout` or below miss what one of `writers` writes?
+    fn may_miss(&self, layout: u32, writers: &[Writer]) -> bool {
+        let missed = self.missed.get(layout as usize);
+        writers.iter().any(|w| has(missed, w.request))
+    }
+
     /// Is an object of type `ty` one of type condition `on`?
-    fn fits(&self, on: TypeId, ty: TypeId) -> bool {
+    fn is_a(&self, on: TypeId, ty: TypeId) -> bool {
         on == NONE || on == ty || self.s.possible_all(on).binary_search(&ty).is_ok()
     }
 
-    /// An object of type `ty`, written as `layout`
-    fn object(&mut self, layout: u32, ty: TypeId, writers: Rc<[Writer<'o>]>) {
-        if !(writers.iter()).any(|w| self.deferred[w.request as usize])
-            || !self.seen.insert((layout, ty, writers.clone()))
-        {
-            return;
+    /// `is_a`, for the object being walked
+    fn fits(&mut self, on: TypeId, ty: TypeId) -> bool {
+        let fits = self.is_a(on, ty);
+        if on != NONE && self.tests.last() != Some(&Test::On(on, fits)) {
+            self.tests.push(Test::On(on, fits));
         }
-        let program = self.program;
-        for e in program.layouts[layout as usize].entries.iter() {
-            if e.kind == EntryKind::Typename || !e.applies_to(&program.guards, ty) {
-                continue;
+        fits
+    }
+
+    /// Would the walk that made `tests` go the same way for an object of type `ty`?
+    fn alike(&self, tests: &[Test], ty: TypeId) -> bool {
+        tests.iter().all(|test| match *test {
+            Test::On(on, fits) => self.is_a(on, ty) == fits,
+            Test::Guard(guard, fits) => {
+                let types = &self.program.guards[guard as usize];
+                types.binary_search(&ty).is_ok() == fits
             }
-            // who writes the field, and who is at the object below it
-            let mut writes: Vec<Writer> = Vec::new();
-            let mut below = Vec::new();
-            for w in writers.iter() {
-                match w.at {
-                    WriterAt::Above { fetch, steps } => {
-                        let (key, _, on) = self.paths[fetch as usize][steps as usize];
-                        if self.p.key_name(key) == e.response_key() && self.fits(on, ty) {
-                            below.push(Writer {
-                                at: self.at(fetch, steps + 1),
-                                ..w.clone()
-                            });
-                        }
-                    }
-                    WriterAt::Selection(node) => {
-                        let mut guards = w.guards.clone();
-                        let mut found = Vec::new();
-                        self.fields(
-                            node,
-                            ty,
-                            e.response_key(),
-                            &mut guards,
-                            &mut FxHashSet::default(),
-                            &mut found,
-                        );
-                        writes.extend(found.into_iter().map(|(node, guards)| Writer {
-                            request: w.request,
-                            at: WriterAt::Selection(node),
-                            guards,
-                        }));
+        })
+    }
+
+    /// The objects of a position of type `ty`, written as `layout`
+    fn objects(&mut self, layout: u32, ty: TypeId, writers: &[Writer]) {
+        // an interface can have hundreds of types, and most fragments don't tell them apart
+        let mut walked: Vec<Vec<Test>> = Vec::new();
+        for &ty in self.s.written_types(ty) {
+            if !walked.iter().any(|tests| self.alike(tests, ty)) {
+                walked.push(self.object(layout, ty, writers));
+            }
+        }
+    }
+
+    /// An object of type `ty`, written as `layout`. Returns the type conditions it went by.
+    fn object(&mut self, layout: u32, ty: TypeId, writers: &[Writer]) -> Vec<Test> {
+        self.tests.clear();
+        self.found.clear();
+        self.pieces.clear();
+        for w in writers {
+            match w.at {
+                WriterAt::Above { fetch, steps } => {
+                    let (key, _, on) = self.paths[fetch as usize][steps as usize];
+                    if self.fits(on, ty) {
+                        let at = self.at(fetch, steps + 1);
+                        let key = self.p.op.keys.get(self.p.key_name(key));
+                        self.add(key, false, Writer { at, ..*w });
                     }
                 }
+                WriterAt::Selection(node) => self.fields(node, ty, *w),
             }
-            self.read(e.cond, &writes);
-            below.append(&mut writes);
+        }
+        self.found.sort_unstable();
+        // fragments that spread each other lead to one field many ways: once is enough
+        self.found.dedup();
+        let slots = self.slots();
+        let mut tests = std::mem::take(&mut self.tests);
+        let program = self.program;
+        let entries = program.layouts[layout as usize].entries.iter();
+        for e in entries {
+            self.steps = self.steps.saturating_sub(1);
+            if self.steps == 0 {
+                break;
+            }
+            if e.kind == EntryKind::Typename {
+                continue;
+            }
+            let fits = e.applies_to(&program.guards, ty);
+            if let Some(guard) = e.type_guard {
+                tests.push(Test::Guard(guard.get(), fits));
+            }
+            if !fits {
+                continue;
+            }
+            let key = self.p.op.keys.get(e.response_key());
+            let slot = key.and_then(|key| slots.binary_search_by_key(&key, |s| s.key).ok());
+            let Some(slot) = slot.map(|i| &slots[i]) else {
+                continue;
+            };
+            self.read(e.cond, slot.writes);
             let Some(children) = e.kind.children() else {
                 continue;
             };
             let children = &program.children[children as usize];
-            if children.ty == NONE {
-                continue;
+            let next = (children.layout, children.ty, slot.below);
+            if children.ty != NONE && self.seen.insert(next) {
+                let below = self.writers.lists[slot.below as usize].clone();
+                if self.may_miss(children.layout, &below) {
+                    self.objects(children.layout, children.ty, &below);
+                }
             }
-            let below: Rc<[Writer]> = below.into();
-            for &ty in self.s.written_types(children.ty) {
-                self.object(children.layout, ty, below.clone());
-            }
+        }
+        tests.sort_unstable();
+        tests.dedup();
+        tests
+    }
+
+    /// `found` by response key
+    fn slots(&mut self) -> Vec<Slot> {
+        let (mut below, mut writes) = (Vec::new(), Vec::new());
+        let mut slots = Vec::new();
+        for here in self.found.chunk_by(|a, b| a.0 == b.0) {
+            below.clear();
+            below.extend(here.iter().map(|f| f.2));
+            writes.clear();
+            let own = here.iter().filter(|f| f.1);
+            writes.extend(own.map(|f| (f.2.request, f.2.guards)));
+            writes.sort_unstable();
+            writes.dedup();
+            slots.push(Slot {
+                key: here[0].0,
+                writes: self.writes.id(&writes),
+                below: self.writers.id(&below),
+            });
+        }
+        slots
+    }
+
+    /// Notes a field at the current object
+    fn add(&mut self, key: Option<u32>, writes: bool, writer: Writer) {
+        // a key the operation doesn't have is never read
+        self.found.extend(key.map(|key| (key, writes, writer)));
+    }
+
+    /// Notes a field read under `cond` that `writes` has, unless a request its part waits for always
+    /// writes it
+    fn read(&mut self, cond: Option<std::num::NonZeroU32>, writes: u32) {
+        let part = self.part(cond);
+        let ready = self.ready.get(part);
+        let writers = &self.writes.lists[writes as usize];
+        if writers.iter().all(|w| has(ready, w.0))
+            || writers.iter().any(|w| w.1 == ALWAYS && has(ready, w.0))
+        {
+            return;
+        }
+        let cond = cond.map_or(0, |c| c.get());
+        if self.known.insert((cond, writes)) {
+            // what `Missing::of` takes
+            let vars: usize = writers.iter().map(|w| self.chains.get(w.1).len()).sum();
+            let looks = writers.len() << vars.min(MAX_VARS);
+            self.steps = self.steps.saturating_sub(looks);
+            self.reads.push(Read {
+                part,
+                cond: cond as usize,
+                writers: writers.clone(),
+            });
         }
     }
 
-    /// Notes a field read under `cond`, unless a request of the primary part always writes it
-    fn read(&mut self, cond: Option<std::num::NonZeroU32>, writers: &[Writer<'o>]) {
-        if !(writers.iter()).any(|w| self.deferred[w.request as usize]) {
-            return;
-        }
-        let program = self.program;
-        let cond = cond.map_or(0, |c| c.get() as usize);
-        let mut guards = Chain::new();
-        for atom in program.conds[cond].iter() {
-            if let Atom::Var { id, want } = *atom {
-                // the operation's own text, it outlives the program
-                let names = self.p.op.vars.iter().map(|v| self.p.op.text(v.0));
-                let name = &*program.vars[id as usize].name;
-                let var = names
-                    .map(|n| n.trim_start_matches('$'))
-                    .find(|&n| n == name);
-                guards.extend(var.map(|var| Guard { var, want }));
-            }
-        }
-        let mut found: Vec<(u32, Chain)> = Vec::new();
-        for w in writers {
-            let entry = (w.request, w.guards.clone());
-            if !found.contains(&entry) {
-                found.push(entry);
-            }
-        }
-        // the usual field
-        if (found.iter()).any(|w| !self.deferred[w.0 as usize] && w.1.is_empty()) {
-            return;
-        }
-        let read = Read {
-            part: program.innermost_blocks[cond].slot(),
-            guards,
-            writers: found,
-        };
-        if self.known.insert(read.clone()) {
-            self.reads.push(read);
-        }
-    }
-
-    /// The fields right below `node` with response key `key`, for an object of type `ty`
-    fn fields(
-        &self,
-        node: u32,
-        ty: TypeId,
-        key: &str,
-        guards: &mut Chain<'o>,
-        pieces: &mut FxHashSet<(u32, Chain<'o>)>,
-        out: &mut Vec<(u32, Chain<'o>)>,
-    ) {
-        let (p, op) = (self.p, self.p.op);
+    /// Notes the fields right below `node`, for an object of type `ty`
+    fn fields(&mut self, node: u32, ty: TypeId, from: Writer) {
+        let (s, p, op) = (self.s, self.p, self.p.op);
         for c in p.children(node) {
-            let mark = guards.len();
+            self.steps = self.steps.saturating_sub(1);
+            if self.steps == 0 {
+                return;
+            }
+            // `None` for a condition that never holds
+            let under = |walk: &mut Self, dirs, not| {
+                let mut more = Chain::new();
+                push_dirs(op, dirs, not, &mut more).then(|| walk.chains.and(from.guards, more))
+            };
+            let field = |guards| Writer {
+                at: WriterAt::Selection(c),
+                guards,
+                ..from
+            };
             let below = match p.nodes[c as usize].kind {
                 SelectionKind::Field(f) | SelectionKind::Typed(f, _) => {
                     let f = &op.fields[f as usize];
-                    if op.keys.name(f.key) == key && push_dirs(op, f.dirs, false, guards) {
-                        out.push((c, guards.clone()));
+                    if let Some(guards) = under(self, f.dirs, false) {
+                        self.add(Some(f.key), true, field(guards));
                     }
                     None
                 }
                 SelectionKind::Added(name) => {
-                    if self.s.names.name(name) == key {
-                        out.push((c, guards.clone()));
-                    }
+                    let key = op.keys.get(s.names.name(name));
+                    self.add(key, true, field(from.guards));
                     None
                 }
                 SelectionKind::Root | SelectionKind::Req(_) => None,
                 SelectionKind::Inline(i) => {
                     let i = &op.inlines[i as usize];
-                    let on = i
-                        .cond
-                        .map_or(Some(NONE), |on| self.s.type_by_name(op.text(on)));
-                    (on.is_some_and(|on| self.fits(on, ty)) && push_dirs(op, i.dirs, false, guards))
-                        .then_some(c)
+                    let on = i.cond.map_or(Some(NONE), |on| s.type_by_name(op.text(on)));
+                    let fits = on.is_some_and(|on| self.fits(on, ty));
+                    let guards = if fits {
+                        under(self, i.dirs, false)
+                    } else {
+                        None
+                    };
+                    guards.map(|g| (c, g))
                 }
-                SelectionKind::On(on) => self.fits(on, ty).then_some(c),
-                SelectionKind::Cond(dirs) => push_dirs(op, dirs, false, guards).then_some(c),
-                SelectionKind::Not(dirs) => push_dirs(op, dirs, true, guards).then_some(c),
+                SelectionKind::On(on) => self.fits(on, ty).then_some((c, from.guards)),
+                SelectionKind::Cond(dirs) => under(self, dirs, false).map(|g| (c, g)),
+                SelectionKind::Not(dirs) => under(self, dirs, true).map(|g| (c, g)),
                 SelectionKind::NoneOf(k) => {
                     let var = none_var(op, k);
-                    guards.push(Guard { var, want: true });
-                    Some(c)
+                    let more = vec![Guard { var, want: true }];
+                    Some((c, self.chains.and(from.guards, more)))
                 }
                 SelectionKind::Spread(v, spread) => {
                     let spread = &op.spreads[spread as usize];
                     let on = op.text(op.frags[spread.frag as usize].cond);
-                    (self.s.type_by_name(on).is_some_and(|on| self.fits(on, ty))
-                        && push_dirs(op, spread.dirs, false, guards))
-                    .then_some(p.variants[v as usize].root)
+                    let fits = (s.type_by_name(on)).is_some_and(|on| self.fits(on, ty));
+                    let guards = if fits {
+                        under(self, spread.dirs, false)
+                    } else {
+                        None
+                    };
+                    guards.map(|g| (p.variants[v as usize].root, g))
                 }
                 SelectionKind::Shared(root, on) | SelectionKind::Unit(root, on) => {
-                    self.fits(on, ty).then_some(root)
+                    self.fits(on, ty).then_some((root, from.guards))
                 }
             };
             // a piece again under the same conditions adds nothing
-            if let Some(n) = below.filter(|&n| n == c || pieces.insert((n, guards.clone()))) {
-                self.fields(n, ty, key, guards, pieces, out);
+            if let Some((n, guards)) = below {
+                if n == c || self.pieces.insert((from.request, n, guards)) {
+                    self.fields(n, ty, Writer { guards, ..from });
+                }
             }
-            guards.truncate(mark);
         }
     }
 }

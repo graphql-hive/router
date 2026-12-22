@@ -4244,6 +4244,65 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         }
     }
 
+    /// However many ways there are down through fragments that spread the next one at two depths, the
+    /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
+    #[test]
+    fn the_walk_for_the_waits_is_bounded() {
+        use crate::fast_exec::program::waits::STEPS;
+        // with a way back to the review
+        let field = "  name: String @";
+        let sdl = REVIEW_SDL.replace(
+            field,
+            &format!("  review: Review @join__field(graph: A)\n{field}"),
+        );
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let steps = |levels: usize| {
+            let mut query =
+                "{ review { id ... @defer { ...F0 } ... @defer { id ...F0 } } }".to_string();
+            for i in 0..levels {
+                query += &format!(
+                    " fragment F{i} on Review {{ owner {{ review {{ ...F{0} }} }} ...F{0} }}",
+                    i + 1
+                );
+            }
+            query += &format!(" fragment F{levels} on Review {{ stars owner {{ name }} }}");
+            let doc = parse(&query);
+            let program = fast
+                .program(&input(&doc, &[], true), None, |_| usize::MAX, None)
+                .unwrap();
+            let entries = program.layouts.iter().map(|l| l.entries.len());
+            (STEPS.get().1, entries.sum::<usize>())
+        };
+        for levels in [6, 12] {
+            let (taken, entries) = steps(levels);
+            assert!(
+                taken > 0 && taken < 4 * entries,
+                "{levels} levels: {taken} steps, {entries} entries"
+            );
+        }
+
+        let query =
+            "{ review { ... @defer { stars owner { name } } ... @defer { rank owner { name } } } }";
+        let reply = r#"{"data":{"review":{"__typename":"Review","id":"r","owner":{"__typename":"Owner","id":"o"}},"_entities":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}],"_e0":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}],"_e1":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}]}}"#;
+        let deferred = || {
+            let doc = parse(query);
+            let program = fast.program(&input(&doc, &[], true), None, |_| usize::MAX, None);
+            program.unwrap().deferred_requests.len()
+        };
+        assert!(deferred() > 0);
+        let (limit, taken) = STEPS.get();
+        for max in 1..=taken {
+            STEPS.set((max, 0));
+            assert_eq!(deferred(), 0, "at most {max} steps");
+        }
+        let all = deferred_with_a_slow_request(&fast, query, 0, reply).unwrap();
+        STEPS.set((limit, 0));
+        assert!(!all.contains("null"), "{all}");
+        for value in ["\"stars\":5", "\"rank\":3", "\"name\":\"Ann\""] {
+            assert!(all.contains(value), "{value} in {all}");
+        }
+    }
+
     /// A part with a request of its own doesn't wait for another part's that writes the same
     /// field. `@defer(if:)` plans that field under one of two opposite conditions.
     #[test]
