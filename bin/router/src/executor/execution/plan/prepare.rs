@@ -55,12 +55,8 @@ impl<'p, 's> OperationRun<'p, 's> {
             }
         };
         for &v in r.vars.iter() {
-            let Some(value) = self.var_value(v) else {
-                continue;
-            };
-            separate(&mut body);
-            body.extend_from_slice(&program.vars[v as usize].json_key);
-            body.extend_from_slice(value);
+            let comma = body.len() > variables_start;
+            self.push_var(v, &mut body, comma);
         }
         if let RequestKind::Entities(aliases) = &r.kind {
             let mut targets = std::mem::take(&mut self.buffers.targets[i as usize]);

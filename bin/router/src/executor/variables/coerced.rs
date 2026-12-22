@@ -69,9 +69,24 @@ impl Deref for VariableDefinitions {
 /// Serialize it to get them all, for a cache key for example.
 #[derive(Clone, Default)]
 pub struct CoercedVariables {
-    definitions: Arc<VariableDefinitions>,
+    /// `None` for an operation without variables, the most common one: nothing to share or free
+    definitions: Option<Arc<VariableDefinitions>>,
     /// One per definition, in the same order
     slots: Vec<Slot>,
+    /// The values as JSON, when many runs send them, see `with_json`
+    json: Option<Arc<WrittenValues>>,
+}
+
+pub(crate) static NO_VARIABLES: CoercedVariables = CoercedVariables {
+    definitions: None,
+    slots: Vec::new(),
+    json: None,
+};
+
+struct WrittenValues {
+    json: Vec<u8>,
+    /// Where each slot's value ends in `json`, and the next one's starts
+    ends: Vec<usize>,
 }
 
 /// Where a variable's value is
@@ -93,14 +108,45 @@ impl CoercedVariables {
         metadata: &SchemaMetadata,
         options: ValidationOptions,
     ) -> Result<Self, VariableCoercionError> {
+        if definitions.is_empty() {
+            return Ok(Self::default());
+        }
         let mut slots = Vec::with_capacity(definitions.len());
         for definition in definitions.iter() {
             slots.push(definition.coerce(sent, metadata, options)?);
         }
         Ok(Self {
-            definitions: definitions.clone(),
+            definitions: Some(definitions.clone()),
             slots,
+            json: None,
         })
+    }
+
+    /// The same variables with their values written as JSON once, for a subscription: every event
+    /// is a run of its own, and copies them into its requests
+    #[doc(hidden)]
+    pub fn with_json(&self) -> Self {
+        let mut json = Vec::new();
+        let ends = (0..self.slots.len())
+            .map(|slot| {
+                if let Some(value) = self.at(slot) {
+                    sonic_rs::to_writer(&mut json, value).expect("a JSON value serializes");
+                }
+                json.len()
+            })
+            .collect();
+        Self {
+            json: Some(Arc::new(WrittenValues { json, ends })),
+            ..self.clone()
+        }
+    }
+
+    /// The value in `slot` as JSON, when `with_json` wrote them. Empty for a missing one.
+    #[inline]
+    pub(crate) fn json_at(&self, slot: usize) -> Option<&[u8]> {
+        let written = self.json.as_deref()?;
+        let start = slot.checked_sub(1).map_or(0, |before| written.ends[before]);
+        Some(&written.json[start..written.ends[slot]])
     }
 
     /// The variables of the JSON object `json`, for tests and benches: nothing is checked
@@ -113,9 +159,41 @@ impl CoercedVariables {
             .map(|(name, value)| (VariableDefinition::unchecked(name), Slot::Sent(value)))
             .unzip();
         Self {
-            definitions: Arc::new(definitions.into()),
+            definitions: Some(Arc::new(definitions.into())),
             slots,
+            json: None,
         }
+    }
+
+    /// The variables `names`, in this order, with the values the JSON object `json` has for them.
+    /// For tests and benches: nothing is checked.
+    #[doc(hidden)]
+    pub fn unchecked_for<'n>(names: impl Iterator<Item = &'n str>, json: &[u8]) -> Self {
+        let mut sent: HashMap<String, Value> = match json {
+            b"" => HashMap::new(),
+            json => sonic_rs::from_slice(json).expect("variables are a JSON object"),
+        };
+        let (definitions, slots): (Vec<_>, Vec<_>) = names
+            .map(|name| {
+                let slot = sent.remove(name).map_or(Slot::Missing, Slot::Sent);
+                (VariableDefinition::unchecked(name.to_string()), slot)
+            })
+            .unzip();
+        Self {
+            definitions: Some(Arc::new(definitions.into())),
+            slots,
+            json: None,
+        }
+    }
+
+    /// Whether `names` starts with the names of these variables, in order
+    pub(crate) fn are_first_in<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> bool {
+        let mut definitions = self.definitions().iter();
+        definitions.all(|definition| names.next() == Some(definition.name.as_str()))
+    }
+
+    fn definitions(&self) -> &[VariableDefinition] {
+        self.definitions.as_deref().map_or(&[], |list| list)
     }
 
     /// The value in `slot`, the variable's index in the operation's definitions
@@ -124,7 +202,7 @@ impl CoercedVariables {
         match self.slots.get(slot)? {
             Slot::Sent(value) => Some(value),
             Slot::Missing => None,
-            Slot::Defined => match &self.definitions[slot].source {
+            Slot::Defined => match &self.definitions()[slot].source {
                 ValueSource::RequestOr(value) | ValueSource::Fixed(value) => Some(value),
                 _ => None,
             },
@@ -133,12 +211,12 @@ impl CoercedVariables {
 
     /// The value of the variable `name`, without its `$`. `None` when it has none.
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.at(self.definitions.slot(name)?)
+        self.at(self.definitions.as_ref()?.slot(name)?)
     }
 
     /// The variables with a value and their values, in the order the operation defines them
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.definitions
+        self.definitions()
             .iter()
             .enumerate()
             .filter_map(|(slot, definition)| Some((definition.name.as_str(), self.at(slot)?)))
@@ -247,6 +325,18 @@ mod tests {
             list.extend((0..others).map(|i| VariableDefinition::unchecked(format!("o{i}"))));
             assert_eq!(VariableDefinitions::from(list).slot("twice"), Some(0));
         }
+    }
+
+    #[test]
+    fn written_values_are_found_by_slot() {
+        let names = ["a", "missing", "b", "none"].into_iter();
+        let variables = CoercedVariables::unchecked_for(names, br#"{"b":{"x":[1]},"a":null}"#);
+        assert_eq!(variables.json_at(0), None);
+        let written = variables.with_json();
+        let json = |slot| std::str::from_utf8(written.json_at(slot).unwrap()).unwrap();
+        assert_eq!([0, 1, 2, 3].map(json), ["null", "", r#"{"x":[1]}"#, ""]);
+        assert!(written.at(1).is_none());
+        assert_eq!(written.at(2), variables.at(2));
     }
 
     #[test]

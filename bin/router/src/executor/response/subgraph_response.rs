@@ -1382,12 +1382,8 @@ pub fn body_has_errors(body: &[u8]) -> Option<bool> {
 }
 
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
-/// quotes, the value's range). `None` when it isn't a valid object.
-pub fn object_entries(input: &[u8], f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
-    object_entries_end(input, f).map(|_| ())
-}
-
-/// `object_entries`, giving where the object ends (just past its closing brace)
+/// quotes, the value's range). Gives where the object ends (just past its closing brace),
+/// `None` when it isn't a valid object.
 fn object_entries_end(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<usize> {
     u32::try_from(input.len()).ok()?;
     let mut arena = Arena::default();

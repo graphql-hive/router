@@ -44,11 +44,11 @@ use crate::executor::projection::request::{mix_cell, rep_by_name};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
 use crate::executor::response::storage::{Arena, Cell};
+use crate::executor::response::subgraph_response::parse_body;
 use crate::executor::response::subgraph_response::ParsedSubgraphBody;
 use crate::executor::response::subgraph_response::SubgraphResponse;
-use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
-use crate::executor::variables::CoercedVariables;
+use crate::executor::variables::{CoercedVariables, NO_VARIABLES};
 use crate::fast_exec::program::{
     Alias, Atom, CtxVar, ExecutionProgram, Part, Path, RequestKind, RunConditions, Step, TypeSplit,
     GROUP_WAVES, NO_FIELD, NO_SET,
@@ -248,19 +248,44 @@ pub struct OperationRun<'p, 's> {
     pub(crate) program: &'p ExecutionProgram,
     pub(crate) schema: &'p Schema<'s>,
     pub(crate) arena: Arena,
-    /// Client variables JSON
-    variables: &'p [u8],
+    variables: RunVariables<'p>,
     pub(crate) root: Cell,
     remaining_requests: usize,
     /// Everything else a run needs, kept with the pooled arena so a run allocates nothing
     pub(crate) buffers: RunBuffers,
 }
 
+/// A run's variables. A pointer either way: the run is moved around, so its size costs time.
+enum RunVariables<'p> {
+    Borrowed(&'p CoercedVariables),
+    /// Made from JSON for a test or a bench, see `OperationRun::new`
+    Owned(Box<CoercedVariables>),
+}
+
+impl std::ops::Deref for RunVariables<'_> {
+    type Target = CoercedVariables;
+
+    fn deref(&self) -> &CoercedVariables {
+        match self {
+            Self::Borrowed(variables) => variables,
+            Self::Owned(variables) => variables,
+        }
+    }
+}
+
+/// How often the requests of a run sent a variable
+enum VarSent {
+    Never,
+    Once,
+    /// Its JSON, to copy it instead of writing it out each time
+    Again(Box<[u8]>),
+}
+
 /// The per-run buffers, pooled with the arena.
 #[derive(Default)]
 pub struct RunBuffers {
-    /// Where each variable's value is in the client's variables
-    var_spans: Vec<Option<(u32, u32)>>,
+    /// How often requests sent each variable
+    var_sent: Vec<VarSent>,
     /// Per variable, whether it holds (the client's boolean, its default, or the router's own
     /// condition)
     var_flags: Vec<bool>,
@@ -345,7 +370,7 @@ macro_rules! pooled_collections {
 impl RunBuffers {
     pooled_collections! {
         vectors: [
-            var_spans, var_flags, cond_ok, cond_vars, effective_blocks, state, waiting_on,
+            var_sent, var_flags, cond_ok, cond_vars, effective_blocks, state, waiting_on,
             errors, failed_requests, reuse_found, parts, parts_left, found, frontier, next,
             merged, staged
         ], maps: [seen, sources]
@@ -403,22 +428,45 @@ impl<'p, 's> OperationRun<'p, 's> {
             program: self.program,
             schema: self.schema,
             arena: Arena::default(),
-            variables: self.variables,
+            variables: RunVariables::Borrowed(&NO_VARIABLES),
             root: Cell::Missing,
             remaining_requests: 0,
             buffers: RunBuffers::default(),
         }
     }
 
-    /// `variables`: the client's `variables` JSON object (or empty).
-    pub fn new(program: &'p ExecutionProgram, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
+    /// A run with the variables in the JSON object `variables`, unchecked. For tests and benches.
+    #[doc(hidden)]
+    pub fn new(program: &'p ExecutionProgram, schema: &'p Schema<'s>, variables: &[u8]) -> Self {
+        let names = program.vars.iter().map(|v| &*v.name);
+        let variables = CoercedVariables::unchecked_for(names, variables);
+        Self::with(program, schema, RunVariables::Owned(Box::new(variables)))
+    }
+
+    /// `variables`: of the operation `program` was built from
+    pub fn with_variables(
+        program: &'p ExecutionProgram,
+        schema: &'p Schema<'s>,
+        variables: &'p CoercedVariables,
+    ) -> Self {
+        debug_assert!(
+            variables.are_first_in(program.vars.iter().map(|v| &*v.name)),
+            "a variable's id in the program is its slot"
+        );
+        Self::with(program, schema, RunVariables::Borrowed(variables))
+    }
+
+    fn with(
+        program: &'p ExecutionProgram,
+        schema: &'p Schema<'s>,
+        variables: RunVariables<'p>,
+    ) -> Self {
         let n = program.requests.len();
         let (mut arena, mut s) = Arena::take();
         arena.guesses.resize(
             program.guesses as usize,
             crate::executor::response::storage::NO_GUESS,
         );
-        s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
         s.state.resize(n, RequestState::Waiting);
         s.parts_left.resize(n, 1);
@@ -548,8 +596,6 @@ pub(crate) struct RunInputs {
     pub(crate) program: Arc<ExecutionProgram>,
     pub(crate) supergraph: SelectedSupergraph,
     pub(crate) shared_state: Arc<RouterSharedState>,
-    /// The coerced variables, as JSON
-    pub(crate) variables: Vec<u8>,
     pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
     pub(crate) request_extensions: Option<Vec<u8>>,
     /// `graphql.operation`. It stays open until the last part or event, like `graphql.execute`,

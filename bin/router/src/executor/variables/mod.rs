@@ -7,6 +7,7 @@ use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};
 
 mod coerced;
+pub(crate) use coerced::NO_VARIABLES;
 pub use coerced::{CoercedVariables, VariableDefinitions};
 
 /// How strictly variable values are checked

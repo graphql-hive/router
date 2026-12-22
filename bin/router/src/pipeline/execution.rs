@@ -203,10 +203,10 @@ fn has_deferred_fragment(planned: &PlannedRequest<'_>) -> bool {
     }
     let program = &planned.program;
     let value = |v: u16| {
-        let var = &program.vars[v as usize];
-        match planned.variable_payload.get(&var.name) {
+        // a variable's id in the program is its slot
+        match planned.variable_payload.at(v as usize) {
             Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
-            None => var.default_bool,
+            None => program.vars[v as usize].default_bool,
         }
     };
     program.blocks.iter().any(|b| {
@@ -294,44 +294,26 @@ async fn run_plan(
         return Ok(QueryPlanExecutionResult::Single(output));
     }
     let request_extensions = jwt_request_extensions(app_state, planned)?;
-    // The coerced values, defaults included
-    let variables = if planned.variable_payload.is_empty() {
-        Vec::new()
-    } else {
-        sonic_rs::to_vec(&*planned.variable_payload).expect("coerced variables serialize to JSON")
-    };
     // Plugins don't see subscriptions yet. A subscription whose request doesn't run (its root
     // field is skipped) has nothing to subscribe to, so it's answered once, like a query.
     if planned.operation_kind == OperationKind::Subscription {
         let fast = &supergraph.snapshot.schemas().fast_planner;
-        if let Some(request) = subscription_request(&planned.program, fast.schema(), &variables) {
-            let inputs = run_inputs(
-                supergraph,
-                app_state,
-                planned,
-                span,
-                variables,
-                request_extensions,
-            );
+        planned.variable_payload = Arc::new(planned.variable_payload.with_json());
+        if let Some(request) =
+            subscription_request(&planned.program, fast.schema(), &planned.variable_payload)
+        {
+            let inputs = run_inputs(supergraph, app_state, planned, span, request_extensions);
             return run_subscription(supergraph, planned, inputs, request, sink).await;
         }
     }
     if has_deferred_fragment(planned) {
-        let inputs = run_inputs(
-            supergraph,
-            app_state,
-            planned,
-            span,
-            variables,
-            request_extensions,
-        );
+        let inputs = run_inputs(supergraph, app_state, planned, span, request_extensions);
         return run_deferred(planned, inputs, sink).await;
     }
     run_single(
         supergraph,
         app_state,
         planned,
-        &variables,
         request_extensions.as_deref(),
         span,
         sink,
@@ -358,14 +340,12 @@ fn run_inputs(
     app_state: &Arc<RouterSharedState>,
     planned: &PlannedRequest<'_>,
     span: &GraphQLOperationSpan,
-    variables: Vec<u8>,
     request_extensions: Option<Vec<u8>>,
 ) -> RunInputs {
     RunInputs {
         program: planned.program.clone(),
         supergraph: supergraph.clone(),
         shared_state: app_state.clone(),
-        variables,
         connection_fingerprint: planned.connection_fingerprint,
         request_extensions,
         operation_span: GraphQLOperationSpan {
@@ -447,7 +427,6 @@ async fn run_single(
     supergraph: &SelectedSupergraph,
     app_state: &Arc<RouterSharedState>,
     planned: &mut PlannedRequest<'_>,
-    variables: &[u8],
     request_extensions: Option<&[u8]>,
     span: &GraphQLOperationSpan,
     sink: &ResponseHeaderSink,
@@ -487,7 +466,7 @@ async fn run_single(
     let mut executed = run_query_plan(
         &planned.program,
         fast,
-        variables,
+        &planned.variable_payload,
         supergraph,
         app_state,
         &planned.client_request_details,

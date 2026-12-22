@@ -217,7 +217,7 @@ pub(crate) async fn defer_query_plan(
         let executed = run_query_plan(
             &d.inputs.program,
             fast,
-            &d.inputs.variables,
+            &d.inputs.variable_payload,
             &d.inputs.supergraph,
             &d.inputs.shared_state,
             &client_request,
@@ -271,8 +271,13 @@ pub(crate) async fn defer_query_plan(
                     };
                     // The run was cancelled. Rebuild the selection on demand
                     // to check the paths returned by the hook.
-                    let selection =
-                        || OperationRun::new(&d.inputs.program, fast.schema(), &d.inputs.variables);
+                    let selection = || {
+                        OperationRun::with_variables(
+                            &d.inputs.program,
+                            fast.schema(),
+                            &d.inputs.variable_payload,
+                        )
+                    };
                     if let Some(body) =
                         incremental.fail_pending(&d.inputs.program, selection, error, &mut on_error)
                     {

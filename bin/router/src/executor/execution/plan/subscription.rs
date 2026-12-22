@@ -25,9 +25,9 @@ pub(super) fn answer_with_event(
 pub(crate) fn subscription_request(
     program: &ExecutionProgram,
     schema: &crate::query_planner::planner::schema::Schema,
-    variables: &[u8],
+    variables: &CoercedVariables,
 ) -> Option<Vec<u8>> {
-    let mut run = OperationRun::new(program, schema, variables);
+    let mut run = OperationRun::with_variables(program, schema, variables);
     let mut outgoing = Vec::new();
     run.prepare_ready_requests(&mut outgoing);
     let index = outgoing
@@ -189,7 +189,7 @@ where
             let executed = run_query_plan(
                 &sub.inputs.program,
                 fast,
-                &sub.inputs.variables,
+                &sub.inputs.variable_payload,
                 &sub.inputs.supergraph,
                 &sub.inputs.shared_state,
                 &client_request,

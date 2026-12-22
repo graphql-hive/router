@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use hive_router::executor::variables::CoercedVariables;
 use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
@@ -198,10 +199,13 @@ fn main() {
             continue;
         }
 
+        let names = program.vars.iter().map(|v| &*v.name);
+        let variables = CoercedVariables::unchecked_for(names, w.variables);
+
         // record the bodies, keyed by request body
         let mut bodies: Vec<Option<(Vec<u8>, Bytes)>> = vec![None; program.requests.len()];
         let output = {
-            let mut run = OperationRun::new(&program, &s, w.variables);
+            let mut run = OperationRun::with_variables(&program, &s, &variables);
             let mut out = Vec::new();
             while !run.is_done() {
                 out.clear();
@@ -291,7 +295,7 @@ fn main() {
             let t1 = Instant::now();
             let program = build(&s, &p, &reqs);
             let t2 = Instant::now();
-            let out = replay(&program, &s, w.variables, &bodies);
+            let out = replay(&program, &s, &variables, &bodies);
             let t3 = Instant::now();
             assert_eq!(out, output);
             cold.push((t1 - t0, t2 - t1, t3 - t2));
@@ -324,7 +328,7 @@ fn main() {
 
         // warm
         for _ in 0..100 {
-            replay(&program, &s, w.variables, &bodies);
+            replay(&program, &s, &variables, &bodies);
         }
         FINISH_NS.store(0, Ordering::Relaxed);
         COMPLETE_NS.store(0, Ordering::Relaxed);
@@ -341,7 +345,7 @@ fn main() {
                 TRACING.store(std::env::var("TRACE_ALLOCS").is_ok(), Ordering::Relaxed);
             }
             let t = Instant::now();
-            let out = replay(&program, &s, w.variables, &bodies);
+            let out = replay(&program, &s, &variables, &bodies);
             times.push(t.elapsed());
             if count {
                 COUNTING.store(false, Ordering::Relaxed);
@@ -387,10 +391,10 @@ fn print_traces() {
 fn replay(
     program: &hive_router::fast_exec::ExecutionProgram,
     s: &schema::Schema,
-    variables: &[u8],
+    variables: &CoercedVariables,
     bodies: &[Option<(Vec<u8>, Bytes)>],
 ) -> Vec<u8> {
-    let mut run = OperationRun::new(program, s, variables);
+    let mut run = OperationRun::with_variables(program, s, variables);
     let mut out = Vec::new();
     while !run.is_done() {
         out.clear();

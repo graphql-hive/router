@@ -96,12 +96,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         // the client's variables, the same in every request
         let mut client = Vec::new();
         for &v in r.vars.iter() {
-            let Some(value) = self.var_value(v) else {
-                continue;
-            };
-            client.push(b',');
-            client.extend_from_slice(&program.vars[v as usize].json_key);
-            client.extend_from_slice(value);
+            self.push_var(v, &mut client, true);
         }
         let n_aliases = aliases.len();
         let mut targets = vec![Vec::new(); waves * n_aliases];

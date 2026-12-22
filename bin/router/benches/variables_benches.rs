@@ -1,6 +1,5 @@
-//! The variable path of one request: coercion of the client's variables, the coerced map
-//! serialized to JSON, the run reading the variables back, and the first subgraph requests
-//! written with them.
+//! The variable path of one request: coercion of the client's variables, the run
+//! reading them, and the first subgraph requests written with them.
 //!
 //! ```text
 //! cargo bench -p hive-router --bench variables_benches -- [filter]
@@ -424,12 +423,7 @@ fn request(
         ValidationOptions::default(),
     )
     .unwrap();
-    let bytes = if coerced.is_empty() {
-        Vec::new()
-    } else {
-        sonic_rs::to_vec(&coerced).unwrap()
-    };
-    let mut run = OperationRun::new(&prepared.program, s, &bytes);
+    let mut run = OperationRun::with_variables(&prepared.program, s, &coerced);
     let mut out = Vec::new();
     run.prepare_ready_requests(&mut out);
     out.iter().map(|r| r.body.len()).sum()
@@ -506,8 +500,8 @@ fn event_variables(conditions: usize) -> String {
 
 /// One event of `SUBSCRIPTION`: a run of its own, answered with the event, then the entity
 /// request it leads to. Returns the bytes written.
-fn event(program: &ExecutionProgram, s: &schema::Schema, variables: &[u8]) -> usize {
-    let mut run = OperationRun::new(program, s, variables);
+fn event(program: &ExecutionProgram, s: &schema::Schema, variables: &CoercedVariables) -> usize {
+    let mut run = OperationRun::with_variables(program, s, variables);
     let mut out = Vec::new();
     let mut written = 0;
     for answer in [EVENT, ENTITY] {
@@ -538,14 +532,14 @@ fn event_benchmark(c: &mut Criterion) {
     // about 100 bytes, 6 KB and 600 KB of variables
     for (name, conditions) in [("small", 1), ("medium", 100), ("large", 10_000)] {
         let mut sent = decode(Some(event_variables(conditions).as_bytes()));
-        let coerced = CoercedVariables::coerce(
+        let variables = CoercedVariables::coerce(
             &definitions,
             &mut sent,
             &metadata,
             ValidationOptions::default(),
         )
-        .unwrap();
-        let variables = sonic_rs::to_vec(&coerced).unwrap();
+        .unwrap()
+        .with_json();
 
         // the first event fills the thread's pool, the rest are counted
         event(&program, &s, &variables);
@@ -558,7 +552,7 @@ fn event_benchmark(c: &mut Criterion) {
             "event/{name}: {} allocations, {} bytes per event ({} bytes of variables)",
             ALLOCS.load(Ordering::Relaxed),
             BYTES.load(Ordering::Relaxed),
-            variables.len(),
+            sonic_rs::to_vec(&variables).unwrap().len(),
         );
 
         group.bench_function(format!("event/{name}"), |b| {
