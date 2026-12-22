@@ -902,7 +902,6 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn copies(&self) -> ReuseIndex {
-        let typename = self.s.names.get("__typename").map(|t| t | 1 << 31);
         // groups (subgraph, block, type) where one fetch right below a root fetch
         // is ready before another: only their fetches can have a `conflict`
         // ordered by group, then wave
@@ -952,23 +951,21 @@ impl<'s, 'o> Planner<'s, 'o> {
                 if !keep[i] {
                     return None;
                 }
-                let mut ids = Vec::new();
-                if !self.leaves(self.plan.nodes[x.root as usize].first_child, &mut ids) {
+                let mut fields = Vec::new();
+                if !self.leaves(self.plan.nodes[x.root as usize].first_child, &mut fields) {
                     return None;
                 }
-                ids.retain(|&n| Some(n) != typename);
-                ids.sort_unstable();
-                ids.dedup();
-                let mask = ids
-                    .iter()
-                    .fold(0u64, |m, &n| m | 1 << (n.wrapping_mul(2654435761) >> 26));
+                fields.retain(|&f| f != Leaf::Plain(self.s.typename));
+                fields.sort_unstable();
+                fields.dedup();
+                let mask = fields.iter().fold(0, |m, f| m | f.bit());
                 Some(ReuseCandidate {
                     wave: x.wave,
                     sg: x.sg,
                     defer: x.defer,
                     ty: x.reps[0].ty,
                     mask,
-                    ids,
+                    fields,
                     first: u32::MAX,
                     top: !self.plan.fetches[x.parent as usize].is_entity(),
                 })
@@ -1040,9 +1037,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// The leaf fields from `n` on, through type conditions and selections
-    /// planned once: a plain field by its name (top bit set), anything else by
-    /// its signature. `false` when there's an object field or a condition.
-    fn leaves(&self, mut n: u32, out: &mut Vec<u32>) -> bool {
+    /// planned once. `false` when there's an object field or a condition.
+    fn leaves(&self, mut n: u32, out: &mut Vec<Leaf>) -> bool {
         while n != NONE {
             let node = &self.plan.nodes[n as usize];
             let ok = match node.kind {
@@ -1059,14 +1055,14 @@ impl<'s, 'o> Planner<'s, 'o> {
                     let f = &self.op.fields[fid as usize];
                     let plain = f.alias.is_none() && f.args.0 == f.args.1 && f.dirs.0 == f.dirs.1;
                     out.push(if plain {
-                        f.name | 1 << 31
+                        Leaf::Plain(f.name)
                     } else {
-                        f.field_signature
+                        Leaf::Signature(f.field_signature)
                     });
                     true
                 }
                 SelectionKind::Added(name) => {
-                    out.push(name | 1 << 31);
+                    out.push(Leaf::Plain(name));
                     true
                 }
                 _ => false,
@@ -1228,6 +1224,26 @@ impl FetchDependents {
     }
 }
 
+/// A leaf field a fetch asks for: the same value when it's the same field
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Leaf {
+    /// `Op`'s signature of a written field with an alias, arguments or directives
+    Signature(u32),
+    /// the name of a field with none of them
+    Plain(u32),
+}
+
+impl Leaf {
+    /// One of 64 bits; other leaves can have the same one
+    fn bit(self) -> u64 {
+        let n = match self {
+            Leaf::Signature(n) => n,
+            Leaf::Plain(n) => !n,
+        };
+        1 << (n.wrapping_mul(2654435761) >> 26)
+    }
+}
+
 /// What an entity fetch asks for, as entity reuse compares it (`delay_to_batch`
 /// with reuse on).
 pub(super) struct ReuseCandidate {
@@ -1236,10 +1252,10 @@ pub(super) struct ReuseCandidate {
     sg: SubgraphId,
     defer: u32,
     ty: TypeId,
-    /// a bit per field, for quick misses
+    /// every field's `Leaf::bit`, for quick misses
     mask: u64,
-    /// the fields, sorted
-    ids: Vec<u32>,
+    /// sorted
+    fields: Vec<Leaf>,
     /// the first wave of a fetch it could copy from (`u32::MAX`: none)
     first: u32,
     /// right below a root fetch: only those count as sources
@@ -1260,7 +1276,10 @@ impl ReuseIndex {
             && src.defer == copier.defer
             && src.ty == copier.ty
             && copier.mask & !src.mask == 0
-            && copier.ids.iter().all(|f| src.ids.binary_search(f).is_ok())
+            && copier
+                .fields
+                .iter()
+                .all(|f| src.fields.binary_search(f).is_ok())
     }
 
     /// Is the one of `a` and `b` ready first the first fetch the other could

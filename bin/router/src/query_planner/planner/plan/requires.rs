@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// What `providers_of` is in the middle of, further up
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Visit {
+    /// getting what a field of this subgraph requires
+    Field(u32, SubgraphId),
+    /// getting the key fields to hop to this subgraph
+    Hop(SubgraphId),
+}
+
+impl Visit {
+    fn hop(&self) -> Option<SubgraphId> {
+        match *self {
+            Visit::Hop(sg) => Some(sg),
+            Visit::Field(..) => None,
+        }
+    }
+}
+
 impl<'s, 'o> Planner<'s, 'o> {
     /// Who provides required field `n` of `o` to a fetch whose parent is in
     /// `from`: Ok(None) when `from` has it, else (owner, key).
@@ -272,7 +290,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let fd = s
             .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
             .unwrap();
-        let mut seen = vec![(fd, e.sg)];
+        let mut seen = vec![Visit::Field(fd, e.sg)];
         let outer = self.apart_owner;
         if e.pend != NONE && !e.multi {
             let p = self.pends[e.pend as usize];
@@ -390,7 +408,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         rel: u32,
         fd: u32,
         g: SubgraphId,
-        seen: &mut Vec<(u32, SubgraphId)>,
+        seen: &mut Vec<Visit>,
     ) -> Vec<u32> {
         self.providers_of(c, ty, rel, &self.s.requires[&(fd, g)], seen)
     }
@@ -511,14 +529,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         ty: TypeId,
         rel: u32,
         sel: &'s KeySel,
-        seen: &mut Vec<(u32, SubgraphId)>,
+        seen: &mut Vec<Visit>,
     ) -> Vec<u32> {
         let s = self.s;
         let mut deps = Vec::new();
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
-            // owners being hopped to further up (NONE in `seen`) aren't picked again
-            let mut hopping: Vec<SubgraphId> =
-                seen.iter().filter(|x| x.0 == NONE).map(|x| x.1).collect();
+            // owners being hopped to further up aren't picked again
+            let mut hopping: Vec<SubgraphId> = seen.iter().filter_map(|v| v.hop()).collect();
             let Ok(Some((h, k))) = self.provider_in(ty, *n, sub, c.sg, &mut hopping) else {
                 continue;
             };
@@ -538,7 +555,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let obj = if s.is_object(ty) { ty } else { NONE };
             let (ty, nfd) = self.prov_ty(ty, *n);
             let chained = self.plan.has_req(nfd, h);
-            if chained && seen.contains(&(nfd, h)) {
+            if chained && seen.contains(&Visit::Field(nfd, h)) {
                 self.record_issue(IssueKind::RequiresLoop, ty, *n);
                 continue;
             }
@@ -548,7 +565,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let mut more = Vec::new();
             if chained {
                 self.check_required(ty, nfd, h, c.sg);
-                seen.push((nfd, h));
+                seen.push(Visit::Field(nfd, h));
                 more = self.providers(c, ty, rel, nfd, h, seen);
                 seen.pop();
                 // and what the parent has of them, with the rest below hopped from there
@@ -565,7 +582,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 self.entity_fetch(h, rel, c.fetch, chained || hop)
             };
             if hop {
-                seen.push((NONE, h));
+                seen.push(Visit::Hop(h));
                 let ksel = &s.ty(ty).keys[k as usize].sel;
                 let mut more = self.providers_of(c, ty, rel, ksel, seen);
                 seen.pop();
@@ -710,7 +727,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // representation doesn't clash with theirs (see `req_fetch`)
             self.check_required(t, fd, g, sg);
             let c = SelectionContext::new(sg, f, node, t, path);
-            let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
+            let more = self.providers(c, t, path, fd, g, &mut vec![Visit::Field(fd, g)]);
             let ef = self.req_fetch(g, path, f, t, fd, &more, false);
             self.add_deps(ef, more);
             ef
