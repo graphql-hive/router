@@ -4750,6 +4750,37 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         );
     }
 
+    // an error the end hooks add for a live part goes out with it, its status isn't the head's
+    #[test]
+    fn end_hook_error_for_a_live_part_leaves_the_head_status_alone() {
+        let (body, passes) = hooked_run(ME_AND_NAME, USERS_DEFER, users_reply, &[], |errors| {
+            errors.push(user_error(0, "name"));
+        });
+        assert_eq!(passes, [(false, vec!["error0".into()])], "{body}");
+    }
+
+    // two errors of a later part, the hook moves the second to the primary part's `id`: the
+    // status it set for the first doesn't come along
+    #[test]
+    fn error_moved_to_the_primary_part_leaves_the_head_status_alone() {
+        let (body, passes) = hooked_run_with(
+            ME_AND_NAME,
+            USERS_DEFER,
+            users_reply,
+            &[],
+            vec![],
+            |errors| errors.extend([user_error(0, "name"), user_error(1, "name")]),
+            |e| {
+                if e.message == "error1" {
+                    e.path = user_error(1, "id").path;
+                }
+            },
+            |_| {},
+        );
+        assert!(body.contains(r#""path":["users",1,"id"]"#), "{body}");
+        assert!(passes.iter().all(|(head, _)| !head), "{passes:?} {body}");
+    }
+
     #[test]
     fn deferred_error_moved_by_end_hook_is_recorded_once() {
         let count = std::sync::atomic::AtomicUsize::new(0);
@@ -4973,6 +5004,454 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(all.contains(r#""users":null"#), "{all}\n{sent:#?}");
         assert!(!all.contains("pending"), "{all}\n{sent:#?}");
         assert!(!all.contains("incremental"), "{all}\n{sent:#?}");
+    }
+
+    // `Profile` has no key: B fills `nick` and `bio` through `User`, with the primary part's
+    // requests
+    const KEYLESS_PROFILE: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { me: User you: User users: [User] }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  profile: Profile
+}
+type Profile @join__type(graph: A) @join__type(graph: B) {
+  pid: ID! @join__field(graph: A)
+  nick: String @join__field(graph: B)
+  bio: String! @join__field(graph: B)
+  tags: [String!] @join__field(graph: B)
+}
+"#;
+
+    const DOWN: &str = "";
+
+    /// What a client, the plugins' error hook and the metrics saw of a `@defer` run
+    #[derive(Default)]
+    struct DeferredRun {
+        payloads: Vec<String>,
+        error_count: usize,
+        hooked: Vec<String>,
+        recorded: Vec<String>,
+        status: http::StatusCode,
+    }
+
+    #[derive(Default)]
+    struct DeferredRunOptions<'a> {
+        /// (part of a request's text, path) of errors that come with its answer
+        errors: &'a [(&'a str, &'a str)],
+        masking: bool,
+        /// `on_graphql_error`
+        error_hook: Option<fn(&mut HookError)>,
+        /// What the end hooks do to the errors
+        end: Option<fn(&mut Vec<HookError>)>,
+        legacy: bool,
+    }
+
+    /// `query` run with multipart parts, `answer` giving each request's body, `DOWN` for one
+    /// that fails with an error of its subgraph
+    fn deferred_run(
+        sdl: &str,
+        query: &str,
+        options: DeferredRunOptions<'_>,
+        answer: impl Fn(&str) -> &'static str,
+    ) -> DeferredRun {
+        use crate::executor::execution::error_masking::ErrorMaskingRuntime;
+        use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
+        let fast = PlannerSchemas::new(sdl).unwrap();
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let format = match options.legacy {
+            true => IncrementalFormat::Legacy,
+            false => IncrementalFormat::Spec,
+        };
+        let recorded = std::sync::Mutex::new(Vec::new());
+        let record = |errors: &[HookError]| {
+            let mut recorded = recorded.lock().unwrap();
+            recorded.extend(errors.iter().map(|e| e.message.clone()));
+        };
+        let masking = options
+            .masking
+            .then(|| ErrorMaskingRuntime::compile_from_config(&Default::default()).unwrap());
+        let mut parts = Incremental::new(format, program.blocks.len(), vec![]);
+        parts.record = Some(&record);
+        parts.masking = masking.as_ref();
+        let mut hooked = Vec::new();
+        let mut error = |mut e: HookError, status| {
+            hooked.push(e.message.clone());
+            if let Some(edit) = options.error_hook {
+                edit(&mut e);
+            }
+            (e, status)
+        };
+        let mut primary = |_: &mut crate::fast_exec::OperationRun<'_, '_>,
+                           mut errors: Vec<HookError>,
+                           members,
+                           _| {
+            if let Some(end) = options.end {
+                end(&mut errors);
+            }
+            Some((errors, members, None))
+        };
+        let with_hooks = options.error_hook.is_some() || options.end.is_some();
+        let (mut out, mut payloads) = (Vec::new(), Vec::new());
+        for _ in 0..100 {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for prepared in out.drain(..) {
+                let body = String::from_utf8(prepared.body).unwrap();
+                let request = run.request_of(prepared.ticket);
+                let service = &program.requests[request as usize].sg_name;
+                let extensions = format!(r#""extensions":{{"code":"BAD","service":"{service}"}}"#);
+                let reply = answer(&body);
+                if reply == DOWN {
+                    let error = format!(r#"{{"message":"{service} is down",{extensions}}}"#);
+                    run.fail_with(prepared.ticket, error.as_bytes());
+                } else {
+                    run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+                }
+                let came = options
+                    .errors
+                    .iter()
+                    .filter(|(text, _)| body.contains(text));
+                for (i, (_, path)) in came.enumerate() {
+                    let error = format!(r#"{{"message":"boom{i}","path":{path},{extensions}}}"#);
+                    run.error(error.as_bytes());
+                }
+                parts.take_errors(&mut run, Some(request));
+            }
+            let hooks = with_hooks.then_some(Hooks {
+                primary: &mut primary,
+                error: &mut error,
+            });
+            if parts.step(&mut run, hooks, &mut payloads) {
+                break;
+            }
+        }
+        let (error_count, status) = (parts.error_count, parts.status);
+        DeferredRun {
+            payloads: payloads
+                .into_iter()
+                .map(|p| String::from_utf8(p).unwrap())
+                .collect(),
+            error_count,
+            hooked,
+            recorded: recorded.into_inner().unwrap(),
+            status,
+        }
+    }
+
+    /// A's users with their profiles' `pid`, B is down
+    fn b_is_down(body: &str) -> &'static str {
+        if is_entities(body) {
+            return DOWN;
+        }
+        r#"{"data":{"me":{"__typename":"User","id":"1","profile":{"pid":"p1"}},"you":{"__typename":"User","id":"2","profile":{"pid":"p2"}}}}"#
+    }
+
+    const B_IS_DOWN: &str =
+        r#""errors":[{"message":"b is down","extensions":{"code":"BAD","service":"b"}}]"#;
+
+    // B's error went out with the primary part. The part with the null gets it too, and the
+    // metrics and the count have it once.
+    #[test]
+    fn deferred_null_carries_the_error_the_primary_part_had() {
+        let q = "{ me { profile { pid ... @defer { nick } } } }";
+        for legacy in [false, true] {
+            let options = DeferredRunOptions {
+                legacy,
+                ..Default::default()
+            };
+            let run = deferred_run(KEYLESS_PROFILE, q, options, b_is_down);
+            let [first, part] = &run.payloads[..] else {
+                panic!("{:#?}", run.payloads);
+            };
+            assert!(first.contains(B_IS_DOWN), "{first}");
+            assert!(part.contains(r#""data":{"nick":null}"#), "{part}");
+            assert!(part.contains(B_IS_DOWN), "{part}");
+            assert_eq!(run.recorded, ["b is down"]);
+            assert_eq!(run.error_count, 1);
+        }
+    }
+
+    // the null fails the part: the completion notice says why, not just that it's null
+    #[test]
+    fn failed_part_carries_the_error_the_primary_part_had() {
+        let q = "{ me { profile { pid ... @defer { bio } } } }";
+        for legacy in [false, true] {
+            let options = DeferredRunOptions {
+                legacy,
+                ..Default::default()
+            };
+            let run = deferred_run(KEYLESS_PROFILE, q, options, b_is_down);
+            let [first, part] = &run.payloads[..] else {
+                panic!("{:#?}", run.payloads);
+            };
+            assert!(first.contains(B_IS_DOWN), "{first}");
+            assert!(part.contains(B_IS_DOWN), "{part}");
+            assert!(!part.contains("Cannot return null"), "{part}");
+            if !legacy {
+                assert!(
+                    part.contains(&format!(r#""completed":[{{"id":"0",{B_IS_DOWN}}}]"#)),
+                    "{part}"
+                );
+            }
+            assert_eq!(run.recorded, ["b is down"]);
+            assert_eq!(run.error_count, 1);
+        }
+    }
+
+    #[test]
+    fn parts_that_share_a_failed_request_each_carry_its_error() {
+        // in the primary part's request
+        let q = "{ me { profile { pid ... @defer { nick } } } you { profile { pid ... @defer { nick } } } }";
+        let run = deferred_run(KEYLESS_PROFILE, q, Default::default(), b_is_down);
+        let all = run.payloads.join("\n");
+        assert_eq!(all.matches(r#""data":{"nick":null}"#).count(), 2, "{all}");
+        assert_eq!(all.matches("b is down").count(), 3, "{all}");
+        assert_eq!((run.recorded.len(), run.error_count), (1, 1), "{all}");
+        // in a deferred request of their own
+        let q = r#"{ a: user(id:"1") { id ... @defer { name } } b: user(id:"2") { id ... @defer { name } } }"#;
+        let run = deferred_run(USER_NAMES, q, Default::default(), |body| {
+            if is_entities(body) {
+                return DOWN;
+            }
+            r#"{"data":{"a":{"__typename":"User","id":"1"},"b":{"__typename":"User","id":"2"}}}"#
+        });
+        let all = run.payloads.join("\n");
+        assert_eq!(all.matches(r#""data":{"name":null}"#).count(), 2, "{all}");
+        assert_eq!(all.matches("b is down").count(), 2, "{all}");
+        assert_eq!((run.recorded.len(), run.error_count), (1, 1), "{all}");
+    }
+
+    // B is down, but the part only reads what A sent, or a null A sent
+    #[test]
+    fn part_without_a_null_of_the_failed_request_gets_no_error() {
+        let q = "{ me { profile { nick } } you { id ... @defer { profile { pid } } } }";
+        let run = deferred_run(KEYLESS_PROFILE, q, Default::default(), |body| {
+            if is_entities(body) && !body.contains("nick") {
+                return r#"{"data":{"_entities":[{"profile":{"pid":"p2"}}]}}"#;
+            }
+            b_is_down(body)
+        });
+        let (first, rest) = run.payloads.split_first().unwrap();
+        assert!(first.contains("b is down"), "{first}");
+        assert!(!rest.concat().contains("errors"), "{rest:#?}");
+        let q = "{ me { profile { nick } } ... @defer { you { id } } }";
+        let run = deferred_run(KEYLESS_PROFILE, q, Default::default(), |body| {
+            if is_entities(body) {
+                return DOWN;
+            }
+            if body.contains("you") {
+                return r#"{"data":{"you":null}}"#;
+            }
+            r#"{"data":{"me":{"__typename":"User","id":"1","profile":{"pid":"p"}}}}"#
+        });
+        let (first, rest) = run.payloads.split_first().unwrap();
+        assert!(first.contains("b is down"), "{first}");
+        assert!(rest.concat().contains(r#""you":null"#), "{rest:#?}");
+        assert!(!rest.concat().contains("errors"), "{rest:#?}");
+    }
+
+    #[test]
+    fn repeated_error_is_masked() {
+        for field in ["nick", "bio"] {
+            let q = format!("{{ me {{ profile {{ pid ... @defer {{ {field} }} }} }} }}");
+            let options = DeferredRunOptions {
+                masking: true,
+                ..Default::default()
+            };
+            let run = deferred_run(KEYLESS_PROFILE, &q, options, b_is_down);
+            let all = run.payloads.join("\n");
+            assert_eq!(all.matches("Unexpected error").count(), 2, "{all}");
+            assert!(!all.contains("b is down"), "{all}");
+            assert_eq!(run.recorded, ["b is down"]);
+        }
+    }
+
+    // the hook sees the error once, both copies are what it made of it
+    #[test]
+    fn repeated_error_is_what_the_hook_made_of_it() {
+        for masking in [false, true] {
+            for field in ["nick", "bio"] {
+                let q = format!("{{ me {{ profile {{ pid ... @defer {{ {field} }} }} }} }}");
+                let options = DeferredRunOptions {
+                    masking,
+                    error_hook: Some(|e| {
+                        e.message = "try again".into();
+                        // masking leaves errors with no service alone
+                        e.extensions.service_name = None;
+                    }),
+                    ..Default::default()
+                };
+                let run = deferred_run(KEYLESS_PROFILE, &q, options, b_is_down);
+                let all = run.payloads.join("\n");
+                assert_eq!(all.matches("try again").count(), 2, "{all}");
+                assert!(!all.contains("b is down"), "{all}");
+                assert_eq!(run.hooked, ["b is down"]);
+                assert_eq!(run.error_count, 1);
+                assert_eq!(run.status, http::StatusCode::OK);
+            }
+        }
+    }
+
+    // the end hooks can change the list: a changed error is repeated as changed, one they
+    // dropped isn't
+    #[test]
+    fn repeated_error_follows_the_end_hooks() {
+        let q = "{ me { profile { pid ... @defer { nick } } } }";
+        let with_end = |end| {
+            let options = DeferredRunOptions {
+                end: Some(end),
+                ..Default::default()
+            };
+            deferred_run(KEYLESS_PROFILE, q, options, b_is_down)
+        };
+        let run = with_end(|errors| {
+            errors[0].message = "changed".into();
+            errors.push(HookError::from("added"));
+        });
+        assert!(run.payloads[0].contains("added"), "{:#?}", run.payloads);
+        assert!(run.payloads[1].contains("changed"), "{:#?}", run.payloads);
+        assert!(!run.payloads[1].contains("added"), "{:#?}", run.payloads);
+        let run = with_end(|errors| errors.insert(0, HookError::from("added")));
+        assert!(run.payloads[1].contains("b is down"), "{:#?}", run.payloads);
+        assert!(!run.payloads[1].contains("added"), "{:#?}", run.payloads);
+        let run = with_end(|errors| errors.clear());
+        assert!(
+            !run.payloads.concat().contains("errors"),
+            "{:#?}",
+            run.payloads
+        );
+    }
+
+    // errors of single items: each part gets the one above its own null
+    #[test]
+    fn repeated_error_is_the_one_of_the_same_item() {
+        let q = "{ users { profile { pid ... @defer { nick } } } }";
+        let options = DeferredRunOptions {
+            errors: &[
+                ("_entities", r#"["users",0,"profile"]"#),
+                ("_entities", r#"["users",2,"profile"]"#),
+            ],
+            ..Default::default()
+        };
+        let run = deferred_run(KEYLESS_PROFILE, q, options, |body| {
+            if is_entities(body) {
+                return r#"{"data":{"_entities":[{"profile":null},{"profile":{"nick":null}},{"profile":null}]}}"#;
+            }
+            r#"{"data":{"users":[{"__typename":"User","id":"1","profile":{"pid":"p1"}},{"__typename":"User","id":"2","profile":{"pid":"p2"}},{"__typename":"User","id":"3","profile":{"pid":"p3"}}]}}"#
+        });
+        let part = run.payloads.last().unwrap();
+        for (id, error) in [
+            ("0", Some(("boom0", 0))),
+            ("1", None),
+            ("2", Some(("boom1", 2))),
+        ] {
+            let at = format!(r#"{{"id":"{id}","data":{{"nick":null}}"#);
+            let after = part.split(&at).nth(1).unwrap();
+            let Some((message, i)) = error else {
+                assert!(after.starts_with('}'), "{part}");
+                continue;
+            };
+            let want =
+                format!(r#","errors":[{{"message":"{message}","path":["users",{i},"profile"]"#);
+            assert!(after.starts_with(&want), "{part}");
+        }
+        assert_eq!(run.error_count, 2);
+    }
+
+    // two requests failed: a part's null gets the error of the one that has its field
+    #[test]
+    fn repeated_error_is_from_the_request_with_the_field() {
+        let sdl = KEYLESS_PROFILE
+            .replace(
+                r#"B @join__graph(name: "b", url: "")"#,
+                r#"B @join__graph(name: "b", url: "") C @join__graph(name: "c", url: "")"#,
+            )
+            .replace(
+                r#"type User @join__type(graph: A, key: "id")"#,
+                r#"type User @join__type(graph: C, key: "id") @join__type(graph: A, key: "id")"#,
+            )
+            .replace(
+                "id: ID!\n",
+                "id: ID!\n  city: String @join__field(graph: C)\n",
+            );
+        let q = "{ me { city profile { pid ... @defer { nick } } } }";
+        let run = deferred_run(&sdl, q, Default::default(), b_is_down);
+        let first = &run.payloads[0];
+        assert!(
+            first.contains("b is down") && first.contains("c is down"),
+            "{first}"
+        );
+        let part = run.payloads.last().unwrap();
+        assert!(
+            part.contains("b is down") && !part.contains("c is down"),
+            "{part}"
+        );
+    }
+
+    // C has the key B needs. C is down, so B is never asked: the null is C's
+    #[test]
+    fn null_of_a_request_that_never_went_out_carries_the_error_that_stopped_it() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { me: User you: User }
+type User @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") @join__type(graph: B, key: "sku") {
+  id: ID! @join__field(graph: A) @join__field(graph: C)
+  sku: ID @join__field(graph: C) @join__field(graph: B)
+  nick: String @join__field(graph: B)
+}
+"#;
+        let q = "{ me { id ... @defer { nick } } you { id ... @defer { nick } } }";
+        let run = deferred_run(SDL, q, Default::default(), |body| {
+            assert!(!body.contains("nick"), "{body}");
+            b_is_down(body)
+        });
+        let all = run.payloads.join("\n");
+        assert_eq!(all.matches(r#""data":{"nick":null}"#).count(), 2, "{all}");
+        assert_eq!(all.matches("c is down").count(), 2, "{all}");
+        assert_eq!((run.recorded.len(), run.error_count), (1, 1), "{all}");
+    }
+
+    // 32x the items, each with a null and an error to repeat, takes nowhere near 1024x the time
+    #[test]
+    fn repeated_errors_take_linear_time() {
+        let q = "{ users { profile { pid ... @defer { nick } } } }";
+        let time = |n: usize| {
+            let users: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"__typename":"User","id":"{i}","profile":{{"pid":"p"}}}}"#))
+                .collect();
+            let reply = format!(r#"{{"data":{{"users":[{}]}}}}"#, users.join(","));
+            let reply: &'static str = Box::leak(reply.into_boxed_str());
+            let start = std::time::Instant::now();
+            let run = deferred_run(KEYLESS_PROFILE, q, Default::default(), |body| {
+                if is_entities(body) {
+                    return DOWN;
+                }
+                reply
+            });
+            let took = start.elapsed();
+            let sent = run.payloads.concat().matches("b is down").count();
+            assert_eq!(sent, n + 1);
+            took
+        };
+        let small = (0..3).map(|_| time(1_000)).min().unwrap();
+        let large = (0..3).map(|_| time(32_000)).min().unwrap();
+        assert!(
+            large < small * 100,
+            "32x the items took {large:?} vs {small:?}"
+        );
     }
 
     // one deferred fragment under a list: each item's part is announced without looking

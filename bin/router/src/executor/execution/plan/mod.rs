@@ -73,6 +73,7 @@ mod prepare;
 mod scheduler;
 mod subgraph;
 mod subscription;
+mod unwritten;
 mod variables;
 pub(crate) use self::driver::*;
 pub(crate) use self::incremental::*;

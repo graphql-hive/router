@@ -91,6 +91,12 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
     }
 
+    /// Whether the operation's variable `name`, or the router's own, is true
+    pub(super) fn variable_holds(&self, name: &str) -> bool {
+        let at = self.program.vars.iter().position(|v| &*v.name == name);
+        at.is_some_and(|v| self.buffers.var_flags[v])
+    }
+
     /// Conditions with `@defer` blocks: a block's atom holds where its fields go out in the
     /// primary part
     #[cold]

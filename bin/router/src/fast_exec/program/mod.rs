@@ -347,6 +347,20 @@ pub struct RequestTemplate {
     pub ctx: Option<Box<CtxReq>>,
 }
 
+impl RequestTemplate {
+    /// The operation it sends, out of `body_prefix`
+    pub(crate) fn query_text(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Head {
+            query: String,
+        }
+        let mut json = self.body_prefix.to_vec();
+        json.extend_from_slice(b"}}");
+        let head: Head = sonic_rs::from_slice(&json).ok()?;
+        Some(head.query)
+    }
+}
+
 /// One entry of `CtxReq::by_type`: the request as it goes out for the entities of one type
 pub struct TypeSplit {
     /// The type's name, quoted
@@ -434,15 +448,8 @@ impl ExecutionProgram {
         let r = &self.requests[index as usize];
         r.scalar_paths
             .get_or_init(|| {
-                // the text, out of `{"query":"…","variables":{`
-                #[derive(serde::Deserialize)]
-                struct Head {
-                    query: String,
-                }
-                let mut json = r.body_prefix.to_vec();
-                json.extend_from_slice(b"}}");
-                let head: Head = sonic_rs::from_slice(&json).ok()?;
-                let doc = crate::query_planner::planner::doc::parse_printed(&head.query).ok()?;
+                let text = r.query_text()?;
+                let doc = crate::query_planner::planner::doc::parse_printed(&text).ok()?;
                 let root = match r.kind {
                     RequestKind::Root => Some(&*self.root_type),
                     RequestKind::Query(_) => Some(s.query_type),
@@ -864,8 +871,9 @@ fn block_matches(
 
 /// A written fragment with no block of its own that's written like `planned`'s
 fn same_written(p: &Plan, frag: FragRef, planned: FragRef) -> bool {
-    !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
-        && written_alike(p.op, frag, planned)
+    // the comparison first: it turns nearly every pair away, and there can be many defers
+    written_alike(p.op, frag, planned)
+        && !p.defers.iter().any(|d| FragRef::unpack(d.inline) == frag)
 }
 
 /// Two fragments written the same way, compared as the planner compares selections: same

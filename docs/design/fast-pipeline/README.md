@@ -435,6 +435,15 @@ story.
   whatever the variables; one turned on by a variable is refused once variables are read.
   (dcfa3ad77, 9be9c489f)
 - **End hooks run once, before the primary part, and can change its data.** (925002c41, fa20580fb)
+- **A part has the errors of its own nulls, also when they went with another part.** A request's error
+  goes with one part, by its path or by who waits for the request. The request can serve other
+  parts too: an object without a key gets its deferred fields through its parent, in a primary
+  request. A deferred part with a null in a field that request asked for repeats the error, in its
+  `errors`, or in its completion notice when the null fails it. The one closest above the null is
+  repeated, or the ones with no path. For a request that never went out, it's the error of the one
+  before it that failed. The copy is what `on_graphql_error` made of the error, masked. The hooks,
+  metrics, error count and status get each error once. Which request has a field is read from its
+  text, only once there's an error: a run without errors does nothing for it.
 - **A timeout keeps errors pending parts already have**, each with the part its path is under;
   they and the timeout error go through `on_graphql_error`, then masking.
   (1616d98d8, cfd621e31, a851bc671)

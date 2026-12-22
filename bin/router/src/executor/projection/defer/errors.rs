@@ -225,7 +225,8 @@ impl<'a> Incremental<'a> {
             return found.iter().map(|f| f.error(run)).collect();
         }
         let failed = shared.failed.get_or_insert_with(|| {
-            for (_, error) in self.waiting.iter().chain(&self.unplaced) {
+            let waiting = self.waiting.iter().map(|(_, _, error)| error);
+            for error in waiting.chain(self.unplaced.iter().map(|(_, error)| error)) {
                 shared.paths.add(error);
             }
             failed_places(run)
@@ -328,28 +329,37 @@ impl<'a> Incremental<'a> {
         &mut self,
         run: &OperationRun,
         errors: Vec<GraphQLError>,
+        // `errors`' own, in the same order
+        origins: Vec<Option<Origin>>,
         generated: Vec<GraphQLError>,
         mut hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<GraphQLError> {
         let mut own = Vec::new();
-        let incoming = errors
-            .into_iter()
-            .map(|e| (Part::Primary, e))
-            .chain(std::mem::take(&mut self.waiting));
-        let generated = generated.into_iter().map(|e| (Part::Primary, e));
+        if errors.is_empty() && self.waiting.is_empty() && generated.is_empty() {
+            return own;
+        }
+        let incoming = (errors.into_iter().zip(origins))
+            .map(|(e, from)| (Part::Primary, from, e))
+            .chain(
+                (std::mem::take(&mut self.waiting).into_iter())
+                    .map(|(part, request, e)| (part, Some(origin(request, &e)), e)),
+            );
+        let generated = generated.into_iter().map(|e| (Part::Primary, None, e));
         let Some(hooks) = hooks.as_mut() else {
-            for (part, error) in incoming.chain(generated) {
+            for (part, from, error) in incoming.chain(generated) {
+                self.remember(from, &error);
                 self.place(run, part, error, &mut own);
             }
             return own;
         };
         // Split before calling plugins. A path edit affects placement only.
         let (held, primary): (Vec<_>, Vec<_>) = incoming
-            .partition(|(part, e)| self.primary_sent || self.target(run, *part, e).is_some());
+            .partition(|(part, _, e)| self.primary_sent || self.target(run, *part, e).is_some());
         for (batch, head) in [(held, false), (primary, true), (generated.collect(), false)] {
             let mut status = StatusCode::OK;
-            for (part, mut error) in batch {
+            for (part, from, mut error) in batch {
                 (error, status) = (hooks.error)(error, status);
+                self.remember(from, &error);
                 self.place(run, part, error, &mut own);
             }
             if head && !self.primary_sent {

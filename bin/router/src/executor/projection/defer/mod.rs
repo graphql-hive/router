@@ -17,9 +17,11 @@ use http::StatusCode;
 mod delivery;
 mod errors;
 mod protocol;
+mod repeat;
 mod writer;
 pub(crate) use self::errors::*;
 use self::protocol::*;
+use self::repeat::*;
 pub(crate) use self::writer::*;
 
 /// Which incremental delivery format the client asked for.
@@ -92,15 +94,18 @@ pub(crate) struct Incremental<'a> {
     pub(crate) merge: Option<&'a Merge<'a>>,
     /// Bodies with `extensions` per part, and how many of the run's are taken
     extensions: Vec<Vec<(bytes::Bytes, u32, u32)>>,
-    extensions_seen: usize,
+    extensions_seen: u32,
     pending: Vec<Pending>,
     next_id: u32,
-    primary_errors: Vec<GraphQLError>,
+    /// With the request each came with, `None` for one from before the run
+    primary_errors: Vec<(Option<u32>, GraphQLError)>,
     /// Fetch errors in arrival order, before the error hook. Pending objects only
-    /// hold errors that have already gone through the hook.
-    waiting: Vec<(Part, GraphQLError)>,
+    /// hold errors that have already gone through the hook. With the request each came with.
+    waiting: Vec<(Part, u32, GraphQLError)>,
     /// Already hooked, but the parent hasn't announced these blocks yet.
     unplaced: Vec<(Part, GraphQLError)>,
+    /// The requests' errors so far, for later nulls they explain. `None` without errors
+    request_errors: Option<Box<RequestErrors>>,
     /// The next read needs no more answers.
     pub(crate) ready: bool,
     index: PartIndex,
@@ -152,9 +157,10 @@ impl<'a> Incremental<'a> {
             status: StatusCode::OK,
             pending: Vec::new(),
             next_id: 0,
-            primary_errors: errors,
+            primary_errors: errors.into_iter().map(|e| (None, e)).collect(),
             waiting: Vec::new(),
             unplaced: Vec::new(),
+            request_errors: None,
             ready: false,
             index: PartIndex::default(),
             went_out: Default::default(),

@@ -77,7 +77,7 @@ impl WrittenKeys {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldDelivery {
+pub(super) enum FieldDelivery {
     /// This part writes it
     Owned,
     /// An earlier part wrote it: an object is walked for what this part adds under it
@@ -348,7 +348,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         Some(s.effective_part(self.run.program.innermost_blocks[cond as usize]))
     }
 
-    fn field_delivery(&self, e: &FieldLayout, ty: TypeId) -> FieldDelivery {
+    pub(super) fn field_delivery(&self, e: &FieldLayout, ty: TypeId) -> FieldDelivery {
         let program = self.run.program;
         if !e.applies_to(&program.guards, ty) {
             return FieldDelivery::Skip;

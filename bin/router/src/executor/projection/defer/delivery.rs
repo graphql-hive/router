@@ -17,7 +17,7 @@ impl<'a> Incremental<'a> {
         }
     }
 
-    fn trim_errors(run: &OperationRun, p: &mut Pending) {
+    pub(super) fn trim_errors(run: &OperationRun, p: &mut Pending) {
         for error in &mut p.errors {
             let matched = Self::matched(run, &p.at, error).unwrap_or(0);
             truncate_path(error, matched);
@@ -35,19 +35,26 @@ impl<'a> Incremental<'a> {
 
     /// Takes the errors the run collected since the last call, they came with request `last`
     pub(crate) fn take_errors(&mut self, run: &mut OperationRun, last: Option<u32>) {
-        if run.buffers.errors.is_empty() {
-            return;
+        if !run.buffers.errors.is_empty() {
+            self.collect_errors(run, last);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_errors(&mut self, run: &mut OperationRun, last: Option<u32>) {
         let bytes = std::mem::take(&mut run.buffers.errors);
         run.buffers.error_count = 0;
         let list = crate::executor::projection::response::read_run_errors(&bytes);
-        let part = last.map_or(Part::Primary, |r| Self::part_of_request(run, r));
-        if part == Part::Primary {
-            self.primary_errors.extend(list);
+        let deferred = last.map(|r| (Self::part_of_request(run, r), r));
+        let Some((part, request)) = deferred.filter(|&(part, _)| part != Part::Primary) else {
+            self.primary_errors
+                .extend(list.into_iter().map(|e| (last, e)));
             return;
-        }
+        };
         self.record_found(&list);
-        self.waiting.extend(list.into_iter().map(|e| (part, e)));
+        self.waiting
+            .extend(list.into_iter().map(|e| (part, request, e)));
     }
 
     /// Takes the bodies with `extensions` the run has since the last call, they came with
@@ -58,12 +65,13 @@ impl<'a> Incremental<'a> {
         last: Option<u32>,
         bodies: &[(bytes::Bytes, u32, u32)],
     ) {
-        if bodies.len() <= self.extensions_seen {
+        let seen = self.extensions_seen as usize;
+        if bodies.len() <= seen {
             return;
         }
         let part = last.map_or(Part::Primary, |r| Self::part_of_request(run, r));
-        self.extensions[part.slot()].extend_from_slice(&bodies[self.extensions_seen..]);
-        self.extensions_seen = bodies.len();
+        self.extensions[part.slot()].extend_from_slice(&bodies[seen..]);
+        self.extensions_seen = bodies.len() as u32;
     }
 
     /// Part `part`'s `extensions` member, with its comma
@@ -132,7 +140,7 @@ impl<'a> Incremental<'a> {
         // All answers since the previous payload share one hook pass. If the
         // deadline wins first they share that pass with the timeout instead.
         if !self.waiting.is_empty() {
-            let leftovers = self.route(run, Vec::new(), Vec::new(), hooks.as_mut());
+            let leftovers = self.route(run, Vec::new(), Vec::new(), Vec::new(), hooks.as_mut());
             self.pending[first].errors.extend(leftovers);
         }
         // All announced parts ready now share this update. Children it
@@ -168,7 +176,10 @@ impl<'a> Incremental<'a> {
         let mut body = b"{\"data\":".to_vec();
         let mut extensions = Vec::new();
         self.write_extensions(Part::Primary, &mut extensions);
-        let mut errors = std::mem::take(&mut self.primary_errors);
+        let (mut errors, mut origins) = (Vec::new(), Vec::new());
+        if !self.primary_errors.is_empty() {
+            (errors, origins) = with_origins(std::mem::take(&mut self.primary_errors));
+        }
         self.record_found(&errors);
         if let Some(hooks) = hooks.as_mut() {
             let members = extensions
@@ -182,8 +193,16 @@ impl<'a> Incremental<'a> {
                 .iter()
                 .enumerate()
                 .any(|(b, &part)| part == Part::Deferred(b as u16));
+            let before = if errors.is_empty() {
+                Vec::new()
+            } else {
+                errors.clone()
+            };
             let (edited, members, patches) = (hooks.primary)(run, errors, members, has_next)?;
             errors = edited;
+            if !errors.is_empty() {
+                origins = origins_after_hooks(before, origins, &errors);
+            }
             self.patches = patches;
             extensions.clear();
             if !members.is_empty() {
@@ -201,7 +220,7 @@ impl<'a> Incremental<'a> {
         );
         self.record_found(&nulls);
         self.announce(written.announced_parts);
-        let errors = self.route(run, errors, nulls, hooks);
+        let errors = self.route(run, errors, origins, nulls, hooks);
         Some(self.finish_primary(run, body, errors, &extensions))
     }
 
@@ -246,9 +265,11 @@ impl<'a> Incremental<'a> {
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
         let mut part_data = std::mem::take(&mut self.part_data);
         part_data.clear();
+        // only with an error so far
+        let mut repeats = self.request_errors.take().map(|e| Repeats::new(run, e));
         for mut p in ready {
             let start = part_data.len();
-            let (found, data) = match part(
+            let (mut found, data) = match part(
                 run,
                 self.rejected,
                 self.patches.as_ref(),
@@ -277,9 +298,16 @@ impl<'a> Incremental<'a> {
             };
             // Cut internal keys back to the failed object before checking its nulls.
             Self::trim_errors(run, &mut p);
-            let nulls = self.null_errors(run, found, &p.errors, &p.at.objects, &mut explanations);
-            owners.extend(std::iter::repeat_n(delivered.len(), nulls.len()));
-            generated.extend(nulls);
+            if let Some(repeats) = &mut repeats {
+                let written = data.clone().map(|data| &part_data[data]);
+                repeats.explain(run, &self.went_out, &p.at, written, &mut found);
+            }
+            if !found.is_empty() {
+                let nulls =
+                    self.null_errors(run, found, &p.errors, &p.at.objects, &mut explanations);
+                owners.extend(std::iter::repeat_n(delivered.len(), nulls.len()));
+                generated.extend(nulls);
+            }
             delivered.push((p, data));
         }
         self.place_children(run, &mut delivered[0].0.errors);
@@ -313,8 +341,16 @@ impl<'a> Incremental<'a> {
                 }
             }
         }
+        let trimmed = repeats.is_some();
+        let mut repeated = 0;
+        if let Some(repeats) = repeats {
+            repeated = repeats.add_to(run, &mut delivered);
+            self.request_errors = Some(repeats.errors);
+        }
         for (p, data) in delivered.iter_mut() {
-            Self::trim_errors(run, p);
+            if !trimmed {
+                Self::trim_errors(run, p);
+            }
             self.mask(&mut p.errors);
             // a part that went null without an error of its own gets the generic one
             if let Some(record) = self
@@ -390,6 +426,8 @@ impl<'a> Incremental<'a> {
         for (p, data) in &delivered {
             self.error_count += p.errors.len().max(usize::from(data.is_none()));
         }
+        // these count with the part their request's error goes with
+        self.error_count -= repeated;
         // Each part's slot is emptied when it's taken, so a block delivered twice adds nothing
         // the second time.
         let mut bodies = Vec::new();
@@ -418,7 +456,8 @@ impl<'a> Incremental<'a> {
         if self.pending.is_empty() {
             return None;
         }
-        let (blocks, mut batch): (Vec<_>, Vec<_>) = self.waiting.drain(..).unzip();
+        let (blocks, mut batch): (Vec<_>, Vec<_>) =
+            (self.waiting.drain(..).map(|(block, _, e)| (block, e))).unzip();
         self.record_found(std::slice::from_ref(&error));
         batch.push(error.clone());
         // the hooks give one error back per error

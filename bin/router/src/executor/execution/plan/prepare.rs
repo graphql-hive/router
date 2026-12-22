@@ -258,7 +258,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.buffers.next = next;
     }
 
-    fn step(&self, cell: Cell, step: Step, out: &mut Vec<Cell>) {
+    pub(super) fn step(&self, cell: Cell, step: Step, out: &mut Vec<Cell>) {
         match cell {
             Cell::Object { class, first } => {
                 if step.on != NO_SET {
