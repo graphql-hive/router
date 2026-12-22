@@ -1,10 +1,10 @@
 #!/bin/sh
 # Timing table for commit messages: parse+plan (parse is the normalization
 # step), print, emitted fields and requests per operation, best of 200.
-# usage: bin/dev-cli/fast-qp-bench.sh [fixture dir]
+# usage: bin/dev-cli/planner-bench.sh [fixture dir]
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 F=${1:-$ROOT/bin/router/fixture}
-B=$ROOT/target/release/fast-qp
+B=$ROOT/target/release/planner
 echo "op                parse+plan    print   fields  requests"
 for o in wfg/query-1 wfg/query-2 wfg/mutation-1 bfg/operation-1 bfg/operation-2; do
   "$B" bench "$F/${o%/*}/supergraph.graphql" "$F/$o.graphql" --iters 200 |

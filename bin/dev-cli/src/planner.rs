@@ -41,7 +41,7 @@ fn die(msg: &str) -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        die("usage: direct-planner plan|bench|check <supergraph> <operation> [--json] [--iters N] [--labels a,b]\n       direct-planner dump <cases.tsv> <out>");
+        die("usage: planner plan|bench|check <supergraph> <operation> [--json] [--iters N] [--labels a,b]\n       planner dump <cases.tsv> <out>");
     }
     if args[1] == "dump" {
         return dump(&args[2], &args[3]);

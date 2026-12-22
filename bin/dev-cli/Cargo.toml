@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 # The planner on its own: plan, bench, check and dump operations
 [[bin]]
-name = "fast-qp"
+name = "planner"
 path = "src/planner.rs"
 
 [dependencies]
