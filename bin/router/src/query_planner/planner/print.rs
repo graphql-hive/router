@@ -565,13 +565,70 @@ pub fn classes(p: &Plan) -> Classes {
     }
 }
 
+/// What a child adds to its parent's content: equal for two that print the same. `sub` is the
+/// child's own content id, texts are `ClassBuilder::text` ids.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ChildClass {
+    Root {
+        sub: u32,
+    },
+    Field {
+        signature: u32,
+        sub: u32,
+    },
+    Typed {
+        signature: u32,
+        ty: TypeId,
+        sub: u32,
+    },
+    /// a planner-added field, by name
+    Added {
+        name: u32,
+        sub: u32,
+    },
+    /// by index into `Plan::reqf`
+    Req {
+        index: u32,
+        sub: u32,
+    },
+    Inline {
+        /// the type condition's text, `NONE` without one
+        cond: u32,
+        dirs: u32,
+        sub: u32,
+    },
+    On {
+        ty: TypeId,
+        sub: u32,
+    },
+    Cond {
+        dirs: u32,
+        sub: u32,
+    },
+    Not {
+        dirs: u32,
+        sub: u32,
+    },
+    /// by index into `Plan::nones`
+    NoneOf {
+        index: u32,
+        sub: u32,
+    },
+    /// a shared piece, by its representative root
+    Piece {
+        rep: u32,
+        ty: TypeId,
+        dirs: u32,
+    },
+}
+
 struct ClassBuilder<'a, 'p> {
     p: &'a Plan<'p, 'p>,
     id: Vec<u32>,
-    /// node content: its children's codes, two words each
-    cons: FxMap<Vec<u64>, u32>,
-    /// children's codes of the nodes being classed, innermost last
-    stack: Vec<u64>,
+    /// node content: its children's classes
+    cons: FxMap<Vec<ChildClass>, u32>,
+    /// children's classes of the nodes being classed, innermost last
+    stack: Vec<ChildClass>,
     strs: FxMap<&'a str, u32>,
     reps: FxMap<(u32, TypeId), u32>,
     rep: Vec<u32>,
@@ -592,9 +649,8 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         }
         let base = self.stack.len();
         for c in p.children(n) {
-            let (a, b) = self.code(c);
-            self.stack.push(a);
-            self.stack.push(b);
+            let child = self.child_class(c);
+            self.stack.push(child);
         }
         let key = &self.stack[base..];
         let id = match self.cons.get(key) {
@@ -623,46 +679,62 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         rep
     }
 
-    fn text(&mut self, d: (u32, u32)) -> u64 {
+    /// Same id = same text, 0 for none
+    fn text(&mut self, d: (u32, u32)) -> u32 {
         if d.0 == d.1 {
             return 0;
         }
         let t = self.p.op.text(d);
         let next = self.strs.len() as u32;
-        *self.strs.entry(t).or_insert(next) as u64
+        *self.strs.entry(t).or_insert(next)
     }
 
-    /// A child's part of its parent's key: (a, b with the kind's tag on top)
-    fn code(&mut self, c: u32) -> (u64, u64) {
+    fn child_class(&mut self, c: u32) -> ChildClass {
         let p = self.p;
-        let sub = self.class(c) as u64;
-        let (tag, a, b): (u64, u64, u64) = match p.nodes[c as usize].kind {
-            SelectionKind::Root => (0, 0, 0),
-            SelectionKind::Field(fid) => (1, p.op.fields[fid as usize].field_signature as u64, sub),
-            SelectionKind::Added(nm) => (2, nm as u64, sub),
-            SelectionKind::Req(i) => (7, i as u64, sub),
-            SelectionKind::Typed(fid, t) => (
-                8,
-                (p.op.fields[fid as usize].field_signature as u64) << 24 ^ t as u64,
+        let sub = self.class(c);
+        let signature = |fid: u32| p.op.fields[fid as usize].field_signature;
+        match p.nodes[c as usize].kind {
+            SelectionKind::Root => ChildClass::Root { sub },
+            SelectionKind::Field(fid) => ChildClass::Field {
+                signature: signature(fid),
                 sub,
-            ),
+            },
+            SelectionKind::Typed(fid, ty) => ChildClass::Typed {
+                signature: signature(fid),
+                ty,
+                sub,
+            },
+            SelectionKind::Added(name) => ChildClass::Added { name, sub },
+            SelectionKind::Req(index) => ChildClass::Req { index, sub },
             SelectionKind::Inline(iid) => {
                 let inl = &p.op.inlines[iid as usize];
-                let cond = inl.cond.map_or(NONE as u64, |cs| self.text(cs));
-                (3, cond << 24 ^ self.text(inl.dirs), sub)
+                ChildClass::Inline {
+                    cond: inl.cond.map_or(NONE, |cond| self.text(cond)),
+                    dirs: self.text(inl.dirs),
+                    sub,
+                }
             }
-            SelectionKind::On(t) => (4, t as u64, sub),
-            SelectionKind::Cond(span) => (5, self.text(span), sub),
-            SelectionKind::Not(span) => (9, self.text(span), sub),
-            SelectionKind::NoneOf(k) => (10, k as u64, sub),
-            kind => {
+            SelectionKind::On(ty) => ChildClass::On { ty, sub },
+            SelectionKind::Cond(span) => ChildClass::Cond {
+                dirs: self.text(span),
+                sub,
+            },
+            SelectionKind::Not(span) => ChildClass::Not {
+                dirs: self.text(span),
+                sub,
+            },
+            SelectionKind::NoneOf(index) => ChildClass::NoneOf { index, sub },
+            kind @ (SelectionKind::Spread(..)
+            | SelectionKind::Shared(..)
+            | SelectionKind::Unit(..)) => {
                 let (root, ty, _, dirs) = shared_piece(p, kind).unwrap();
-                let rep = self.piece(root, ty, kind) as u64;
-                (6, rep << 20 ^ ty as u64, self.text(dirs))
+                ChildClass::Piece {
+                    rep: self.piece(root, ty, kind),
+                    ty,
+                    dirs: self.text(dirs),
+                }
             }
-        };
-        // b is a node id or a text id: 32 bits
-        (a, b | tag << 56)
+        }
     }
 }
 
