@@ -176,20 +176,30 @@ impl InvalidValue {
 pub struct VariableDefinition {
     pub name: String,
     pub ty: TypeNode,
-    pub default: Option<DefaultValue>,
+    pub(crate) source: ValueSource,
 }
 
-/// A variable's default, checked against the variable's type once, when the operation is read.
-/// Requests that leave the variable out use it as it is.
+/// Where a variable's value comes from. The values the operation itself holds are checked against
+/// the type once, when the operation is read. Validation rejects an operation with a bad one, so
+/// those only get here when a plugin stands in for validation.
 #[derive(Debug, Clone)]
-pub enum DefaultValue {
-    /// already JSON, so a request doesn't convert it again
-    Valid(Value),
-    /// The default doesn't fit the type. Validation rejects such an operation, so this only
-    /// gets here when a plugin stands in for validation. It fails only the requests that leave
-    /// the variable out, a request that sends a value never looks at the default.
-    Invalid(Box<VariableCoercionError>),
+pub(crate) enum ValueSource {
+    /// The request. The variable has no value when the request leaves it out.
+    Request,
+    /// The request, or this default when it leaves the variable out. Already JSON, so a request
+    /// doesn't convert it again.
+    RequestOr(Value),
+    /// A default that doesn't fit the type. It fails only the requests that leave the variable
+    /// out, a request that sends a value never looks at the default.
+    RequestOrInvalid(Box<VariableCoercionError>),
+    /// A hard-coded argument the router turned into a variable. A request can't set it.
+    Fixed(Value),
+    /// A hard-coded argument that doesn't fit its type: every request fails.
+    InvalidFixed(Box<VariableCoercionError>),
 }
+
+// thousands of operations are cached, each with its definitions
+const _: () = assert!(size_of::<VariableDefinition>() <= 72);
 
 impl VariableDefinition {
     /// The variables of the operation called `operation_name` (the first one, without a name),
@@ -211,36 +221,59 @@ impl VariableDefinition {
             .iter()
             .map(|v| {
                 let ty = type_node(&v.ty);
-                let default = v
-                    .default
-                    .as_ref()
-                    .map(|d| checked_default(v.name, &ty, json(doc, d), schema_metadata, options));
-                VariableDefinition {
+                let mut definition = VariableDefinition {
                     name: v.name.to_string(),
                     ty,
-                    default,
+                    source: ValueSource::Request,
+                };
+                if let Some(default) = &v.default {
+                    let default = json(doc, default);
+                    definition.source = match definition.check(&default, schema_metadata, options) {
+                        Ok(()) => ValueSource::RequestOr(default),
+                        Err((path, reason)) => ValueSource::RequestOrInvalid(Box::new(
+                            VariableCoercionError::InvalidDefaultValue {
+                                name: v.name.to_string(),
+                                path,
+                                reason,
+                            },
+                        )),
+                    };
                 }
+                definition
             })
             .collect()
     }
-}
 
-fn checked_default(
-    name: &str,
-    ty: &TypeNode,
-    value: Value,
-    schema_metadata: &SchemaMetadata,
-    options: ValidationOptions,
-) -> DefaultValue {
-    let Err(invalid) = validate_runtime_value(value.as_ref(), ty, schema_metadata, options) else {
-        return DefaultValue::Valid(value);
-    };
-    let (path, reason) = invalid.path();
-    DefaultValue::Invalid(Box::new(VariableCoercionError::InvalidDefaultValue {
-        name: name.to_string(),
-        path,
-        reason,
-    }))
+    /// Makes this the variable of `argument`, hard-coded as `value`: every request gets it. An
+    /// error names the argument the client wrote, as the client never saw the variable.
+    pub(crate) fn fix(
+        &mut self,
+        argument: String,
+        value: Value,
+        schema_metadata: &SchemaMetadata,
+        options: ValidationOptions,
+    ) {
+        self.source = match self.check(&value, schema_metadata, options) {
+            Ok(()) => ValueSource::Fixed(value),
+            Err((path, reason)) => {
+                ValueSource::InvalidFixed(Box::new(VariableCoercionError::InvalidArgumentValue {
+                    argument,
+                    path,
+                    reason,
+                }))
+            }
+        };
+    }
+
+    fn check(
+        &self,
+        value: &Value,
+        schema_metadata: &SchemaMetadata,
+        options: ValidationOptions,
+    ) -> Result<(), (ValuePath, Box<InvalidValueReason>)> {
+        validate_runtime_value(value.as_ref(), &self.ty, schema_metadata, options)
+            .map_err(InvalidValue::path)
+    }
 }
 
 fn type_node(ty: &Ty) -> TypeNode {
@@ -295,32 +328,35 @@ pub fn collect_variables_with_options(
         let variable_name = variable_definition.name.as_str();
         let variable_type = &variable_definition.ty;
 
+        // the request doesn't set these: a variable it sends under the same name is undeclared
+        match &variable_definition.source {
+            ValueSource::Fixed(value) => {
+                variable_values.insert(variable_name.to_string(), value.clone());
+                continue;
+            }
+            ValueSource::InvalidFixed(err) => return Err((**err).clone()),
+            _ => {}
+        }
+
         if let Some(variable_value) = variables_map.remove(variable_name) {
-            validate_runtime_value(
-                variable_value.as_ref(),
-                variable_type,
-                schema_metadata,
-                options,
-            )
-            .map_err(|invalid| {
-                let (path, reason) = invalid.path();
-                VariableCoercionError::InvalidValue {
+            variable_definition
+                .check(&variable_value, schema_metadata, options)
+                .map_err(|(path, reason)| VariableCoercionError::InvalidValue {
                     name: variable_name.to_string(),
                     path,
                     reason,
-                }
-            })?;
+                })?;
             variable_values.insert(variable_name.to_string(), variable_value);
             continue;
         }
 
-        match &variable_definition.default {
-            Some(DefaultValue::Valid(default)) => {
+        match &variable_definition.source {
+            ValueSource::RequestOr(default) => {
                 variable_values.insert(variable_name.to_string(), default.clone());
                 continue;
             }
-            Some(DefaultValue::Invalid(err)) => return Err((**err).clone()),
-            None => {}
+            ValueSource::RequestOrInvalid(err) => return Err((**err).clone()),
+            _ => {}
         }
 
         if variable_type.is_non_null() {

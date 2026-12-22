@@ -178,7 +178,6 @@ impl SupergraphTestData {
             has_introspection: false,
             introspects: false,
             rewritten_document: None,
-            extracted_arguments: Default::default(),
             parsed,
         }
     }

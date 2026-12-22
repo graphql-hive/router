@@ -292,7 +292,6 @@ fn normalize(query: &str) -> GraphQLNormalizationPayload {
         has_introspection: false,
         introspects: false,
         rewritten_document: None,
-        extracted_arguments: Default::default(),
         parsed,
     }
 }

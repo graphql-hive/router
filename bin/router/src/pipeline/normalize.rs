@@ -6,7 +6,7 @@ use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::{ValidationOptions, VariableDefinition};
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
-use crate::query_planner::planner::extract::{dropped_operations, extract, ExtractedArgument};
+use crate::query_planner::planner::extract::{dropped_operations, extract};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use xxhash_rust::xxh3::Xxh3;
@@ -47,7 +47,8 @@ pub struct GraphQLNormalizationPayload {
     /// The text and the operation picked from it, for request dedupe
     pub normalized_operation_hash: u64,
     pub operation_identity: OperationIdentity,
-    /// What coercion checks the request's variables against
+    /// What coercion checks the request's variables against. The hard-coded arguments
+    /// `rewritten_document` has as variables come last, with their values.
     pub variable_definitions: Arc<[VariableDefinition]>,
     /// Whether some `@defer` in the operation can be turned on by the variables. Always false
     /// when `@defer` support is off in the config.
@@ -65,8 +66,6 @@ pub struct GraphQLNormalizationPayload {
     /// arguments into variables. It's `None` when nothing was rewritten, and then the planner
     /// plans the client's text.
     pub rewritten_document: Option<Arc<Parsed>>,
-    /// The values of those variables, put into the request's variables before coercion
-    pub extracted_arguments: Arc<[ExtractedArgument]>,
 }
 
 impl GraphQLNormalizationPayload {
@@ -254,10 +253,26 @@ fn summarize(
             }
         });
     let (planned, extracted) = match extracted {
-        Some((planned, arguments)) => (Some(Arc::new(planned)), arguments.into()),
-        None => (None, Arc::default()),
+        Some((planned, arguments)) => (Some(Arc::new(planned)), arguments),
+        None => (None, Vec::new()),
     };
     let variables_doc = planned.as_ref().map_or(doc, |planned| planned.doc());
+    let metadata = &supergraph.schemas().metadata;
+    // `validation_options` comes from the router config, fixed for the process, so the values
+    // checked here stay valid for as long as this payload is cached
+    let mut variable_definitions =
+        VariableDefinition::of_doc(variables_doc, name, metadata, validation_options);
+    // extraction adds its variables after the client's, in this order
+    let first = variable_definitions.len() - extracted.len();
+    for (definition, extracted) in variable_definitions[first..].iter_mut().zip(extracted) {
+        debug_assert_eq!(definition.name, extracted.name);
+        definition.fix(
+            extracted.argument,
+            extracted.value,
+            metadata,
+            validation_options,
+        );
+    }
     Ok(GraphQLNormalizationPayload {
         operation_name: name.map(str::to_string),
         operation_kind: operation_kind.clone(),
@@ -268,20 +283,11 @@ fn summarize(
             operation_type: operation_kind,
             client_document_hash: parser_payload.cache_key_string.clone(),
         },
-        // `validation_options` comes from the router config, fixed for the process, so the
-        // defaults checked here stay valid for as long as this payload is cached
-        variable_definitions: VariableDefinition::of_doc(
-            variables_doc,
-            name,
-            &supergraph.schemas().metadata,
-            validation_options,
-        )
-        .into(),
+        variable_definitions: variable_definitions.into(),
         may_defer: !defer_guards.is_empty(),
         defer_guards,
         has_introspection,
         introspects,
-        extracted_arguments: extracted,
         rewritten_document: planned,
         parsed: parsed.clone(),
     })
@@ -579,7 +585,6 @@ mod tests {
             has_introspection: false,
             introspects: false,
             rewritten_document: Some(Arc::new(Parsed::new("query Chosen($v:Int){ public(n:$v) secret ...F } fragment F on Query { hidden }".into()).unwrap())),
-            extracted_arguments: Arc::default(),
         }
         };
         let first = payload("query Chosen { public(n:1) secret ...F } fragment F on Query { hidden } query Other { ping }");
