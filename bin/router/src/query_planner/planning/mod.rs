@@ -4362,6 +4362,19 @@ type Bio @join__type(graph: B) { text: String lang: String }
         assert!(first.contains("currency"), "{first}");
     }
 
+    /// A deferred root field right in its fragment isn't under the condition of another copy.
+    #[test]
+    fn a_deferred_root_field_stays_out_of_another_copys_condition() {
+        let sdl = std::fs::read_to_string("fixture/tests/simple-requires-args.supergraph.graphql")
+            .unwrap();
+        let query = "query($a: Boolean!, $b: Boolean!) { test @include(if: $a) { id } ... @defer { ... @include(if: $b) { test { name } test { otherField(arg: 2) } } test { name } } }";
+        let (all, sent) = run_deferred(&sdl, query, br#"{"a":false,"b":false}"#, |body| {
+            assert!(body.contains("} test{"), "{body}");
+            r#"{"data":{"test":{"__typename":"Test","id":"1","name":"N"}}}"#
+        });
+        assert!(all.contains(r#""name":"N""#), "{all} {sent:?}");
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

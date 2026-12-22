@@ -216,10 +216,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             Some(found)
         });
         if let Some((f, n, depth)) = primary {
-            // spelled another way: still that field, its selection goes in there
-            let root = self.plan.fetches[f as usize].root;
+            // spelled another way: still that field, its selection goes in there. Noted where it
+            // is, below the first `depth` conditions: a copy without them isn't that one
+            let mut at = self.plan.fetches[f as usize].root;
+            for &d in &wraps[..depth] {
+                at = self.cond_child(at, d).unwrap_or(at);
+            }
             let sig = self.op.fields[fid as usize].field_signature;
-            self.at_node.add_field(root, sig, n);
+            self.at_node.add_field(at, sig, n);
             return (f, Some((n, depth)));
         }
         let owners = self.s.owners(fd);
