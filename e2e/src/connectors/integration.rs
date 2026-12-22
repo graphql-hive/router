@@ -1,4 +1,5 @@
 use futures::StreamExt;
+use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use hive_router::executor::executors::{
     graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
 };
@@ -91,7 +92,10 @@ async fn should_send_query_results_over_websocket() {
         .with_body(r#""in bloom""#)
         .create_async()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let mut stream = client
         .subscribe(
             SubscribePayload {
