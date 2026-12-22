@@ -43,7 +43,6 @@ pub enum SelectionKind {
     NoneOf(u32),        // `... @include(if: $__none_k)`: on unless every atom of `nones[k]` holds
 }
 
-/// Alias of a written field a subgraph types differently, under `... on ty`.
 /// Where each written field and selection set sits, for `key_shared`
 pub(crate) struct SetLinks {
     /// field -> the set it's written in
@@ -740,7 +739,6 @@ impl Paths {
         let b = self.concat(base, p);
         self.child(b, k, l, on)
     }
-    /// (response key, list, type condition) from the root down
     /// `concat`, with type condition `on` on the first segment of `rel`
     /// unless it has one of its own.
     pub fn concat_on(&mut self, base: u32, rel: u32, on: TypeId) -> u32 {
@@ -769,6 +767,7 @@ impl Paths {
         }
         self.child(b, k, l, on)
     }
+    /// (response key, list, type condition) from the root down
     pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
         let mut v = Vec::new();
         while p != 0 {
@@ -1245,8 +1244,7 @@ pub struct Plan<'s, 'o> {
     /// Per `nones` entry: made by `@defer(if:)`, where a null variable reads as true (its
     /// default), not like `@include`/`@skip`'s
     pub defer_nones: Vec<bool>,
-    /// planner-added fields with arguments: (name, arguments as written)
-    /// (name, arguments, tag) of each `SelectionKind::Req`, see `req_alias`
+    /// (name, arguments as written, tag) of each `SelectionKind::Req`, see `req_alias`
     pub reqf: Vec<(u32, String, u32)>,
     /// (`reqf` entry, first seed) for the few whose alias hash another entry got first, see
     /// `give_alias`. Almost always empty

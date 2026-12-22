@@ -38,7 +38,8 @@ pub struct Request {
     pub text: String,
     /// `KeyStep`s of each fragment the text defines, by root node
     pub pieces: Vec<(u32, Vec<KeyStep>)>,
-    /// The operation's variables the text uses, by declaration order (index into `Op::vars`)
+    /// The variables the text uses: indexes into `Op::vars`, then the router's own
+    /// (`Plan::nones`), numbered after them
     pub vars: Vec<u16>,
     /// a @fromContext argument in the text has no context value planned for it: its
     /// variable isn't declared or sent, the request can't go
@@ -121,7 +122,7 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
     }
     for r in out.iter_mut() {
         if !p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty() {
-            // the later fetch first, the order the other planner batches them in
+            // the later fetch first
             r.aliases.reverse();
         }
         let (text, keys, pieces, vars, unlinked) = print_request(p, &cls, r);
@@ -303,11 +304,9 @@ fn print_request(
     (text, keys, pieces, var_ids, pr.unlinked)
 }
 
-/// Directives without `@defer(...)`: deferring is the gateway's business,
-/// subgraphs get the fragment plain (with a leading space when any are left).
-#[cold]
 /// Whether `text` has a `@defer`, read token by token: `@ defer` counts, a string holding
 /// "@defer" doesn't
+#[cold]
 pub(crate) fn has_defer(text: &str) -> bool {
     if !text.contains("defer") {
         return false;
@@ -323,6 +322,8 @@ pub(crate) fn has_defer(text: &str) -> bool {
     false
 }
 
+/// Directives without `@defer(...)`: deferring is the gateway's business,
+/// subgraphs get the fragment plain (with a leading space when any are left).
 pub(crate) fn no_defer(text: &str) -> String {
     let mut out = String::new();
     let mut lx = Lex::new(text);

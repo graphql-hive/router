@@ -194,8 +194,7 @@ impl<'a> Schema<'a> {
             }
         }
     }
-    /// All object types of an abstract type, any subgraph.
-    /// The object types `t` can be: itself for an object type
+    /// The object types `t` can be, in any subgraph: itself for an object type
     pub fn possible_all(&self, t: TypeId) -> &[TypeId] {
         &self.objects[t as usize]
     }
@@ -213,8 +212,6 @@ impl<'a> Schema<'a> {
         }
     }
 
-    /// Can the planner add a field called `name` where an object of type `at` (or one of
-    /// its objects) sits? NONE: some type we don't know, so yes.
     /// `may_add` anywhere at all: cheap, no types needed.
     pub fn may_add_somewhere(&self, name: u32) -> bool {
         let a = self.added();
@@ -225,6 +222,8 @@ impl<'a> Schema<'a> {
         self.added.get_or_init(|| mark_added(self))
     }
 
+    /// Can the planner add a field called `name` where an object of type `at` (or one of
+    /// its objects) sits? NONE: some type we don't know, so yes.
     pub fn may_add(&self, name: u32, at: TypeId) -> bool {
         let a = self.added();
         if bit(&a.any, name) || at == NONE {

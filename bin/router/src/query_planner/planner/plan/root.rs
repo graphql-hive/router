@@ -1149,7 +1149,6 @@ impl RootSeq {
 /// (fetch, node, the field's own directives, the conditions the node is under)
 type Place = (u32, u32, Span, u32);
 
-/// A root-level `... @defer` fragment, planned after the rest of the root
 impl<'s, 'o> Planner<'s, 'o> {
     /// Is there a `... @defer` anywhere in `set`, through fragments too?
     pub(super) fn defers_inside(&self, set: u32) -> bool {
@@ -1171,8 +1170,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 }
 
+/// A root-level `... @defer` fragment, planned after the rest of the root
 #[derive(Clone)]
 pub(super) struct DeferredRoot {
+    /// the block, `NONE` for the not-deferred copy of a `@defer(if: $v)`, planned in `parent`
+    /// itself
     id: u32,
     set: u32,
     /// the directives wrapping it
@@ -1181,7 +1183,6 @@ pub(super) struct DeferredRoot {
     /// the block it's written in
     parent: u32,
 }
-// `id` NONE: the not-deferred copy of a `@defer(if: $v)`, planned in `parent` itself
 
 /// Subgraphs, as bits: `tree_sgs` asks "in there?" for every escape
 struct SgSet {

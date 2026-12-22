@@ -271,7 +271,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             if pa != fp && !self.above(pa, fp) {
                 return NONE;
             }
-            // the ancestor is this fetch's base and its value would come from here
             // the ancestor is this fetch's base: what its parent can't give
             // would be fetched by this very fetch
             let psg = self.plan.fetches[x.parent as usize].sg;
