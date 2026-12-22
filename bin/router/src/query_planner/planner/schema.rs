@@ -166,6 +166,10 @@ impl<'a> Schema<'a> {
     pub fn owns(&self, f: u32, sg: SubgraphId) -> bool {
         self.owners(f).contains(&sg)
     }
+    /// Does field `f` have a `@requires` in subgraph `sg`?
+    pub fn has_req(&self, f: u32, sg: SubgraphId) -> bool {
+        self.fields[f as usize].flags & F_REQUIRES != 0 && self.requires.contains_key(&(f, sg))
+    }
     /// `f`'s response shape in subgraph `sg`: (named type, non-null levels, list depth)
     pub fn shape_in(&self, f: u32, sg: SubgraphId) -> (TypeId, u16, u8) {
         let x = &self.fields[f as usize];
@@ -183,6 +187,14 @@ impl<'a> Schema<'a> {
     }
     pub fn is_object(&self, t: TypeId) -> bool {
         self.types[t as usize].kind == Kind::Object
+    }
+    /// `t` when it's an object type, else `NONE`
+    pub fn object_or_none(&self, t: TypeId) -> TypeId {
+        if self.is_object(t) {
+            t
+        } else {
+            NONE
+        }
     }
     pub fn is_abstract(&self, t: TypeId) -> bool {
         matches!(self.types[t as usize].kind, Kind::Interface | Kind::Union)

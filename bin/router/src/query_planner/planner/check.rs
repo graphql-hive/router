@@ -234,7 +234,7 @@ impl<'a> C<'a> {
                             .all(|(n, _)| self.provided(prov, o, *n).is_some())
                             && !p.s.requires[&(f, sg)].fields.is_empty()
                     };
-                    if p.has_req(f, sg) && !req_given() {
+                    if p.s.has_req(f, sg) && !req_given() {
                         let top = self.depth == 0 && p.fetches[self.cur as usize].is_entity();
                         self.req_uses.push((self.cur, path, o, f, top));
                     }

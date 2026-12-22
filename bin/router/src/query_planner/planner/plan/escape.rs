@@ -29,9 +29,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             range
         };
         let op = self.op;
-        let req_free = |g: SubgraphId| {
-            !(s.fields[fd as usize].flags & F_REQUIRES != 0 && s.requires.contains_key(&(fd, g)))
-        };
         // where the child goes instead: a subgraph that owns it and `fid`
         let target = |e: &Escape| -> Option<SubgraphId> {
             // a chain (a deeper child lifted to here) too, at a root field
@@ -50,7 +47,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if root && e.ty != s.fields[fd as usize].ret {
                 return None; // not to tell the root field's types apart, see `lift`
             }
-            let fits = |g: SubgraphId| g != c.sg && s.owns(fd, g) && req_free(g);
+            let fits = |g| g != c.sg && s.owns(fd, g) && !self.s.has_req(fd, g);
             if !e.multi || chained {
                 return fits(e.sg).then_some(e.sg);
             }
@@ -70,7 +67,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             return range;
         }
         let start = self.escapes.len() as u32;
-        let at = if s.is_object(c.ty) { c.ty } else { NONE };
+        let at = s.object_or_none(c.ty);
         for i in range.0..range.1 {
             let e = self.escapes[i as usize];
             let Some(g) = target(&e).filter(|&g| !root || !self.joins_stay(range, &e, g, fd))
@@ -226,11 +223,8 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Does a subgraph other than `sg` own root field `fd` (no @requires)?
     fn others_own(&self, sg: SubgraphId, fd: u32) -> bool {
         let s = self.s;
-        s.owners(fd).iter().any(|&g| {
-            g != sg
-                && !(s.fields[fd as usize].flags & F_REQUIRES != 0
-                    && s.requires.contains_key(&(fd, g)))
-        })
+        let mut owners = s.owners(fd).iter();
+        owners.any(|&g| g != sg && !self.s.has_req(fd, g))
     }
 
     /// `split_deep` for one list on `ty` planned in `sg`, `up`: the fields
@@ -253,7 +247,6 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mut changed = false;
         for i in a..b {
             let e = self.escapes[i as usize];
-            // a list below a written field of this type, not narrowed
             // a fragment spread right here: its escapes are at this level too
             if e.field == Item::LIST
                 && e.key == NONE
@@ -271,6 +264,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 out.push(e);
                 continue;
             }
+            // a list below a written field of this type, not narrowed
             if e.field == Item::LIST {
                 let f = e.key;
                 let below = f != NONE
@@ -312,11 +306,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 out.push(e);
                 continue;
             };
-            let free = |g: SubgraphId, f: u32| {
-                s.owns(f, g)
-                    && !(s.fields[f as usize].flags & F_REQUIRES != 0
-                        && s.requires.contains_key(&(f, g)))
-            };
+            let free = |g: SubgraphId, f: u32| s.owns(f, g) && !self.s.has_req(f, g);
             let path_owned = |g: SubgraphId| {
                 g != sg
                     && up.iter().all(|&(f, t)| {
@@ -389,7 +379,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             for &(f, t) in up[1..].iter().rev() {
                 let ci = self.chain(f, k, g);
                 self.escapes.push(Escape {
-                    at: if s.is_object(t) { t } else { NONE },
+                    at: s.object_or_none(t),
                     ..Escape::new(t, g, Item::chain(ci))
                 });
                 k = self.escapes.len() as u32 - 1;
@@ -442,12 +432,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // a leaf another owner has with nothing required: one call instead of two
         let back = match back {
-            Some((g, _))
-                if self.op.fields[fid as usize].set == NONE && self.plan.has_req(fd, g) =>
-            {
+            Some((g, _)) if self.op.fields[fid as usize].set == NONE && self.s.has_req(fd, g) => {
                 owners
                     .iter()
-                    .filter(|&&h| h != g && !self.plan.has_req(fd, h))
+                    .filter(|&&h| h != g && !self.s.has_req(fd, h))
                     .find_map(|&h| self.key_here(c, et, h).map(|k| (h, k)))
                     .or(back)
             }
@@ -467,7 +455,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         if let Some((g, key)) = hop {
             // with @requires there: the required fields come first too
-            let req = self.plan.has_req(fd, g);
+            let req = self.s.has_req(fd, g);
             if req {
                 self.check_required(o, fd, g, c.sg);
             }
@@ -484,11 +472,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 hop: true,
                 dirs: self.op.fields[fid as usize].dirs,
             };
-            let at = if s.is_object(o) { o } else { NONE };
-            let mut e = Escape {
+            let at = s.object_or_none(o);
+            let e = Escape {
                 rel: c.path,
                 conds: c.conds,
                 key,
+                pend: self.keys_for_escape(pend, c.fetch == NONE),
                 req,
                 hop: true,
                 at,
@@ -496,12 +485,6 @@ impl<'s, 'o> Planner<'s, 'o> {
                 defer: c.defer,
                 ..Escape::new(et, g, Item::field(fid))
             };
-            if c.fetch == NONE {
-                self.pends.push(pend);
-                e.pend = self.pends.len() as u32 - 1;
-            } else {
-                self.pending.push(pend);
-            }
             return self.escape_at(c, e);
         }
         let Some((g, key)) = picked else {
@@ -512,7 +495,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let by_parent = c.fetch == NONE
                 && !self.op.mutation
                 && !self.op.subscription
-                && !self.plan.has_req(fd, owners[0]);
+                && !self.s.has_req(fd, owners[0]);
             if o == s.query && !by_parent {
                 let e = Escape {
                     rel: c.path,
@@ -527,8 +510,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 return self.escape_at(c, e);
             }
             // no key to get there from here: maybe through the parent field
-            if c.fetch == NONE && !self.plan.has_req(fd, owners[0]) {
-                let at = if s.is_object(o) { o } else { NONE };
+            if c.fetch == NONE && !self.s.has_req(fd, owners[0]) {
+                let at = s.object_or_none(o);
                 self.keyless += 1;
                 self.rec.push(Escape {
                     rel: c.path,
@@ -542,7 +525,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             return;
         };
-        let req = self.plan.has_req(fd, g);
+        let req = self.s.has_req(fd, g);
         if req {
             self.check_required(o, fd, g, c.sg);
         }
@@ -564,12 +547,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let multi = !req
             && owners.len() > 1
             && (c.defer != NONE || !owners.contains(&c.sg))
-            && owners.iter().all(|&h| !self.plan.has_req(fd, h));
-        let at = if s.is_object(o) { o } else { NONE };
-        let mut e = Escape {
+            && owners.iter().all(|&h| !self.s.has_req(fd, h));
+        let at = s.object_or_none(o);
+        let e = Escape {
             rel: c.path,
             conds: c.conds,
             key,
+            pend: self.keys_for_escape(pend, c.fetch == NONE || multi),
             req,
             at,
             root_obj: if c.path == 0 { NONE } else { c.root_obj },
@@ -577,14 +561,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             defer: c.defer,
             ..Escape::new(et, g, Item::field(fid))
         };
-        if c.fetch == NONE || multi {
-            // inside a fragment: keys go in when some spread really needs them
-            self.pends.push(pend);
-            e.pend = self.pends.len() as u32 - 1;
-        } else {
-            // here and now: added after the selection is walked, so written key fields win
-            self.pending.push(pend);
-        }
         self.escape_at(c, e);
     }
 
@@ -627,7 +603,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         };
                         let h = match self.provider_in(o, *n, sub, from, seen) {
                             Ok(None) => from,
-                            Ok(Some((h, _))) if !self.plan.has_req(f, h) => h,
+                            Ok(Some((h, _))) if !self.s.has_req(f, h) => h,
                             _ => return false,
                         };
                         sub.fields.is_empty() || self.reachable(s.fields[f as usize].ret, sub, h)
@@ -730,19 +706,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             dirs: (0, 0),
         };
         let root_obj = if c.path == 0 { NONE } else { c.root_obj };
-        let mut e = Escape {
+        let e = Escape {
             rel: c.path,
             conds: c.conds,
             key,
+            pend: self.keys_for_escape(pend, c.fetch == NONE),
             root_obj,
             ..Escape::new(i, g, unit)
         };
-        if c.fetch == NONE {
-            self.pends.push(pend);
-            e.pend = self.pends.len() as u32 - 1;
-        } else {
-            self.pending.push(pend);
-        }
         self.escape_at(c, e);
     }
 
@@ -997,7 +968,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 continue;
             }
             let ci = self.chain(fid, k, picked.map_or(g0, |p| p.0));
-            let at = if s.is_object(c.ty) { c.ty } else { NONE };
+            let at = s.object_or_none(c.ty);
             let mut e = Escape {
                 rel: c.path,
                 conds: c.conds,
@@ -1029,12 +1000,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 hop: false,
                 dirs: (0, 0),
             };
-            if c.fetch == NONE {
-                self.pends.push(pend);
-                e.pend = self.pends.len() as u32 - 1;
-            } else {
-                self.pending.push(pend);
-            }
+            e.pend = self.keys_for_escape(pend, c.fetch == NONE);
             self.escape_at(c, e);
         }
     }
@@ -1091,14 +1057,6 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         for (o, g, key) in picks {
             let ci = self.chain(fid, k, g);
-            let e = Escape {
-                rel: c.path,
-                conds: c.conds,
-                key,
-                at: o,
-                root_obj: if c.path == 0 { NONE } else { c.root_obj },
-                ..Escape::new(o, g, Item::chain(ci))
-            };
             let pend = PendingKeySelection {
                 node: c.node,
                 node_ty: c.ty,
@@ -1112,13 +1070,31 @@ impl<'s, 'o> Planner<'s, 'o> {
                 hop: false,
                 dirs: (0, 0),
             };
-            self.pends.push(pend);
-            self.rec.push(Escape {
-                pend: self.pends.len() as u32 - 1,
-                ..e
-            });
+            let e = Escape {
+                rel: c.path,
+                conds: c.conds,
+                key,
+                pend: self.keys_for_escape(pend, true),
+                at: o,
+                root_obj: if c.path == 0 { NONE } else { c.root_obj },
+                ..Escape::new(o, g, Item::chain(ci))
+            };
+            self.rec.push(e);
         }
         true
+    }
+
+    /// The keys an escape needs at its position. They go in once the selection there is walked,
+    /// so written key fields win: the one being walked, or with `park` (in a fragment, or no
+    /// owner picked yet) whichever the escape ends up planned in. Gives `Escape::pend`.
+    fn keys_for_escape(&mut self, keys: PendingKeySelection, park: bool) -> u32 {
+        if park {
+            self.pends.push(keys);
+            self.pends.len() as u32 - 1
+        } else {
+            self.pending.push(keys);
+            NONE
+        }
     }
 
     fn chain(&mut self, fid: u32, k: u32, g: SubgraphId) -> u32 {
@@ -1580,7 +1556,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
                 let top = std::mem::replace(&mut self.unit_top, fid);
                 match fd {
-                    Some(fd) if self.plan.has_req(fd, sg) => {
+                    Some(fd) if self.s.has_req(fd, sg) => {
                         let alias = self.needs_alias(c, fid, fd);
                         self.local(c, fid, fd, alias)
                     }

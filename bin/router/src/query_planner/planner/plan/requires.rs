@@ -53,7 +53,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // with its own @requires here it's fetched like any other provider:
         // through an entity call with those fields first
         let here = s.owns(f, from)
-            && !self.plan.has_req(f, from)
+            && !self.s.has_req(f, from)
             && !self.reads_ctx(f, from)
             && self.objects_have(o, n, from);
         if here
@@ -69,7 +69,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // owned here but external on some objects: those hop from the parent
         // by their own keys (`req_split`)
         if s.owns(f, from)
-            && !self.plan.has_req(f, from)
+            && !self.s.has_req(f, from)
             && !here
             && self.split_ok(o, n, from)
             && (sub.fields.is_empty() && sub.on.is_empty() || self.reachable(ret, sub, from))
@@ -152,7 +152,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .iter()
             .filter(|&&h| {
                 h != p.0
-                    && !self.plan.has_req(f, h)
+                    && !self.s.has_req(f, h)
                     && self.fetch_memo.contains_key(&(h, path, c.fetch, 0))
                     && below(h)
             })
@@ -183,7 +183,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .filter(|&&(_, g)| g == sg)
             .all(|&(x, _)| {
                 s.field(x, n)
-                    .is_some_and(|f| s.owns(f, sg) && !self.plan.has_req(f, sg))
+                    .is_some_and(|f| s.owns(f, sg) && !self.s.has_req(f, sg))
             })
     }
 
@@ -198,10 +198,10 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .filter(|&&(_, g)| g == sg)
                 .all(|&(x, _)| {
                     s.field(x, n).is_some_and(|f| {
-                        (s.owns(f, sg) && !self.plan.has_req(f, sg))
-                            || s.owners(f).iter().any(|&g| {
-                                !self.plan.has_req(f, g) && self.key_for(x, g, sg).is_some()
-                            })
+                        (s.owns(f, sg) && !self.s.has_req(f, sg))
+                            || s.owners(f)
+                                .iter()
+                                .any(|&g| !self.s.has_req(f, g) && self.key_for(x, g, sg).is_some())
                     })
                 })
     }
@@ -225,9 +225,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                             return false;
                         };
                         s.owns(f, sg)
-                            || s.owners(f).iter().any(|&h| {
-                                !self.plan.has_req(f, h) && self.key_for(t, h, sg).is_some()
-                            })
+                            || s.owners(f)
+                                .iter()
+                                .any(|&h| !self.s.has_req(f, h) && self.key_for(t, h, sg).is_some())
                     })
             })?;
             Some((g, i as u32))
@@ -552,9 +552,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             let (h, k) = self.provider_here(c, ty, *n, sub, rel, (h, k));
             // through an interface object: sent for this object only
-            let obj = if s.is_object(ty) { ty } else { NONE };
+            let obj = s.object_or_none(ty);
             let (ty, nfd) = self.prov_ty(ty, *n);
-            let chained = self.plan.has_req(nfd, h);
+            let chained = self.s.has_req(nfd, h);
             if chained && seen.contains(&Visit::Field(nfd, h)) {
                 self.record_issue(IssueKind::RequiresLoop, ty, *n);
                 continue;
@@ -651,13 +651,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         }
         // owned with its own @requires or @fromContext arguments: fetched like it's not here
-        if !s.owns(fd, sg) || self.plan.has_req(fd, sg) || self.reads_ctx(fd, sg) {
+        if !s.owns(fd, sg) || self.s.has_req(fd, sg) || self.reads_ctx(fd, sg) {
             if f == NONE && !self.sel_keys {
                 return; // selecting only, the hops come later
             }
             // not here: hop to an owner keyed from here (resolved only by an
             // interface object: to that, as the interface, for this object only)
-            let obj = if s.is_object(t) { t } else { NONE };
+            let obj = s.object_or_none(t);
             let (t, fd) = if s.owners(fd).is_empty() {
                 self.via_iobj(t, n).unwrap_or((t, fd))
             } else {
@@ -715,7 +715,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         obj: TypeId,
         hop: bool,
     ) -> Option<u32> {
-        let chained = self.plan.has_req(fd, g);
+        let chained = self.s.has_req(fd, g);
         if chained {
             self.select_required(node, t, fd, g, sg, 1);
         }
@@ -803,7 +803,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let (a, b) = self.possible_in(t, sg);
         let all = self.possible_pool[a as usize..b as usize].iter().all(|&o| {
             s.field(o, n)
-                .is_some_and(|of| s.owns(of, sg) && !self.plan.has_req(of, sg))
+                .is_some_and(|of| s.owns(of, sg) && !self.s.has_req(of, sg))
         });
         if all {
             return false;
@@ -1054,7 +1054,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         // a hop key: what's here, and keys of whoever has the rest
                         self.select_sel(target, o, ksel, from, depth + 1);
                     }
-                    if self.plan.has_req(nfd, h) {
+                    if self.s.has_req(nfd, h) {
                         self.select_required(target, o, nfd, h, from, depth + 1);
                     }
                 }
@@ -1100,13 +1100,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             c = self.plan.nodes[c as usize].next_sibling;
         }
         false
-    }
-}
-
-impl<'s, 'o> Plan<'s, 'o> {
-    pub fn has_req(&self, fd: u32, sg: SubgraphId) -> bool {
-        self.s.fields[fd as usize].flags & F_REQUIRES != 0
-            && self.s.requires.contains_key(&(fd, sg))
     }
 }
 

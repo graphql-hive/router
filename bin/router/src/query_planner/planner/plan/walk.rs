@@ -477,7 +477,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         }
         self.replay_one(c, range, c.path, conds, (c.ty, c.outer), on);
-        let _ = s;
     }
 
     /// Plans the escapes of a fragment / unit at `base`. Escapes right at the
@@ -898,7 +897,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
                 let alias = self.needs_alias(c, fid, fd);
                 self.local(c, fid, fd, alias);
-            } else if c.prov != NONE && self.plan.has_req(fd, c.sg) && self.req_provided(c, fd) {
+            } else if c.prov != NONE && self.s.has_req(fd, c.sg) && self.req_provided(c, fd) {
                 self.local_provided(c, fid, fd);
             } else {
                 self.escape(c, fid, c.ty, fd);
@@ -969,7 +968,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 );
                 self.finish_pending(mark);
             } else if c.prov != NONE
-                && self.plan.has_req(fo, c.sg)
+                && self.s.has_req(fo, c.sg)
                 && self.req_provided(SelectionContext { ty: o, ..c }, fo)
             {
                 // what it requires is provided right here
@@ -1141,7 +1140,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// Can this subgraph resolve `fd` on `o` here: it owns it (and there's no
     /// @requires to satisfy), or a parent field's @provides says so.
     fn resolves(&self, c: SelectionContext, o: TypeId, fd: u32) -> bool {
-        (self.s.owns(fd, c.sg) && !self.plan.has_req(fd, c.sg))
+        (self.s.owns(fd, c.sg) && !self.s.has_req(fd, c.sg))
             || self
                 .provided(c.prov, o, self.s.fields[fd as usize].name)
                 .is_some()
@@ -1176,7 +1175,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     Some((_, h)) => self.prov_covers(h, w, t, *m, sg),
                     None => {
                         s.field(t, *m)
-                            .is_some_and(|mf| s.owns(mf, sg) && !self.plan.has_req(mf, sg))
+                            .is_some_and(|mf| s.owns(mf, sg) && !self.s.has_req(mf, sg))
                             && (w.fields.is_empty() && w.on.is_empty()
                                 || self.key_selectable(
                                     s.fields[s.field(t, *m).unwrap() as usize].ret,
