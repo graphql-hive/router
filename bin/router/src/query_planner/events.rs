@@ -389,7 +389,7 @@ fn validate_locations(
 mod tests {
     use super::*;
     use crate::query_planner::{
-        connectors::mapping::{TemplateExt, Variables},
+        connectors::mapping::{test_values::variables, TemplateExt},
         planner::Planner,
         tests::testkit::{build_query_plan_with_defaults, init_logger, read_supergraph},
         utils::parsing::{parse_operation, parse_schema},
@@ -696,9 +696,9 @@ mod tests {
 
     #[test]
     fn channels_skip_null_and_fan_out_one_list() {
-        let vars = Variables::from([
-            ("args".into(), json!({"ids": [1, null, 2], "empty": null})),
-            ("context".into(), json!({"userId": "u"})),
+        let vars = variables([
+            ("args", json!({"ids": [1, null, 2], "empty": null})),
+            ("context", json!({"userId": "u"})),
         ]);
         let render = |source| {
             let mut channels = Default::default();
@@ -721,7 +721,7 @@ mod tests {
         use crate::query_planner::connectors::mapping::ChannelError;
         let mut channels = Default::default();
         let template = StringTemplate::parse("{$args.ids}", GRAMMAR).unwrap();
-        let vars = Variables::from([("args".into(), json!({"ids": (0..100).collect::<Vec<_>>()}))]);
+        let vars = variables([("args", json!({"ids": (0..100).collect::<Vec<_>>()}))]);
         template.render_channels(&vars, &mut channels).unwrap();
         template.render_channels(&vars, &mut channels).unwrap();
         assert_eq!(channels.len(), 100);

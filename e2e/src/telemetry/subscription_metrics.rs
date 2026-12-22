@@ -64,7 +64,10 @@ mod subscription_metrics_e2e_tests {
             .build()
             .start()
             .await;
-        let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+        let mut client = WsClient::new(router.ws().await)
+            .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+            .await
+            .unwrap();
         let mut stream = client
             .subscribe(
                 SubscribePayload {

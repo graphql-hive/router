@@ -1,6 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use futures::StreamExt;
+use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use hive_router::executor::executors::{
     graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
     websocket_client::WsClient,
@@ -109,7 +110,10 @@ async fn subscription_plugin_hooks_can_change_the_event_channel() {
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let mut stream = client
         .subscribe(
             SubscribePayload {
@@ -175,7 +179,10 @@ coprocessor:
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let mut stream = client.subscribe(SubscribePayload {
         query: "subscription Watch($id: ID!) { tick: quote(instrumentId: $id) { id price name } }".into(),
         variables: Some(HashMap::from([("id".into(), sonic_rs::json!(7))])),
@@ -280,11 +287,11 @@ coprocessor:
         )])))
     };
     let mut alice = WsClient::new(router.ws().await)
-        .init(auth("alice"))
+        .init(auth("alice"), DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .unwrap();
     let mut bob = WsClient::new(router.ws().await)
-        .init(auth("bob"))
+        .init(auth("bob"), DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .unwrap();
     let request = || SubscribePayload {
@@ -388,7 +395,10 @@ coprocessor:
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let request = |user: &str| SubscribePayload {
         query: format!("subscription {user} {{ quote(instrumentId: 7) {{ id }} }}"),
         ..Default::default()
@@ -469,7 +479,10 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let mut stream = client
         .subscribe(
             SubscribePayload {
@@ -547,7 +560,10 @@ traffic_shaping:
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     timeout(Duration::from_secs(5), async {
         for _ in 0..3 {
             let mut stream = client
@@ -599,7 +615,10 @@ async fn should_report_no_channels_and_complete_the_subscription() {
         .build()
         .start()
         .await;
-    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut client = WsClient::new(router.ws().await)
+        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
+        .await
+        .unwrap();
     let mut stream = client
         .subscribe(
             SubscribePayload {

@@ -44,12 +44,16 @@ use crate::{
             value::Value as ResponseValue,
         },
     },
-    query_planner::connectors::{
-        expand::SyntheticSubgraph,
-        mapping::{
-            keep, to_document, At, Documents, Json, Selection, SelectionExt, TemplateExt, Variables,
+    query_planner::{
+        connectors::{
+            expand::SyntheticSubgraph,
+            mapping::{
+                keep, to_document, At, Documents, Json, Selection, SelectionExt, TemplateExt,
+                Variables,
+            },
+            Connector, ConnectorGraph, Header, HeaderValue, Source,
         },
-        Connector, ConnectorGraph, Header, HeaderValue, Source,
+        state::supergraph_state::OperationKind,
     },
     telemetry::{
         logging::targets,
@@ -159,19 +163,23 @@ pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjec
         .collect()
 }
 
-pub(super) fn context_variables(
+pub(super) fn context_variables<'v>(
     request_context: &SharedRequestContext,
-    keys: &HashSet<String>,
-) -> Result<Value, RequestContextError> {
+    keys: &'v HashSet<String>,
+    documents: &'v Documents,
+) -> Result<Json<'v>, RequestContextError> {
     if keys.is_empty() {
-        return Ok(Value::Object(Map::new()));
+        return Ok(Json::Object(Vec::new()));
     }
     let context = request_context.read_lock()?;
-    Ok(Value::Object(
+    Ok(Json::Object(
         keys.iter()
             .filter_map(|key| {
-                let value = sonic_rs::from_value(context.custom.get(key)?).ok()?;
-                Some((key.clone(), value))
+                let value = context.custom.get(key)?.clone();
+                Some((
+                    Cow::Borrowed(key.as_str()),
+                    Json::Doc(keep(documents, value)),
+                ))
             })
             .collect(),
     ))
@@ -269,7 +277,7 @@ impl ConnectorExecutor {
                     "the fetch operation could not be read",
                 )
             })?;
-        let (mutation, selections, _) = operation.root().map_err(|_| {
+        let (kind, selections, _) = operation.root().map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")
         })?;
         let mutation = matches!(kind, OperationKind::Mutation);
@@ -285,32 +293,19 @@ impl ConnectorExecutor {
             "the schema has no root type for the fetch",
         ))?;
         let fields = operation.fields([selections], &self.schema, root_type);
-        let context = if self.header_variables.context.is_empty() {
-            Vec::new()
-        } else {
-            let context = state
-                .request_context
-                .read_lock()
-                .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
-            self.header_variables
-                .context
-                .iter()
-                .filter_map(|key| {
-                    let value = context.custom.get(key)?.clone();
-                    Some((
-                        Cow::Borrowed(key.as_str()),
-                        Json::Doc(keep(&documents, value)),
-                    ))
-                })
-                .collect()
-        };
+        let context = context_variables(
+            &state.request_context,
+            &self.header_variables.context,
+            &documents,
+        )
+        .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
         let mut vars = Variables::new(&documents);
         vars.insert(
             "request",
             header_variable(&request.headers, &self.header_variables.request),
         );
         // apollo treats these namespaces as empty when no values are supplied.
-        vars.insert("context", Json::Object(context));
+        vars.insert("context", context);
         vars.insert("args", Json::Object(Vec::new()));
         vars.insert("this", Json::Object(Vec::new()));
         vars.insert("batch", Json::Array(Vec::new()));

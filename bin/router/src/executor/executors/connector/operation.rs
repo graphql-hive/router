@@ -20,6 +20,7 @@ use crate::query_planner::{
         keep, At, Documents, FieldSet, FieldSetExt, Fields, Json, Selection, SelectionExt, View,
     },
     planner::plan_nodes::CustomScalarPaths,
+    state::supergraph_state::OperationKind,
 };
 
 use super::{ConnectorExecutor, ConnectorFailure, InputObjects, Invocation};
@@ -77,7 +78,7 @@ fn response_fields(document: &gql::Document, entity_field: bool) -> Option<Field
 /// type of (it selects `__typename`), but whose `__typename` the connector selection did not map
 /// to a possible type. Those objects are projected as `null`. Each has a path, relative to the
 /// projected value, and what is wrong with it.
-pub(super) type Untyped = Vec<(GraphQLErrorPath, String)>;
+pub(in crate::executor::executors) type Untyped = Vec<(GraphQLErrorPath, String)>;
 
 impl ConnectorExecutor {
     pub(in crate::executor::executors) fn response_selection(
@@ -100,14 +101,12 @@ impl ConnectorExecutor {
         operation: &'a Operation<'a>,
         state: &'exec ConnectorOperationState<'exec>,
     ) -> Projection<'a, 'exec> {
-        Projection {
+        Projection::new(
             operation,
-            schema: &self.schema,
-            interface_objects: &self.interface_objects,
-            keys: &state.keys,
-            names: HashSet::new(),
-            untyped: Vec::new(),
-        }
+            &self.schema,
+            &self.interface_objects,
+            &state.keys,
+        )
     }
 
     pub(super) fn push_untyped_errors(
@@ -151,6 +150,13 @@ impl<'doc> Operation<'doc> {
             let value = sonic_rs::from_slice(&json).map_err(|_| ConnectorFailure::Request)?;
             variables.insert(name, Json::Doc(keep(documents, value)));
         }
+        Self::with_variables(document, variables)
+    }
+
+    pub(in crate::executor::executors) fn with_variables(
+        document: &'doc gql::Document,
+        variables: HashMap<&'doc str, Json<'doc>>,
+    ) -> Result<Self, ConnectorFailure> {
         let mut operation = Self {
             document,
             variables,
@@ -255,7 +261,7 @@ impl<'doc> Operation<'doc> {
         })
     }
 
-    pub(super) fn fields(
+    pub(in crate::executor::executors) fn fields(
         &self,
         selections: impl IntoIterator<Item = &'doc gql::SelectionSet>,
         schema: &SchemaMetadata,
@@ -343,7 +349,7 @@ impl<'doc> Operation<'doc> {
 }
 
 /// Selects the fields of an operation from connector results, straight into the response.
-pub(super) struct Projection<'a, 'exec> {
+pub(in crate::executor::executors) struct Projection<'a, 'exec> {
     operation: &'a Operation<'a>,
     schema: &'a SchemaMetadata,
     /// `@interfaceObject` types never get a concrete `__typename` from the connector, so they
@@ -352,11 +358,27 @@ pub(super) struct Projection<'a, 'exec> {
     /// Holds the keys of the output.
     keys: &'exec boxcar::Vec<String>,
     names: HashSet<&'exec str>,
-    pub(super) untyped: Untyped,
+    pub(in crate::executor::executors) untyped: Untyped,
 }
 
 impl<'a, 'exec> Projection<'a, 'exec> {
-    pub(super) fn name(&mut self, name: &str) -> &'exec str {
+    pub(in crate::executor::executors) fn new(
+        operation: &'a Operation<'a>,
+        schema: &'a SchemaMetadata,
+        interface_objects: &'a BTreeSet<String>,
+        keys: &'exec boxcar::Vec<String>,
+    ) -> Self {
+        Self {
+            operation,
+            schema,
+            interface_objects,
+            keys,
+            names: HashSet::new(),
+            untyped: Vec::new(),
+        }
+    }
+
+    pub(in crate::executor::executors) fn name(&mut self, name: &str) -> &'exec str {
         if let Some(name) = self.names.get(name) {
             return name;
         }
@@ -366,7 +388,7 @@ impl<'a, 'exec> Projection<'a, 'exec> {
     }
 
     /// Projects the value of a field.
-    pub(super) fn field(
+    pub(in crate::executor::executors) fn field(
         &mut self,
         data: At<'_, '_>,
         group: &mut FieldGroup<'a, 'exec>,
@@ -557,7 +579,7 @@ enum Leaf<'a> {
 
 /// Fields that share a response key, with what projecting their values needs from the schema.
 /// Reused for every object of a response, so that fields are only collected once per type.
-pub(super) struct FieldGroup<'a, 'exec> {
+pub(in crate::executor::executors) struct FieldGroup<'a, 'exec> {
     fields: Vec<&'a gql::Field>,
     declared_type: &'a str,
     shape: Option<&'a FieldNullability>,
@@ -572,7 +594,7 @@ pub(super) struct FieldGroup<'a, 'exec> {
 type SelectedFields<'a, 'exec> = (&'exec str, Vec<(&'exec str, FieldGroup<'a, 'exec>)>);
 
 impl<'a, 'exec> FieldGroup<'a, 'exec> {
-    pub(super) fn new(
+    pub(in crate::executor::executors) fn new(
         fields: Vec<&'a gql::Field>,
         schema: &'a SchemaMetadata,
         field_type: Option<&'a FieldTypeInfo>,
@@ -755,14 +777,12 @@ mod tests {
         operation: &'a Operation<'a>,
         schema: &'a SchemaMetadata,
     ) -> Projection<'a, 'static> {
-        Projection {
+        Projection::new(
             operation,
             schema,
-            interface_objects: &NO_INTERFACE_OBJECTS,
-            keys: Box::leak(Box::default()),
-            names: HashSet::new(),
-            untyped: Vec::new(),
-        }
+            &NO_INTERFACE_OBJECTS,
+            Box::leak(Box::default()),
+        )
     }
 
     /// Projects a value of a root field, without any custom scalar paths.

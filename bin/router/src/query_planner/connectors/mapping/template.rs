@@ -1,9 +1,10 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use percent_encoding::utf8_percent_encode;
 
 use super::{
-    scalar_string, At, Json, Part, SelectionExt, StringTemplate, Variables, URL_COMPONENT, URL_TEXT,
+    scalar_string, At, Json, Part, SelectionExt, StringTemplate, Variables, View, URL_COMPONENT,
+    URL_TEXT,
 };
 
 /// Determines how template values are encoded.
@@ -50,6 +51,15 @@ pub(crate) trait TemplateExt {
         problems: &mut usize,
     ) -> Result<String, RenderError>;
 
+    /// Renders a channel for each item of a single list expression. Missing or invalid
+    /// expressions suppress the channel instead of substituting an empty string.
+    /// Pass the same set for all templates in a subscription. Discard it on error.
+    fn render_channels(
+        &self,
+        variables: &Variables<'_, '_>,
+        channels: &mut BTreeSet<String>,
+    ) -> Result<(), ChannelError>;
+
     /// Returns whether the template has a fixed HTTPS origin.
     fn has_static_https_origin(&self) -> bool;
 
@@ -93,6 +103,56 @@ impl TemplateExt for StringTemplate {
             }
         }
         Ok(output)
+    }
+
+    fn render_channels(
+        &self,
+        variables: &Variables<'_, '_>,
+        channels: &mut BTreeSet<String>,
+    ) -> Result<(), ChannelError> {
+        let mut add = |channel| {
+            channels.insert(channel);
+            if channels.len() > MAX_CHANNELS {
+                return Err(ChannelError::TooMany);
+            }
+            Ok(())
+        };
+        let mut text = String::new();
+        let mut list = None;
+        for part in self.parts() {
+            match part {
+                Part::Text(literal) => text.push_str(literal),
+                Part::Expression { selection, .. } => {
+                    let Some(value) = selection.apply_event(At::Built(&Json::Null), variables)
+                    else {
+                        return Ok(());
+                    };
+                    match value.at().view() {
+                        View::Array(_) if list.is_some() => {
+                            return Err(ChannelError::MultipleLists);
+                        }
+                        View::Array(_) => {
+                            list = Some((std::mem::take(&mut text), value.into_items()));
+                        }
+                        View::Null | View::Object(_) => return Ok(()),
+                        _ => match scalar_string(value.at()) {
+                            Ok(value) => text.push_str(&value),
+                            Err(_) => return Ok(()),
+                        },
+                    }
+                }
+            }
+        }
+        if let Some((prefix, items)) = list {
+            for item in items.iter().filter(|item| !item.at().is_null()) {
+                if let Ok(item) = scalar_string(item.at()) {
+                    add(format!("{prefix}{item}{text}"))?;
+                }
+            }
+            Ok(())
+        } else {
+            add(text)
+        }
     }
 
     fn has_static_https_origin(&self) -> bool {

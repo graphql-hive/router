@@ -5,19 +5,23 @@ use std::{
 };
 
 use futures::{stream::BoxStream, StreamExt};
-use graphql_tools::static_graphql::query::Field;
+use graphql_tools::static_graphql::query::{Document, Field};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use sonic_rs::Value;
 
 use crate::{
     config::subscriptions::SubgraphBufferConfig,
     executor::{
-        executors::error::SubgraphExecutorError as Error, introspection::schema::SchemaMetadata,
-        plugin_context::PluginRequestState, request_context::SharedRequestContext,
-        response::subgraph_response::SubgraphResponse,
+        executors::error::SubgraphExecutorError as Error,
+        introspection::schema::SchemaMetadata,
+        plugin_context::PluginRequestState,
+        request_context::SharedRequestContext,
+        response::{subgraph_response::SubgraphResponse, value::Value as ResponseValue},
     },
     query_planner::{
-        connectors::mapping::{ChannelError, SelectionExt, TemplateExt, Variables},
+        connectors::mapping::{
+            to_document, At, ChannelError, Documents, Json, SelectionExt, TemplateExt, Variables,
+        },
         events::{EventField, EventFormat},
         state::supergraph_state::OperationKind,
     },
@@ -28,7 +32,7 @@ use super::{
     common::{SubgraphExecutionRequest, SubgraphExecutor},
     connector::{
         context_variables,
-        operation::{Operation, Untyped},
+        operation::{FieldGroup, Operation, Projection},
         parse_operation, InputObjects,
     },
     event_provider::{EventProvider, EventSubscription},
@@ -55,19 +59,20 @@ impl EventFormat {
             Self::Json => sonic_rs::from_slice(bytes).ok(),
             Self::Msgpack => {
                 let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
-                let value = Value::deserialize(&mut decoder).ok()?;
-                (decoder.position() == bytes.len() as u64).then_some(value)
+                // sonic values can only be deserialized by sonic itself
+                let value = serde_json::Value::deserialize(&mut decoder).ok()?;
+                (decoder.position() == bytes.len() as u64).then(|| to_document(&value))
             }
         }
     }
 }
 
-impl Operation<'_> {
+impl<'doc> Operation<'doc> {
     fn subscription_field(
         &self,
         schema: &SchemaMetadata,
         root: &str,
-    ) -> Result<(&str, Vec<&Field>), Error> {
+    ) -> Result<(&'doc str, Vec<&'doc Field>), Error> {
         let (kind, selections, _) = self.root().map_err(|_| Error::EventInvalidOperation)?;
         let mut fields = self.fields([selections], schema, root);
         if kind != OperationKind::Subscription || fields.len() != 1 {
@@ -75,6 +80,17 @@ impl Operation<'_> {
         }
         Ok(fields.remove(0))
     }
+}
+
+fn event_operation<'doc>(
+    document: &'doc Document,
+    variables: &'doc [(String, Value)],
+) -> Result<Operation<'doc>, Error> {
+    let variables = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), Json::Doc(value)))
+        .collect();
+    Operation::with_variables(document, variables).map_err(|_| Error::EventInvalidOperation)
 }
 
 #[async_trait::async_trait]
@@ -105,8 +121,16 @@ impl SubgraphExecutor for EventExecutor {
         let document = parse_operation(request.query).ok_or(Error::EventInvalidOperation)?;
         let paths = request.custom_scalar_paths.cloned();
         let graph = self.graph.clone();
-        let operation =
-            Operation::new(&document, &mut request).map_err(|_| Error::EventInvalidOperation)?;
+        let mut variables: Vec<(String, Value)> = Vec::new();
+        for (name, value) in request.variables.take().into_iter().flatten() {
+            variables.push((name.to_owned(), value.clone()));
+        }
+        for (name, json) in request.raw_variable_values.take().into_iter().flatten() {
+            // fails when a raw custom scalar isn't valid
+            let value = sonic_rs::from_slice(&json).map_err(|_| Error::EventInvalidOperation)?;
+            variables.push((name.to_owned(), value));
+        }
+        let operation = event_operation(&document, &variables)?;
         let root = graph
             .schema
             .subscription_type_name
@@ -119,17 +143,16 @@ impl SubgraphExecutor for EventExecutor {
             .get(&field.name)
             .ok_or(Error::EventInvalidOperation)?;
         let event = event.clone();
-        let vars = Variables::from([
-            (
-                "args".into(),
-                operation.arguments(field, &event.arguments, &graph.input_objects),
-            ),
-            (
-                "context".into(),
-                context_variables(&self.context, &event.context_keys)
-                    .map_err(Error::EventContextUnavailable)?,
-            ),
-        ]);
+        // both outlive this call because the selection of every event can read them
+        let documents = Documents::new();
+        let args = to_document(&operation.arguments(field, &event.arguments, &graph.input_objects));
+        let context = to_document(
+            &context_variables(&self.context, &event.context_keys, &documents)
+                .map_err(Error::EventContextUnavailable)?,
+        );
+        let mut vars = Variables::new(&documents);
+        vars.insert("args", At::Doc(&args));
+        vars.insert("context", At::Doc(&context));
         let mut channels = BTreeSet::new();
         for template in &event.channels {
             template
@@ -143,19 +166,6 @@ impl SubgraphExecutor for EventExecutor {
         if channels.is_empty() {
             return Err(Error::EventNoChannels);
         }
-        let mut variables = Vec::new();
-        for (name, value) in operation.inputs.into_iter().flatten() {
-            variables.push((
-                name.to_owned(),
-                sonic_rs::from_value(value).map_err(|_| Error::EventInvalidOperation)?,
-            ));
-        }
-        variables.extend(
-            operation
-                .variables
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value)),
-        );
         let subscription = EventSubscription::new(&channels, &graph.name);
         let subscribe = provider.subscribe(&subscription);
         let messages = match timeout {
@@ -177,11 +187,11 @@ impl SubgraphExecutor for EventExecutor {
         );
         Ok(Box::pin(async_stream::try_stream! {
             // reborrow the owned document inside the stream rather than cloning the selection tree
-            let variables = variables
-                .iter_mut()
-                .map(|(name, value)| (name.as_str(), value.take()))
-                .collect();
-            let operation = Operation { document: &document, inputs: None, variables };
+            let operation = event_operation(&document, &variables)?;
+            let documents = Documents::new();
+            let mut vars = Variables::new(&documents);
+            vars.insert("args", At::Doc(&args));
+            vars.insert("context", At::Doc(&context));
             let schema = &graph.schema;
             let (key, group) = operation.subscription_field(schema, &root)?;
             let field = group[0];
@@ -192,15 +202,19 @@ impl SubgraphExecutor for EventExecutor {
             while let Some(message) = messages.next().await {
                 let message = message?;
                 let response = event.format.decode(message.payload()).and_then(|input| {
-                    let mapped = event.selection.apply_event(&input, &vars)?;
-                    let mut untyped = Untyped::new(&interface_objects);
-                    let value = operation.project(&mapped, &group, schema, field_type, &mut untyped);
-                    if !untyped.found.is_empty() || (value.is_null() && !mapped.is_null()) {
+                    // the event and everything read from it is freed once it's in the response
+                    let documents = Documents::new();
+                    let keys = boxcar::Vec::new();
+                    let vars = vars.overlay(&documents);
+                    let mapped = event.selection.apply_event(At::Doc(&input), &vars)?;
+                    let mut projection = Projection::new(&operation, schema, &interface_objects, &keys);
+                    let mut group = FieldGroup::new(group.clone(), schema, field_type, None);
+                    let value = projection.field(mapped.at(), &mut group);
+                    if !projection.untyped.is_empty() || (value.is_null() && !mapped.at().is_null()) {
                         return None;
                     }
-                    let data = Value::Object(Map::from_iter([(key.to_owned(), value)]));
-                    let response = Value::Object(Map::from_iter([("data".into(), data)]));
-                    let bytes = serde_json::to_vec(&response).ok()?;
+                    let data = ResponseValue::Object(vec![(key, value)]);
+                    let bytes = sonic_rs::to_vec(&ResponseValue::Object(vec![("data", data)])).ok()?;
                     SubgraphResponse::deserialize_from_bytes(bytes.into(), paths.as_ref()).ok()
                 });
                 if let Some(response) = response {
@@ -226,7 +240,10 @@ mod tests {
         },
         query_planner::{
             connectors::{
-                mapping::{Selection, StringTemplate},
+                mapping::{
+                    test_values::{input, to_test_value, variables},
+                    Selection, StringTemplate,
+                },
                 ConnectVersion::V0_4,
             },
             consumer_schema::ConsumerSchema,
@@ -235,7 +252,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use bytes::Bytes;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     enum TestProvider {
         Online,
@@ -463,15 +480,12 @@ mod tests {
     #[test]
     fn accepts_missing_properties_but_drops_failed_mappings() {
         let selection = Selection::parse("id price: price->trim", V0_4).unwrap();
-        let vars = Variables::default();
-        assert_eq!(
-            selection.apply_event(&json!({"id": 1}), &vars).as_deref(),
-            Some(&json!({"id": 1}))
-        );
-        assert_eq!(
-            selection.apply_event(&json!({"id": 1, "price": {}}), &vars),
-            None
-        );
+        let apply = |event| {
+            let output = selection.apply_event(input(&event), &variables([]));
+            output.as_ref().map(to_test_value)
+        };
+        assert_eq!(apply(json!({"id": 1})), Some(json!({"id": 1})));
+        assert_eq!(apply(json!({"id": 1, "price": {}})), None);
     }
 
     #[test]
@@ -484,7 +498,8 @@ mod tests {
                 rmp_serde::to_vec_named(&value).unwrap(),
             ),
         ] {
-            assert_eq!(format.decode(&bytes).as_ref(), Some(&value));
+            let decoded = format.decode(&bytes);
+            assert_eq!(decoded.as_ref().map(to_test_value), Some(value.clone()));
             bytes.push(0);
             assert_eq!(format.decode(&bytes), None);
             assert_eq!(format.decode(&[]), None);

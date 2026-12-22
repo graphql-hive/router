@@ -2,7 +2,7 @@ use super::*;
 use hive_federation_composition::connectors::ConnectVersion::*;
 use serde_json::{json, Value};
 
-use super::test_values::{input, variables, ApplyToTestValue};
+use super::test_values::{input, to_test_value, variables, ApplyToTestValue};
 
 #[test]
 fn pruning_preserves_projected_values() {
@@ -208,27 +208,25 @@ fn nested_copies_of_a_deep_local_are_bounded() {
 #[test]
 fn identity_event_selection_borrows_the_input() {
     let selection = Selection::parse("$", V0_4).unwrap();
-    let input = json!({"data": [1, 2]});
-    assert!(
-        matches!(selection.apply_event(&input, &Variables::default()),
-        Some(std::borrow::Cow::Borrowed(value)) if std::ptr::eq(value, &input))
-    );
+    let At::Doc(document) = input(&json!({"data": [1, 2]})) else {
+        unreachable!()
+    };
+    assert!(matches!(
+        selection.apply_event(At::Doc(document), &variables([])),
+        Some(Json::Doc(value)) if std::ptr::eq(value, document)
+    ));
 }
 
 #[test]
 fn events_preserve_nullable_objects_and_list_items() {
     let selection = Selection::parse("id instrument { id } instruments { id }", V0_4).unwrap();
-    for input in [
+    for event in [
         json!({"id": 1, "instrument": null}),
         json!({"id": 1}),
         json!({"id": 1, "instruments": [null, {"id": 2}]}),
     ] {
-        assert_eq!(
-            selection
-                .apply_event(&input, &Variables::default())
-                .as_deref(),
-            Some(&input)
-        );
+        let output = selection.apply_event(input(&event), &variables([]));
+        assert_eq!(output.as_ref().map(to_test_value), Some(event));
     }
 }
 
