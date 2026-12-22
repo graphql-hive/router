@@ -201,7 +201,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // spelled another way: still that field, its selection goes in there
             let root = self.plan.fetches[f as usize].root;
             let sig = self.op.fields[fid as usize].field_signature;
-            self.same_field.entry((root, sig)).or_insert(n);
+            self.at_node.add_field(root, sig, n);
             return (f, Some((n, depth)));
         }
         let owners = self.s.owners(fd);
@@ -849,9 +849,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // what's below the field now reads the items this fetch got, it mustn't move
         self.unsplit.insert(pf);
         // spelled another way (an alias the same as the name): still that field
-        self.same_field
-            .entry((node, f.field_signature))
-            .or_insert(field);
+        self.at_node.add_field(node, f.field_signature, field);
         let dc = SelectionContext {
             defer: e.defer,
             conds: e.conds,
@@ -1199,7 +1197,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 .find(|&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == e.ty))?;
             let mut conds = conds.iter();
             loop {
-                if self.same_field.contains_key(&(n, unit | 1 << 30)) {
+                if self.at_node.has_unit(n, unit) {
                     return Some((f, n));
                 }
                 n = self.cond_child(n, *conds.next()?)?;

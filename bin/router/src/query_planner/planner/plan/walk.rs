@@ -252,12 +252,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     fn inline_node(&mut self, parent: u32, iid: u32) -> u32 {
-        let key = (parent, iid | 1 << 31);
-        if let Some(&n) = self.same_field.get(&key) {
+        if let Some(n) = self.at_node.inline(parent, iid) {
             return n;
         }
         let n = self.append_node(parent, SelectionKind::Inline(iid));
-        self.same_field.insert(key, n);
+        self.at_node.set_inline(parent, iid, n);
         n
     }
 
@@ -860,9 +859,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 return;
             };
             let sig = self.op.fields[fid as usize].field_signature;
-            if !self.same_field.contains_key(&(c.node, sig)) {
+            if self.at_node.field(c.node, sig).is_none() {
                 let n = self.append_node(c.node, SelectionKind::Field(fid));
-                self.same_field.insert((c.node, sig), n);
+                self.at_node.set_field(c.node, sig, n);
             }
             return;
         }
@@ -1015,11 +1014,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if ty != sup && !self.s.is_object(sup) {
             self.ensure(root, self.s.typename, &KeySel::default());
         }
-        if self
-            .same_field
-            .insert((node, root | 1 << 29), root)
-            .is_some()
-        {
+        if !self.at_node.add_piece(node, root) {
             return; // same piece at the same node: escapes already planned
         }
         // fetches below go under the field's own @include/@skip too when the same path can be
@@ -1357,8 +1352,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         // fragments on one object, or escapes replayed into one entity fetch).
         // Select it once and merge the sub-selections.
         let f = &self.op.fields[fid as usize];
-        let node = match self.same_field.get(&(c.node, f.field_signature)) {
-            Some(&n) => n,
+        let node = match self.at_node.field(c.node, f.field_signature) {
+            Some(n) => n,
             None => {
                 let n = if alias {
                     let kind = self.renamed(fid, c.ty);
@@ -1367,7 +1362,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     self.take_added(c.node, fid)
                         .unwrap_or_else(|| self.append_node(c.node, SelectionKind::Field(fid)))
                 };
-                self.same_field.insert((c.node, f.field_signature), n);
+                self.at_node.set_field(c.node, f.field_signature, n);
                 n
             }
         };

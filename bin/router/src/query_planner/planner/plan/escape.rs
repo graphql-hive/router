@@ -729,7 +729,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if at == NONE {
             return;
         }
-        let before = self.same_field.contains_key(&(node, unit | 1 << 30));
+        let before = self.at_node.has_unit(node, unit);
         self.plan
             .unit_objs
             .insert((node, unit), if before { Vec::new() } else { vec![at] });
@@ -839,11 +839,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.keyless > 0 {
             self.unlifted(c, &e, a, b, ef, node);
         }
-        if self
-            .same_field
-            .insert((node, unit | 1 << 30), unit)
-            .is_some()
-        {
+        if !self.at_node.add_unit(node, unit) {
             return; // already here, escapes already replayed for this path
         }
         let key = match e.field.kind() {
@@ -1349,7 +1345,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         for guard in self.cond_list(c.conds) {
             node = self.find_cond(node, guard);
         }
-        if self.same_field.insert((node, u | 1 << 30), u).is_some() {
+        if !self.at_node.add_unit(node, u) {
             return;
         }
         self.append_node(node, SelectionKind::Unit(u, c.ty));

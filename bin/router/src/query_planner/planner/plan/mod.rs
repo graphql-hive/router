@@ -84,6 +84,61 @@ impl Guard {
     }
 }
 
+/// What selection nodes already hold. One map, as it's sized up front for every plan: the top bits
+/// of a key's second half say which kind it is
+struct AtNode(FxMap<(u32, u32), u32>);
+
+impl AtNode {
+    const INLINE: u32 = 1 << 31;
+    const UNIT: u32 = 1 << 30;
+    const PIECE: u32 = 1 << 29;
+
+    fn key(node: u32, id: u32, kind: u32) -> (u32, u32) {
+        debug_assert!(id < Self::PIECE, "{id} runs into the kind's bits");
+        (node, id | kind)
+    }
+
+    /// The node below `node` for written fields with this `field_signature`
+    fn field(&self, node: u32, signature: u32) -> Option<u32> {
+        self.0.get(&Self::key(node, signature, 0)).copied()
+    }
+
+    fn set_field(&mut self, node: u32, signature: u32, field: u32) {
+        self.0.insert(Self::key(node, signature, 0), field);
+    }
+
+    /// `set_field`, unless there's one
+    fn add_field(&mut self, node: u32, signature: u32, field: u32) {
+        let key = Self::key(node, signature, 0);
+        self.0.entry(key).or_insert(field);
+    }
+
+    /// The node below `node` for written inline fragment `iid`
+    fn inline(&self, node: u32, iid: u32) -> Option<u32> {
+        self.0.get(&Self::key(node, iid, Self::INLINE)).copied()
+    }
+
+    fn set_inline(&mut self, node: u32, iid: u32, inline: u32) {
+        self.0.insert(Self::key(node, iid, Self::INLINE), inline);
+    }
+
+    /// Notes the piece with this root at `node`: false when it was there, escapes and all
+    fn add_piece(&mut self, node: u32, root: u32) -> bool {
+        let key = Self::key(node, root, Self::PIECE);
+        self.0.insert(key, root).is_none()
+    }
+
+    /// `add_piece` for a unit
+    fn add_unit(&mut self, node: u32, root: u32) -> bool {
+        let key = Self::key(node, root, Self::UNIT);
+        self.0.insert(key, root).is_none()
+    }
+
+    fn has_unit(&self, node: u32, root: u32) -> bool {
+        self.0.contains_key(&Self::key(node, root, Self::UNIT))
+    }
+}
+
 /// Where each written field and selection set sits, for `key_shared`
 pub(crate) struct SetLinks {
     /// field -> the set it's written in
@@ -1396,7 +1451,7 @@ struct Planner<'s, 'o> {
     /// types' units in `_entities` (see `needs_alias`)
     unit_top: u32,
     extra_ids: FxMap<String, u32>,
-    same_field: FxMap<(u32, u32), u32>,
+    at_node: AtNode,
     unit_memo: FxMap<UnitKey, (u32, (u32, u32))>,
     chains: Chains,
     /// (escape, conditions above it) -> its copy under them, or for a list the conditions
@@ -1574,7 +1629,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             provs: Vec::new(),
             prov_ids: FxMap::default(),
             // sized from the operation: these grow with every replay
-            same_field: map_for(op.fields.len() * 12),
+            at_node: AtNode(map_for(op.fields.len() * 12)),
             unit_memo: FxMap::default(),
             chains: Chains::default(),
             cond_copies: FxMap::default(),
