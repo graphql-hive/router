@@ -778,7 +778,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.replays.placed.push((ef, c, e));
         }
         if self.cur_unit != NONE && ef != c.fetch {
-            self.from_unit.push((ef, c.fetch, self.cur_unit));
+            self.branches.from_unit.push((ef, c.fetch, self.cur_unit));
         }
         if !e.req && !e.hop && !e.query {
             self.add_rep(ef, e.ty, e.key, NONE, e.at);
@@ -815,14 +815,14 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.note_unit_objs(node, unit, e.at);
         }
         if here || e.req || e.hop || e.query || e.defer != NONE {
-            self.unsplit.insert(ef);
+            self.branches.unsplit.insert(ef);
         } else {
             let key = match e.field.written() {
                 Some(f) => self.op.fields[f as usize].key,
                 // any other item stands for itself
                 None => e.field.encoded(),
             };
-            self.unit_at.push(UnitAt {
+            self.branches.units.push(UnitAt {
                 fetch: ef,
                 path: e.rel,
                 key,

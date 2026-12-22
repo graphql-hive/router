@@ -847,7 +847,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         }
         // what's below the field now reads the items this fetch got, it mustn't move
-        self.unsplit.insert(pf);
+        self.branches.unsplit.insert(pf);
         // spelled another way (an alias the same as the name): still that field
         self.at_node.add_field(node, f.field_signature, field);
         let dc = SelectionContext {
@@ -1224,7 +1224,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         // a split per branch would keep the field for the branch written outside the
         // `... @defer` only, and these objects would never get it
-        self.unsplit.insert(f);
+        self.branches.unsplit.insert(f);
         true
     }
 

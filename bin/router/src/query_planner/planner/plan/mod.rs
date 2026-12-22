@@ -1133,6 +1133,37 @@ fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
         .is_some_and(|e| e.0 == o)
 }
 
+/// What `split_branches` splits a fetch by
+#[derive(Default)]
+struct Branches {
+    /// plain escapes into entity fetches: what a split fetch is rebuilt from
+    units: Vec<UnitAt>,
+    /// entity fetches with more than units in them: never split
+    unsplit: FxSet<u32>,
+    /// (fetch, parent fetch, unit) for each fetch placed from a unit's escapes: a split moves
+    /// the fetch under the branch holding the unit
+    from_unit: Vec<(u32, u32, u32)>,
+}
+
+impl Branches {
+    /// Fetch `f` is now `ids[f]`, `NONE` when it's gone
+    fn renumber(&mut self, ids: &[u32]) {
+        self.units.retain_mut(|x| {
+            x.fetch = ids[x.fetch as usize];
+            x.fetch != NONE
+        });
+        self.from_unit.retain_mut(|(f, parent, _)| {
+            (*f, *parent) = (ids[*f as usize], ids[*parent as usize]);
+            *f != NONE && *parent != NONE
+        });
+        self.unsplit = std::mem::take(&mut self.unsplit)
+            .into_iter()
+            .map(|f| ids[f as usize])
+            .filter(|&f| f != NONE)
+            .collect();
+    }
+}
+
 /// A unit placed into an entity fetch by a plain escape (`split_branches`)
 #[derive(Clone, Copy)]
 struct UnitAt {
@@ -1505,14 +1536,9 @@ struct Planner<'s, 'o> {
     /// (entity fetch's plain path, type, response key) -> (unit, fetch): `unit_keys` across
     /// fetches, first pass only
     path_units: FxMap<(u32, TypeId, u32), (u32, u32)>,
-    /// plain escapes into entity fetches: what `split_branches` rebuilds a fetch from
-    unit_at: Vec<UnitAt>,
-    /// entity fetches with more than units in them: never split
-    unsplit: FxSet<u32>,
-    /// unit whose escapes are being replayed, and (fetch, parent fetch, unit) for each
-    /// fetch placed from one: a split moves the fetch under the branch holding the unit
+    branches: Branches,
+    /// unit whose escapes are being replayed
     cur_unit: u32,
-    from_unit: Vec<(u32, u32, u32)>,
     ctx_reads: ContextReads<'s>,
     /// by field: it has @include/@skip and its response key is written elsewhere too
     cond_twins: Vec<bool>,
@@ -1614,10 +1640,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             path_units: FxMap::default(),
             sel_keys: false,
             ctx_reads: ContextReads::new(s, op),
-            unit_at: Vec::new(),
-            unsplit: FxSet::default(),
             cur_unit: NONE,
-            from_unit: Vec::new(),
+            branches: Branches::default(),
             s,
             op,
             escapes: Vec::new(),

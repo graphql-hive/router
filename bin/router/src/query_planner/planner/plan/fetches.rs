@@ -9,13 +9,14 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// no more waves). Done in place, from what the first pass placed: no second walk.
     pub(super) fn split_branches(&mut self) {
         // only needed here
-        let from_unit = std::mem::take(&mut self.from_unit);
-        let unsplit = std::mem::take(&mut self.unsplit);
-        if self.unit_at.len() < 2 {
-            self.unit_at = Vec::new();
+        let Branches {
+            units: at,
+            unsplit,
+            from_unit,
+        } = std::mem::take(&mut self.branches);
+        if at.len() < 2 {
             return;
         }
-        let at = std::mem::take(&mut self.unit_at);
         // bucketed by fetch (counting sort), then only fetches with branches sorted
         let n = self.plan.fetches.len();
         let mut start = vec![0u32; n + 1];
@@ -295,28 +296,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         // fetch ids change: the ones replays noted are stale
         self.replays.gen += 1;
-        self.unit_at.retain_mut(|x| {
-            x.fetch = id[x.fetch as usize];
-            x.fetch != NONE
-        });
+        self.branches.renumber(&id);
         // a block waiting on a dropped fetch waits on nothing: a new one is noted when
         // its list is placed again
         self.plan.defer_reads.retain_mut(|(_, f)| {
             *f = id[*f as usize];
             *f != NONE
         });
-        self.from_unit.retain_mut(|x| {
-            (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
-            x.0 != NONE && x.1 != NONE
-        });
-        if !self.unsplit.is_empty() {
-            self.unsplit = self
-                .unsplit
-                .iter()
-                .filter(|&&f| id[f as usize] != NONE)
-                .map(|&f| id[f as usize])
-                .collect();
-        }
         let mut f = 0;
         self.plan.fetches.retain(|_| {
             f += 1;

@@ -649,7 +649,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.plan.fetches[f as usize].path = self.fetch_path(p);
             // stays one fetch: this branch's units aren't noted, so a split per branch
             // (`split_branches`) would leave them out
-            self.unsplit.insert(f);
+            self.branches.unsplit.insert(f);
         }
         // the fields it left for `pick_owners` are queued for this branch too: the fetches
         // they make come after this, and must take this branch's entities as well
