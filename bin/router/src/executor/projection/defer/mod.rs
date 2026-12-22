@@ -7,10 +7,10 @@
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{OperationRun, PathSeg};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
+use crate::executor::projection::plan::layout::{Direct, EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::response::{
-    entry_cell, explained, failed_places, object_type, put_typename, write_leaf, Change, Found,
-    Leaf, Patch, Written,
+    entry_cell, explained, failed_places, object_type, put, put_typename, write_leaf, Change,
+    Found, Leaf, Patch, Written,
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
@@ -103,6 +103,20 @@ impl WrittenKeys {
         };
         *word |= 1 << (d & 63);
     }
+
+    /// Sets key `d`'s bit. False when it was set already.
+    #[inline(always)]
+    fn insert(&mut self, d: usize) -> bool {
+        let word = if self.wide.is_empty() {
+            &mut self.word
+        } else {
+            &mut self.wide[d / 64]
+        };
+        let bit = 1 << (d & 63);
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,22 +136,30 @@ struct PartWriter<'r, 'p, 's> {
     part: Part,
     /// The parts written with data before this one: (block, its object)
     went_out: Option<&'r rustc_hash::FxHashSet<(u16, u32)>>,
-    path: smallvec::SmallVec<[PathSeg<'r>; 8]>,
+    /// Where the writer is, from the root: the keys and list indexes on the way down
+    path: smallvec::SmallVec<[PathSeg<'r>; 16]>,
+    /// The parts nested in this one that it announced, only filled in when `announcing`
     found: Vec<DeferInstance>,
-    /// Entries this part wrote so far
+    /// Entries this part wrote so far. Only a deferred part counts them.
     owned: usize,
     /// The nulls in non-null places and the invalid enum values found so far. The ones still
     /// below the object being written are at the end.
     nulls: Vec<OpenNull<'p>>,
-    /// The objects being written, from the root (where their cells start)
+    /// The objects being written, from the root (where their cells start). Only kept when
+    /// `announcing`.
     objects: Vec<u32>,
+    /// Announce the parts nested in this one, see `announce`. The views that plugins and the
+    /// cost read don't.
+    announcing: bool,
+    /// Every object gets its `__typename`, and nulls don't go up, see `typed_data`
+    cost_shape: bool,
 }
 
 /// A null the part writer found, filled in while the writer goes back up
 struct OpenNull<'p> {
     found: Found<'p>,
-    /// The depth of the last object that added to it
-    depth: u16,
+    /// The path length of the last object that added to it
+    depth: usize,
     /// `found.field` won't change any more: it has been set, or the null is an invalid enum
     /// value, which has no field
     settled: bool,

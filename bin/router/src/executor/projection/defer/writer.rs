@@ -12,6 +12,7 @@ pub(crate) fn primary<'p>(
     out: &mut Vec<u8>,
 ) -> PartWriteResult<'p> {
     let mut w = PartWriter::new(run, rejected, Part::Primary, None);
+    w.announcing = true;
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
         return w.done();
@@ -21,9 +22,9 @@ pub(crate) fn primary<'p>(
             let (layout, ty) = (run.program.root_layout, run.program.root_ty);
             let at = rejected.map(|_| PathIndex::root());
             let written = if rejected.is_some() || patches.is_some() {
-                w.object::<true>(layout, ty, first, at, patches, 0, out)
+                w.object::<true, false>(layout, ty, first, at, patches, out)
             } else {
-                w.object::<false>(layout, ty, first, None, None, 0, out)
+                w.object::<false, false>(layout, ty, first, None, None, out)
             };
             if matches!(written, Written::Null | Written::SentNull) {
                 out.extend_from_slice(b"null");
@@ -58,6 +59,7 @@ pub(crate) fn part<'p>(
     out: &mut Vec<u8>,
 ) -> Result<PartWriteResult<'p>, Failed<'p>> {
     let mut w = PartWriter::new(run, rejected, Part::Deferred(at.block), Some(went_out));
+    w.announcing = true;
     w.path.extend(at.path.iter().map(|s| match s {
         Seg::String(k) => PathSeg::Key(k),
         Seg::Index(i) => PathSeg::Index(*i),
@@ -68,9 +70,9 @@ pub(crate) fn part<'p>(
     let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
     let written = if rejected.is_some() || patch.is_some() {
-        w.object::<true>(at.layout, at.ty, at.first, at.rejected_at, patch, 0, out)
+        w.object::<true, true>(at.layout, at.ty, at.first, at.rejected_at, patch, out)
     } else {
-        w.object::<false>(at.layout, at.ty, at.first, None, None, 0, out)
+        w.object::<false, true>(at.layout, at.ty, at.first, None, None, out)
     };
     if matches!(written, Written::Null | Written::SentNull) {
         out.truncate(mark);
@@ -96,6 +98,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             owned: 0,
             nulls: Vec::new(),
             objects: Vec::new(),
+            announcing: false,
+            cost_shape: false,
         }
     }
 
@@ -106,16 +110,17 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have.
-    /// `forced`: a plugin or authorization put the null there, so it isn't this writer's to
-    /// explain.
-    pub(super) fn origin(&mut self, non_null: bool, bad_enum: bool, forced: bool) {
-        if (non_null && !forced) || bad_enum {
+    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have. Only a
+    /// null in a non-null place and an invalid enum value are recorded. The nulls that
+    /// authorization and plugins put in aren't recorded: they aren't the writer's to explain.
+    pub(super) fn origin(&mut self, non_null: bool, bad_enum: bool) {
+        if non_null || bad_enum {
             self.record(bad_enum);
         }
     }
 
     /// Where the output lists stand now, to go back to with `rollback`
+    #[inline(always)]
     fn mark(&self, out: &[u8]) -> Mark {
         Mark {
             out: out.len(),
@@ -152,15 +157,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 field: None,
                 objects: Vec::new(),
             },
-            depth: u16::MAX,
+            depth: usize::MAX,
             settled: bad_enum,
         });
     }
 
-    /// A null under field `name` of the object at `depth` (its first cell `first`) came back up:
-    /// the ones still open get the object, and the field when it's the one they started in
+    /// A null under field `name` of the object at path length `depth` (its first cell `first`)
+    /// came back up: the ones still open get the object, and the field when it's the one they
+    /// started in
     #[cold]
-    pub(super) fn up(&mut self, depth: u16, ty: TypeId, name: &'p str, first: u32) {
+    pub(super) fn up(&mut self, depth: usize, ty: TypeId, name: &'p str, first: u32) {
         for null in self.nulls.iter_mut().rev() {
             if null.depth <= depth {
                 break;
@@ -274,12 +280,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    /// `at`: where the object is in the rejected paths, `None` when nothing under it is
-    /// `CHANGED`: rejected fields or plugin changes to follow, the usual write has neither and
-    /// skips their checks
-    // the writer's state as arguments: one call per value, a struct would cost more
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn object<const CHANGED: bool>(
+    /// `at`: where the object is in the rejected paths, `None` when nothing under it is.
+    /// `CHANGED`: rejected fields or plugin changes to follow; the usual write has neither and
+    /// skips their checks. `DEFERRED`: a deferred part, whose way down can go through fields an
+    /// earlier part sent; the primary part has no such fields and skips their checks.
+    pub(super) fn object<const CHANGED: bool, const DEFERRED: bool>(
         &mut self,
         layout: u32,
         ty: TypeId,
@@ -287,29 +292,40 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         at: Option<PathIndex>,
         // what plugins changed under this object
         patch: Option<&Patch>,
-        depth: u16,
         out: &mut Vec<u8>,
     ) -> Written {
-        let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
+        debug_assert_eq!(DEFERRED, self.part != Part::Primary);
+        let run = self.run;
+        let program: &'p crate::fast_exec::program::ExecutionProgram = run.program;
         let object_layout: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
-        self.objects.push(first);
-        if !object_layout.anchors.is_empty() {
-            self.announce(object_layout, layout, ty, first, at);
+        // the nulls that come back up to this object are deeper than this
+        let depth = self.path.len();
+        if self.announcing {
+            self.objects.push(first);
+            if !object_layout.anchors.is_empty() {
+                self.announce(object_layout, layout, ty, first, at);
+            }
         }
-        // a fragment segment names the object's own type, same as the plain writer
+        // a fragment segment names the object's own type
         let typed = match (self.rejected, at) {
             (Some(trie), Some(at)) if CHANGED => trie
-                .find_segment_at_position(at, PathSegment::Fragment(self.run.schema.type_name(ty)))
+                .find_segment_at_position(at, PathSegment::Fragment(run.schema.type_name(ty)))
                 .map(|(i, _)| i),
             _ => None,
         };
+        if self.cost_shape {
+            out.extend_from_slice(b",\"__typename\":\"");
+            out.extend_from_slice(run.schema.type_name(ty).as_bytes());
+            out.push(b'"');
+        }
         // keys an earlier part wrote at some place, and keys written here
-        let mut sent = WrittenKeys::new(object_layout.duplicate_slot_count);
-        let mut written = WrittenKeys::new(object_layout.duplicate_slot_count);
+        let slots = object_layout.duplicate_slot_count;
+        let mut sent = WrittenKeys::new(if DEFERRED { slots } else { 0 });
+        let mut written = WrittenKeys::new(slots);
         let mut dirty = false;
-        if self.part != Part::Primary && object_layout.duplicate_slot_count > 0 {
+        if DEFERRED && slots > 0 {
             // Every place of a key walks the same child, so the copy an earlier part sent is
             // the one to walk. A null under it then fails the part instead of overwriting what
             // went out.
@@ -323,84 +339,120 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             }
         }
         for (entry_index, e) in object_layout.entries.iter().enumerate() {
-            let status = self.field_delivery(e, ty);
+            // A `Direct` scalar has no condition, type guard or duplicate slot, and always has
+            // a cell: the primary part copies a raw one as it is. In a deferred part an
+            // earlier part sent it.
+            if !CHANGED && !DEFERRED && e.direct == Direct::Scalar {
+                let cell = run.arena.cells[(first + e.cell_index as u32) as usize];
+                if let Cell::Raw(span) = cell {
+                    e.write_key(out);
+                    put(out, run.arena.json(span));
+                    continue;
+                }
+            }
+            let status = if DEFERRED {
+                self.field_delivery(e, ty)
+            } else if e.holds(&run.buffers.cond_ok) && e.applies_to(&program.guards, ty) {
+                // `cond_ok` holds where a condition's fields go out in the primary part
+                FieldDelivery::Owned
+            } else {
+                FieldDelivery::Skip
+            };
             if status == FieldDelivery::Skip {
                 continue;
             }
             if let Some(slot) = e.duplicate_slot() {
                 let slot = slot as usize;
-                if status == FieldDelivery::Owned && sent.has(slot) || written.has(slot) {
+                if DEFERRED && status == FieldDelivery::Owned && sent.has(slot) {
                     continue;
                 }
-                written.set(slot);
+                if !written.insert(slot) {
+                    continue;
+                }
             }
-            if status == FieldDelivery::Sent && self.sent_null::<CHANGED>(e, first, patch) {
-                out.truncate(mark);
-                self.found.truncate(found_mark);
-                self.objects.pop();
-                return Written::SentNull;
-            }
-            // an earlier part wrote it: only an object can have more of this part under it
-            if status == FieldDelivery::Sent && e.kind.children().is_none() {
-                continue;
+            let sent_field = DEFERRED && status == FieldDelivery::Sent;
+            if sent_field {
+                if self.sent_null::<CHANGED>(e, first, patch) {
+                    self.leave(mark, found_mark, out);
+                    return Written::SentNull;
+                }
+                // an earlier part wrote it: only an object can have more of this part under it
+                if e.kind.children().is_none() {
+                    continue;
+                }
             }
             let entry_mark = self.mark(out);
             e.write_key(out);
             if e.kind == EntryKind::Typename {
-                put_typename(self.run, ty, out);
-                self.owned += 1;
+                put_typename(run, ty, out);
+                if DEFERRED {
+                    self.owned += 1;
+                }
                 continue;
             }
-            let mut cell = entry_cell(self.run, e, first);
+            let mut cell = entry_cell(run, e, first);
             let mut below = None;
+            // authorization or a plugin nulled it: it has an error, or needs none
             let mut forced = false;
-            if let (true, Some(trie), Some(at)) = (CHANGED, self.rejected, at) {
-                for pos in [Some(at), typed].into_iter().flatten() {
-                    match trie.find_segment_at_position(pos, PathSegment::Field(e.response_key())) {
-                        Some((_, true)) => {
-                            cell = Cell::Missing;
-                            forced = true;
-                        }
-                        Some((child, false)) => below = Some(child),
-                        None => {}
-                    }
-                }
-            }
             let mut changed = None;
-            if let Some(p) = patch
-                .filter(|_| CHANGED)
-                .and_then(|p| p.key(e.response_key()))
-            {
-                match &p.change {
-                    Some(Change::Null) => {
-                        cell = Cell::Missing;
-                        forced = true;
+            if CHANGED {
+                if let (Some(trie), Some(at)) = (self.rejected, at) {
+                    let key = e.response_key();
+                    for pos in [Some(at), typed].into_iter().flatten() {
+                        match trie.find_segment_at_position(pos, PathSegment::Field(key)) {
+                            Some((_, true)) => forced = true,
+                            Some((child, false)) => below = Some(child),
+                            None => {}
+                        }
                     }
-                    // only scalars change, an earlier part's aren't written again
-                    Some(Change::Json(json)) if status == FieldDelivery::Owned => {
-                        out.extend_from_slice(json);
-                        self.owned += 1;
-                        continue;
+                }
+                if let Some(p) = patch.and_then(|p| p.key(e.response_key())) {
+                    match &p.change {
+                        Some(Change::Null) => forced = true,
+                        // only scalars change, an earlier part's aren't written again
+                        Some(Change::Json(json)) if !sent_field => {
+                            out.extend_from_slice(json);
+                            if DEFERRED {
+                                self.owned += 1;
+                            }
+                            continue;
+                        }
+                        Some(Change::Json(_)) => {}
+                        None => changed = Some(p),
                     }
-                    Some(Change::Json(_)) => {}
-                    None => changed = Some(p),
                 }
             }
-            let path_mark = self.path.len();
+            if forced {
+                if !sent_field {
+                    out.extend_from_slice(b"null");
+                    // the cost shape keeps the object around it, like any null there
+                    if e.non_null(0) && !self.cost_shape {
+                        self.leave(mark, found_mark, out);
+                        return Written::Null;
+                    }
+                    if DEFERRED {
+                        self.owned += 1;
+                    }
+                    continue;
+                }
+                // an earlier part's field: walked as the null it went out as
+                cell = Cell::Missing;
+            }
+            // most entries: a scalar the subgraph sent, copied as it is
+            if let Cell::Raw(span) = cell {
+                if e.kind.is_scalar() && e.list_depth == 0 {
+                    put(out, run.arena.json(span));
+                    if DEFERRED {
+                        self.owned += 1;
+                    }
+                    continue;
+                }
+            }
             self.path.push(PathSeg::Key(e.response_key()));
-            let result = self.value::<CHANGED>(
-                e,
-                cell,
-                0,
-                status == FieldDelivery::Sent,
-                forced,
-                below,
-                changed,
-                depth + 1,
-                out,
-            );
-            self.path.truncate(path_mark);
-            if result == Written::SentNull && !e.non_null(0) {
+            let result =
+                self.value::<CHANGED, DEFERRED>(e, cell, 0, sent_field, below, changed, out);
+            self.path.truncate(depth);
+            if DEFERRED && result == Written::SentNull && !e.non_null(0) {
                 // the earlier part's null stopped at this field: nothing of this part under it
                 self.rollback(entry_mark, out);
                 continue;
@@ -408,31 +460,44 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             if result != Written::Clean {
                 self.up(depth, ty, object_layout.field_name(entry_index, e), first);
                 if matches!(result, Written::Null | Written::SentNull) {
-                    out.truncate(mark);
-                    self.found.truncate(found_mark);
-                    self.objects.pop();
+                    self.leave(mark, found_mark, out);
                     return result;
                 }
                 dirty = true;
             }
-            match status {
-                FieldDelivery::Owned => self.owned += 1,
-                // nothing of this part under it
-                _ if self.owned == entry_mark.owned => out.truncate(entry_mark.out),
-                _ => {}
+            if DEFERRED {
+                match status {
+                    FieldDelivery::Owned => self.owned += 1,
+                    // nothing of this part under it
+                    _ if self.owned == entry_mark.owned => out.truncate(entry_mark.out),
+                    _ => {}
+                }
             }
         }
+        // the first key's comma is the object's `{`
         if out.len() == mark {
             out.push(b'{');
         } else {
             out[mark] = b'{';
         }
         out.push(b'}');
-        self.objects.pop();
+        if self.announcing {
+            self.objects.pop();
+        }
         if dirty {
             Written::Dirty
         } else {
             Written::Clean
+        }
+    }
+
+    /// Drops the object being written, from `mark` in the output and `found_mark` in the
+    /// announced parts: a null goes up through it
+    fn leave(&mut self, mark: usize, found_mark: usize, out: &mut Vec<u8>) {
+        out.truncate(mark);
+        self.found.truncate(found_mark);
+        if self.announcing {
+            self.objects.pop();
         }
     }
 
@@ -461,23 +526,23 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         matches!(entry_cell(self.run, e, first), Cell::Missing | Cell::Null)
     }
 
-    /// `sent`: an earlier part wrote this value, a null under it can't stop here. `forced`: a
-    /// plugin or authorization made this value null. `at`: where it is in the rejected paths
+    /// Writes `cell` at list level `level` of entry `e`. `sent`: an earlier part wrote this
+    /// value, a null under it can't stop here. `at`: where it is in the rejected paths
     // the writer's state as arguments: one call per value, a struct would cost more
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn value<const CHANGED: bool>(
+    pub(super) fn value<const CHANGED: bool, const DEFERRED: bool>(
         &mut self,
         e: &FieldLayout,
         cell: Cell,
         level: u8,
         sent: bool,
-        forced: bool,
         at: Option<PathIndex>,
         patch: Option<&Patch>,
-        depth: u16,
         out: &mut Vec<u8>,
     ) -> Written {
-        let non_null = !sent && e.non_null(level);
+        // only a deferred part walks what an earlier part sent
+        let sent = DEFERRED && sent;
+        let non_null = !sent && e.non_null(level) && !self.cost_shape;
         // a null written here, `below` when it came up from under it: a nullable place still
         // has errors under it then
         let null = |out: &mut Vec<u8>, below: bool| {
@@ -491,7 +556,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         // a null that starts here, not one coming up from below. Only a non-null one gets
         // recorded
         let start = |w: &mut Self, out: &mut Vec<u8>| {
-            w.origin(non_null, false, forced);
+            w.origin(non_null, false);
             null(out, false)
         };
         match (cell, e.kind) {
@@ -503,20 +568,30 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 let mark = out.len();
                 // the parts the items before a null announced go with it
                 let found_mark = self.found.len();
+                let path_len = self.path.len();
                 let mut dirty = false;
                 out.push(b'[');
                 for i in 0..len {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let mut item = self.run.arena.items[(first + i) as usize];
-                    let mut item_forced = false;
+                    let item = self.run.arena.items[(first + i) as usize];
                     let mut changed = None;
                     if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.index(i)) {
                         match &p.change {
+                            // a plugin nulled it: no error of ours. An earlier part's null
+                            // went up from there.
+                            Some(Change::Null) if sent && e.non_null(level + 1) => {
+                                return Written::SentNull
+                            }
+                            Some(Change::Null) if e.non_null(level + 1) && !self.cost_shape => {
+                                out.truncate(mark);
+                                self.found.truncate(found_mark);
+                                return null(out, true);
+                            }
                             Some(Change::Null) => {
-                                item = Cell::Missing;
-                                item_forced = true;
+                                out.extend_from_slice(b"null");
+                                continue;
                             }
                             Some(Change::Json(json)) if !sent => {
                                 out.extend_from_slice(json);
@@ -526,21 +601,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                             None => changed = Some(p),
                         }
                     }
-                    let path_mark = self.path.len();
-                    self.path.push(PathSeg::Index(i as usize));
                     let item_mark = self.mark(out);
-                    let result = self.value::<CHANGED>(
-                        e,
-                        item,
-                        level + 1,
-                        sent,
-                        item_forced,
-                        at,
-                        changed,
-                        depth,
-                        out,
-                    );
-                    self.path.truncate(path_mark);
+                    self.path.push(PathSeg::Index(i as usize));
+                    let result =
+                        self.value::<CHANGED, DEFERRED>(e, item, level + 1, sent, at, changed, out);
+                    self.path.truncate(path_len);
                     match result {
                         Written::Clean => {}
                         Written::Dirty => dirty = true,
@@ -570,7 +635,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     return start(self, out);
                 };
                 let mark = out.len();
-                match self.object::<CHANGED>(layout, ty, first, at, patch, depth, out) {
+                match self.object::<CHANGED, DEFERRED>(layout, ty, first, at, patch, out) {
                     Written::Null if !sent => {
                         out.truncate(mark);
                         null(out, true)
@@ -581,7 +646,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             _ => match write_leaf(self.run, e, cell, out) {
                 Leaf::Written => Written::Clean,
                 Leaf::BadEnum => {
-                    self.origin(non_null, true, forced);
+                    self.origin(non_null, true);
                     null(out, true)
                 }
                 Leaf::Mismatch => start(self, out),
