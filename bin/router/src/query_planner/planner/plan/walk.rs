@@ -469,10 +469,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 rel: c.path,
                 conds,
                 outer: c.outer,
-                range,
                 root_obj: c.root_obj,
                 on,
-                ..Escape::new(c.ty, c.sg, Item::LIST)
+                ..Escape::list(c.ty, c.sg, range, NONE)
             });
             return;
         }
@@ -496,9 +495,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         // fetches the plain fields made (`provider_here`)
         // and `... @defer` ones after the primary's: a deferred field the primary has too finds
         // it there, wherever it's written (`defer_in_primary`)
-        let rank = |e: &Escape| {
-            (e.defer != NONE) as u8 * 2 + ((e.req || e.hop) && e.field != Item::LIST) as u8
-        };
+        let rank =
+            |e: &Escape| (e.defer != NONE) as u8 * 2 + ((e.req || e.hop) && !e.is_list()) as u8;
         let mut later = 0u8;
         for i in a..b {
             let r = rank(&self.escapes[i as usize]);
@@ -729,8 +727,8 @@ impl<'s, 'o> Planner<'s, 'o> {
             if probe != NONE && !self.passes(from, c.sg, probe) {
                 return;
             }
-            if e.field != Item::LIST {
-                if e.key == NONE {
+            if !e.is_list() {
+                if e.keyless() {
                     return; // fetched through its parent, see `lift`
                 }
                 if e.pend != NONE && !e.multi {
@@ -1047,15 +1045,12 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         if c.fetch == NONE {
             self.plan.stats.recorded += 1;
-            // `key`: the field the list is below (see `split_list`)
             self.rec.push(Escape {
                 rel: path,
                 conds: c.conds,
-                key: fid,
-                range,
                 root_obj: c.root_obj,
                 defer: c.defer,
-                ..Escape::new(ty, c.sg, Item::LIST)
+                ..Escape::list(ty, c.sg, range, fid)
             });
             return;
         }
@@ -1082,7 +1077,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     fn any_deferred(&self, (a, b): (u32, u32)) -> bool {
         (a..b).any(|i| {
             let e = &self.escapes[i as usize];
-            e.defer != NONE || e.field == Item::LIST && self.any_deferred(e.range)
+            e.defer != NONE || e.is_list() && self.any_deferred(e.range)
         })
     }
 

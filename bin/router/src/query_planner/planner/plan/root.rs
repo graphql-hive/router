@@ -628,7 +628,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         for i in a..b {
             let e = self.escapes[i as usize];
-            if e.field == Item::LIST {
+            if e.is_list() {
                 self.tree_sgs(e.range, from, used);
                 continue;
             }
@@ -660,7 +660,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             used.insert(g);
             if e.field.written().is_some()
-                && e.key != NONE
+                && !e.keyless()
                 && self.op.fields[e.field.field_id() as usize].set != NONE
             {
                 let (r, _) = self.quiet_unit(e.field, g, e.ty);
@@ -677,13 +677,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mut n = 0;
         for i in a..b {
             let e = self.escapes[i as usize];
-            if e.field == Item::LIST {
+            if e.is_list() {
                 n += self.deep_escapes(e.range);
                 continue;
             }
             n += 1;
             if e.field.written().is_some()
-                && e.key != NONE
+                && !e.keyless()
                 && !e.multi
                 && self.op.fields[e.field.field_id() as usize].set != NONE
             {
@@ -740,7 +740,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let s = self.s;
         for i in a..b {
             let e = self.escapes[i as usize];
-            if e.field == Item::LIST {
+            if e.is_list() {
                 self.escape_owners(e.range, g, out, providers);
                 continue;
             }

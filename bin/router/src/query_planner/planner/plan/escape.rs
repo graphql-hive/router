@@ -34,9 +34,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             // a chain (a deeper child lifted to here) too, at a root field
             let chained = root && e.field.chain_index().is_some();
             if e.rel != 0
-                || e.field == Item::LIST
+                || e.is_list()
                 || (e.field.written().is_none() && !chained)
-                || e.key == NONE
+                || e.keyless()
                 || e.req
                 || e.hop
                 || e.query
@@ -209,9 +209,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         let owners = s.owners(f);
         self.escapes[a as usize..b as usize].iter().any(|x| {
             x.rel == 0
-                && x.field != Item::LIST
                 && x.field.written().is_some()
-                && x.key != NONE
+                && !x.keyless()
                 && !x.multi
                 && !x.req
                 && x.ty == e.ty
@@ -248,8 +247,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         for i in a..b {
             let e = self.escapes[i as usize];
             // a fragment spread right here: its escapes are at this level too
-            if e.field == Item::LIST
-                && e.key == NONE
+            if e.is_list()
+                && e.list_field() == NONE
                 && e.rel == 0
                 && e.conds == NONE
                 && e.on == NONE
@@ -265,8 +264,8 @@ impl<'s, 'o> Planner<'s, 'o> {
                 continue;
             }
             // a list below a written field of this type, not narrowed
-            if e.field == Item::LIST {
-                let f = e.key;
+            if e.is_list() {
+                let f = e.list_field();
                 let below = f != NONE
                     && e.conds == NONE
                     && e.on == NONE
@@ -288,7 +287,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             if up.is_empty()
                 || e.rel != 0
                 || e.field.written().is_none()
-                || e.key == NONE
+                || e.keyless()
                 || e.req
                 || e.hop
                 || e.query
@@ -297,7 +296,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             {
                 // an entity fetch below the root fetch all the same
                 if let DeepPass::Dry { entity_below, .. } = &mut self.deep {
-                    *entity_below |= e.key != NONE && !e.query && e.defer == NONE;
+                    *entity_below |= !e.keyless() && !e.query && e.defer == NONE;
                 }
                 out.push(e);
                 continue;
@@ -500,12 +499,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let e = Escape {
                     rel: c.path,
                     conds: c.conds,
-                    key: 0,
-                    query: true,
-                    at: o,
                     root_obj: c.root_obj,
                     defer: c.defer,
-                    ..Escape::new(o, owners[0], Item::field(fid))
+                    ..Escape::root_query(o, owners[0], Item::field(fid))
                 };
                 return self.escape_at(c, e);
             }
@@ -1020,12 +1016,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         let e = Escape {
             rel,
             conds,
-            key: 0,
-            query: true,
-            at: q,
             root_obj: c.root_obj,
             defer: child.defer,
-            ..Escape::new(q, child.sg, child.field)
+            ..Escape::root_query(q, child.sg, child.field)
         };
         self.escape_at(c, e);
         true
@@ -1116,8 +1109,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         for i in a..b {
             let e = self.escapes[i as usize];
-            let list = e.field == Item::LIST;
-            if e.rel != 0 || !list && e.key != NONE {
+            let list = e.is_list();
+            if e.rel != 0 || !list && !e.keyless() {
                 continue;
             }
             if !list && conds == NONE {
@@ -1150,7 +1143,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// A list's conditions under `conds`, or a copy of escape `e` under them.
     fn under_conds(&mut self, e: Escape, conds: u32) -> u32 {
         let merged = self.chain_onto(e.conds, conds);
-        if e.field == Item::LIST {
+        if e.is_list() {
             return merged;
         }
         self.escapes.push(Escape { conds: merged, ..e });
@@ -1167,9 +1160,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             if e.rel != 0 {
                 continue;
             }
-            if e.field == Item::LIST {
+            if e.is_list() {
                 self.keyless_in(e.range, out);
-            } else if e.key == NONE {
+            } else if e.keyless() {
                 out.push(i);
             }
         }
@@ -1336,9 +1329,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if range.0 != range.1 {
             self.rec.push(Escape {
                 rel: path,
-                key: pfid,
-                range,
-                ..Escape::new(child.ty, c.sg, Item::LIST)
+                ..Escape::list(child.ty, c.sg, range, pfid)
             });
         }
     }
@@ -1535,10 +1526,19 @@ impl<'s, 'o> Planner<'s, 'o> {
     fn unit(&mut self, item: Item, sg: SubgraphId, ty: TypeId, split: bool) -> (u32, (u32, u32)) {
         let kind = item.kind();
         let content = match kind {
-            ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,
+            ItemKind::Field(fid) => {
+                let signature = self.op.fields[fid as usize].subtree_signature;
+                debug_assert!(signature < Item::CHAIN, "it reads as another item");
+                signature
+            }
             _ => item.encoded(),
-        } | if split { 0 } else { 1 << 31 };
-        let key = UnitKey { content, sg, ty };
+        };
+        let key = UnitKey {
+            content,
+            split,
+            sg,
+            ty,
+        };
         if let Some(&u) = self.unit_memo.get(&key) {
             return u;
         }
@@ -1663,12 +1663,20 @@ pub(super) enum DeepPass {
 }
 
 /// What an escape fetches, planned on its own (`unit`), and `unit_memo`'s key
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct UnitKey {
-    /// the field's subtree signature or the item, with the top bit set where it's not split
+    /// a written field's subtree signature, any other item as a number
     content: u32,
+    split: bool,
     sg: SubgraphId,
     ty: TypeId,
+}
+
+// two keys that differ only in `split` share a bucket: hashing it too costs a round per lookup
+impl std::hash::Hash for UnitKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.content, self.sg, self.ty).hash(state);
+    }
 }
 
 #[cfg(test)]

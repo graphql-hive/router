@@ -642,6 +642,8 @@ pub struct Escape {
     sg: SubgraphId,
     field: Item,
     conds: u32,
+    /// index into its type's keys, `NONE` when it's fetched through its parent field. For a list
+    /// it's `list_field`; not used with `query`
     key: u32,
     outer: TypeId,
     range: (u32, u32),
@@ -690,6 +692,41 @@ impl Escape {
             on: NONE,
             defer: NONE,
         }
+    }
+
+    /// A reference to the escapes `range`, planned on `ty` in `sg`. `below`: see `list_field`
+    fn list(ty: TypeId, sg: SubgraphId, range: (u32, u32), below: u32) -> Self {
+        Escape {
+            range,
+            key: below,
+            ..Escape::new(ty, sg, Item::LIST)
+        }
+    }
+
+    /// `field` of the query type `ty`, below the root: a root query of its own to `sg`
+    fn root_query(ty: TypeId, sg: SubgraphId, field: Item) -> Self {
+        Escape {
+            key: 0,
+            query: true,
+            at: ty,
+            ..Escape::new(ty, sg, field)
+        }
+    }
+
+    fn is_list(&self) -> bool {
+        self.field == Item::LIST
+    }
+
+    /// For a list, the written field it's the selection of, `NONE` for a fragment spread's
+    fn list_field(&self) -> u32 {
+        debug_assert!(self.is_list());
+        self.key
+    }
+
+    /// No key to fetch it by: it goes with its parent field (`lift`)
+    fn keyless(&self) -> bool {
+        debug_assert!(!self.is_list());
+        self.key == NONE
     }
 }
 
@@ -816,16 +853,20 @@ impl Item {
     const TAGS: u32 = Self::INLINE | Self::SPREAD | Self::CHAIN;
 
     fn field(f: u32) -> Self {
-        Item(f)
+        Self::tagged(f, 0)
     }
     fn inline(i: u32) -> Self {
-        Item(i | Self::INLINE)
+        Self::tagged(i, Self::INLINE)
     }
     fn spread(sp: u32) -> Self {
-        Item(sp | Self::SPREAD)
+        Self::tagged(sp, Self::SPREAD)
     }
     fn chain(ci: u32) -> Self {
-        Item(ci | Self::CHAIN)
+        Self::tagged(ci, Self::CHAIN)
+    }
+    fn tagged(id: u32, tag: u32) -> Self {
+        debug_assert!(id < Self::CHAIN, "{id} runs into the kind's bits");
+        Item(id | tag)
     }
 
     fn kind(self) -> ItemKind {
@@ -993,7 +1034,8 @@ struct UnitAt {
     fetch: u32,
     /// typed path, relative to the fetch
     path: u32,
-    /// the response key it's selected under
+    /// the response key it's selected under, or for anything but a written field the item as a
+    /// number (`Item::encoded`)
     key: u32,
     unit: u32,
     ty: TypeId,
