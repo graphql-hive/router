@@ -14,6 +14,7 @@
 
 use crate::executor::execution::plan::OperationRun;
 use crate::executor::operation_filter::PathSegment;
+use crate::executor::program::Part;
 use crate::executor::projection::defer::{DeferInstance, PartWriteResult};
 use crate::executor::projection::plan::layout::{Direct, EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::response::{
@@ -21,7 +22,6 @@ use crate::executor::projection::response::{
 };
 use crate::executor::response::graphql_error::GraphQLErrorPathSegment as Seg;
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::Part;
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::TypeId;
 use std::num::NonZeroU32;
@@ -481,7 +481,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     ) -> Written {
         debug_assert_eq!(DEFERRED, self.part != Part::Primary);
         let run = self.run;
-        let program: &'p crate::fast_exec::program::ExecutionProgram = run.program;
+        let program: &'p crate::executor::program::ExecutionProgram = run.program;
         let object_layout: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();

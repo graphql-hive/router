@@ -152,7 +152,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     pub(super) fn find_paths(
         &self,
         cell: Cell,
-        steps: &[crate::fast_exec::program::Step],
+        steps: &[crate::executor::program::Step],
         objects: &[u32],
         path: &mut Vec<PathSeg<'p>>,
         out: &mut Vec<Vec<PathSeg<'p>>>,

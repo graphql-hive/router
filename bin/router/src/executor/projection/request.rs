@@ -3,10 +3,10 @@
 
 use crate::executor::execution::entity_reuse::SourceObject;
 use crate::executor::execution::plan::{write_cell_raw, EntityTarget, OperationRun};
-use crate::executor::response::storage::{Arena, Cell, Span};
-use crate::fast_exec::program::{
+use crate::executor::program::{
     Alias, RepresentationField, RepresentationTemplate, Reuse, NO_FIELD,
 };
+use crate::executor::response::storage::{Arena, Cell, Span};
 
 /// How to fill an entity target.
 #[derive(Clone, Copy)]

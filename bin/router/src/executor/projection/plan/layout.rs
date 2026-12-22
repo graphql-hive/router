@@ -3,7 +3,7 @@
 //! kind of value it is. The writer (`projection/response.rs`) walks these, never the data.
 
 use crate::executor::json_writer::quoted;
-use crate::fast_exec::program::{Builder, NEVER, NO_CLASS, NO_FIELD};
+use crate::executor::program::{Builder, NEVER, NO_CLASS, NO_FIELD};
 use crate::query_planner::planner::op::{Sel, Span};
 use crate::query_planner::planner::plan::FragRef;
 use crate::query_planner::planner::schema::{Kind, Schema, TypeId, F_SAME, LIST_SHIFT, NONE};
@@ -840,7 +840,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         };
         // the root's introspection: one value the router puts in the root object
         let intro =
-            at.ret == self.root_ty() && crate::fast_exec::program::is_introspection(op, first);
+            at.ret == self.root_ty() && crate::executor::program::is_introspection(op, first);
         let Some(template) = self.entry(representative, f.name, key, out.sub_selections, intro)
         else {
             return;

@@ -3,9 +3,9 @@ use criterion::{criterion_group, criterion_main};
 use hive_router::executor::execution::demand_control::{
     compile_actual_subgraph_cost_plan, estimate_actual_subgraph_response_cost_with_compiled_plan,
 };
+use hive_router::executor::program::Var;
 use hive_router::executor::response::value::Value;
 use hive_router::executor::variables::CoercedVariables;
-use hive_router::fast_exec::program::Var;
 use hive_router::query_planner::planner::doc;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use hive_router::sdl::parse as parse_schema;

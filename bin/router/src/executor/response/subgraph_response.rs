@@ -371,8 +371,8 @@ impl<'a> SubgraphResponse<'a> {
 // It checks the JSON (number grammar, string escapes, control characters, UTF-8), so it never
 // forwards something that isn't JSON.
 
+use crate::executor::program::{Key, StoreClass, NO_CLASS};
 use crate::executor::response::storage::{Arena, Cell, Span, TooLarge, NO_GUESS};
-use crate::fast_exec::program::{Key, StoreClass, NO_CLASS};
 use std::ops::Range;
 
 /// A body deeper than this is rejected
@@ -1435,7 +1435,7 @@ mod tests {
     #[test]
     fn cached_objects_are_copied_and_alias_merges_drop_them() {
         use super::{parse_body, Arena, Cell, Key, StoreClass, NO_CLASS, NO_GUESS};
-        use crate::fast_exec::program::NO_FIELD;
+        use crate::executor::program::NO_FIELD;
         let class = |keys: Vec<Key>, guesses: u32| StoreClass {
             keys: keys.into(),
             typename: NO_FIELD,

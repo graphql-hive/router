@@ -3,9 +3,9 @@ use crate::executor::execution::demand_control::DemandControlEvaluation;
 use crate::executor::execution::demand_control::{
     demand_control_definition_cost, gather, DocFields, DocFragments, SetLevel,
 };
+use crate::executor::program::ExecutionProgram;
+use crate::executor::program::{DeferBlock, Var};
 use crate::executor::variables::CoercedVariables;
-use crate::fast_exec::program::{DeferBlock, Var};
-use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
     planner::doc::{Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue},

@@ -6,13 +6,13 @@
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::json_writer::json_string;
 use crate::executor::operation_filter::PathSegment;
+use crate::executor::program::{Part, NO_FIELD};
 use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout};
 use crate::executor::projection::writer::PartWriter;
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
 };
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{Part, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
@@ -211,7 +211,7 @@ pub(crate) fn failed_places(run: &OperationRun) -> FailedPlaces {
     let mut regions = Vec::new();
     for &i in run.buffers.failed_requests.iter() {
         let r = &program.requests[i as usize];
-        if matches!(r.kind, crate::fast_exec::program::RequestKind::Entities(_)) {
+        if matches!(r.kind, crate::executor::program::RequestKind::Entities(_)) {
             objects.extend(run.target_objects(i));
             continue;
         }
@@ -565,7 +565,7 @@ mod tests {
         fast: &PlannerSchemas,
         query: &str,
         defer: bool,
-    ) -> std::sync::Arc<crate::fast_exec::program::ExecutionProgram> {
+    ) -> std::sync::Arc<crate::executor::program::ExecutionProgram> {
         let input = PlanningInput {
             parsed: &Parsed::new(query.into()).unwrap(),
             name: None,

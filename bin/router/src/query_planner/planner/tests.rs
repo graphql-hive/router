@@ -1151,7 +1151,7 @@ fn a_client_variable_keeps_its_name_from_the_routers_own() {
 }
 
 /// The plan and program of `query` on `USERS`, `@defer` on
-fn program(query: &'static str) -> (Vec<String>, crate::fast_exec::program::ExecutionProgram) {
+fn program(query: &'static str) -> (Vec<String>, crate::executor::program::ExecutionProgram) {
     let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
     let s = schema::load(src).unwrap();
     let o = op::parse(query, &s).unwrap();
@@ -1159,7 +1159,7 @@ fn program(query: &'static str) -> (Vec<String>, crate::fast_exec::program::Exec
     let reqs = print::requests(&p);
     let errors = check::run(&p, &reqs);
     assert!(errors.is_empty(), "{errors:?}");
-    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    let program = crate::executor::program::build(&s, &p, &reqs);
     (reqs.iter().map(|r| r.text.clone()).collect(), program)
 }
 
@@ -1173,8 +1173,7 @@ fn client_representations_variable_keeps_its_name() {
         texts[1],
         "query($__batch_reps_0:[_Any!]!,$representations:Boolean!){_entities(representations:$__batch_reps_0){...on User{reviews{body @include(if:$representations)}}}}"
     );
-    let crate::fast_exec::program::RequestKind::Entities(aliases) = &program.requests[1].kind
-    else {
+    let crate::executor::program::RequestKind::Entities(aliases) = &program.requests[1].kind else {
         panic!("an entity request");
     };
     assert_eq!(&*aliases[0].var_key, b"\"__batch_reps_0\":");
@@ -1219,7 +1218,7 @@ fn fragments_spread_twice_per_level_compile_in_linear_time() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].text, "{me{name}}");
     let start = std::time::Instant::now();
-    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    let program = crate::executor::program::build(&s, &p, &reqs);
     assert!(
         start.elapsed() < std::time::Duration::from_secs(1),
         "{:?}",
@@ -1247,7 +1246,7 @@ fn many_aliases_compile_in_linear_time() {
     let o = op::parse(q, &s).unwrap();
     let p = plan::plan_with(&s, &o, false);
     let reqs = print::requests(&p);
-    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    let program = crate::executor::program::build(&s, &p, &reqs);
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     assert!(program.too_large().is_none());

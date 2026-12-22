@@ -20,10 +20,10 @@ use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
 use tracing::Instrument;
 
 /// What running the operation needs: the requests to send and how to write the response, see
-/// `crate::fast_exec::Program`.
+/// `crate::executor::program::ExecutionProgram`.
 #[derive(Clone)]
 pub struct PlannedQuery {
-    pub program: Arc<crate::fast_exec::ExecutionProgram>,
+    pub program: Arc<crate::executor::program::ExecutionProgram>,
     /// The cost formula of its requests, when demand control is on
     pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
 }
@@ -31,7 +31,7 @@ pub struct PlannedQuery {
 /// Whether planning `program` went past `query_planner.timeout`. An operation without subgraph
 /// requests (introspection) had nothing to plan, so it isn't timed.
 pub(crate) fn planning_timed_out(
-    program: &crate::fast_exec::ExecutionProgram,
+    program: &crate::executor::program::ExecutionProgram,
     timeout: &CancellationToken,
 ) -> bool {
     !program.requests.is_empty() && timeout.bail_if_cancelled().is_err()

@@ -831,8 +831,8 @@ mod tests {
         estimate_actual_response_shape_cost_with_compiled_plan,
         estimate_actual_subgraph_response_cost_with_compiled_plan,
     };
+    use crate::executor::program::Var;
     use crate::executor::response::value::Value;
-    use crate::fast_exec::program::Var;
     use crate::query_planner::{
         fast::PlannerSchemas,
         planner::plan_nodes::planning::PlanNode,

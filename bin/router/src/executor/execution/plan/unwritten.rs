@@ -4,7 +4,7 @@
 
 use super::prepare::flatten;
 use super::*;
-use crate::fast_exec::program::Key;
+use crate::executor::program::Key;
 use crate::query_planner::planner::doc::{parse_printed, Dir, Doc, Range, Sel, Value as DocValue};
 use rustc_hash::FxHashSet;
 

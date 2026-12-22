@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use hive_router::executor::execution::plan::{OperationRun, PreparedRequest};
 use hive_router::executor::variables::CoercedVariables;
-use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
 struct Counting;
@@ -43,7 +43,7 @@ fn trace() {
     let frame = bt
         .lines()
         .filter(|l| {
-            (l.contains("hive_router::fast_exec::")
+            (l.contains("hive_router::executor::program::")
                 || l.contains("hive_router::query_planner::planner::"))
                 && !l.contains("alloc::")
                 && !l.contains("core::")
@@ -389,7 +389,7 @@ fn print_traces() {
 }
 
 fn replay(
-    program: &hive_router::fast_exec::ExecutionProgram,
+    program: &hive_router::executor::program::ExecutionProgram,
     s: &schema::Schema,
     variables: &CoercedVariables,
     bodies: &[Option<(Vec<u8>, Bytes)>],
@@ -425,10 +425,10 @@ fn build(
     s: &hive_router::query_planner::planner::schema::Schema,
     p: &hive_router::query_planner::planner::plan::Plan,
     reqs: &[hive_router::query_planner::planner::print::Request],
-) -> hive_router::fast_exec::ExecutionProgram {
+) -> hive_router::executor::program::ExecutionProgram {
     if std::env::var("REUSE").is_ok_and(|v| v == "1") {
-        hive_router::fast_exec::build_with_reuse(s, p, reqs)
+        hive_router::executor::program::build_with_reuse(s, p, reqs)
     } else {
-        hive_router::fast_exec::build(s, p, reqs)
+        hive_router::executor::program::build(s, p, reqs)
     }
 }

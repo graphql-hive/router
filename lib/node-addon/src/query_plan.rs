@@ -4,10 +4,9 @@ use std::sync::Arc;
 
 use hive_router::schemas::LoadedSchemas;
 use hive_router::{
-    executor::projection::plan::layout::EntryKind,
-    fast_exec::{
-        program::{Atom, Key, NO_CLASS},
-        ExecutionProgram,
+    executor::{
+        program::{Atom, ExecutionProgram, Key, NO_CLASS},
+        projection::plan::layout::EntryKind,
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{

@@ -6,11 +6,11 @@
 //! count had the error already.
 
 use super::*;
+use crate::executor::program::Key;
 use crate::executor::projection::plan::layout::EntryKind;
 use crate::executor::projection::response::{entry_cell, object_type};
 use crate::executor::projection::writer::FieldDelivery;
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::Key;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 

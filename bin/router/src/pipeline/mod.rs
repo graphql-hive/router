@@ -1017,7 +1017,7 @@ fn expose_plan(
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,
     planning: &PlanningInput<'_>,
-    program: &crate::fast_exec::ExecutionProgram,
+    program: &crate::executor::program::ExecutionProgram,
 ) -> Result<ExposedPlan, PipelineError> {
     let fast = &supergraph.snapshot.schemas().fast_planner;
     let options = &supergraph.snapshot.options.query_planner;

@@ -14,9 +14,9 @@ use crate::executor::execution::demand_control::{
 };
 use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
+use crate::executor::program::ExecutionProgram;
+use crate::executor::program::{Atom, RequestKind, RequestTemplate, RunConditions};
 use crate::executor::variables::CoercedVariables;
-use crate::fast_exec::program::{Atom, RequestKind, RequestTemplate, RunConditions};
-use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::planner::cond::RunWhen;
 use crate::query_planner::planner::doc::{self, Doc, OpKind};
 use crate::query_planner::planner::plan_nodes::ConditionGroup;
@@ -383,7 +383,7 @@ fn entity_groups(
     program: &ExecutionProgram,
     doc: &Doc,
     operation_name: Option<&str>,
-    aliases: &[crate::fast_exec::program::Alias],
+    aliases: &[crate::executor::program::Alias],
 ) -> Option<Vec<CostGroup>> {
     let op = doc.operation(operation_name)?;
     let mut out = Vec::new();

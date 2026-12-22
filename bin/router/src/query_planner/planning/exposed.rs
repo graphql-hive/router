@@ -6,8 +6,8 @@ use super::*;
 /// that copies, and the requests it copies from in `depends_on`
 pub(super) fn show_reuse(
     node: &mut PlanNode<Planning>,
-    program: &crate::fast_exec::ExecutionProgram,
-    described: &[crate::fast_exec::program::DescribedReuse],
+    program: &crate::executor::program::ExecutionProgram,
+    described: &[crate::executor::program::DescribedReuse],
 ) -> Result<(), String> {
     let of = |id: FetchId| {
         let i = id.0 - 1;
@@ -60,7 +60,7 @@ pub(super) fn show_reuse(
 /// `d` as the plan writes it: sources as flatten paths, the copied fields as a selection on the
 /// entity type, `key: name` where the response key isn't the field's name
 pub(super) fn entity_reuse(
-    d: &crate::fast_exec::program::DescribedReuse,
+    d: &crate::executor::program::DescribedReuse,
 ) -> Result<EntityReuse, String> {
     let sources = d
         .sources

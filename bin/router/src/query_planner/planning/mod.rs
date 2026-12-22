@@ -159,19 +159,19 @@ impl<'s> PlannerSchemas<'s> {
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         max_aliases: impl Fn(&str) -> usize,
         deadline: Option<std::time::Instant>,
-    ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
+    ) -> Result<std::sync::Arc<crate::executor::program::ExecutionProgram>, ProgramError> {
         self.with_requests(
             input,
             &max_aliases,
             deadline,
             ProgramError::at,
             |s, p, requests| {
-                let opts = crate::fast_exec::program::CompileOptions {
+                let opts = crate::executor::program::CompileOptions {
                     entity_reuse: input.reuse,
                     defer: input.defer,
                     describe_reuse: false,
                 };
-                let mut program = crate::fast_exec::build_for(s, p, requests, opts)
+                let mut program = crate::executor::program::build_for(s, p, requests, opts)
                     .map_err(|too_large| ProgramError::TooLarge(too_large.0))?;
                 if let Some((name, config)) = forwarded {
                     name_requests(&mut program, name, config);
@@ -258,7 +258,13 @@ impl<'s> PlannerSchemas<'s> {
         labels: u64,
         max_aliases: &dyn Fn(&str) -> usize,
         entity_reuse: bool,
-    ) -> Result<(QueryPlan<Planning>, crate::fast_exec::ExecutionProgram), String> {
+    ) -> Result<
+        (
+            QueryPlan<Planning>,
+            crate::executor::program::ExecutionProgram,
+        ),
+        String,
+    > {
         let input = PlanningInput {
             parsed,
             name,
@@ -270,13 +276,14 @@ impl<'s> PlannerSchemas<'s> {
         self.with_plan(supergraph, &input, max_aliases, |s, p, requests, plan| {
             if !entity_reuse {
                 let mut program =
-                    crate::fast_exec::build_for(s, p, requests, Default::default())
+                    crate::executor::program::build_for(s, p, requests, Default::default())
                         .map_err(|too_large| format!("Operation too large: {}", too_large.0))?;
                 cap_waves(&mut program, max_aliases);
                 return Ok((plan, program));
             }
-            let (mut program, described) = crate::fast_exec::build_described(s, p, requests)
-                .map_err(|too_large| format!("Operation too large: {}", too_large.0))?;
+            let (mut program, described) =
+                crate::executor::program::build_described(s, p, requests)
+                    .map_err(|too_large| format!("Operation too large: {}", too_large.0))?;
             cap_waves(&mut program, max_aliases);
             let mut node = plan.into_node();
             if let Some(node) = node.as_mut() {
@@ -349,17 +356,17 @@ const REQUIRES: &str = "a fetch's requires can't be written as a selection";
 /// How many @fromContext waves one request of each entity call carries: every wave repeats
 /// all of the request's aliases, so the subgraph's alias limit divided by them
 fn cap_waves(
-    program: &mut crate::fast_exec::ExecutionProgram,
+    program: &mut crate::executor::program::ExecutionProgram,
     max_aliases: &dyn Fn(&str) -> usize,
 ) {
     for r in program.requests.iter_mut() {
         let n = match &r.kind {
-            crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
+            crate::executor::program::RequestKind::Entities(aliases) => aliases.len().max(1),
             _ => continue,
         };
         let max = max_aliases(&r.sg_name);
         if let Some(ctx) = r.ctx.as_mut() {
-            ctx.waves_per_request = (max / n).clamp(1, crate::fast_exec::program::GROUP_WAVES);
+            ctx.waves_per_request = (max / n).clamp(1, crate::executor::program::GROUP_WAVES);
         }
     }
 }
@@ -576,7 +583,7 @@ type User @join__type(graph: A) { id: ID! }
     #[test]
     fn stuck_requests_are_an_error() {
         use crate::executor::execution::plan::driver::stuck;
-        use crate::fast_exec::OperationRun;
+        use crate::executor::execution::plan::OperationRun;
         const SDL: &str = r#"
 schema { query: Query }
 enum join__Graph {
@@ -793,7 +800,8 @@ type N @join__type(graph: A) @join__type(graph: B) {{ id: ID n: N }}
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
@@ -845,7 +853,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let index = program
             .requests
             .iter()
-            .position(|r| matches!(r.kind, crate::fast_exec::program::RequestKind::Entities(_)))
+            .position(|r| matches!(r.kind, crate::executor::program::RequestKind::Entities(_)))
             .unwrap();
         let paths = program.scalar_paths(index as u32, &state).expect("paths");
         let key = paths.children.keys().next().unwrap().clone();
@@ -931,7 +939,8 @@ type Product @join__type(graph: A) { sku: String! label: String }
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"product":{"label":"A","sku":null}}}"#;
@@ -963,7 +972,8 @@ type User @join__type(graph: A) { id: ID list: [Int] secret: String! }
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"user":{"id":"1","list":[1,2],"secret":"s"}}}"#;
@@ -1003,7 +1013,8 @@ type Details @join__type(graph: A) { name: String }
                 None,
             )
             .unwrap();
-        let run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let key = |k: &str| Seg::String(k.into());
         let path = vec![key("items"), Seg::Index(0), key("data"), key("name")];
         let mut error = GraphQLError::from("boom");
@@ -1040,7 +1051,8 @@ type Details @join__type(graph: A) { name: String }
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), variables);
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -1055,7 +1067,7 @@ type Details @join__type(graph: A) { name: String }
                 let done =
                     run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
                 // the caller adds a subgraph's errors, as the pipeline does
-                if let crate::fast_exec::Completion::Done {
+                if let crate::executor::execution::plan::Completion::Done {
                     errors: Some(_), ..
                 } = done
                 {
@@ -1246,7 +1258,8 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
             )
             .unwrap();
         let sent = |errors_before: bool| {
-            let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+            let mut run =
+                crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
             run.buffers.errors_before = errors_before;
             let (mut out, mut sent) = (Vec::new(), Vec::new());
             while !run.is_done() {
@@ -1292,7 +1305,11 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let sent = |variables: &'static [u8]| {
-            let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
+            let mut run = crate::executor::execution::plan::OperationRun::new(
+                &program,
+                fast.schema(),
+                variables,
+            );
             let (mut out, mut sent) = (Vec::new(), Vec::new());
             while !run.is_done() {
                 out.clear();
@@ -1478,7 +1495,8 @@ type Review @join__type(graph: B, key: "id") {
                 "{pairs:?}"
             );
         }
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -1563,8 +1581,11 @@ type Val @join__type(graph: C) { x: String y: String }
                 program.deferred_requests
             );
         }
-        let mut run =
-            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":false}"#);
+        let mut run = crate::executor::execution::plan::OperationRun::new(
+            &program,
+            fast.schema(),
+            br#"{"c":false}"#,
+        );
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
@@ -1651,8 +1672,11 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
         let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
-        let mut run =
-            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":false}"#);
+        let mut run = crate::executor::execution::plan::OperationRun::new(
+            &program,
+            fast.schema(),
+            br#"{"c":false}"#,
+        );
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -1719,7 +1743,8 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         let program = fast
             .program(&input(&parsed, &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
         let (mut log, mut sent) = (Vec::new(), Vec::new());
@@ -1760,8 +1785,12 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
                         let segs: Vec<String> = path
                             .iter()
                             .map(|s| match s {
-                                crate::fast_exec::PathSeg::Key(k) => format!("\"{k}\""),
-                                crate::fast_exec::PathSeg::Index(i) => i.to_string(),
+                                crate::executor::execution::plan::PathSeg::Key(k) => {
+                                    format!("\"{k}\"")
+                                }
+                                crate::executor::execution::plan::PathSeg::Index(i) => {
+                                    i.to_string()
+                                }
                             })
                             .collect();
                         let e =
@@ -1975,7 +2004,7 @@ type Query @join__type(graph: A) @join__type(graph: C) {
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
         let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run = crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -2046,8 +2075,11 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
         let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
-        let mut run =
-            crate::fast_exec::OperationRun::new(&program, fast.schema(), br#"{"c":true}"#);
+        let mut run = crate::executor::execution::plan::OperationRun::new(
+            &program,
+            fast.schema(),
+            br#"{"c":true}"#,
+        );
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -2114,7 +2146,8 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
@@ -2628,7 +2661,8 @@ type User implements Node @join__type(graph: A) @join__implements(graph: A, inte
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"state":null},"err\u006frs":[{"message":"x"}]}"#;
@@ -2714,7 +2748,7 @@ type Query @join__type(graph: A) {{ grid: {}Int!{} }}
     #[test]
     fn forwarded_name_goes_on_requests_with_copies() {
         use crate::executor::execution::operation_name::OperationNameForwardConfig;
-        use crate::fast_exec::{OperationRun, PreparedRequest};
+        use crate::executor::execution::plan::{OperationRun, PreparedRequest};
         const SDL: &str = r#"
 schema { query: Query }
 enum join__Graph {
@@ -3021,7 +3055,8 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
         let mut planning = input(&parsed, &[], false);
         planning.reuse = reuse;
         let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -4107,7 +4142,8 @@ type Query @join__type(graph: A) { marker: String price: Int }
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), variables);
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), variables);
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut out, mut sent) = (Vec::new(), Vec::new());
@@ -4153,7 +4189,8 @@ type Query @join__type(graph: A) { marker: String price: Int }
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut ready, mut payloads) = (Vec::new(), Vec::new());
         let (mut sent, mut held) = (0, None);
@@ -4248,7 +4285,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]
     fn the_walk_for_the_waits_is_bounded() {
-        use crate::fast_exec::program::waits::STEPS;
+        use crate::executor::program::waits::STEPS;
         // with a way back to the review
         let field = "  name: String @";
         let sdl = REVIEW_SDL.replace(
@@ -4369,7 +4406,8 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), initial);
         parts.record = Some(&record);
         // Give each pass a different status so we can see which set the head.
@@ -4403,7 +4441,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
                 }
                 parts.take_errors(&mut run, Some(request));
             }
-            let mut primary = |_: &mut crate::fast_exec::OperationRun<'_, '_>,
+            let mut primary = |_: &mut crate::executor::execution::plan::OperationRun<'_, '_>,
                                mut errors: Vec<GraphQLError>,
                                members: Vec<u8>,
                                _| {
@@ -4444,7 +4482,8 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         let program = fast
             .program(&input(&q, &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let mut requests = vec![];
         run.prepare_ready_requests(&mut requests);
@@ -4556,7 +4595,8 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
                 None,
             )
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut requests = vec![];
         run.prepare_ready_requests(&mut requests);
         assert_eq!(requests.len(), 1);
@@ -4759,7 +4799,8 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
                 None,
             )
             .unwrap();
-        let make_run = || crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let make_run =
+            || crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut run = make_run();
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let mut out = vec![];
@@ -5163,7 +5204,8 @@ type Profile @join__type(graph: A) @join__type(graph: B) {
         let program = fast
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let format = match options.legacy {
             true => IncrementalFormat::Legacy,
             false => IncrementalFormat::Spec,
@@ -5187,7 +5229,7 @@ type Profile @join__type(graph: A) @join__type(graph: B) {
             }
             (e, status)
         };
-        let mut primary = |_: &mut crate::fast_exec::OperationRun<'_, '_>,
+        let mut primary = |_: &mut crate::executor::execution::plan::OperationRun<'_, '_>,
                            mut errors: Vec<HookError>,
                            members,
                            _| {
@@ -6895,7 +6937,8 @@ type Review @join__type(graph: B, key: "id") {
         let program = fast
             .program(&input(&parse(q), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut payloads, mut held, mut out) = (Vec::new(), Vec::new(), Vec::new());
@@ -7191,7 +7234,7 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as
 /// `operationName`. Fetch ids start at 2, as the usual pipeline counts them.
 fn name_requests(
-    program: &mut crate::fast_exec::ExecutionProgram,
+    program: &mut crate::executor::program::ExecutionProgram,
     name: &str,
     config: &OperationNameForwardConfig,
 ) {

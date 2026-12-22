@@ -97,7 +97,7 @@ pub(super) fn readable_errors(
 /// request merged at added.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn subgraph_errors(
-    run: &mut crate::fast_exec::OperationRun,
+    run: &mut crate::executor::execution::plan::OperationRun,
     span: &GraphQLSubgraphOperationSpan,
     errors: &[u8],
     sg: &str,
@@ -169,7 +169,7 @@ pub(super) fn subgraph_errors(
 }
 
 pub(super) fn push_subgraph_error(
-    run: &mut crate::fast_exec::OperationRun,
+    run: &mut crate::executor::execution::plan::OperationRun,
     mut error: GraphQLError,
     sg: &str,
     affected: Option<&str>,
@@ -228,13 +228,13 @@ pub(super) fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u3
 /// path of the alias the error's path starts at, when it has one. `None` with one alias: the
 /// request's own is it.
 pub(super) fn alias_affected<'p>(
-    run: &crate::fast_exec::OperationRun<'p, '_>,
+    run: &crate::executor::execution::plan::OperationRun<'p, '_>,
     request: Ticket,
     path: Option<&GraphQLErrorPath>,
 ) -> Option<Option<&'p str>> {
     let program = run.program;
     let r = &program.requests[run.request_of(request) as usize];
-    let crate::fast_exec::program::RequestKind::Entities(aliases) = &r.kind else {
+    let crate::executor::program::RequestKind::Entities(aliases) = &r.kind else {
         return None;
     };
     if aliases.len() < 2 {
@@ -254,7 +254,7 @@ pub(super) fn batch_alias(name: &str) -> Option<usize> {
 }
 
 pub(super) fn target_paths(
-    run: &crate::fast_exec::OperationRun,
+    run: &crate::executor::execution::plan::OperationRun,
     request: Ticket,
     path: &GraphQLErrorPath,
 ) -> Option<Vec<GraphQLErrorPath>> {
@@ -270,10 +270,12 @@ pub(super) fn target_paths(
             let mut segments: Vec<GraphQLErrorPathSegment> = target
                 .into_iter()
                 .map(|s| match s {
-                    crate::fast_exec::PathSeg::Key(k) => {
+                    crate::executor::execution::plan::PathSeg::Key(k) => {
                         GraphQLErrorPathSegment::String(k.to_string())
                     }
-                    crate::fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
+                    crate::executor::execution::plan::PathSeg::Index(i) => {
+                        GraphQLErrorPathSegment::Index(i)
+                    }
                 })
                 .collect();
             segments.extend_from_slice(rest);

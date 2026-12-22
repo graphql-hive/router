@@ -30,12 +30,12 @@ use crate::executor::operation_view::{OperationType, OperationView, Variables};
 use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestState};
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::executor::program::Atom;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::projection::response::Patch;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response_data::ResponseData;
 use crate::executor::variables::CoercedVariables;
-use crate::fast_exec::program::Atom;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::limiter::Permit;
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
@@ -49,7 +49,7 @@ use std::collections::HashMap;
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
 
 pub struct PlannedRequest<'req> {
-    pub program: Arc<crate::fast_exec::ExecutionProgram>,
+    pub program: Arc<crate::executor::program::ExecutionProgram>,
     pub variable_payload: Arc<CoercedVariables>,
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,

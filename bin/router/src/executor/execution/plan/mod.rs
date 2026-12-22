@@ -39,6 +39,10 @@ use crate::executor::headers::response::{
     apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
 };
 use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::program::{
+    Alias, Atom, CtxVar, ExecutionProgram, Part, Path, RequestKind, RunConditions, Step, TypeSplit,
+    GROUP_WAVES, NO_FIELD, NO_SET,
+};
 use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
 use crate::executor::projection::request::{mix_cell, rep_by_name};
 use crate::executor::response::graphql_error::GraphQLError;
@@ -49,10 +53,6 @@ use crate::executor::response::subgraph_response::ParsedSubgraphBody;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::value::Value;
 use crate::executor::variables::{CoercedVariables, NO_VARIABLES};
-use crate::fast_exec::program::{
-    Alias, Atom, CtxVar, ExecutionProgram, Part, Path, RequestKind, RunConditions, Step, TypeSplit,
-    GROUP_WAVES, NO_FIELD, NO_SET,
-};
 use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::PlannerSchemas;
 use crate::query_planner::planner::cond::RunWhen;

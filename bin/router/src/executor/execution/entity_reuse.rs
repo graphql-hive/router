@@ -2,9 +2,9 @@
 //! (`traffic_shaping.entity_reuse`).
 
 use crate::executor::execution::plan::OperationRun;
+use crate::executor::program::{Alias, Reuse};
 use crate::executor::projection::request::{named_seed, rep_by_name};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{Alias, Reuse};
 
 /// An object of the response an entity target can be copied from
 #[derive(Clone, Copy)]

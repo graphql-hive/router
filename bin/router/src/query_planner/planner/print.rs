@@ -1822,7 +1822,8 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
             defer: false,
         };
         let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
-        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run =
+            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
