@@ -65,7 +65,7 @@ use crate::executor::{
     },
     execution_context::ExecutionContext,
     executors::{
-        common::{FetchVariable, SubgraphExecutionRequest},
+        common::SubgraphExecutionRequest,
         error::SubgraphExecutorError,
         http_callback::CallbackFailure,
         map::{ConnectorOperationState, SubgraphExecutorMap, SubgraphSubscription},
@@ -1554,7 +1554,7 @@ pub enum ExecutionJob<'exec> {
 /// BatchFetch.
 struct PreparedRequest<'exec, M> {
     operation: &'exec SubgraphFetchOperation,
-    variables: Vec<(&'exec str, FetchVariable)>,
+    variables: Vec<(&'exec str, Vec<u8>)>,
     custom_scalar_paths: Option<&'exec CustomScalarPaths>,
     merge: M,
     /// Set when several groups went in one aliased request
@@ -1578,10 +1578,7 @@ impl<'exec> Unalias<'exec> {
 }
 
 /// The variables of one wave of a BatchFetch, and what each alias sends in it.
-type BatchWave<'exec> = (
-    Vec<(&'exec str, FetchVariable)>,
-    Vec<AliasBatchState<'exec>>,
-);
+type BatchWave<'exec> = (Vec<(&'exec str, Vec<u8>)>, Vec<AliasBatchState<'exec>>);
 
 pub struct AliasBatchState<'exec> {
     alias_spec: &'exec EntityBatchAlias,
@@ -1695,7 +1692,7 @@ struct PrepareExecutionJobOpts<'exec> {
     // Response paths whose values should stay raw JSON in `data`
     custom_scalar_paths: Option<&'exec CustomScalarPaths>,
     // If the fetch job is for a flatten node, we pass the filtered representations,
-    raw_variable_values: Option<Vec<(&'exec str, FetchVariable)>>,
+    raw_variable_values: Option<Vec<(&'exec str, Vec<u8>)>>,
     // and the path to the representations in the original response for error handling and normalization
     affected_path: Option<ResponsePathRef<'exec>>,
 }
@@ -2219,8 +2216,6 @@ impl<'exec> Executor<'exec> {
                         .entity_keys
                         .of_subgraph(&batch_fetch_node.service_name),
                     copy_into,
-                    connector_state.is_some()
-                        && self.executors.is_connector(&batch_fetch_node.service_name),
                 );
 
                 if waves.is_empty() {
@@ -2311,8 +2306,6 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
-                    connector_state.is_some()
-                        && self.executors.is_connector(&fetch_node.service_name),
                 );
                 let target_entities = targets.pop().unwrap_or_default();
                 if let Some(copy_into) = copy_into.filter(|_| !copies.is_empty()) {
@@ -2793,7 +2786,6 @@ impl<'exec> Executor<'exec> {
         data: &Value<'exec>,
         subgraph_keys: Option<&KeysByType>,
         mut copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
-        connector: bool,
     ) -> Vec<BatchWave<'exec>> {
         let mut prepared: Vec<_> = entity_batch
             .aliases
@@ -2819,7 +2811,6 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
-                    connector,
                 );
                 if let Some(copy_into) = copy_into.as_deref_mut().filter(|_| !copies.is_empty()) {
                     copy_into.push(Copies {
@@ -2842,7 +2833,7 @@ impl<'exec> Executor<'exec> {
             .unwrap_or_default();
         let mut waves = Vec::with_capacity(wave_count);
         for wave in 0..wave_count {
-            let mut raw_variable_values: Vec<(&'exec str, FetchVariable)> =
+            let mut raw_variable_values: Vec<(&'exec str, Vec<u8>)> =
                 Vec::with_capacity(entity_batch.aliases.len());
             let mut aliases = Vec::with_capacity(entity_batch.aliases.len());
             for (alias_spec, (groups, path_entities)) in
@@ -2866,14 +2857,7 @@ impl<'exec> Executor<'exec> {
                             .iter()
                             .any(|(existing, _)| *existing == name)
                         {
-                            raw_variable_values.push((
-                                name,
-                                if connector {
-                                    FetchVariable::Value(Box::default())
-                                } else {
-                                    FetchVariable::Json(b"null".to_vec())
-                                },
-                            ));
+                            raw_variable_values.push((name, b"null".to_vec()));
                         }
                     }
                 }
@@ -2883,16 +2867,10 @@ impl<'exec> Executor<'exec> {
                     .iter()
                     .any(|(name, _)| *name == variable_name)
                 {
-                    let representations = if let Some(group) = group.as_mut() {
-                        std::mem::replace(
-                            &mut group.representations,
-                            FetchVariable::Json(Vec::new()),
-                        )
-                    } else if connector {
-                        FetchVariable::Value(Box::new(serde_json::Value::Array(Vec::new())))
-                    } else {
-                        FetchVariable::Json(b"[]".to_vec())
-                    };
+                    let representations = group
+                        .as_mut()
+                        .map(|group| std::mem::take(&mut group.representations))
+                        .unwrap_or_else(|| b"[]".to_vec());
                     raw_variable_values.push((variable_name, representations));
                 }
                 aliases.push(AliasBatchState {
@@ -3094,7 +3072,7 @@ mod tests {
         SubgraphExecutorMap,
     };
 
-    use super::{select_fetch_variables, FetchVariable};
+    use super::select_fetch_variables;
     use crate::query_planner::{
         ast::{
             document::Document, operation::PlanningFetchOperation, requires::RequiresSelectionSet,
@@ -3380,7 +3358,7 @@ mod tests {
             ],
         };
 
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
 
         assert_eq!(waves.len(), 1);
         let (raw_variable_values, aliases) = &waves[0];
@@ -3395,14 +3373,10 @@ mod tests {
                 Some(Vec::new()),
             );
         }
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
         assert_eq!(waves.len(), 1);
-        assert!(waves[0]
-            .0
-            .contains(&("__context_0", FetchVariable::Json(b"null".to_vec()))));
-        assert!(waves[0]
-            .0
-            .contains(&("__context_1", FetchVariable::Json(b"null".to_vec()))));
+        assert!(waves[0].0.contains(&("__context_0", b"null".to_vec())));
+        assert!(waves[0].0.contains(&("__context_1", b"null".to_vec())));
 
         // _e0 gets one group per product and _e1 a single group, so _e1 has fewer groups than
         // there are waves and must send its first group's values in every wave
@@ -3436,32 +3410,11 @@ mod tests {
                     rename_key_to: "__context_1".into(),
                 }]),
             );
-        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, false);
+        let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
         assert_eq!(waves.len(), 2);
-        let connector =
-            executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None, true);
-        assert_eq!(connector.len(), waves.len());
-        for ((values, _), (encoded, _)) in connector.iter().zip(&waves) {
-            assert_eq!(values.len(), encoded.len());
-            for ((key, value), (name, bytes)) in values.iter().zip(encoded) {
-                assert_eq!(key, name);
-                let (FetchVariable::Value(value), FetchVariable::Json(bytes)) = (value, bytes)
-                else {
-                    panic!("expected a connector value and its GraphQL encoding")
-                };
-                assert_eq!(
-                    **value,
-                    serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
-                );
-            }
-        }
         for (wave, upc) in waves.iter().zip(["\"1\"", "\"2\""]) {
-            assert!(wave
-                .0
-                .contains(&("__context_0", FetchVariable::Json(upc.as_bytes().to_vec()))));
-            assert!(wave
-                .0
-                .contains(&("__context_1", FetchVariable::Json(b"\"USD\"".to_vec()))));
+            assert!(wave.0.contains(&("__context_0", upc.as_bytes().to_vec())));
+            assert!(wave.0.contains(&("__context_1", b"\"USD\"".to_vec())));
         }
     }
 

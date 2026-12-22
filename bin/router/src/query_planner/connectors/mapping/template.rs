@@ -1,8 +1,9 @@
+use std::borrow::Cow;
+
 use percent_encoding::utf8_percent_encode;
-use serde_json::Value;
 
 use super::{
-    scalar_string, Part, SelectionExt, StringTemplate, Variables, URL_COMPONENT, URL_TEXT,
+    scalar_string, At, Json, Part, SelectionExt, StringTemplate, Variables, URL_COMPONENT, URL_TEXT,
 };
 
 /// Determines how template values are encoded.
@@ -32,7 +33,7 @@ pub(crate) trait TemplateExt {
     /// Adds the number of mapping problems hit along the way to `problems`.
     fn render(
         &self,
-        variables: &Variables<'_>,
+        variables: &Variables<'_, '_>,
         mode: TemplateMode,
         problems: &mut usize,
     ) -> Result<String, RenderError>;
@@ -41,7 +42,7 @@ pub(crate) trait TemplateExt {
 impl TemplateExt for StringTemplate {
     fn render(
         &self,
-        variables: &Variables<'_>,
+        variables: &Variables<'_, '_>,
         mode: TemplateMode,
         problems: &mut usize,
     ) -> Result<String, RenderError> {
@@ -49,26 +50,28 @@ impl TemplateExt for StringTemplate {
         for (index, part) in self.parts().iter().enumerate() {
             let rendered;
             let (text, encoding) = match part {
-                Part::Text(text) => (text, URL_TEXT),
+                Part::Text(text) => (Cow::Borrowed(text.as_str()), URL_TEXT),
                 Part::Expression { start, selection } => {
+                    let error = |reason| RenderError {
+                        offset: *start,
+                        reason,
+                    };
                     rendered = selection
-                        .apply(&Value::Null, variables, problems)
-                        .and_then(|value| scalar_string(value.as_ref().unwrap_or(&Value::Null)))
-                        .map_err(|reason| RenderError {
-                            offset: *start,
-                            reason,
-                        })?;
-                    (&rendered, URL_COMPONENT)
+                        .apply(At::Built(&Json::Null), variables, problems)
+                        .map_err(error)?
+                        .unwrap_or(Json::Null);
+                    let text = scalar_string(rendered.at()).map_err(error)?;
+                    (text, URL_COMPONENT)
                 }
             };
             match mode {
-                TemplateMode::Header => output.push_str(text),
+                TemplateMode::Header => output.push_str(&text),
                 TemplateMode::SourceUrl
                     if index == 0 && matches!(part, Part::Expression { .. }) =>
                 {
-                    output.push_str(text);
+                    output.push_str(&text);
                 }
-                _ => output.extend(utf8_percent_encode(text, encoding)),
+                _ => output.extend(utf8_percent_encode(&text, encoding)),
             }
         }
         Ok(output)

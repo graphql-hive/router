@@ -93,15 +93,6 @@ impl InboundRequestFingerprint {
     }
 }
 
-/// A generated fetch variable, either ready to send or ready to use in a connector mapping.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum FetchVariable {
-    Json(Vec<u8>),
-    Value(Box<serde_json::Value>),
-    /// A raw custom scalar could not be decoded for the connector.
-    Invalid,
-}
-
 #[derive(Clone)]
 pub struct SubgraphExecutionRequest<'a> {
     /// Holds the query string to be executed.
@@ -114,7 +105,7 @@ pub struct SubgraphExecutionRequest<'a> {
     // TODO: variables could be stringified before even executing the request
     pub variables: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
     pub headers: HeaderMap,
-    pub raw_variable_values: Option<Vec<(&'a str, FetchVariable)>>,
+    pub raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
     pub extensions: Option<SubgraphRequestExtensions>,
     pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// The fields the response has, to read it faster
