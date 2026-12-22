@@ -4375,6 +4375,26 @@ type Bio @join__type(graph: B) { text: String lang: String }
         assert!(all.contains(r#""name":"N""#), "{all} {sent:?}");
     }
 
+    /// The path to a @fromContext field goes through the copy of its parent that's always there,
+    /// not through one with a `@skip` of its own.
+    #[test]
+    fn a_context_field_isnt_under_the_condition_of_another_copy_of_its_parent() {
+        let sdl =
+            std::fs::read_to_string("fixture/tests/context-outer.supergraph.graphql").unwrap();
+        let query = "query($a: Boolean!) { outer { user { ... @defer { wrapper { txs @skip(if: $a) { base } txs { amount } } } } } }";
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let bodies: String = program
+            .requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body_prefix).into_owned())
+            .collect();
+        assert!(bodies.contains("amount"), "{bodies}");
+        assert!(!bodies.contains("@skip(if:$a){amount"), "{bodies}");
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

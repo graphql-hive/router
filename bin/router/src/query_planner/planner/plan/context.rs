@@ -381,7 +381,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 return NONE;
             }
         }
-        let at = self.ctx_node(c, e.rel);
+        let at = self.ctx_node(c, e.rel, e.conds);
         if at != NONE {
             self.ctx_link(c, e, fd, c.fetch);
         }
@@ -408,7 +408,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// The node at `rel` below the replay's base. `c.node` may hold a shared
     /// piece, so the fields on the way are selected again next to it (the
     /// subgraph merges them) and the piece stays as it is.
-    fn ctx_node(&mut self, c: SelectionContext, rel: u32) -> u32 {
+    fn ctx_node(&mut self, c: SelectionContext, rel: u32, conds: u32) -> u32 {
         if rel == c.path {
             return c.node;
         }
@@ -422,13 +422,39 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             seen.clear();
             self.fields_of(find, &mut seen);
-            let Some(&(_, n)) = seen.iter().find(|x| x.0 == k) else {
+            let Some(&(_, n)) = seen
+                .iter()
+                .find(|x| x.0 == k && self.there_under(x.1, conds))
+            else {
                 return NONE;
             };
             node = self.get_or_append_child(node, self.plan.nodes[n as usize].kind);
             find = n;
         }
         node
+    }
+
+    /// Is field node `n` there whenever something under `conds` is? One with an
+    /// `@include`/`@skip` of its own only when `conds` has it, or when no other copy of the
+    /// field can be there without it
+    fn there_under(&self, n: u32, conds: u32) -> bool {
+        let (SelectionKind::Field(fid) | SelectionKind::Typed(fid, _)) =
+            self.plan.nodes[n as usize].kind
+        else {
+            return true;
+        };
+        if self.cond_twins.is_empty() || !self.cond_twins[fid as usize] {
+            return true;
+        }
+        let have = self.cond_list(conds);
+        cond_dirs(self.op, self.op.fields[fid as usize].dirs)
+            .into_iter()
+            .all(|dir| {
+                have.iter().any(|guard| match guard.kind() {
+                    GuardKind::Dirs(d) => self.op.text(d) == self.op.text(dir),
+                    GuardKind::NoneOf(_) => false,
+                })
+            })
     }
 
     /// Is `ty` the type at `rel` (the replay's base type when it's the base)?
