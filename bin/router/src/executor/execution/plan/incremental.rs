@@ -30,7 +30,7 @@ pub(crate) async fn defer_query_plan(
     let run = async move {
         let client_request = owned_request.view();
         let operation_name = owned_request.operation_name();
-        let fast = &d.inputs.supergraph.snapshot.schemas().fast_planner;
+        let planner = &d.inputs.supergraph.snapshot.schemas().planner;
         let masking = d.inputs.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
         // the fields to write as null, borrowed by the plugins' views too
@@ -216,7 +216,7 @@ pub(crate) async fn defer_query_plan(
         });
         let executed = run_query_plan(
             &d.inputs.program,
-            fast,
+            planner,
             &d.inputs.variable_payload,
             &d.inputs.supergraph,
             &d.inputs.shared_state,
@@ -274,7 +274,7 @@ pub(crate) async fn defer_query_plan(
                     let selection = || {
                         OperationRun::with_variables(
                             &d.inputs.program,
-                            fast.schema(),
+                            planner.schema(),
                             &d.inputs.variable_payload,
                         )
                     };

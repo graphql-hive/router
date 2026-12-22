@@ -142,7 +142,7 @@ impl SupergraphData {
     }
 
     /// What clients see of the supergraph (`consumer_schema`, `metadata`), the planner's view
-    /// (`fast_planner`) and the validator's (`fast_validation`)
+    /// (`planner`) and the validator's (`fast_validation`)
     pub fn schemas(&self) -> &Schemas<'_> {
         self.schemas.get()
     }

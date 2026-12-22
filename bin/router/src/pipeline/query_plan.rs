@@ -92,9 +92,9 @@ pub async fn plan_operation_with_cache<'p>(
         }
 
         let options = &supergraph.snapshot.options.query_planner;
-        let fast = &supergraph.snapshot.schemas().fast_planner;
-        let labels = if fast.has_labels() {
-            fast.active_label_mask(request_override_context)
+        let planner = &supergraph.snapshot.schemas().planner;
+        let labels = if planner.has_labels() {
+            planner.active_label_mask(request_override_context)
         } else {
             0
         };
@@ -118,7 +118,7 @@ pub async fn plan_operation_with_cache<'p>(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program = fast.program(
+                let program = planner.program(
                     input,
                     forwarded_operation_name,
                     |sg| options.max_aliases_per_request(sg),

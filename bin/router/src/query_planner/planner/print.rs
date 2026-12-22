@@ -1811,7 +1811,7 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
     /// The body sent for `Offer.price` when `query` runs against `CTX_SDL`
     fn price_request(query: &str) -> String {
         use crate::query_planner::{PlannerSchemas, PlanningInput};
-        let fast = PlannerSchemas::new(CTX_SDL).unwrap();
+        let planner = PlannerSchemas::new(CTX_SDL).unwrap();
         let parsed = crate::query_planner::planner::doc::Parsed::new(query.into()).unwrap();
         let input = PlanningInput {
             parsed: &parsed,
@@ -1821,9 +1821,9 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
             reuse: false,
             defer: false,
         };
-        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let program = planner.program(&input, None, |_| usize::MAX, None).unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();

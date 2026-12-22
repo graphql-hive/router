@@ -22,7 +22,7 @@ pub struct Schemas<'s> {
     pub supergraph_state: SupergraphState<'s>,
     pub consumer_schema: ConsumerSchema<'s>,
     pub metadata: SchemaMetadata<'s>,
-    pub fast_planner: PlannerSchemas<'s>,
+    pub planner: PlannerSchemas<'s>,
     pub fast_validation: ValidationSchema<'s>,
 }
 
@@ -41,14 +41,14 @@ impl<'s> Schemas<'s> {
             entity_keys: Arc::clone(&supergraph_state.entity_keys),
             ..consumer_schema.schema_metadata()
         };
-        let fast_planner =
+        let planner =
             PlannerSchemas::new(text)?.with_abstract_type_folding(options.abstract_type_folding);
         let fast_validation = ValidationSchema::new(consumer_schema.sdl());
         Ok(Schemas {
             supergraph_state,
             consumer_schema,
             metadata,
-            fast_planner,
+            planner,
             fast_validation,
         })
     }

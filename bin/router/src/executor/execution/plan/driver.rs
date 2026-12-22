@@ -70,7 +70,7 @@ pub(crate) struct RunOptions<'a, 'g, 'p> {
 /// Runs the plan: sends the subgraph requests and merges what they answer
 pub(crate) async fn run_query_plan<'p>(
     program: &'p ExecutionProgram,
-    fast: &'p PlannerSchemas<'_>,
+    planner: &'p PlannerSchemas<'_>,
     variables: &'p CoercedVariables,
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,
@@ -96,7 +96,7 @@ pub(crate) async fn run_query_plan<'p>(
     let headers_plan = &supergraph.runtime.headers_plan;
     // errors are masked after the telemetry recorded them, and after the plugins' hooks saw
     // them: by the caller, the run keeps them as found
-    let mut run = OperationRun::with_variables(program, fast.schema(), variables);
+    let mut run = OperationRun::with_variables(program, planner.schema(), variables);
     run.buffers.errors_before = errors_before;
     if let Some(local) = local {
         run.answer_root(local);

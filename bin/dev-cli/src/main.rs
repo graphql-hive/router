@@ -23,18 +23,19 @@ fn main() {
         "plan" => {
             let supergraph_sdl = read(&args[2]);
             let query = read(&args[3]);
-            let fast = PlannerSchemas::new(&supergraph_sdl).expect("failed to load the supergraph");
+            let planner =
+                PlannerSchemas::new(&supergraph_sdl).expect("failed to load the supergraph");
             if args.contains(&"--json".into()) {
                 // the router's plan format, for what it covers so far
                 let supergraph =
                     SupergraphState::new(&hive_router::sdl::parse(&supergraph_sdl).unwrap());
-                let Some(plan) = fast.plan(&query, &supergraph, 0) else {
+                let Some(plan) = planner.plan(&query, &supergraph, 0) else {
                     eprintln!("not covered by the router's plan format yet");
                     process::exit(1);
                 };
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             } else {
-                println!("{}", fast.render(&query, 0).expect("failed to plan"));
+                println!("{}", planner.render(&query, 0).expect("failed to plan"));
             }
         }
         _ => {

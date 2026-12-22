@@ -437,10 +437,10 @@ mod tests {
     fn plans_operations(supergraph: &str, operations: &[&str]) {
         let sdl = std::fs::read_to_string(supergraph).unwrap();
         let state = read_supergraph_state(supergraph);
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         for operation in operations {
             let query = std::fs::read_to_string(operation).unwrap();
-            let plan = fast
+            let plan = planner
                 .plan(&query, &state, 0)
                 .unwrap_or_else(|| panic!("{operation} isn't planned"));
             let plan = plan.into_executable();
@@ -471,11 +471,11 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             first { label(text: $s) }
             second { label(text: $s) }
         }"#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(SDL).unwrap(),
         );
-        let (plan, _) = fast
+        let (plan, _) = planner
             .plan_and_program(&parse(query), None, &state, 0, &|_| usize::MAX, false)
             .unwrap();
         let plan = serde_json::to_value(&plan).unwrap();
@@ -492,13 +492,13 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn program_lists_the_masked_fields() {
         let path = "fixture/tests/abstract-types.supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let query = "{ products { id dimensions { size } } }";
         let doc = super::super::planner::doc::parse(query).unwrap();
         let rejected: Vec<u32> = (0..doc.fields.len() as u32)
             .filter(|&i| doc.fields[i as usize].name == "dimensions")
             .collect();
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(query), &rejected, false),
                 None,
@@ -518,13 +518,13 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn masked_contextual_field_skips_its_context_input() {
         let path = "fixture/tests/context-with-directives.supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let query = "{ user { id vault { id balance } } }";
         let doc = super::super::planner::doc::parse(query).unwrap();
         let rejected: Vec<u32> = (0..doc.fields.len() as u32)
             .filter(|&i| doc.fields[i as usize].name == "balance")
             .collect();
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(query), &rejected, false),
                 None,
@@ -548,9 +548,9 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { me: User @join__field(graph: A) }
 type User @join__type(graph: A) { id: ID! }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let build = |query: &str| {
-            fast.program(
+            planner.program(
                 &input(&parse(query), &[], false),
                 None,
                 |_| usize::MAX,
@@ -596,8 +596,8 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   name: String @join__field(graph: B)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
-        let mut program = fast
+        let planner = PlannerSchemas::new(SDL).unwrap();
+        let mut program = planner
             .program(
                 &input(&parse("{ me { name } }"), &[], false),
                 None,
@@ -610,7 +610,7 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let program = std::sync::Arc::get_mut(&mut program).unwrap();
         program.requests[0].deps = Box::new([1]);
         let program = &*program;
-        let mut run = OperationRun::new(program, fast.schema(), b"{}");
+        let mut run = OperationRun::new(program, planner.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         assert!(out.is_empty());
@@ -645,7 +645,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let mut q = String::from("{ ps { ...F0 } }");
         for i in 0..24 {
             q.push_str(&format!(
@@ -655,7 +655,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         }
         q.push_str(" fragment F24 on P { items { price } }");
         let start = std::time::Instant::now();
-        let program = fast
+        let program = planner
             .program(&input(&parse(&q), &[], false), None, |_| usize::MAX, None)
             .unwrap();
         let took = start.elapsed();
@@ -680,11 +680,11 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 scalar Decimal @join__type(graph: A)
 type Query @join__type(graph: A) { amount: Decimal label: String }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(SDL).unwrap(),
         );
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse("{ amount label }"), &[], false),
                 None,
@@ -735,12 +735,12 @@ type Node @join__type(graph: A) { id: ID next: Node }
     // the deep printed request still reads back, so a hook gets the raw custom scalars
     #[test]
     fn deep_request_knows_its_custom_scalar_paths() {
-        let fast = PlannerSchemas::new(DEEP_SDL).unwrap();
+        let planner = PlannerSchemas::new(DEEP_SDL).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(DEEP_SDL).unwrap(),
         );
         let query = deep_query();
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(&query), &[], false),
                 None,
@@ -755,11 +755,11 @@ type Node @join__type(graph: A) { id: ID next: Node }
     // the deep printed request still reads back into a plan (node addon, dev-cli)
     #[test]
     fn deep_request_plans() {
-        let fast = PlannerSchemas::new(DEEP_SDL).unwrap();
+        let planner = PlannerSchemas::new(DEEP_SDL).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(DEEP_SDL).unwrap(),
         );
-        assert!(fast.plan(&deep_query(), &state, 0).is_some());
+        assert!(planner.plan(&deep_query(), &state, 0).is_some());
     }
 
     // the printed entity requires of a deep key still read back: it's our own text, not a
@@ -782,17 +782,17 @@ type T @join__type(graph: A, key: "{key}") @join__type(graph: B, key: "{key}") {
 type N @join__type(graph: A) @join__type(graph: B) {{ id: ID n: N }}
 "#
         );
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(&sdl).unwrap(),
         );
-        assert!(fast.plan("{ t { x } }", &state, 0).is_some());
+        assert!(planner.plan("{ t { x } }", &state, 0).is_some());
     }
 
     /// The response for `query` when every subgraph answers `answer`
     fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(
                 &input(&parse(query), &[], false),
                 None,
@@ -801,7 +801,7 @@ type N @join__type(graph: A) @join__type(graph: B) {{ id: ID n: N }}
             )
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
@@ -838,11 +838,11 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   price: Decimal @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
             &crate::sdl::parse(SDL).unwrap(),
         );
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse("{ ps { items { price } } }"), &[], false),
                 None,
@@ -870,7 +870,7 @@ schema { query: Query }
 enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { a(n: [Int]): Int b: Int }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let query = |n: usize| {
             let defs: Vec<String> = (0..n).map(|i| format!("$v{i}:Int")).collect();
             let uses: Vec<String> = (0..n).map(|i| format!("$v{i}")).collect();
@@ -881,14 +881,15 @@ type Query @join__type(graph: A) { a(n: [Int]): Int b: Int }
             )
         };
         let plan = |n: usize| {
-            fast.program(
-                &input(&parse(&query(n)), &[], true),
-                None,
-                |_| usize::MAX,
-                None,
-            )
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+            planner
+                .program(
+                    &input(&parse(&query(n)), &[], true),
+                    None,
+                    |_| usize::MAX,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
         };
         assert!(plan(100).is_ok());
         let err = plan(32_767).expect_err("refused");
@@ -905,14 +906,14 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { a: Int b: Int c: C }
 type C @join__type(graph: A, key: "id") { id: ID! d: Int }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         for q in ["{ a ... @defer { b } }", "{ c { id ... @defer { d } } }"] {
             let parsed = parse(q);
-            let program = fast
+            let program = planner
                 .program(&input(&parsed, &[], false), None, |_| usize::MAX, None)
                 .unwrap();
             assert_eq!(program.requests.len(), 1, "{q}");
-            let plan = fast
+            let plan = planner
                 .exposed_plan(&input(&parsed, &[], false), &|_| usize::MAX, None)
                 .unwrap();
             let plan = serde_json::to_string(&plan).unwrap();
@@ -930,8 +931,8 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { product: Product }
 type Product @join__type(graph: A) { sku: String! label: String }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(
                 &input(&parse("{ product { sku label } }"), &[], false),
                 None,
@@ -940,7 +941,7 @@ type Product @join__type(graph: A) { sku: String! label: String }
             )
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"product":{"label":"A","sku":null}}}"#;
@@ -963,8 +964,8 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { user: User! }
 type User @join__type(graph: A) { id: ID list: [Int] secret: String! }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(
                 &input(&parse("{ user { id list secret } }"), &[], false),
                 None,
@@ -973,7 +974,7 @@ type User @join__type(graph: A) { id: ID list: [Int] secret: String! }
             )
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"user":{"id":"1","list":[1,2],"secret":"s"}}}"#;
@@ -1003,9 +1004,9 @@ type StructuredItem @join__type(graph: A) { data: Details }
 type Raw @join__type(graph: A) { other: String }
 type Details @join__type(graph: A) { name: String }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let query = "{ items { ... on RawItem { data { other } } ... on StructuredItem { data { name } } } }";
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(query), &[], false),
                 None,
@@ -1014,7 +1015,7 @@ type Details @join__type(graph: A) { name: String }
             )
             .unwrap();
         let run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let key = |k: &str| Seg::String(k.into());
         let path = vec![key("items"), Seg::Index(0), key("data"), key("name")];
         let mut error = GraphQLError::from("boom");
@@ -1042,8 +1043,8 @@ type Details @join__type(graph: A) { name: String }
         variables: &[u8],
         answer: impl Fn(&str) -> &'static str,
     ) -> (String, Vec<String>) {
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(
                 &input(&parse(query), &[], false),
                 None,
@@ -1051,8 +1052,11 @@ type Details @join__type(graph: A) { name: String }
                 None,
             )
             .unwrap();
-        let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), variables);
+        let mut run = crate::executor::execution::plan::OperationRun::new(
+            &program,
+            planner.schema(),
+            variables,
+        );
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -1246,10 +1250,10 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
         let sdl =
             std::fs::read_to_string("fixture/tests/mutation-stops-on-null.supergraph.graphql")
                 .unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let query =
             r#"mutation { create(name: "silent") { id isExpensive } double: multiply(by: 2) }"#;
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(query), &[], false),
                 None,
@@ -1258,8 +1262,11 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
             )
             .unwrap();
         let sent = |errors_before: bool| {
-            let mut run =
-                crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            let mut run = crate::executor::execution::plan::OperationRun::new(
+                &program,
+                planner.schema(),
+                b"{}",
+            );
             run.buffers.errors_before = errors_before;
             let (mut out, mut sent) = (Vec::new(), Vec::new());
             while !run.is_done() {
@@ -1295,19 +1302,19 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
         let sdl =
             std::fs::read_to_string("fixture/tests/mutation-stops-on-null.supergraph.graphql")
                 .unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let query = r#"mutation M($d: Boolean = false, $b: Boolean!) {
             create(name: "x") @include(if: $d) @skip(if: $b) { id }
             createMaybe(name: "y") { id ... @defer(if: $d) { isExpensive } }
             create(name: "x") { id }
         }"#;
-        let program = fast
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let sent = |variables: &'static [u8]| {
             let mut run = crate::executor::execution::plan::OperationRun::new(
                 &program,
-                fast.schema(),
+                planner.schema(),
                 variables,
             );
             let (mut out, mut sent) = (Vec::new(), Vec::new());
@@ -1356,7 +1363,7 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
         let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
         let state = read_supergraph_state(path);
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         // the variables after the defined ones: whether each is one the router works out
         let check = |query: &str, name: Option<&str>, expected: &[&str]| -> Vec<bool> {
             // hard-coded arguments become variables first, as in normalization
@@ -1380,7 +1387,9 @@ type Offer @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
                 name,
                 ..input(planned, &[], true)
             };
-            let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+            let program = planner
+                .program(&planning, None, |_| usize::MAX, None)
+                .unwrap();
             let (own, rest) = program.vars.split_at(expected.len());
             let ids: Vec<&str> = own.iter().map(|v| &*v.name).collect();
             assert_eq!(ids, expected, "{query}");
@@ -1468,7 +1477,7 @@ type Review @join__type(graph: B, key: "id") {
   body: String @join__field(graph: B)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         // whichever comes first, however it's spelled, or a sibling `... @defer` has it
         for query in [
             "{ me { id reviews { id } ... @defer { reviews { body } } } }",
@@ -1477,12 +1486,12 @@ type Review @join__type(graph: B, key: "id") {
             "{ me { id reviews: reviews { id } ... @defer { reviews { body } } } }",
             "{ me { id ... @defer { reviews { id } } ... @defer { reviews { body } } } }",
         ] {
-            shared_list_by_key(&fast, query);
+            shared_list_by_key(&planner, query);
         }
     }
 
-    fn shared_list_by_key(fast: &PlannerSchemas, query: &str) {
-        let program = fast
+    fn shared_list_by_key(planner: &PlannerSchemas, query: &str) {
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         // a block reading its sibling's list waits for that request too
@@ -1496,7 +1505,7 @@ type Review @join__type(graph: B, key: "id") {
             );
         }
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -1562,7 +1571,7 @@ type KA @join__type(graph: B) { tops: [Top] }
 type KB @join__type(graph: B) { tops: [Top] }
 type Val @join__type(graph: C) { x: String y: String }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let branch = "tops { val @include(if: $c) { x } ... @defer { val { y } } }";
         let query = format!(
             "query($c: Boolean!) {{ tops {{ kids {{ ... on KA {{ {branch} }} ... on KB {{ {branch} }} }} }} }}"
@@ -1570,7 +1579,9 @@ type Val @join__type(graph: C) { x: String y: String }
         let parsed = parse(&query);
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
-        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let program = planner
+            .program(&planning, None, |_| usize::MAX, None)
+            .unwrap();
         // each written `... @defer` is a block, and each waits for the request: else it's
         // sent before the data is in
         assert_eq!(program.blocks.len(), 2);
@@ -1583,7 +1594,7 @@ type Val @join__type(graph: C) { x: String y: String }
         }
         let mut run = crate::executor::execution::plan::OperationRun::new(
             &program,
-            fast.schema(),
+            planner.schema(),
             br#"{"c":false}"#,
         );
         let mut out = Vec::new();
@@ -1659,7 +1670,7 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
   z: String @join__field(graph: D)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let branch = |label: &str| {
             format!("tops {{ val @include(if: $c) {{ x }} ... @defer{label} {{ val {{ w {{ z }} }} }} }}")
         };
@@ -1671,10 +1682,12 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         let parsed = parse(&query);
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
-        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let program = planner
+            .program(&planning, None, |_| usize::MAX, None)
+            .unwrap();
         let mut run = crate::executor::execution::plan::OperationRun::new(
             &program,
-            fast.schema(),
+            planner.schema(),
             br#"{"c":false}"#,
         );
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
@@ -1738,13 +1751,13 @@ type W @join__type(graph: C, key: "id") @join__type(graph: D, key: "id") {
         reply: impl Fn(&str) -> String,
     ) -> (Vec<String>, Vec<String>) {
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let parsed = parse(query);
-        let program = fast
+        let program = planner
             .program(&input(&parsed, &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
         let (mut log, mut sent) = (Vec::new(), Vec::new());
@@ -1994,7 +2007,7 @@ type Query @join__type(graph: A) @join__type(graph: C) {
   cField(x: Int): String @join__field(graph: C)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         // and the same with the field in the primary part too
         for query in [
             "{ ... @defer { a0: node { cField(x: 7) } ... @defer { a0: node { cField(x: 7) } } } }",
@@ -2003,8 +2016,8 @@ type Query @join__type(graph: A) @join__type(graph: C) {
         let parsed = parse(query);
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
-        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
-        let mut run = crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+        let program = planner.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let mut run = crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Legacy, program.blocks.len(), vec![]);
         let (mut out, mut held, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -2068,16 +2081,18 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   name: String @join__field(graph: B)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let parsed = parse(
             "query($c: Boolean!) { users @skip(if: $c) { name } ... @defer { users { name } } ... @defer { users { name } } }",
         );
         let mut planning = input(&parsed, &[], true);
         planning.reuse = true;
-        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let program = planner
+            .program(&planning, None, |_| usize::MAX, None)
+            .unwrap();
         let mut run = crate::executor::execution::plan::OperationRun::new(
             &program,
-            fast.schema(),
+            planner.schema(),
             br#"{"c":true}"#,
         );
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
@@ -2141,13 +2156,13 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   score: Int @join__field(graph: B)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let query = "{ users { score } ... @defer { users { id } } }";
-        let program = fast
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         while !run.is_done() {
             out.clear();
@@ -2652,8 +2667,8 @@ type User implements Node @join__type(graph: A) @join__implements(graph: A, inte
     // a top-level key written with escapes is the key it says: its errors aren't lost
     #[test]
     fn escaped_top_level_errors_key() {
-        let fast = PlannerSchemas::new(NODES).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(NODES).unwrap();
+        let program = planner
             .program(
                 &input(&parse("{ state }"), &[], false),
                 None,
@@ -2662,7 +2677,7 @@ type User implements Node @join__type(graph: A) @join__implements(graph: A, inte
             )
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut out = Vec::new();
         run.prepare_ready_requests(&mut out);
         let body = r#"{"data":{"state":null},"err\u006frs":[{"message":"x"}]}"#;
@@ -2721,7 +2736,7 @@ type Query @join__type(graph: A) {{ grid: {}Int!{} }}
     // planning gives up at the deadline instead of finishing a plan nobody waits for
     #[test]
     fn planning_past_the_deadline_stops() {
-        let fast =
+        let planner =
             PlannerSchemas::new(include_str!("../../../../../bench/supergraph.graphql")).unwrap();
         let mut q = String::from("{ topProducts {");
         for i in 0..4000 {
@@ -2730,7 +2745,7 @@ type Query @join__type(graph: A) {{ grid: {}Int!{} }}
         q.push_str(" } }");
         let parsed = parse(&q);
         let past = Some(std::time::Instant::now());
-        let err = fast
+        let err = planner
             .program(&input(&parsed, &[], false), None, |_| usize::MAX, past)
             .err()
             .expect("timed out");
@@ -2739,7 +2754,7 @@ type Query @join__type(graph: A) {{ grid: {}Int!{} }}
             "{err:?}"
         );
         let later = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-        assert!(fast
+        assert!(planner
             .program(&input(&parsed, &[], false), None, |_| usize::MAX, later)
             .is_ok());
     }
@@ -2766,10 +2781,10 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let query = "query Shop { ps { items { price } } }";
         let config = OperationNameForwardConfig::all();
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(query), &[], false),
                 Some(("Shop", &config)),
@@ -2777,7 +2792,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 None,
             )
             .unwrap();
-        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        let mut run = OperationRun::new(&program, planner.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -2844,10 +2859,11 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn mutation_plan() {
         let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
-            fast.plan(query, &state, 0)
+            planner
+                .plan(query, &state, 0)
                 .unwrap()
                 .into_executable()
                 .to_string()
@@ -2866,9 +2882,9 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn run_if_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
-        let plan = fast
+        let plan = planner
             .plan(
                 "query($skip: Boolean!, $include: Boolean!) { me { name reviews { product { upc ... on Product @skip(if: $skip) @include(if: $include) { name } } } } }",
                 &state,
@@ -2882,9 +2898,9 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn products_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
-        let plan = fast
+        let plan = planner
             .plan(
                 "query($n: Int) { topProducts(first: $n) { upc name reviews { body author { name } } } }",
                 &state,
@@ -2901,10 +2917,11 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn literal_if_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
-            fast.plan(query, &state, 0)
+            planner
+                .plan(query, &state, 0)
                 .unwrap()
                 .into_executable()
                 .to_string()
@@ -2922,9 +2939,9 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn exposed_defer_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let show = |query| {
-            let plan = fast
+            let plan = planner
                 .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX, None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
@@ -2946,16 +2963,17 @@ enum join__Graph { A @join__graph(name: "a", url: "") }
 type Query @join__type(graph: A) { user: User }
 type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
 "#;
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let display = |query| {
-            fast.with_requests(
-                &input(&parse(query), &[], true),
-                &|_| usize::MAX,
-                None,
-                super::unfetchable,
-                |_, p, _| Ok(super::exposed::defer_layout(p).display),
-            )
-            .unwrap()
+            planner
+                .with_requests(
+                    &input(&parse(query), &[], true),
+                    &|_| usize::MAX,
+                    None,
+                    super::unfetchable,
+                    |_, p, _| Ok(super::exposed::defer_layout(p).display),
+                )
+                .unwrap()
         };
         let d = display("{ ... on Query { ... @defer { user { id } } } user { id } }");
         assert_eq!(d.primary.as_deref(), Some("{ user { id } }"));
@@ -2971,9 +2989,9 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
     fn exposed_plan_shapes() {
         let show = |path: &str, query: &str| {
             let sdl = std::fs::read_to_string(path).unwrap();
-            let fast = PlannerSchemas::new(&sdl).unwrap();
+            let planner = PlannerSchemas::new(&sdl).unwrap();
             let state = read_supergraph_state(path);
-            let plan = fast.plan(query, &state, 0).unwrap();
+            let plan = planner.plan(query, &state, 0).unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
         insta::assert_snapshot!(show(
@@ -2996,8 +3014,8 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
     fn exposed_fetch_kinds() {
         let show = |path: &str, query: &str| {
             let sdl = std::fs::read_to_string(path).unwrap();
-            let fast = PlannerSchemas::new(&sdl).unwrap();
-            let plan = fast
+            let planner = PlannerSchemas::new(&sdl).unwrap();
+            let plan = planner
                 .exposed_plan(&input(&parse(query), &[], true), &|_| usize::MAX, None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
@@ -3026,12 +3044,12 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
     fn flat_defer_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let deferred =
             "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";
-        let flat = fast.plan_with(deferred, &state, 0, true).unwrap();
-        let plain = fast
+        let flat = planner.plan_with(deferred, &state, 0, true).unwrap();
+        let plain = planner
             .plan(
                 "{ topProducts { upc name reviews { body author { name } } } }",
                 &state,
@@ -3050,13 +3068,15 @@ type User @join__type(graph: A, key: "id") { id: ID! name: String friend: User }
         reuse: bool,
         answer: impl Fn(&str) -> &'static str,
     ) -> (String, Vec<String>) {
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let parsed = parse(query);
         let mut planning = input(&parsed, &[], false);
         planning.reuse = reuse;
-        let program = fast.program(&planning, None, |_| usize::MAX, None).unwrap();
+        let program = planner
+            .program(&planning, None, |_| usize::MAX, None)
+            .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
@@ -3241,12 +3261,12 @@ type Review @join__type(graph: B, key: "id") {
   body: String @join__field(graph: B)
 }
 "#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         for query in [
             "{ me { id reviews(first: 2, offset: 0) { id } ... @defer { reviews(offset: 0 first: 2) { body } } } }",
             "{ me { id ... @defer { reviews(first: 2, offset: 0) { id } } ... @defer { reviews(offset:0,first:2) { body } } } }",
         ] {
-            shared_list_by_key(&fast, query);
+            shared_list_by_key(&planner, query);
         }
     }
 
@@ -3458,8 +3478,8 @@ type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             label(n:1) @include(if:true) @audit @skip(if:false)
             label(n:1)
         } }";
-        let fast = PlannerSchemas::new(&sdl).unwrap();
-        let op = super::op::parse(q, fast.schema()).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
+        let op = super::op::parse(q, planner.schema()).unwrap();
         let ids: Vec<_> = op.fields.iter().map(|f| f.field_signature).collect();
         assert_eq!(ids[0], ids[1]);
         assert_ne!(ids[1], ids[2]);
@@ -3527,9 +3547,9 @@ type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 
     /// The request texts the planner prints for `query`, deferred blocks too
     fn request_texts(sdl: &str, query: &str) -> Vec<String> {
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let op = super::op::parse(query, fast.schema()).unwrap();
-        let p = super::plan::plan(fast.schema(), &op);
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let op = super::op::parse(query, planner.schema()).unwrap();
+        let p = super::plan::plan(planner.schema(), &op);
         super::print::requests(&p)
             .into_iter()
             .map(|r| r.text)
@@ -4103,7 +4123,7 @@ type Query @join__type(graph: A) { marker: String price: Int }
     // before it has the same selection
     #[test]
     fn masked_field_under_a_second_alias_with_the_same_selection_stays_out() {
-        let fast = PlannerSchemas::new(DEFER_LISTS).unwrap();
+        let planner = PlannerSchemas::new(DEFER_LISTS).unwrap();
         let query =
             "query($show: Boolean!) { a: me @include(if: $show) { id name } b: me { id name } }";
         let doc = super::super::planner::doc::parse(query).unwrap();
@@ -4115,7 +4135,7 @@ type Query @join__type(graph: A) { marker: String price: Int }
             })
             .collect();
         assert_eq!(rejected.len(), 1);
-        let texts = fast
+        let texts = planner
             .with_requests(
                 &input(&parse(query), &rejected, false),
                 &|_| usize::MAX,
@@ -4138,12 +4158,15 @@ type Query @join__type(graph: A) { marker: String price: Int }
         variables: &[u8],
         answer: impl Fn(&str) -> &'static str,
     ) -> (String, Vec<String>) {
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
-        let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), variables);
+        let mut run = crate::executor::execution::plan::OperationRun::new(
+            &program,
+            planner.schema(),
+            variables,
+        );
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut out, mut sent) = (Vec::new(), Vec::new());
@@ -4180,17 +4203,17 @@ type Query @join__type(graph: A) { marker: String price: Int }
     /// Every payload for `query`, the requests answered in order except the `slow`th one, which
     /// comes last. `None` when there are fewer requests.
     fn deferred_with_a_slow_request(
-        fast: &PlannerSchemas,
+        planner: &PlannerSchemas,
         query: &str,
         slow: usize,
         reply: &'static str,
     ) -> Option<String> {
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
-        let program = fast
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut ready, mut payloads) = (Vec::new(), Vec::new());
         let (mut sent, mut held) = (0, None);
@@ -4252,7 +4275,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     /// request was planned for.
     #[test]
     fn a_part_waits_for_every_request_that_writes_its_fields() {
-        let fast = PlannerSchemas::new(REVIEW_SDL).unwrap();
+        let planner = PlannerSchemas::new(REVIEW_SDL).unwrap();
         // the same for every request, each reads what it asked for
         let reply = r#"{"data":{"review":{"__typename":"Review","id":"r","owner":{"__typename":"Owner","id":"o"}},"_entities":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}],"_e0":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}],"_e1":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}]}}"#;
         for query in [
@@ -4272,7 +4295,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
             "{ review { id ... @defer { rank } ... @defer { id rank } } }",
         ] {
             let mut slow = 0;
-            while let Some(all) = deferred_with_a_slow_request(&fast, query, slow, reply) {
+            while let Some(all) = deferred_with_a_slow_request(&planner, query, slow, reply) {
                 assert!(!all.contains("null"), "{query}, request {slow} last: {all}");
                 assert!(all.ends_with(r#""hasNext":false}"#), "{query}: {all}");
                 slow += 1;
@@ -4292,7 +4315,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
             field,
             &format!("  review: Review @join__field(graph: A)\n{field}"),
         );
-        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let planner = PlannerSchemas::new(&sdl).unwrap();
         let steps = |levels: usize| {
             let mut query =
                 "{ review { id ... @defer { ...F0 } ... @defer { id ...F0 } } }".to_string();
@@ -4304,7 +4327,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
             }
             query += &format!(" fragment F{levels} on Review {{ stars owner {{ name }} }}");
             let doc = parse(&query);
-            let program = fast
+            let program = planner
                 .program(&input(&doc, &[], true), None, |_| usize::MAX, None)
                 .unwrap();
             let entries = program.layouts.iter().map(|l| l.entries.len());
@@ -4323,7 +4346,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         let reply = r#"{"data":{"review":{"__typename":"Review","id":"r","owner":{"__typename":"Owner","id":"o"}},"_entities":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}],"_e0":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}],"_e1":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann"}]}}"#;
         let deferred = || {
             let doc = parse(query);
-            let program = fast.program(&input(&doc, &[], true), None, |_| usize::MAX, None);
+            let program = planner.program(&input(&doc, &[], true), None, |_| usize::MAX, None);
             program.unwrap().deferred_requests.len()
         };
         assert!(deferred() > 0);
@@ -4332,7 +4355,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
             STEPS.set((max, 0));
             assert_eq!(deferred(), 0, "at most {max} steps");
         }
-        let all = deferred_with_a_slow_request(&fast, query, 0, reply).unwrap();
+        let all = deferred_with_a_slow_request(&planner, query, 0, reply).unwrap();
         STEPS.set((limit, 0));
         assert!(!all.contains("null"), "{all}");
         for value in ["\"stars\":5", "\"rank\":3", "\"name\":\"Ann\""] {
@@ -4344,12 +4367,12 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     /// field. `@defer(if:)` plans that field under one of two opposite conditions.
     #[test]
     fn a_part_with_its_own_request_doesnt_wait_for_another() {
-        let fast = PlannerSchemas::new(REVIEW_SDL).unwrap();
+        let planner = PlannerSchemas::new(REVIEW_SDL).unwrap();
         for query in [
             "query($d: Boolean) { review { ... @defer { stars } ... @defer { owner { name } } ... @defer(if: $d) { stars } } }",
             "query($d: Boolean!) { review { id ... @defer(if: $d) { stars } } ... @defer { review { id ... @defer(if: $d) { stars } } } }",
         ] {
-            let program = fast
+            let program = planner
                 .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
                 .unwrap();
             let mut requests: Vec<u32> = program
@@ -4402,12 +4425,12 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     ) -> (String, Vec<(bool, Vec<String>)>) {
         use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
         use crate::executor::response::graphql_error::GraphQLError;
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), initial);
         parts.record = Some(&record);
         // Give each pass a different status so we can see which set the head.
@@ -4471,7 +4494,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     #[test]
     fn deferred_ready_siblings_share_one_update() {
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
-        let fast = PlannerSchemas::new(r#"
+        let planner = PlannerSchemas::new(r#"
           schema { query: Query }
           enum join__Graph { A @join__graph(name:"a", url:"") B @join__graph(name:"b", url:"") C @join__graph(name:"c", url:"") }
           type Query @join__type(graph:A) @join__type(graph:B) @join__type(graph:C) {
@@ -4479,11 +4502,11 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
           }
         "#).unwrap();
         let q = parse("{ slow ... @defer { a } ... @defer { b } }");
-        let program = fast
+        let program = planner
             .program(&input(&q, &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let mut requests = vec![];
         run.prepare_ready_requests(&mut requests);
@@ -4577,7 +4600,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
     #[test]
     fn deferred_enum_errors_check_linear_number_of_paths() {
         use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat, MATCHES};
-        let fast = PlannerSchemas::new(
+        let planner = PlannerSchemas::new(
             r#"
           schema { query: Query }
           enum join__Graph { A @join__graph(name:"a", url:"") }
@@ -4587,7 +4610,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         "#,
         )
         .unwrap();
-        let program = fast
+        let program = planner
             .program(
                 &input(&parse(USERS_DEFER), &[], true),
                 None,
@@ -4596,7 +4619,7 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
             )
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let mut requests = vec![];
         run.prepare_ready_requests(&mut requests);
         assert_eq!(requests.len(), 1);
@@ -4790,8 +4813,8 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
         } else {
             ME_AND_NAME.into()
         };
-        let fast = PlannerSchemas::new(&sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(&sdl).unwrap();
+        let program = planner
             .program(
                 &input(&parse(USERS_DEFER), &[], true),
                 None,
@@ -4799,8 +4822,9 @@ type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @jo
                 None,
             )
             .unwrap();
-        let make_run =
-            || crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+        let make_run = || {
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}")
+        };
         let mut run = make_run();
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let mut out = vec![];
@@ -5200,12 +5224,12 @@ type Profile @join__type(graph: A) @join__type(graph: B) {
     ) -> DeferredRun {
         use crate::executor::execution::error_masking::ErrorMaskingRuntime;
         use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planner
             .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         let format = match options.legacy {
             true => IncrementalFormat::Legacy,
             false => IncrementalFormat::Spec,
@@ -6493,11 +6517,11 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 
     /// `request_texts` with `experimental_abstract_type_folding` on or off
     fn request_texts_folded(sdl: &str, query: &str, fold: bool) -> Vec<String> {
-        let fast = PlannerSchemas::new(sdl)
+        let planner = PlannerSchemas::new(sdl)
             .unwrap()
             .with_abstract_type_folding(fold);
-        let op = super::op::parse(query, fast.schema()).unwrap();
-        let p = super::plan::plan(fast.schema(), &op);
+        let op = super::op::parse(query, planner.schema()).unwrap();
+        let p = super::plan::plan(planner.schema(), &op);
         super::print::requests(&p)
             .into_iter()
             .map(|r| r.text)
@@ -6933,12 +6957,12 @@ type Review @join__type(graph: B, key: "id") {
 }
 "#;
         let q = r#"{ node { ... on User { profile { v: f(a: 1) } } ... on Admin { profile { v: f(a: 2) } } } me { id ... @defer { reviews { id body } } ... @defer(label: "reader") { reviews { id } } } }"#;
-        let fast = PlannerSchemas::new(SDL).unwrap();
-        let program = fast
+        let planner = PlannerSchemas::new(SDL).unwrap();
+        let program = planner
             .program(&input(&parse(q), &[], true), None, |_| usize::MAX, None)
             .unwrap();
         let mut run =
-            crate::executor::execution::plan::OperationRun::new(&program, fast.schema(), b"{}");
+            crate::executor::execution::plan::OperationRun::new(&program, planner.schema(), b"{}");
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let (mut payloads, mut held, mut out) = (Vec::new(), Vec::new(), Vec::new());

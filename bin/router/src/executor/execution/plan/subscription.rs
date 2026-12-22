@@ -121,7 +121,7 @@ where
             }
             FailedExecutionResult { errors: vec![error] }.serialize()
         };
-        let fast = &sub.inputs.supergraph.snapshot.schemas().fast_planner;
+        let planner = &sub.inputs.supergraph.snapshot.schemas().planner;
         let recorder = sub
             .inputs
             .shared_state
@@ -188,7 +188,7 @@ where
             let client_request = owned_request.view();
             let executed = run_query_plan(
                 &sub.inputs.program,
-                fast,
+                planner,
                 &sub.inputs.variable_payload,
                 &sub.inputs.supergraph,
                 &sub.inputs.shared_state,

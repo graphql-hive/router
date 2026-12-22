@@ -297,11 +297,13 @@ async fn run_plan(
     // Plugins don't see subscriptions yet. A subscription whose request doesn't run (its root
     // field is skipped) has nothing to subscribe to, so it's answered once, like a query.
     if planned.operation_kind == OperationKind::Subscription {
-        let fast = &supergraph.snapshot.schemas().fast_planner;
+        let planner = &supergraph.snapshot.schemas().planner;
         planned.variable_payload = Arc::new(planned.variable_payload.with_json());
-        if let Some(request) =
-            subscription_request(&planned.program, fast.schema(), &planned.variable_payload)
-        {
+        if let Some(request) = subscription_request(
+            &planned.program,
+            planner.schema(),
+            &planned.variable_payload,
+        ) {
             let inputs = run_inputs(supergraph, app_state, planned, span, request_extensions);
             return run_subscription(supergraph, planned, inputs, request, sink).await;
         }
@@ -431,7 +433,7 @@ async fn run_single(
     span: &GraphQLOperationSpan,
     sink: &ResponseHeaderSink,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
-    let fast = &supergraph.snapshot.schemas().fast_planner;
+    let planner = &supergraph.snapshot.schemas().planner;
     let mut rejected_errors = planned
         .rejected
         .as_mut()
@@ -465,7 +467,7 @@ async fn run_single(
     let query_plan = planned.exposed_plan.as_ref().map(|p| &p.json[..]);
     let mut executed = run_query_plan(
         &planned.program,
-        fast,
+        planner,
         &planned.variable_payload,
         supergraph,
         app_state,

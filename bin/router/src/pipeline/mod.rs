@@ -1019,7 +1019,7 @@ fn expose_plan(
     planning: &PlanningInput<'_>,
     program: &crate::executor::program::ExecutionProgram,
 ) -> Result<ExposedPlan, PipelineError> {
-    let fast = &supergraph.snapshot.schemas().fast_planner;
+    let planner = &supergraph.snapshot.schemas().planner;
     let options = &supergraph.snapshot.options.query_planner;
     let timeout = CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
     // An operation with nothing to plan isn't timed, see `planning_timed_out`.
@@ -1028,7 +1028,7 @@ fn expose_plan(
     } else {
         timeout.deadline()
     };
-    let plan = fast.exposed_plan(
+    let plan = planner.exposed_plan(
         planning,
         &|sg| options.max_aliases_per_request(sg),
         deadline,

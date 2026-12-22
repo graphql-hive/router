@@ -6,7 +6,7 @@ use std::time::Duration;
 
 /// The planner and the supergraph it plans over
 struct Planner {
-    fast: PlannerSchemas<'static>,
+    schemas: PlannerSchemas<'static>,
     supergraph: SupergraphState<'static>,
 }
 
@@ -18,7 +18,7 @@ impl Planner {
             .leak();
         Self {
             supergraph: SupergraphState::new(&hive_router::sdl::parse(sdl).unwrap()),
-            fast: PlannerSchemas::new(sdl).expect("failed to create planner"),
+            schemas: PlannerSchemas::new(sdl).expect("failed to create planner"),
         }
     }
 }
@@ -26,7 +26,7 @@ impl Planner {
 fn bench_query_plan(c: &mut Criterion, name: &str, planner: &Planner, query: &str) {
     let mut benchmark = |b: &mut Bencher<'_, WallTime>| {
         b.iter(|| {
-            let query_plan = black_box(&planner.fast)
+            let query_plan = black_box(&planner.schemas)
                 .plan(black_box(query), &planner.supergraph, 0)
                 .unwrap();
             black_box(query_plan);
@@ -106,7 +106,10 @@ fn cache_preparation(c: &mut Criterion) {
     ] {
         let planner = Planner::new(schema_path);
         let query = std::fs::read_to_string(operation_path).unwrap();
-        let plan = planner.fast.plan(&query, &planner.supergraph, 0).unwrap();
+        let plan = planner
+            .schemas
+            .plan(&query, &planner.supergraph, 0)
+            .unwrap();
         // Planning and cloning are setup. Only consuming the plan is measured.
         group.bench_function(name, |b| {
             b.iter_batched(
@@ -196,7 +199,7 @@ fn request_path(c: &mut Criterion) {
         group.bench_function(format!("{name}/print"), |b| {
             b.iter(|| black_box(print::requests(black_box(&p))))
         });
-        let fast = PlannerSchemas::new(sdl).expect("failed to create planner");
+        let planner = PlannerSchemas::new(sdl).expect("failed to create planner");
         group.bench_function(format!("{name}/program"), |b| {
             b.iter(|| {
                 let parsed = Parsed::new(query.as_str().into()).unwrap();
@@ -208,7 +211,7 @@ fn request_path(c: &mut Criterion) {
                     reuse: false,
                     defer: false,
                 };
-                black_box(fast.program(&input, None, |_| usize::MAX, None).unwrap())
+                black_box(planner.program(&input, None, |_| usize::MAX, None).unwrap())
             })
         });
     }

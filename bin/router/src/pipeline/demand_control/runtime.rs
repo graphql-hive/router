@@ -536,7 +536,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
             closes(28)
         );
         let parsed = Parsed::new(query.into()).unwrap();
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let input = PlanningInput {
             parsed: &parsed,
             name: None,
@@ -545,7 +545,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
             reuse: false,
             defer: false,
         };
-        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let program = planner.program(&input, None, |_| usize::MAX, None).unwrap();
         let state = SupergraphState::new(&crate::sdl::parse(SDL).unwrap());
         let config: DemandControlConfig = sonic_rs::from_str(
             r#"{"enabled":true,"operation_cost":{"max":10,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
@@ -565,7 +565,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
     #[test]
     fn unreadable_request_is_priced_out_of_reach() {
         let parsed = Parsed::new("{ amount }".into()).unwrap();
-        let fast = PlannerSchemas::new(SDL).unwrap();
+        let planner = PlannerSchemas::new(SDL).unwrap();
         let input = PlanningInput {
             parsed: &parsed,
             name: None,
@@ -590,7 +590,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
             br#"{"query":"fragment F on Query { amount }","variables":{"#,
         ];
         for body in bodies {
-            let mut program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+            let mut program = planner.program(&input, None, |_| usize::MAX, None).unwrap();
             let requests = &mut Arc::get_mut(&mut program).unwrap().requests;
             assert_eq!(requests.len(), 1);
             requests[0].body_prefix = body.into();
@@ -609,7 +609,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
     /// The estimated cost of `query` on `sdl` for each of `variables`
     fn estimates(sdl: &str, query: &str, variables: &[String]) -> Vec<u64> {
         let parsed = Parsed::new(query.to_string().into()).unwrap();
-        let fast = PlannerSchemas::new(sdl).unwrap();
+        let planner = PlannerSchemas::new(sdl).unwrap();
         let input = PlanningInput {
             parsed: &parsed,
             name: None,
@@ -618,7 +618,7 @@ type Node @join__type(graph: A) { id: ID next: Node }
             reuse: false,
             defer: false,
         };
-        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let program = planner.program(&input, None, |_| usize::MAX, None).unwrap();
         let state = SupergraphState::new(&crate::sdl::parse(sdl).unwrap());
         let config: DemandControlConfig = sonic_rs::from_str(
             r#"{"enabled":true,"operation_cost":{"max":1000,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,
@@ -727,7 +727,7 @@ type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn subgraph_actual_cost_reads_router_variables() {
         let query = "mutation($a: Boolean!) { touch @include(if: $a) { posts { title } score } bump touch { posts { id } score } }";
         let parsed = Parsed::new(query.to_string().into()).unwrap();
-        let fast = PlannerSchemas::new(COST_SDL).unwrap();
+        let planner = PlannerSchemas::new(COST_SDL).unwrap();
         let input = PlanningInput {
             parsed: &parsed,
             name: None,
@@ -736,7 +736,7 @@ type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             reuse: false,
             defer: false,
         };
-        let program = fast.program(&input, None, |_| usize::MAX, None).unwrap();
+        let program = planner.program(&input, None, |_| usize::MAX, None).unwrap();
         let state = SupergraphState::new(&crate::sdl::parse(COST_SDL).unwrap());
         let config: DemandControlConfig = sonic_rs::from_str(
             r#"{"enabled":true,"actual_cost_mode":"by_subgraph","operation_cost":{"max":1000,"mode":"enforce"},"subgraphs_budget":{"mode":"enforce"}}"#,

@@ -562,7 +562,7 @@ mod tests {
     }
 
     fn planned(
-        fast: &PlannerSchemas,
+        planner: &PlannerSchemas,
         query: &str,
         defer: bool,
     ) -> std::sync::Arc<crate::executor::program::ExecutionProgram> {
@@ -574,7 +574,7 @@ mod tests {
             reuse: false,
             defer,
         };
-        fast.program(&input, None, |_| usize::MAX, None).unwrap()
+        planner.program(&input, None, |_| usize::MAX, None).unwrap()
     }
 
     fn answer_all(run: &mut OperationRun, answer: &'static str) {
@@ -591,9 +591,9 @@ mod tests {
 
     /// The response for `query` when the subgraph answers `answer`
     fn respond(sdl: &str, query: &str, answer: &'static str) -> String {
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = planned(&fast, query, false);
-        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planned(&planner, query, false);
+        let mut run = OperationRun::new(&program, planner.schema(), b"{}");
         answer_all(&mut run, answer);
         String::from_utf8(run.finish().0).unwrap()
     }
@@ -642,9 +642,9 @@ type Box @join__type(graph: A) { size: Int name: String! tags: [[String!]] }
         answer: impl Fn(&[u8]) -> Option<&'static str>,
     ) -> Vec<String> {
         use crate::executor::projection::defer::{Incremental, IncrementalFormat};
-        let fast = PlannerSchemas::new(sdl).unwrap();
-        let program = planned(&fast, query, true);
-        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let program = planned(&planner, query, true);
+        let mut run = OperationRun::new(&program, planner.schema(), b"{}");
         let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
         let mut out = Vec::new();
         while !run.is_done() {

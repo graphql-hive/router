@@ -89,10 +89,10 @@ pub fn build_query_plan_from_sdl(
     override_context: PlannerOverrideContext,
     options: QueryPlannerOptions,
 ) -> Result<QueryPlan, Box<dyn Error>> {
-    let fast = PlannerSchemas::new(supergraph_sdl)?
+    let planner = PlannerSchemas::new(supergraph_sdl)?
         .with_abstract_type_folding(options.experimental_abstract_type_folding);
-    let labels = fast.active_label_mask(&override_context.0);
-    Ok(QueryPlan(fast.render(&query.to_string(), labels)?))
+    let labels = planner.active_label_mask(&override_context.0);
+    Ok(QueryPlan(planner.render(&query.to_string(), labels)?))
 }
 
 pub fn build_query_plan_with_defaults(
