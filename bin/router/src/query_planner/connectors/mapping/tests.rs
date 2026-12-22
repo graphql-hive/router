@@ -1,6 +1,8 @@
 use super::*;
 use hive_federation_composition::connectors::ConnectVersion::*;
-use serde_json::json;
+use serde_json::{json, Value};
+
+use super::test_values::{input, variables, ApplyToTestValue};
 
 #[test]
 fn pruning_preserves_projected_values() {
@@ -26,9 +28,9 @@ fn pruning_preserves_projected_values() {
         }
     }
 
-    let vars = Variables::from([
-        ("args".into(), json!({"label": "requested"})),
-        ("this".into(), json!({"id": "parent"})),
+    let vars = variables([
+        ("args", json!({"label": "requested"})),
+        ("this", json!({"id": "parent"})),
     ]);
     let row = json!({"sku": 1, "title": "fern", "kind": "Plant", "extra": 2});
     let rows = json!([row, {"kind": "Pot", "sku": 2}, null, 3]);
@@ -53,7 +55,7 @@ fn pruning_preserves_projected_values() {
         let pruned = full.prune(&fields);
         for input in [json!({"rows": rows, "nested": row, "sku": 7, "extra": 2}), rows.clone(), Value::Null] {
             let apply = |mapping: &Selection| {
-                mapping.apply(&input, &vars, &mut 0).unwrap().map(|mut value| {
+                mapping.apply_to(&input, &vars, &mut 0).unwrap().map(|mut value| {
                     project(&mut value, &fields);
                     value
                 })
@@ -93,7 +95,7 @@ fn large_lists_are_charged_once_even_inside_an_object() {
         let mut problems = 0;
         let value = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &Variables::default(), &mut problems)
+            .apply_to(&input, &variables([]), &mut problems)
             .unwrap();
         assert_eq!(problems, 0);
         assert!(value.as_ref() == Some(expected), "{text}");
@@ -102,8 +104,9 @@ fn large_lists_are_charged_once_even_inside_an_object() {
 
 #[test]
 fn template_expressions_cannot_hide_excessive_depth_as_missing_values() {
-    let nested = (0..129).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
-    let vars = Variables::from([("args".into(), nested)]);
+    let nested = (0..129).fold(sonic_rs::Value::new_null(), |inner, _| vec![inner].into());
+    let mut vars = variables([]);
+    vars.insert("args", At::Doc(Box::leak(Box::new(nested))));
     let template = StringTemplate::parse("/items/{$args.id}", V0_4).unwrap();
     let error = template
         .render(&vars, TemplateMode::Url, &mut 0)
@@ -113,7 +116,7 @@ fn template_expressions_cannot_hide_excessive_depth_as_missing_values() {
 
 #[test]
 fn repeated_input_copies_and_string_builders_are_bounded() {
-    let input = json!({"rows": vec![0; 1024], "text": "x".repeat(65536)});
+    let input = json!({"rows": vec![0; 1025], "text": "x".repeat(65536)});
     for text in [
         "$.rows->map($)",
         "$.rows->joinNotNull($.text)",
@@ -121,11 +124,48 @@ fn repeated_input_copies_and_string_builders_are_bounded() {
     ] {
         let selection = Selection::parse(text, V0_4).unwrap();
         assert!(
-            selection
-                .apply(&input, &Variables::default(), &mut 0)
-                .is_err(),
+            selection.apply_to(&input, &variables([]), &mut 0).is_err(),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn reading_a_list_for_every_row_is_not_charged_as_a_copy() {
+    let ids: Vec<_> = (0..1500).collect();
+    let input = json!({"ids": ids, "last": [1499]});
+    for text in [
+        "$.ids->filter(@->in($.ids))->size",
+        "$.ids->filter(@->as($id)->echo($.ids->contains($id)))->size",
+        "$.ids->map($(@)->as($id)->echo($.ids->find(@->eq($id))))->size",
+        "$.ids->map($.ids->as($all)->echo($all->last))->size",
+    ] {
+        let mut problems = 0;
+        let value =
+            Selection::parse(text, V0_4)
+                .unwrap()
+                .apply_to(&input, &variables([]), &mut problems);
+        assert_eq!((value, problems), (Ok(Some(json!(1500))), 0), "{text}");
+    }
+}
+
+#[test]
+fn work_that_copies_nothing_is_bounded() {
+    let ids: Vec<_> = (0..20_000).collect();
+    let input = json!({"ids": ids, "text": "x".repeat(1 << 20), "rows": vec![ids; 2]});
+    for text in [
+        "$.ids->filter($.ids->contains(-1))",
+        "$.ids->filter(@->eq(-1)->or(@->in($.ids->slice(1))))",
+        "$.ids->filter($.ids->find(@->eq(-1)) ?? false)",
+        "$.ids->filter($.ids->filter(@->eq(-1))->size->eq(1))",
+        "$.ids->filter($.rows->first->eq($.rows->last))",
+        "$.ids->filter($.text->size->eq(0))",
+        "$.ids->filter($.text->trim->eq(''))",
+        "$.ids->filter($.text->jsonParse ?? false)",
+    ] {
+        let selection = Selection::parse(text, V0_4).unwrap();
+        let result = selection.apply_to(&input, &variables([]), &mut 0);
+        assert!(result.is_err(), "{text}");
     }
 }
 
@@ -140,7 +180,7 @@ fn repeated_local_copies_are_bounded() {
     assert_eq!(selection.output_shape(), OutputShape::Unknown);
     let mut problems = 0;
     assert_eq!(
-        selection.apply(&Value::Null, &Variables::default(), &mut problems),
+        selection.apply_to(&Value::Null, &variables([]), &mut problems),
         Err("Connector mapping evaluation limit exceeded")
     );
     assert!(problems > 0);
@@ -164,7 +204,7 @@ fn flat_paths_and_derived_shapes_are_bounded() {
     let selection = Selection::parse(&text, V0_4).unwrap();
     assert_eq!(selection.output_shape(), OutputShape::Unknown);
     assert!(selection
-        .apply(&Value::Null, &Variables::default(), &mut 0)
+        .apply_to(&Value::Null, &variables([]), &mut 0)
         .is_err());
 }
 
@@ -284,7 +324,7 @@ fn selection_values() {
         let mut count = 0;
         let value = Selection::parse(text, version)
             .unwrap()
-            .apply(&input, &Variables::default(), &mut count)
+            .apply_to(&input, &variables([]), &mut count)
             .unwrap();
         assert_eq!(value, Some(output), "{text}");
         assert_eq!(count, problems, "{text}");
@@ -296,9 +336,9 @@ fn unknown_arrow_method_only_fails_the_evaluated_path() {
     let mut problems = 0;
     let value = Selection::parse("name id: data.first->id", V0_3)
         .unwrap()
-        .apply(
+        .apply_to(
             &json!({"name": "fern", "data": {"first": {"id": "one"}}}),
-            &Variables::default(),
+            &variables([]),
             &mut problems,
         )
         .unwrap();
@@ -309,7 +349,7 @@ fn unknown_arrow_method_only_fails_the_evaluated_path() {
 #[test]
 fn public_method_examples() {
     let input = json!({"markup": "<a>", "codec": "json", "count": 2, "items": [{"name": "one", "ok": false}, {"name": "two", "ok": true}]});
-    let vars = Variables::from([("args".into(), json!({"unit": "m"}))]);
+    let vars = variables([("args", json!({"unit": "m"}))]);
     for (text, expected) in [
         (
             "$.items->map({value: @.name count: $.count unit: $args.unit})",
@@ -381,7 +421,7 @@ fn public_method_examples() {
         let mut problems = 0;
         let actual = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &vars, &mut problems)
+            .apply_to(&input, &vars, &mut problems)
             .unwrap();
         assert_eq!(problems, 0, "{text}");
         assert_eq!(actual, Some(expected), "{text}");
@@ -409,7 +449,7 @@ fn parse_int_saturates_numbers_but_not_strings() {
     ] {
         let mut problems = 0;
         let value = selection
-            .apply(&input, &Variables::default(), &mut problems)
+            .apply_to(&input, &variables([]), &mut problems)
             .unwrap();
         assert_eq!(value, expected.map(Value::from), "{input}");
         assert_eq!(problems, usize::from(expected.is_none()), "{input}");
@@ -418,17 +458,17 @@ fn parse_int_saturates_numbers_but_not_strings() {
 
 #[test]
 fn overlays_inherit_variables_without_changing_sibling_calls() {
-    let base = Variables::from([
-        ("context".into(), json!({"currency": "EUR"})),
-        ("args".into(), json!({"id": 1})),
+    let base = variables([
+        ("context", json!({"currency": "EUR"})),
+        ("args", json!({"id": 1})),
     ]);
     let args = json!({"id": 2});
-    let mut call = base.overlay();
-    call.insert_borrowed("args".into(), &args);
+    let mut call = base.overlay(base.documents);
+    call.insert("args", input(&args));
     let selection = Selection::parse("id: $args.id currency: $context.currency", V0_4).unwrap();
-    for (vars, id) in [(call, 2), (base.overlay(), 1)] {
+    for (vars, id) in [(call, 2), (base.overlay(base.documents), 1)] {
         assert_eq!(
-            selection.apply(&Value::Null, &vars, &mut 0).unwrap(),
+            selection.apply_to(&Value::Null, &vars, &mut 0).unwrap(),
             Some(json!({"id": id, "currency": "EUR"}))
         );
     }
@@ -441,12 +481,14 @@ fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
         V0_4,
     )
     .unwrap();
-    let vars = Variables::from([
-        ("args".into(), json!({"id": 7})),
-        ("this".into(), json!({"product": {"sku": "fern"}})),
+    let vars = variables([
+        ("args", json!({"id": 7})),
+        ("this", json!({"product": {"sku": "fern"}})),
     ]);
     let mut problems = 0;
-    let output = selection.apply(&Value::Null, &vars, &mut problems).unwrap();
+    let output = selection
+        .apply_to(&Value::Null, &vars, &mut problems)
+        .unwrap();
     assert_eq!(problems, 0);
     assert_eq!(
         output,
@@ -486,7 +528,7 @@ fn method_problems_do_not_replace_successful_results() {
     let value = Selection::parse(
         "out: $(null->withError({message: 'not available' extensions: {code: 'MISSING'}}) ?? label->withWarning({fallback: @}))",
         V0_4,
-    ).unwrap().apply(&input, &Variables::default(), &mut problems).unwrap();
+    ).unwrap().apply_to(&input, &variables([]), &mut problems).unwrap();
     assert_eq!(value, Some(json!({"out": "plant"})));
     assert_eq!(problems, 1);
 }
@@ -581,7 +623,7 @@ fn public_method_failures() {
         let mut problems = 0;
         let value = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&Value::Null, &Variables::default(), &mut problems)
+            .apply_to(&Value::Null, &variables([]), &mut problems)
             .unwrap();
         assert_eq!(value, expected, "{text}");
         assert_eq!(problems, count, "{text}");
@@ -590,8 +632,8 @@ fn public_method_failures() {
 
 #[test]
 fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
-    let vars = Variables::from([(
-        "args".into(),
+    let vars = variables([(
+        "args",
         json!({"slug": "a/b?x=é%20", "parts": ["A", "B"], "empty": null}),
     )]);
     let template = StringTemplate::parse(
@@ -638,7 +680,7 @@ fn template_braces_inside_strings_are_literal() {
         let template = StringTemplate::parse(source, V0_4).unwrap();
         let mut problems = 0;
         let value = template
-            .render(&Variables::default(), TemplateMode::Url, &mut problems)
+            .render(&variables([]), TemplateMode::Url, &mut problems)
             .unwrap();
         assert_eq!(value, expected, "{source}");
         assert_eq!(problems, 0, "{source}");
@@ -659,7 +701,7 @@ fn camel_case_key_collisions_have_unknown_shape() {
     let mut problems = 0;
     assert_eq!(
         selection
-            .apply(&Value::Null, &Variables::default(), &mut problems)
+            .apply_to(&Value::Null, &variables([]), &mut problems)
             .unwrap(),
         Some(json!({"fooBar": {"id": 1}}))
     );
@@ -668,10 +710,10 @@ fn camel_case_key_collisions_have_unknown_shape() {
 
 #[test]
 fn caller_supplies_all_external_namespaces() {
-    let variables = Variables::from([
-        ("args".into(), json!({"id": 42})),
-        ("this".into(), json!({"user": {"id": "u"}})),
-        ("batch".into(), json!([{"id": "a"}, {"id": "b"}])),
+    let variables = variables([
+        ("args", json!({"id": 42})),
+        ("this", json!({"user": {"id": "u"}})),
+        ("batch", json!([{"id": "a"}, {"id": "b"}])),
         ("status".into(), json!(200)),
         (
             "request".into(),
@@ -688,7 +730,7 @@ fn caller_supplies_all_external_namespaces() {
     let selection = Selection::parse("product: $args.id user: $this.user.id ids: $batch.id ok: $status->eq(200) client: $request.headers.'x-client'->first rateLimit: $response.headers.'x-rate-limit'->first->parseInt region: $env.REGION account: $context.account enabled: $config.enabled", V0_3).unwrap();
     let mut problems = 0;
     let output = selection
-        .apply(&json!(null), &variables, &mut problems)
+        .apply_to(&json!(null), &variables, &mut problems)
         .unwrap();
     assert_eq!(
         output,
@@ -699,7 +741,7 @@ fn caller_supplies_all_external_namespaces() {
     assert_eq!(problems, 0);
     let missing = Selection::parse("$env.NOT_PROVIDED", V0_3)
         .unwrap()
-        .apply(&json!(null), &variables, &mut problems)
+        .apply_to(&json!(null), &variables, &mut problems)
         .unwrap();
     assert_eq!(missing, None);
     assert_eq!(problems, 1);
@@ -708,7 +750,7 @@ fn caller_supplies_all_external_namespaces() {
 #[test]
 fn missing_values_inside_paths_count_once() {
     let input = json!({"books": [{"title": "Intro"}, {}]});
-    let vars = Variables::from([("args".into(), input.clone())]);
+    let vars = variables([("args", input.clone())]);
     for (text, expected) in [
         ("$args.books->echo(@).title", Some(json!(["Intro", null]))),
         (
@@ -720,9 +762,100 @@ fn missing_values_inside_paths_count_once() {
         let mut problems = 0;
         let value = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &vars, &mut problems)
+            .apply_to(&input, &vars, &mut problems)
             .unwrap();
         assert_eq!(value, expected, "{text}");
         assert_eq!(problems, 1, "{text}");
+    }
+}
+
+/// Evaluates a mapping on JSON text, and returns the output as text with the problem count.
+fn apply_to_text(mapping: &str, json: &str) -> (Option<String>, usize) {
+    let mapping = Selection::parse(mapping, V0_4).unwrap();
+    let input = sonic_rs::from_str(json).unwrap();
+    let documents = Documents::new();
+    let mut problems = 0;
+    let output = mapping
+        .apply(At::Doc(&input), &Variables::new(&documents), &mut problems)
+        .unwrap();
+    let output = output.map(|output| sonic_rs::to_string(&output).unwrap());
+    (output, problems)
+}
+
+#[test]
+fn output_keeps_the_order_of_keys() {
+    let input = r#"{"z": 1, "a": {"y": 3, "b": 2}, "text": "{\"z\":3,\"a\":2}"}"#;
+    for (mapping, output) in [
+        ("$.a", r#"{"y":3,"b":2}"#),
+        ("$.a->jsonStringify", r#""{\"y\":3,\"b\":2}""#),
+        ("m: a k: z", r#"{"m":{"y":3,"b":2},"k":1}"#),
+        (
+            "$.a->entries",
+            r#"[{"key":"y","value":3},{"key":"b","value":2}]"#,
+        ),
+        ("$.text->jsonParse", r#"{"z":3,"a":2}"#),
+        (
+            "... $({x: 1, a: {n: 1}}) ... $({a: {m: 2}, x: 3, b: 4})",
+            r#"{"x":3,"a":{"n":1,"m":2},"b":4}"#,
+        ),
+    ] {
+        assert_eq!(
+            apply_to_text(mapping, input),
+            (Some(output.to_owned()), 0),
+            "{mapping}"
+        );
+    }
+}
+
+#[test]
+fn key_collisions_are_found_in_large_objects() {
+    let fields: Vec<_> = (0..200).map(|n| format!(r#""some_key_{n}":{n}"#)).collect();
+    let input = format!(r#"{{{},"someKey_5":-5}}"#, fields.join(","));
+    let expected = fields.join(",").replace("some_key_", "someKey");
+    let expected = expected.replace(r#""someKey5":5,"#, r#""someKey5":-5,"#);
+    assert_eq!(
+        apply_to_text("$->keysToCamelCase", &input),
+        (Some(format!("{{{expected}}}")), 1)
+    );
+}
+
+#[test]
+fn numbers_are_read_and_written_like_before() {
+    for (number, written) in [
+        ("1", "1"),
+        ("1.0", "1.0"),
+        ("1.50", "1.5"),
+        ("1E2", "100.0"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("18446744073709551616", "1.8446744073709552e+19"),
+        ("0.1", "0.1"),
+        ("1e-7", "1e-7"),
+        ("5e-324", "5e-324"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+    ] {
+        let written = Some(written.to_owned());
+        assert_eq!(apply_to_text("$", number), (written.clone(), 0));
+        let text = format!("\"{number}\"");
+        assert_eq!(apply_to_text("$->jsonParse", &text), (written, 0));
+    }
+    // `eq` compares by value, `match` doesn't
+    let one = |mapping| apply_to_text(mapping, "1").0.unwrap();
+    assert_eq!(one("$->eq(1.0)"), "true");
+    assert_eq!(one("$->match([1.0, 'float'], [1, 'int'])"), r#""int""#);
+    assert_eq!(one("$([1.0, 2])->contains($)"), "true");
+}
+
+#[test]
+fn repeated_lookups_in_a_list_agree_with_a_single_one() {
+    let input = r#"{"ids": [1.0, "2", null, 3, 9007199254740993], "other": [2], "n": [1, 2, 3, null, 1, 3, 9007199254740992]}"#;
+    for (mapping, output) in [
+        ("$.n->map(@->in($.ids))", "[true,false,true,true,true,true,true]"),
+        (
+            "$.n->map([@->in($.ids), @->in($.other)])",
+            "[[true,false],[false,true],[true,false],[true,false],[true,false],[true,false],[true,false]]",
+        ),
+    ] {
+        assert_eq!(apply_to_text(mapping, input), (Some(output.to_owned()), 0), "{mapping}");
     }
 }

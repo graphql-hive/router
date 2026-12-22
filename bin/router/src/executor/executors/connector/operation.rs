@@ -5,14 +5,22 @@ use std::{
 };
 
 use graphql_tools::static_graphql::{query as gql, schema::InputValue};
-use serde_json::{Map, Value};
+use sonic_rs::{JsonNumberTrait, Number};
 
 use crate::executor::{
-    executors::common::{FetchVariable, SubgraphExecutionRequest},
+    executors::{common::SubgraphExecutionRequest, map::ConnectorOperationState},
     introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
-    response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
+    response::{
+        graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
+        value::Value as ResponseValue,
+    },
 };
-use crate::query_planner::connectors::mapping::{FieldSet, FieldSetExt, Selection, SelectionExt};
+use crate::query_planner::{
+    connectors::mapping::{
+        keep, At, Documents, FieldSet, FieldSetExt, Fields, Json, Selection, SelectionExt, View,
+    },
+    planner::plan_nodes::CustomScalarPaths,
+};
 
 use super::{ConnectorExecutor, ConnectorFailure, InputObjects, Invocation};
 
@@ -65,25 +73,11 @@ fn response_fields(document: &gql::Document, entity_field: bool) -> Option<Field
     Some(fields)
 }
 
-/// Collects the objects of an abstract type in a connector result that the operation needs
-/// the concrete type of (it selects `__typename`), but whose `__typename` the connector
-/// selection did not map to a possible type. Those objects are projected as `null`.
-pub(super) struct Untyped<'a> {
-    /// `@interfaceObject` types never get a concrete `__typename` from the connector, so they
-    /// are not collected.
-    interface_objects: &'a BTreeSet<String>,
-    /// Each object's path, relative to the projected value, and what is wrong with it.
-    pub(super) found: Vec<(GraphQLErrorPath, String)>,
-}
-
-impl<'a> Untyped<'a> {
-    pub(super) fn new(interface_objects: &'a BTreeSet<String>) -> Self {
-        Self {
-            interface_objects,
-            found: Vec::new(),
-        }
-    }
-}
+/// The objects of an abstract type in a connector result that the operation needs the concrete
+/// type of (it selects `__typename`), but whose `__typename` the connector selection did not map
+/// to a possible type. Those objects are projected as `null`. Each has a path, relative to the
+/// projected value, and what is wrong with it.
+pub(super) type Untyped = Vec<(GraphQLErrorPath, String)>;
 
 impl ConnectorExecutor {
     pub(in crate::executor::executors) fn response_selection(
@@ -101,17 +95,32 @@ impl ConnectorExecutor {
         connector.selection.prune(&fields)
     }
 
+    pub(super) fn projection<'a, 'exec>(
+        &'a self,
+        operation: &'a Operation<'a>,
+        state: &'exec ConnectorOperationState<'exec>,
+    ) -> Projection<'a, 'exec> {
+        Projection {
+            operation,
+            schema: &self.schema,
+            interface_objects: &self.interface_objects,
+            keys: &state.keys,
+            names: HashSet::new(),
+            untyped: Vec::new(),
+        }
+    }
+
     pub(super) fn push_untyped_errors(
         &self,
         errors: &mut Vec<GraphQLError>,
         prefix: &GraphQLErrorPath,
         untyped: Untyped,
-        invocation: &Invocation<'_>,
+        invocation: &Invocation<'_, '_>,
     ) {
         invocation
             .unresolved
-            .fetch_add(untyped.found.len(), Ordering::Relaxed);
-        errors.extend(untyped.found.into_iter().map(|(path, problem)| {
+            .fetch_add(untyped.len(), Ordering::Relaxed);
+        errors.extend(untyped.into_iter().map(|(path, problem)| {
             let mut error = self.failure(ConnectorFailure::Response, None, &mut 0);
             error.message = format!("Connector {} returned {problem}", self.coordinate);
             let mut full_path = prefix.clone();
@@ -124,36 +133,32 @@ impl ConnectorExecutor {
 
 pub(super) struct Operation<'a> {
     document: &'a gql::Document,
-    inputs: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
-    variables: HashMap<&'a str, Value>,
+    variables: HashMap<&'a str, Json<'a>>,
 }
 
 impl<'doc> Operation<'doc> {
-    pub(super) fn new(
+    pub(super) fn new<'exec: 'doc>(
         document: &'doc gql::Document,
-        request: &mut SubgraphExecutionRequest<'doc>,
+        request: &mut SubgraphExecutionRequest<'exec>,
+        documents: &'doc Documents,
     ) -> Result<Self, ConnectorFailure> {
         let mut variables = HashMap::new();
-        for (name, variable) in request.raw_variable_values.take().into_iter().flatten() {
-            let FetchVariable::Value(value) = variable else {
-                return Err(ConnectorFailure::Request);
-            };
-            variables.insert(name, *value);
+        for (name, value) in request.variables.take().into_iter().flatten() {
+            variables.insert(name, Json::Doc(value));
+        }
+        for (name, json) in request.raw_variable_values.take().into_iter().flatten() {
+            // fails when a raw custom scalar isn't valid
+            let value = sonic_rs::from_slice(&json).map_err(|_| ConnectorFailure::Request)?;
+            variables.insert(name, Json::Doc(keep(documents, value)));
         }
         let mut operation = Self {
             document,
-            inputs: request.variables.take(),
             variables,
         };
         let (_, _, definitions) = operation.root()?;
         for def in definitions {
             let name = def.name.as_str();
-            if operation.variables.contains_key(name)
-                || operation
-                    .inputs
-                    .as_ref()
-                    .is_some_and(|inputs| inputs.contains_key(name))
-            {
+            if operation.variables.contains_key(name) {
                 continue;
             }
             if let Some(value) = def
@@ -200,34 +205,29 @@ impl<'doc> Operation<'doc> {
         }
     }
 
-    pub(super) fn variable(&self, name: &str) -> Option<&Value> {
+    pub(super) fn variable(&self, name: &str) -> Option<&Json<'doc>> {
         self.variables.get(name)
     }
 
-    fn value(&self, value: &gql::Value) -> Option<Value> {
+    fn value(&self, value: &gql::Value) -> Option<Json<'doc>> {
         use gql::Value as G;
         Some(match value {
-            G::Variable(name) => {
-                return self.variable(name).cloned().or_else(|| {
-                    let value = self.inputs.as_ref()?.get(name.as_str())?;
-                    sonic_rs::from_value(value).ok()
-                })
-            }
-            G::Null => Value::Null,
-            G::Boolean(value) => Value::Bool(*value),
-            G::Int(value) => Value::from(value.as_i64()?),
-            G::Float(value) => Value::from(*value),
-            G::String(value) | G::Enum(value) => Value::String(value.clone()),
-            G::List(values) => Value::Array(
+            G::Variable(name) => return self.variable(name).cloned(),
+            G::Null => Json::Null,
+            G::Boolean(value) => Json::Bool(*value),
+            G::Int(value) => Json::Number(value.as_i64()?.into()),
+            G::Float(value) => Number::from_f64(*value).map_or(Json::Null, Json::Number),
+            G::String(value) | G::Enum(value) => Json::String(value.clone().into()),
+            G::List(values) => Json::Array(
                 values
                     .iter()
-                    .map(|value| self.value(value).unwrap_or(Value::Null))
+                    .map(|value| self.value(value).unwrap_or(Json::Null))
                     .collect(),
             ),
-            G::Object(entries) => Value::Object(
+            G::Object(entries) => Json::Object(
                 entries
                     .iter()
-                    .filter_map(|(name, value)| Some((name.clone(), self.value(value)?)))
+                    .filter_map(|(name, value)| Some((name.clone().into(), self.value(value)?)))
                     .collect(),
             ),
         })
@@ -240,19 +240,19 @@ impl<'doc> Operation<'doc> {
                     .iter()
                     .find(|(name, _)| name == "if")
                     .and_then(|(_, value)| self.value(value))
-                    .and_then(|value| value.as_bool())
+                    .and_then(|value| value.at().as_bool())
                     != Some(dir.name == "skip")
             }
             _ => true,
         })
     }
 
-    pub(super) fn fields<'a>(
-        &'a self,
-        selections: impl IntoIterator<Item = &'a gql::SelectionSet>,
+    pub(super) fn fields(
+        &self,
+        selections: impl IntoIterator<Item = &'doc gql::SelectionSet>,
         schema: &SchemaMetadata,
         ty: &str,
-    ) -> Vec<(&'a str, Vec<&'a gql::Field>)> {
+    ) -> Vec<(&'doc str, Vec<&'doc gql::Field>)> {
         let mut pending = selections
             .into_iter()
             .flat_map(|set| &set.items)
@@ -313,8 +313,8 @@ impl<'doc> Operation<'doc> {
         field: &gql::Field,
         definitions: &[InputValue],
         input_objects: &InputObjects,
-    ) -> Value {
-        Value::Object(
+    ) -> Json<'doc> {
+        Json::Object(
             definitions
                 .iter()
                 .filter_map(|arg| {
@@ -325,262 +325,394 @@ impl<'doc> Operation<'doc> {
                         .and_then(|(_, value)| self.value(value))
                         .or_else(|| self.value(arg.default_value.as_ref()?))?;
                     Some((
-                        arg.name.clone(),
+                        arg.name.clone().into(),
                         coerce(self, input_objects, value, &arg.value_type, 0),
                     ))
                 })
                 .collect(),
         )
     }
+}
 
-    pub(super) fn project(
-        &self,
-        data: &Value,
-        fields: &[&gql::Field],
-        schema: &SchemaMetadata,
-        field_type: Option<&FieldTypeInfo>,
-        untyped: &mut Untyped<'_>,
-    ) -> Value {
-        self.project_value(
-            data,
-            fields,
-            schema,
-            field_type.map_or("", |info| &info.output_type_name),
-            field_type.map(|info| &info.nullability),
-            untyped,
-        )
+/// Selects the fields of an operation from connector results, straight into the response.
+pub(super) struct Projection<'a, 'exec> {
+    operation: &'a Operation<'a>,
+    schema: &'a SchemaMetadata,
+    /// `@interfaceObject` types never get a concrete `__typename` from the connector, so they
+    /// are never untyped.
+    interface_objects: &'a BTreeSet<String>,
+    /// Holds the keys of the output.
+    keys: &'exec boxcar::Vec<String>,
+    names: HashSet<&'exec str>,
+    pub(super) untyped: Untyped,
+}
+
+impl<'a, 'exec> Projection<'a, 'exec> {
+    pub(super) fn name(&mut self, name: &str) -> &'exec str {
+        if let Some(name) = self.names.get(name) {
+            return name;
+        }
+        let name = self.keys[self.keys.push(name.to_owned())].as_str();
+        self.names.insert(name);
+        name
     }
 
-    fn project_value(
-        &self,
-        data: &Value,
-        fields: &[&gql::Field],
-        schema: &SchemaMetadata,
-        declared_type: &str,
-        shape: Option<&FieldNullability>,
-        untyped: &mut Untyped<'_>,
-    ) -> Value {
-        if let Some(item_shape) = shape.and_then(FieldNullability::list_item) {
-            return match data {
-                Value::Array(items) => Value::Array(
+    /// Projects the value of a field.
+    pub(super) fn field(
+        &mut self,
+        data: At<'_, '_>,
+        group: &mut FieldGroup<'a, 'exec>,
+    ) -> ResponseValue<'exec> {
+        if !group.is_raw() {
+            return self.value(data, group, group.shape);
+        }
+        // custom scalars are usually taken as they are
+        let item = group.shape.and_then(FieldNullability::list_item);
+        let raw = if matches!(group.leaf, Some(Leaf::Any)) && item.is_none() {
+            sonic_rs::to_string(&data)
+        } else {
+            sonic_rs::to_string(&self.value(data, group, group.shape))
+        };
+        ResponseValue::RawJson(raw.expect("JSON value serializes").into())
+    }
+
+    fn value(
+        &mut self,
+        data: At<'_, '_>,
+        group: &mut FieldGroup<'a, 'exec>,
+        shape: Option<&'a FieldNullability>,
+    ) -> ResponseValue<'exec> {
+        let item_shape = shape.and_then(FieldNullability::list_item);
+        match (data.view(), group.leaf) {
+            // without a known shape, objects are projected through any lists around them
+            (View::Array(items), leaf)
+                if item_shape.is_some() || (shape.is_none() && leaf.is_none()) =>
+            {
+                ResponseValue::Array(
                     items
                         .iter()
                         .enumerate()
                         .map(|(index, item)| {
-                            let before = untyped.found.len();
-                            let value = self.project_value(
-                                item,
-                                fields,
-                                schema,
-                                declared_type,
-                                Some(item_shape),
-                                untyped,
-                            );
-                            for (path, _) in &mut untyped.found[before..] {
+                            let before = self.untyped.len();
+                            let value = self.value(item, group, item_shape);
+                            for (path, _) in &mut self.untyped[before..] {
                                 path.segments
                                     .insert(0, GraphQLErrorPathSegment::Index(index));
                             }
                             value
                         })
                         .collect(),
-                ),
-                _ => Value::Null,
-            };
-        }
-        if fields
-            .iter()
-            .all(|field| field.selection_set.items.is_empty())
-        {
-            return match (declared_type, data) {
-                ("ID", _) => output_id(data).map_or(Value::Null, Cow::into_owned),
-                ("String", Value::String(_))
-                | ("Float", Value::Number(_))
-                | ("Boolean", Value::Bool(_)) => data.clone(),
-                ("Int", _) if data.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => {
-                    data.clone()
-                }
-                ("String" | "Int" | "Float" | "Boolean", _) => Value::Null,
-                (name, _) => match schema.enum_values.get(name) {
-                    Some(values) if !data.as_str().is_some_and(|s| values.contains(s)) => {
-                        Value::Null
+                )
+            }
+            _ if item_shape.is_some() => ResponseValue::Null,
+            (view, Some(leaf)) => {
+                let valid = match (leaf, &view) {
+                    (Leaf::Id, _) => {
+                        return output_id(data).map_or(ResponseValue::Null, |id| {
+                            ResponseValue::String(id.into_owned().into())
+                        });
                     }
-                    _ => data.clone(),
-                },
-            };
-        }
-        match data {
-            Value::Array(items) if shape.is_none() => Value::Array(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let before = untyped.found.len();
-                        let value =
-                            self.project_value(item, fields, schema, declared_type, None, untyped);
-                        for (path, _) in &mut untyped.found[before..] {
-                            path.segments
-                                .insert(0, GraphQLErrorPathSegment::Index(index));
-                        }
-                        value
-                    })
-                    .collect(),
-            ),
-            Value::Object(object) => self.project_object(
-                object,
-                fields.iter().map(|field| &field.selection_set),
-                schema,
-                declared_type,
-                None,
-                untyped,
-            ),
-            _ => Value::Null,
+                    (Leaf::String, View::String(_))
+                    | (Leaf::Float, View::Number(_))
+                    | (Leaf::Boolean, View::Bool(_))
+                    | (Leaf::Any, _) => true,
+                    (Leaf::Int, View::Number(number)) => {
+                        number.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+                    }
+                    (Leaf::Enum(values), View::String(text)) => values.contains(*text),
+                    _ => false,
+                };
+                if valid {
+                    self.whole(data)
+                } else {
+                    ResponseValue::Null
+                }
+            }
+            (View::Object(object), None) => self.object(object, group, None),
+            _ => ResponseValue::Null,
         }
     }
 
-    pub(super) fn project_object<'a>(
-        &'a self,
-        object: &Map<String, Value>,
-        selections: impl IntoIterator<Item = &'a gql::SelectionSet>,
-        schema: &SchemaMetadata,
-        declared_type: &str,
+    /// Takes a value as it is.
+    fn whole(&mut self, data: At<'_, '_>) -> ResponseValue<'exec> {
+        match data.view() {
+            View::Null => ResponseValue::Null,
+            View::Bool(value) => ResponseValue::Bool(value),
+            View::Number(number) => {
+                if let Some(number) = number.as_u64() {
+                    ResponseValue::U64(number)
+                } else if let Some(number) = number.as_i64() {
+                    ResponseValue::I64(number)
+                } else {
+                    ResponseValue::F64(number.as_f64().expect("json number"))
+                }
+            }
+            View::String(text) => ResponseValue::String(text.to_owned().into()),
+            View::Array(items) => {
+                ResponseValue::Array(items.iter().map(|item| self.whole(item)).collect())
+            }
+            View::Object(fields) => {
+                let fields = fields.iter();
+                ResponseValue::Object(fields.map(|(k, v)| (self.name(k), self.whole(v))).collect())
+            }
+        }
+    }
+
+    pub(super) fn object(
+        &mut self,
+        object: Fields<'_, '_>,
+        group: &mut FieldGroup<'a, 'exec>,
         representation_type: Option<&str>,
-        untyped: &mut Untyped<'_>,
-    ) -> Value {
-        let runtime_type = if schema.is_object_type(declared_type) {
+    ) -> ResponseValue<'exec> {
+        let declared_type = group.declared_type;
+        let runtime_type = if group.is_object {
             Some(declared_type)
         } else {
             object
                 .get("__typename")
-                .and_then(Value::as_str)
+                .and_then(At::as_str)
                 .filter(|ty| {
-                    schema.is_object_type(ty)
-                        && schema
+                    self.schema.is_object_type(ty)
+                        && self
+                            .schema
                             .possible_types
                             .entity_satisfies_type_condition(ty, declared_type)
                 })
                 .or(representation_type)
         };
-        let active_type = runtime_type.unwrap_or(declared_type);
-        let field_types = schema.get_type_fields(active_type);
-        let selected = self.fields(selections, schema, active_type);
+        let (typename, selected) = group.selected(self, runtime_type.unwrap_or(declared_type));
         // the subgraph operation only selects __typename on an abstract type when the client
         // operation needs the concrete type, so this object can't be resolved without it
         if runtime_type.is_none()
-            && !untyped.interface_objects.contains(declared_type)
+            && !self.interface_objects.contains(declared_type)
             && selected
                 .iter()
-                .flat_map(|(_, fields)| fields)
+                .flat_map(|(_, group)| &group.fields)
                 .any(|field| field.name == "__typename")
         {
-            let mut possible = schema
+            let mut possible = self
+                .schema
                 .get_possible_types(declared_type)
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             possible.sort_unstable();
-            let problem = match object.get("__typename") {
-                None | Some(Value::Null) => {
-                    format!("an object of type {declared_type} without __typename")
-                }
+            let problem = if object.get("__typename").is_none_or(At::is_null) {
+                format!("an object of type {declared_type} without __typename")
+            } else {
                 // the value comes from upstream, don't echo it
-                Some(_) => format!("a __typename that is not a possible type of {declared_type}"),
+                format!("a __typename that is not a possible type of {declared_type}")
             };
-            untyped.found.push((
+            self.untyped.push((
                 GraphQLErrorPath::default(),
                 format!(
                     "{problem}. Map __typename in the connector selection to one of: {}",
                     possible.join(", ")
                 ),
             ));
-            return Value::Null;
+            return ResponseValue::Null;
         }
-        Value::Object(
-            selected
-                .into_iter()
-                .map(|(key, fields)| {
-                    let name = &fields[0].name;
-                    let value = if name == "__typename" {
-                        runtime_type.map_or(Value::Null, Value::from)
-                    } else {
-                        let child_type = field_types.and_then(|types| types.get(name));
-                        let before = untyped.found.len();
-                        let value = self.project(
-                            object.get(name).unwrap_or(&Value::Null),
-                            &fields,
-                            schema,
-                            child_type,
-                            untyped,
-                        );
-                        for (path, _) in &mut untyped.found[before..] {
-                            path.segments
-                                .insert(0, GraphQLErrorPathSegment::String(key.to_owned()));
-                        }
-                        value
-                    };
-                    (key.to_owned(), value)
-                })
-                .collect(),
-        )
+        let mut output = Vec::with_capacity(selected.len());
+        for (key, group) in selected {
+            let name = &group.fields[0].name;
+            let value = if name == "__typename" {
+                match runtime_type {
+                    Some(_) => ResponseValue::String(Cow::Borrowed(*typename)),
+                    None => ResponseValue::Null,
+                }
+            } else {
+                let before = self.untyped.len();
+                let data = object.get(name).unwrap_or(At::Built(&Json::Null));
+                let value = self.field(data, group);
+                for (path, _) in &mut self.untyped[before..] {
+                    path.segments
+                        .insert(0, GraphQLErrorPathSegment::String((*key).to_owned()));
+                }
+                value
+            };
+            output.push((*key, value));
+        }
+        ResponseValue::Object(output)
     }
 }
 
-pub(super) fn output_id(value: &Value) -> Option<Cow<'_, Value>> {
-    match value {
-        Value::String(_) => Some(Cow::Borrowed(value)),
-        Value::Number(number) if number.is_i64() || number.is_u64() => {
-            Some(Cow::Owned(Value::String(number.to_string())))
+/// How the value of a field without a selection set is checked.
+#[derive(Clone, Copy)]
+enum Leaf<'a> {
+    Id,
+    String,
+    Int,
+    Float,
+    Boolean,
+    Enum(&'a ahash::HashSet<String>),
+    /// A custom scalar, or a type that isn't known.
+    Any,
+}
+
+/// Fields that share a response key, with what projecting their values needs from the schema.
+/// Reused for every object of a response, so that fields are only collected once per type.
+pub(super) struct FieldGroup<'a, 'exec> {
+    fields: Vec<&'a gql::Field>,
+    declared_type: &'a str,
+    shape: Option<&'a FieldNullability>,
+    leaf: Option<Leaf<'a>>,
+    is_object: bool,
+    /// The paths under the response key whose values the response has as raw JSON.
+    raw_paths: Option<&'a CustomScalarPaths>,
+    /// The collected subfields by response key, for each object type seen so far.
+    selected: Vec<SelectedFields<'a, 'exec>>,
+}
+
+type SelectedFields<'a, 'exec> = (&'exec str, Vec<(&'exec str, FieldGroup<'a, 'exec>)>);
+
+impl<'a, 'exec> FieldGroup<'a, 'exec> {
+    pub(super) fn new(
+        fields: Vec<&'a gql::Field>,
+        schema: &'a SchemaMetadata,
+        field_type: Option<&'a FieldTypeInfo>,
+        raw_paths: Option<&'a CustomScalarPaths>,
+    ) -> Self {
+        let declared_type = field_type.map_or("", |info| info.output_type_name.as_str());
+        Self {
+            shape: field_type.map(|info| &info.nullability),
+            ..Self::of_type(fields, schema, declared_type, raw_paths)
         }
-        Value::Number(number) => {
+    }
+
+    pub(super) fn of_type(
+        fields: Vec<&'a gql::Field>,
+        schema: &'a SchemaMetadata,
+        declared_type: &'a str,
+        raw_paths: Option<&'a CustomScalarPaths>,
+    ) -> Self {
+        let is_leaf = fields
+            .iter()
+            .all(|field| field.selection_set.items.is_empty());
+        Self {
+            fields,
+            declared_type,
+            shape: None,
+            leaf: is_leaf.then(|| match declared_type {
+                "ID" => Leaf::Id,
+                "String" => Leaf::String,
+                "Int" => Leaf::Int,
+                "Float" => Leaf::Float,
+                "Boolean" => Leaf::Boolean,
+                _ => {
+                    let values = schema.enum_values.get(declared_type);
+                    values.map_or(Leaf::Any, Leaf::Enum)
+                }
+            }),
+            is_object: schema.is_object_type(declared_type),
+            raw_paths,
+            selected: Vec::new(),
+        }
+    }
+
+    fn is_raw(&self) -> bool {
+        self.raw_paths.is_some_and(|paths| paths.terminal)
+    }
+
+    /// The value of a field that failed.
+    pub(super) fn null<'x>(&self) -> ResponseValue<'x> {
+        if self.is_raw() {
+            ResponseValue::RawJson("null".into())
+        } else {
+            ResponseValue::Null
+        }
+    }
+
+    fn selected(
+        &mut self,
+        projection: &mut Projection<'a, 'exec>,
+        ty: &str,
+    ) -> &mut SelectedFields<'a, 'exec> {
+        let index = self.selected.iter().position(|(seen, _)| *seen == ty);
+        let index = index.unwrap_or_else(|| {
+            let schema = projection.schema;
+            let types = schema.get_type_fields(ty);
+            let selections = self.fields.iter().map(|field| &field.selection_set);
+            let groups = projection
+                .operation
+                .fields(selections, schema, ty)
+                .into_iter()
+                .map(|(key, fields)| {
+                    let field_type = types.and_then(|types| types.get(&fields[0].name));
+                    let raw_paths = self.raw_paths.and_then(|paths| paths.child(key));
+                    let group = FieldGroup::new(fields, schema, field_type, raw_paths);
+                    (projection.name(key), group)
+                })
+                .collect();
+            self.selected.push((projection.name(ty), groups));
+            self.selected.len() - 1
+        });
+        &mut self.selected[index]
+    }
+}
+
+pub(super) fn output_id<'v>(value: At<'_, 'v>) -> Option<Cow<'v, str>> {
+    match value.view() {
+        View::String(_) => value.substring(|text| text),
+        View::Number(number) if number.is_i64() || number.is_u64() => {
+            Some(Cow::Owned(number.to_string()))
+        }
+        View::Number(number) => {
             // beyond this range a rounded float could identify a different entity
             const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
             let id = number.as_f64()?;
             (id.abs() <= MAX_SAFE_INTEGER && id.fract() == 0.0)
-                .then(|| Cow::Owned(Value::String((id as i64).to_string())))
+                .then(|| Cow::Owned((id as i64).to_string()))
         }
         _ => None,
     }
 }
 
-fn coerce(
-    operation: &Operation<'_>,
+fn coerce<'v>(
+    operation: &Operation<'v>,
     input_objects: &InputObjects,
-    value: Value,
+    value: Json<'v>,
     ty: &gql::Type,
     depth: usize,
-) -> Value {
+) -> Json<'v> {
     // shortcut: cap recursion for cyclic SDL defaults, replace when schema validation rejects them.
     if depth >= 128 {
         return value;
     }
     let coerce_child = |value, ty| coerce(operation, input_objects, value, ty, depth + 1);
-    match (ty, value) {
-        (gql::Type::NonNullType(ty), value) => coerce_child(value, ty),
-        (_, Value::Null) => Value::Null,
-        (gql::Type::ListType(ty), Value::Array(array)) => Value::Array(
-            array
+    match (ty, value.at().view()) {
+        (gql::Type::NonNullType(ty), _) => coerce_child(value, ty),
+        (_, View::Null) => Json::Null,
+        (gql::Type::ListType(ty), View::Array(_)) => Json::Array(
+            value
+                .into_items()
                 .into_iter()
                 .map(|value| coerce_child(value, ty))
                 .collect(),
         ),
-        (gql::Type::ListType(ty), value) => Value::Array(vec![coerce_child(value, ty)]),
-        (gql::Type::NamedType(ty), Value::Number(number)) if ty == "ID" => {
-            Value::String(number.to_string())
+        (gql::Type::ListType(ty), _) => Json::Array(vec![coerce_child(value, ty)]),
+        (gql::Type::NamedType(ty), View::Number(number)) if ty == "ID" => {
+            Json::String(number.to_string().into())
         }
-        (gql::Type::NamedType(ty), Value::Object(mut object)) => {
-            if let Some(fields) = input_objects.get(ty) {
-                for field in fields {
-                    if let Some(value) = object
-                        .shift_remove(&field.name)
-                        .or_else(|| operation.value(field.default_value.as_ref()?))
-                    {
-                        object.insert(field.name.clone(), coerce_child(value, &field.value_type));
-                    }
+        (gql::Type::NamedType(ty), View::Object(_)) => {
+            let Some(definitions) = input_objects.get(ty) else {
+                return value;
+            };
+            let mut fields = value.into_fields();
+            for definition in definitions {
+                let name = &definition.name;
+                let position = fields.iter().position(|(key, _)| key == name);
+                if let Some(value) = position
+                    .map(|position| fields.remove(position).1)
+                    .or_else(|| operation.value(definition.default_value.as_ref()?))
+                {
+                    let value = coerce_child(value, &definition.value_type);
+                    fields.push((name.clone().into(), value));
                 }
             }
-            Value::Object(object)
+            Json::Object(fields)
         }
-        (_, value) => value,
+        _ => value,
     }
 }
 
@@ -591,7 +723,10 @@ mod tests {
         executor::introspection::schema::SchemaWithMetadata,
         query_planner::{
             connectors::{
-                mapping::{Selection, Variables},
+                mapping::{
+                    test_values::{input, to_test_value, variables},
+                    Selection,
+                },
                 ConnectVersion,
             },
             consumer_schema::ConsumerSchema,
@@ -599,8 +734,38 @@ mod tests {
         },
     };
     use graphql_tools::parser::parse_query;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::sync::Arc;
+
+    static NO_INTERFACE_OBJECTS: BTreeSet<String> = BTreeSet::new();
+
+    fn projection<'a>(
+        operation: &'a Operation<'a>,
+        schema: &'a SchemaMetadata,
+    ) -> Projection<'a, 'static> {
+        Projection {
+            operation,
+            schema,
+            interface_objects: &NO_INTERFACE_OBJECTS,
+            keys: Box::leak(Box::default()),
+            names: HashSet::new(),
+            untyped: Vec::new(),
+        }
+    }
+
+    /// Projects a value of a root field, without any custom scalar paths.
+    fn project(
+        operation: &Operation<'_>,
+        value: At<'_, '_>,
+        fields: &[&gql::Field],
+        schema: &SchemaMetadata,
+    ) -> (Value, Untyped) {
+        let field_type = schema.type_fields["Query"].get(&fields[0].name);
+        let mut projection = projection(operation, schema);
+        let mut group = FieldGroup::new(fields.to_vec(), schema, field_type, None);
+        let value = to_test_value(&projection.field(value, &mut group));
+        (value, projection.untyped)
+    }
 
     #[test]
     fn combines_entity_field_aliases_across_fragments_before_pruning() {
@@ -648,21 +813,20 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            inputs: None,
-            variables: HashMap::from([("hide", Value::Bool(true))]),
+            variables: HashMap::from([("hide", Json::Bool(true))]),
         };
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].0, "result");
         assert_eq!(
-            operation.project(
-                &json!({"child": {"name": "seed", "detail": "hidden"}}),
+            project(
+                &operation,
+                input(&json!({"child": {"name": "seed", "detail": "hidden"}})),
                 &fields[0].1,
                 &schema,
-                schema.type_fields["Query"].get("result"),
-                &mut Untyped::new(&BTreeSet::new()),
-            ),
+            )
+            .0,
             json!({"child": {"label": "seed", "kind": "Child"}})
         );
     }
@@ -690,7 +854,6 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            inputs: None,
             variables: HashMap::new(),
         };
         let selection = Selection::parse(
@@ -704,12 +867,13 @@ mod tests {
         )
         .unwrap();
         let mut problems = 0;
+        let no_variables = variables([]);
         let mapped = selection.apply(
-            &json!([
+            input(&json!([
                 {"kind": "book", "id": "1", "title": "Seed catalog"},
                 {"kind": "note", "id": "2", "text": "Water today"}
-            ]),
-            &Variables::default(),
+            ])),
+            &no_variables,
             &mut problems,
         );
         assert_eq!(problems, 0);
@@ -717,25 +881,13 @@ mod tests {
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
         assert_eq!(
-            operation.project(
-                &mapped,
-                &fields[0].1,
-                &schema,
-                schema.type_fields["Query"].get("entries"),
-                &mut Untyped::new(&BTreeSet::new()),
-            ),
+            project(&operation, mapped.at(), &fields[0].1, &schema).0,
             json!([
                 {"id": "1", "kind": "Book", "name": "Seed catalog"}, {"id": "2", "kind": "Note"}
             ])
         );
         assert_eq!(
-            operation.project(
-                &mapped,
-                &fields[1].1,
-                &schema,
-                schema.type_fields["Query"].get("results"),
-                &mut Untyped::new(&BTreeSet::new()),
-            ),
+            project(&operation, mapped.at(), &fields[1].1, &schema).0,
             json!([
                 {"title": "Seed catalog"}, {"kind": "Note", "content": "Water today"}
             ])
@@ -759,29 +911,25 @@ mod tests {
             .into_static();
         let operation = Operation {
             document: &document,
-            inputs: None,
             variables: HashMap::new(),
         };
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
-        let interface_objects = BTreeSet::new();
-        let mut untyped = Untyped::new(&interface_objects);
+        let (value, untyped) = project(
+            &operation,
+            input(&json!({"entries": [
+                {"id": "1", "__typename": "Book"},
+                {"id": "2"},
+                {"id": "3", "__typename": "Entry"}
+            ]})),
+            &fields[0].1,
+            &schema,
+        );
         assert_eq!(
-            operation.project(
-                &json!({"entries": [
-                    {"id": "1", "__typename": "Book"},
-                    {"id": "2"},
-                    {"id": "3", "__typename": "Entry"}
-                ]}),
-                &fields[0].1,
-                &schema,
-                schema.type_fields["Query"].get("page"),
-                &mut untyped,
-            ),
+            value,
             json!({"entries": [{"id": "1", "__typename": "Book"}, null, null]})
         );
         let untyped = untyped
-            .found
             .into_iter()
             .map(|(path, message)| (serde_json::to_value(path).unwrap(), message))
             .collect::<Vec<_>>();
@@ -819,11 +967,18 @@ mod tests {
             )
             .unwrap()
             .into_static(),
-            inputs: None,
             variables: HashMap::new(),
         };
         let (_, root, _) = operation.root().unwrap();
-        for (input, expected) in [
+        let root = gql::Field {
+            position: Default::default(),
+            alias: None,
+            name: "query".into(),
+            arguments: Vec::new(),
+            directives: Vec::new(),
+            selection_set: root.clone(),
+        };
+        for (value, expected) in [
             (
                 json!({
                     "id": u64::MAX, "ids": [
@@ -862,17 +1017,12 @@ mod tests {
                 }),
             ),
         ] {
-            assert_eq!(
-                operation.project_object(
-                    input.as_object().unwrap(),
-                    [root],
-                    &schema,
-                    "Query",
-                    None,
-                    &mut Untyped::new(&BTreeSet::new()),
-                ),
-                expected,
+            let projected = projection(&operation, &schema).object(
+                input(&value).as_fields().unwrap(),
+                &mut FieldGroup::of_type(vec![&root], &schema, "Query", None),
+                None,
             );
+            assert_eq!(to_test_value(&projected), expected);
         }
     }
 
@@ -882,7 +1032,6 @@ mod tests {
             document: &parse_query::<String>("{ search(filter: { name: null }) }")
                 .unwrap()
                 .into_static(),
-            inputs: None,
             variables: HashMap::new(),
         };
         let schema = parse_schema(
@@ -898,16 +1047,77 @@ mod tests {
         };
         let value = operation.value(&field.arguments[0].1).unwrap();
         assert_eq!(
-            coerce(
+            to_test_value(&coerce(
                 &operation,
                 &connector_input_objects(&schema),
                 value,
                 &gql::Type::NamedType("Filter".into()),
                 0
-            ),
+            )),
             json!({
                 "items": [{"id": "6", "tags": ["initial"]}], "name": null,
             })
         );
+    }
+
+    #[test]
+    fn keeps_custom_scalars_raw() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            r#"
+            type Query { rows: [Row] }
+            type Row { id: ID, payload: JSON, payloads: [JSON] }
+            scalar JSON
+            "#,
+        )))
+        .schema_metadata();
+        let document = parse_query::<String>("{ rows { id payload many: payloads } }")
+            .unwrap()
+            .into_static();
+        let operation = Operation {
+            document: &document,
+            variables: HashMap::new(),
+        };
+        let mut paths = CustomScalarPaths::default();
+        paths.insert_path(["payload"]);
+        paths.insert_path(["many"]);
+        let (_, root, _) = operation.root().unwrap();
+        let fields = operation.fields([root], &schema, "Query").remove(0).1;
+        let field_type = schema.type_fields["Query"].get("rows");
+        let mut group = FieldGroup::new(fields, &schema, field_type, Some(&paths));
+        let mut projection = projection(&operation, &schema);
+        let rows = input(&json!([
+            {"id": "a", "payload": {"b\tb": 1, "a": 1.0}, "payloads": [{"z": 1, "a": 2}, null]},
+            {"id": 7, "payload": [true, null, 2.5], "payloads": "not a list"},
+            {}
+        ]));
+        let ResponseValue::Array(rows) = projection.field(rows, &mut group) else {
+            unreachable!()
+        };
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let ResponseValue::Object(fields) = row else {
+                    unreachable!()
+                };
+                let [("id", id), ("payload", ResponseValue::RawJson(payload)), ("many", ResponseValue::RawJson(many))] =
+                    fields.as_slice()
+                else {
+                    panic!("{fields:?}")
+                };
+                (id, payload.as_ref(), many.as_ref())
+            })
+            .collect();
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                (
+                    ResponseValue::String(a),
+                    r#"{"b\tb":1,"a":1.0}"#,
+                    r#"[{"z":1,"a":2},null]"#
+                ),
+                (ResponseValue::String(id), "[true,null,2.5]", "null"),
+                (ResponseValue::Null, "null", "null"),
+            ] if a == "a" && id == "7"
+        ));
     }
 }

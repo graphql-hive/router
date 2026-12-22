@@ -1,71 +1,23 @@
 use bytes::{Bytes, BytesMut};
-use std::collections::HashSet;
+use std::borrow::Cow;
 use tokio::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
 use http::{header, HeaderMap};
 use mediatype::{names, MediaType, ReadParams};
-use serde_json::{json, Map, Value};
+use sonic_rs::Value;
 
 use crate::{
     config::traffic_shaping::CompressionAlgorithm,
-    executor::response::{graphql_error::GraphQLError, value::Value as ResponseValue},
+    executor::response::graphql_error::GraphQLError,
     http_utils::compression::{decompress_limited, LimitedDecodeError},
-    query_planner::connectors::mapping::{SelectionExt, Variables},
-    query_planner::planner::plan_nodes::CustomScalarPaths,
+    query_planner::connectors::mapping::{
+        to_document, At, Field, Json, ObjectBuilder, SelectionExt, Variables, View,
+    },
 };
 
 use super::super::http::{is_identity_or_empty_encoding, next_chunk, until};
 use super::{ConnectorExecutor, ConnectorFailure};
-
-pub(super) fn into_data<'a>(
-    value: Value,
-    paths: Option<&CustomScalarPaths>,
-    keys: &'a boxcar::Vec<String>,
-    names: &mut HashSet<&'a str>,
-) -> ResponseValue<'a> {
-    if paths.is_some_and(|paths| paths.terminal) {
-        return ResponseValue::RawJson(value.to_string().into());
-    }
-    match value {
-        Value::Null => ResponseValue::Null,
-        Value::Bool(b) => ResponseValue::Bool(b),
-        Value::Number(n) => {
-            if let Some(n) = n.as_u64() {
-                ResponseValue::U64(n)
-            } else if let Some(n) = n.as_i64() {
-                ResponseValue::I64(n)
-            } else {
-                ResponseValue::F64(n.as_f64().expect("json number"))
-            }
-        }
-        Value::String(s) => ResponseValue::String(s.into()),
-        Value::Array(items) => ResponseValue::Array(
-            items
-                .into_iter()
-                .map(|item| into_data(item, paths, keys, names))
-                .collect(),
-        ),
-        Value::Object(fields) => ResponseValue::Object(
-            fields
-                .into_iter()
-                .map(|(name, value)| {
-                    let key = if let Some(key) = names.get(name.as_str()) {
-                        *key
-                    } else {
-                        let key = keys[keys.push(name)].as_str();
-                        names.insert(key);
-                        key
-                    };
-                    (
-                        key,
-                        into_data(value, paths.and_then(|p| p.child(key)), keys, names),
-                    )
-                })
-                .collect(),
-        ),
-    }
-}
 
 pub(super) async fn read_http_body(
     headers: &HeaderMap,
@@ -128,7 +80,7 @@ pub(super) fn decode(
             .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
             == Some(0)
     {
-        return Ok(Value::Null);
+        return Ok(Value::new_null());
     }
     let media = headers
         .get(header::CONTENT_TYPE)
@@ -136,7 +88,7 @@ pub(super) fn decode(
     match media {
         Some(media) if media.subty != names::JSON && media.suffix != Some(names::JSON) => {
             if media.ty != names::TEXT || media.subty != names::PLAIN {
-                return Ok(Value::Null);
+                return Ok(Value::new_null());
             }
             let encoding = media
                 .get_param(names::CHARSET)
@@ -146,9 +98,9 @@ pub(super) fn decode(
             if invalid {
                 return Err(("invalid_text_encoding", None));
             }
-            Ok(Value::String(text.into_owned()))
+            Ok(Value::copy_str(&text))
         }
-        _ => serde_json::from_slice(body)
+        _ => sonic_rs::from_slice(body)
             .map_err(|err| ("invalid_json", Some([err.line(), err.column()]))),
     }
 }
@@ -157,7 +109,7 @@ impl ConnectorExecutor {
     pub(super) fn failure(
         &self,
         failure: ConnectorFailure,
-        response: Option<(u16, &Value, &Variables<'_>)>,
+        response: Option<(u16, At<'_, '_>, &Variables<'_, '_>)>,
         count: &mut usize,
     ) -> GraphQLError {
         let (message, code) = match failure {
@@ -188,10 +140,14 @@ impl ConnectorExecutor {
             .and_then(|source| source.errors.as_ref());
         let connect_errors = self.connector.errors.as_ref();
         let mut error = GraphQLError::from_message_and_code(message, code);
-        let mut info =
-            Map::from_iter([("connector".into(), json!({"coordinate": self.coordinate}))]);
+        let object = |name, value| Json::Object(vec![(Cow::Borrowed(name), value)]);
+        let coordinate = object("coordinate", Json::String(self.coordinate.as_str().into()));
+        let mut info = vec![(Cow::Borrowed("connector"), coordinate)];
         if let Some((status, data, vars)) = response {
-            info.insert("http".into(), json!({"status": status}));
+            info.push((
+                Cow::Borrowed("http"),
+                object("status", Json::Number(status.into())),
+            ));
             if matches!(failure, ConnectorFailure::Status) {
                 if let Some(selection) = connect_errors
                     .and_then(|e| e.message.as_ref())
@@ -202,7 +158,7 @@ impl ConnectorExecutor {
                     };
                     error.message = value
                         .as_ref()
-                        .and_then(Value::as_str)
+                        .and_then(|value| value.at().as_str())
                         .unwrap_or_default()
                         .to_owned();
                 }
@@ -213,62 +169,56 @@ impl ConnectorExecutor {
                     let Ok(value) = selection.apply(data, vars, count) else {
                         return self.failure(ConnectorFailure::Response, response, count);
                     };
-                    if let Some(Value::Object(extensions)) = value {
-                        merge_object(&mut info, extensions);
-                    }
+                    info = merge_fields(info, value.unwrap_or(Json::Null).into_fields());
                 }
             }
         }
-        if let Some(code) = info.shift_remove("code") {
-            error.extensions.code = Some(code.as_str().unwrap_or_default().to_owned());
-        }
-        info.shift_remove("service");
-        info.shift_remove("affectedPath");
+        info.retain(|(name, value)| match name.as_ref() {
+            "code" => {
+                error.extensions.code = Some(value.at().as_str().unwrap_or_default().to_owned());
+                false
+            }
+            "service" | "affectedPath" => false,
+            _ => true,
+        });
         error.extensions.service_name = Some(self.subgraph.clone());
         error.extensions.extensions = info
             .into_iter()
-            .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))
+            .map(|(name, value)| (name.into_owned(), to_document(&value)))
             .collect();
         error
     }
 }
 
-fn merge_object(target: &mut Map<String, Value>, source: Map<String, Value>) {
+fn merge_fields<'v>(target: Vec<Field<'v>>, source: Vec<Field<'v>>) -> Vec<Field<'v>> {
+    let mut merged = ObjectBuilder::from(target);
     for (key, value) in source {
-        match (target.get_mut(&key), value) {
-            (Some(Value::Object(inner)), Value::Object(incoming)) => merge_object(inner, incoming),
-            (Some(existing), value) => *existing = value,
-            (None, value) => {
-                target.insert(key, value);
+        let Some((existing, value)) = merged.entry(key, value) else {
+            continue;
+        };
+        *existing = match (existing.at().view(), value.at().view()) {
+            (View::Object(_), View::Object(_)) => {
+                let existing = std::mem::replace(existing, Json::Null);
+                Json::Object(merge_fields(existing.into_fields(), value.into_fields()))
             }
-        }
+            _ => value,
+        };
     }
+    merged.fields
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_planner::connectors::mapping::test_values::to_test_value;
     use http::HeaderValue;
-
-    #[test]
-    fn keeps_custom_scalars_raw_and_reuses_keys() {
-        let keys = boxcar::Vec::new();
-        let mut paths = CustomScalarPaths::default();
-        paths.insert_path(["rows", "payload"]);
-        let data = json!({"rows": [
-            {"id": u64::MAX, "payload": {"a\tb": 1}},
-            {"id": -1, "payload": [true, null, 2.5]}
-        ]});
-        let result = into_data(data.clone(), Some(&paths), &keys, &mut HashSet::new());
-        assert_eq!(keys.count(), 3);
-        assert_eq!(
-            serde_json::from_str::<Value>(&sonic_rs::to_string(&result).unwrap()).unwrap(),
-            data
-        );
-    }
+    use serde_json::{json, Value};
 
     #[test]
     fn content_type_controls_decoding() {
+        let decode = |headers: &HeaderMap, body: &[u8]| {
+            super::decode(headers, body).map(|value| to_test_value(&value))
+        };
         let mut headers = HeaderMap::new();
         assert_eq!(decode(&headers, b"").unwrap(), Value::Null);
         assert_eq!(decode(&headers, b"[1,2]").unwrap(), json!([1, 2]));

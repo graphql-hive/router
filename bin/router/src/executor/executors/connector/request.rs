@@ -2,12 +2,11 @@ use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
 use mediatype::{names, MediaType};
 use percent_encoding::utf8_percent_encode;
-use serde_json::{json, Value};
 
 use crate::query_planner::connectors::{
     mapping::{
-        has_dot_segments, scalar_string, validate_http_origin, Selection, SelectionExt,
-        TemplateExt, TemplateMode, Variables, URL_COMPONENT,
+        has_dot_segments, scalar_string, validate_http_origin, At, Items, Json, Selection,
+        SelectionExt, TemplateExt, TemplateMode, Variables, View, URL_COMPONENT,
     },
     ConnectHttp, Header, HeaderValue as ConnectorHeader, SourceHttp,
 };
@@ -21,7 +20,7 @@ pub(super) fn build(
     connect: &ConnectHttp,
     effective_headers: &[Header],
     incoming: &HeaderMap,
-    vars: &Variables<'_>,
+    vars: &Variables<'_, '_>,
     count: &mut usize,
     configure_headers: impl FnOnce(&mut HeaderMap) -> Result<(), &'static str>,
 ) -> Result<Request<Bytes>, String> {
@@ -55,9 +54,9 @@ pub(super) fn build(
             .ok()
             .and_then(|value| MediaType::parse(value).ok())
             .is_some_and(|media| media.essence() == FORM);
-        match selection.apply(&json!({}), vars, count)? {
-            Some(value) if is_form => form(&value)?.into_bytes(),
-            Some(value) => serde_json::to_vec(&value)
+        match selection.apply(Json::Object(Vec::new()).at(), vars, count)? {
+            Some(value) if is_form => form(value.at())?.into_bytes(),
+            Some(value) => sonic_rs::to_vec(&value)
                 .map_err(|err| format!("encoding JSON request body: {err}"))?,
             None => Vec::new(),
         }
@@ -85,7 +84,7 @@ fn uri(
     source: Option<&SourceHttp>,
     override_url: Option<&Uri>,
     connect: &ConnectHttp,
-    vars: &Variables<'_>,
+    vars: &Variables<'_, '_>,
     count: &mut usize,
 ) -> Result<Uri, String> {
     let connect_url = connect
@@ -163,11 +162,13 @@ fn uri(
 fn path_segments(
     path: &mut String,
     sel: Option<&Selection>,
-    vars: &Variables<'_>,
+    vars: &Variables<'_, '_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(&json!({}), vars, count))? {
-        for segment in value.as_array().ok_or("http.path must return an array")? {
+    let empty = Json::Object(Vec::new());
+    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(empty.at(), vars, count))? {
+        let segments = value.at().as_items();
+        for segment in segments.ok_or("http.path must return an array")?.iter() {
             if !path.ends_with('/') {
                 path.push('/');
             }
@@ -187,21 +188,22 @@ fn query_separator(query: &mut String) {
 fn query_params(
     query: &mut String,
     sel: Option<&Selection>,
-    vars: &Variables<'_>,
+    vars: &Variables<'_, '_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(&json!({}), vars, count))? {
-        for (key, value) in value
-            .as_object()
+    let empty = Json::Object(Vec::new());
+    if let Some(value) = sel.map_or(Ok(None), |sel| sel.apply(empty.at(), vars, count))? {
+        let params = value.at().as_fields();
+        for (key, value) in params
             .ok_or("http.queryParams must return an object")?
+            .iter()
         {
             if value.is_null() {
                 continue;
             }
-            let values = value
-                .as_array()
-                .map_or(std::slice::from_ref(value), Vec::as_slice);
-            for value in values {
+            let items = value.as_items();
+            let single = items.is_none().then_some(value);
+            for value in items.into_iter().flat_map(Items::iter).chain(single) {
                 query_separator(query);
                 query.extend(utf8_percent_encode(key, URL_COMPONENT));
                 query.push('=');
@@ -213,11 +215,15 @@ fn query_params(
     Ok(())
 }
 
-fn form(value: &Value) -> Result<String, &'static str> {
-    fn append(writer: &mut url::form_urlencoded::Serializer<'_, String>, key: &str, value: &Value) {
-        match value {
-            Value::Object(object) => {
-                for (child, value) in object {
+fn form(value: At<'_, '_>) -> Result<String, &'static str> {
+    fn append(
+        writer: &mut url::form_urlencoded::Serializer<'_, String>,
+        key: &str,
+        value: At<'_, '_>,
+    ) {
+        match value.view() {
+            View::Object(object) => {
+                for (child, value) in object.iter() {
                     if key.is_empty() {
                         append(writer, child, value);
                     } else {
@@ -225,18 +231,19 @@ fn form(value: &Value) -> Result<String, &'static str> {
                     }
                 }
             }
-            Value::Array(items) => {
+            View::Array(items) => {
                 for (index, value) in items.iter().enumerate() {
                     append(writer, &format!("{key}[{index}]"), value);
                 }
             }
-            value => {
+            _ => {
                 writer.append_pair(key, &scalar_string(value).expect("form value is scalar"));
             }
         }
     }
     let mut writer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in value.as_object().ok_or("form body must be an object")? {
+    let fields = value.as_fields().ok_or("form body must be an object")?;
+    for (key, value) in fields.iter() {
         append(&mut writer, key, value);
     }
     Ok(writer.finish())
@@ -246,9 +253,11 @@ fn form(value: &Value) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use crate::query_planner::connectors::{
-        mapping::StringTemplate, ConnectVersion, ConnectorHttpMethod,
+        mapping::{test_values::variables, StringTemplate},
+        ConnectVersion, ConnectorHttpMethod,
     };
     use http::HeaderName;
+    use serde_json::json;
 
     #[test]
     fn url_values_cannot_change_path_or_query_boundaries() {
@@ -270,7 +279,7 @@ mod tests {
             body: None,
             headers: Vec::new(),
         };
-        let vars = |id| Variables::from([("args".into(), json!({"id": id}))]);
+        let vars = |id| variables([("args", json!({"id": id}))]);
         let uri = uri(None, None, &connect, &vars("x/y?a=b&c=d#e"), &mut 0).unwrap();
         assert_eq!(
             uri.path(),
@@ -324,7 +333,7 @@ mod tests {
             .collect();
         let connect = connector.http.as_ref().unwrap();
         let mut incoming = HeaderMap::new();
-        let vars = Variables::from([("args".into(), json!({}))]);
+        let vars = variables([("args", json!({}))]);
         assert!(!build(
             Some(&source),
             None,
@@ -383,8 +392,7 @@ mod tests {
                     body: None,
                     headers: Vec::new(),
                 };
-                let uri =
-                    uri(Some(&source), None, &connect, &Variables::default(), &mut 0).unwrap();
+                let uri = uri(Some(&source), None, &connect, &variables([]), &mut 0).unwrap();
                 assert_eq!(
                     uri.to_string(),
                     "https://example.test/items/entry?first=1&second=2"
@@ -413,13 +421,10 @@ mod tests {
             headers: Vec::new(),
         };
         let vars = |base| {
-            Variables::from([
-                ("env".into(), json!({"BASE_URL": base})),
-                (
-                    "config".into(),
-                    json!({"BASE_URL": base, "segment": "x/y&z"}),
-                ),
-                ("args".into(), json!({"id": "x/y&z"})),
+            variables([
+                ("env", json!({"BASE_URL": base})),
+                ("config", json!({"BASE_URL": base, "segment": "x/y&z"})),
+                ("args", json!({"id": "x/y&z"})),
             ])
         };
         for (base, prefix, query) in [
@@ -477,7 +482,7 @@ mod tests {
             body: None,
             headers: Vec::new(),
         };
-        let vars = Variables::from([("env".into(), json!({})), ("config".into(), json!({}))]);
+        let vars = variables([("env", json!({})), ("config", json!({}))]);
         for template in [
             "{$env.BASE_URL}",
             "https://{$env.host}:{$config.port}/items",
@@ -524,7 +529,7 @@ mod tests {
             (ConnectorHttpMethod::Delete, Method::DELETE),
         ] {
             connect.method = method;
-            let vars = Variables::from([("args".into(), json!({"label": "valid"}))]);
+            let vars = variables([("args", json!({"label": "valid"}))]);
             let request = build(
                 None,
                 None,
@@ -544,7 +549,7 @@ mod tests {
                     .then_some(&HeaderValue::from_static("0"))
             );
         }
-        let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
+        let vars = variables([("args", json!({"label": "ok\r\nx-injected: yes"}))]);
         let error = build(
             None,
             None,
@@ -577,7 +582,7 @@ mod tests {
                 ),
             }],
         };
-        let vars = Variables::from([("args".into(), json!({"input": null}))]);
+        let vars = variables([("args", json!({"input": null}))]);
         assert_eq!(
             uri(None, None, &connect, &vars, &mut 0).unwrap_err(),
             "http.queryParams must return an object"
@@ -611,7 +616,7 @@ mod tests {
             );
             assert_eq!(request.into_body(), "null");
         }
-        assert!(form(&Value::Null).is_err());
+        assert!(form(At::Built(&Json::Null)).is_err());
     }
 
     #[test]
@@ -625,8 +630,8 @@ mod tests {
             body: Some(Selection::parse("$args.input", version).unwrap()),
             headers: Vec::new(),
         };
-        let vars = Variables::from([(
-            "args".into(),
+        let vars = variables([(
+            "args",
             json!({"input": {"data": [{"name": "blue sky"}, null]}}),
         )]);
         let form = "data%5B0%5D%5Bname%5D=blue+sky&data%5B1%5D=";

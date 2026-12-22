@@ -1,71 +1,67 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::rc::Rc;
 
-use serde_json::{map::Entry, Map, Value};
+use sonic_rs::{JsonContainerTrait, Value, ValueRef};
 
-use super::{prune, Coalesce, Expr, FieldSet, Head, Member, Selection, SelectionExt, Step};
+use super::value::{At, Documents, Json, ObjectBuilder, Val, View};
+use super::{prune, Coalesce, Expr, FieldSet, Head, Member, Method, Selection, SelectionExt, Step};
 
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
 /// Evaluation never accesses the environment or request data directly.
-#[derive(Clone, Default)]
-pub(crate) struct Variables<'a> {
-    base: Option<&'a Variables<'a>>,
-    values: HashMap<String, Cow<'a, Value>>,
+pub(crate) struct Variables<'a, 'v> {
+    base: Option<&'a Variables<'a, 'v>>,
+    values: Vec<(&'static str, Val<'a, 'v>)>,
+    /// Keeps the response and what `->jsonParse` returns, because the output can refer to them.
+    pub(crate) documents: &'v Documents,
 }
 
-impl<'a> Variables<'a> {
-    /// Borrows the current bindings. Variables inserted into the overlay shadow them
-    /// without changing the original bindings or copying their values.
-    pub(crate) fn overlay(&self) -> Variables<'_> {
-        Variables {
-            base: Some(self),
-            values: HashMap::new(),
+impl<'a, 'v> Variables<'a, 'v> {
+    pub(crate) fn new(documents: &'v Documents) -> Self {
+        Self {
+            base: None,
+            values: Vec::new(),
+            documents,
         }
     }
 
-    /// Binds a variable to an owned JSON value, replacing any previous binding.
-    pub(crate) fn insert(&mut self, name: String, value: Value) {
-        self.values.insert(name, Cow::Owned(value));
+    /// Borrows the current bindings. Variables inserted into the overlay shadow them
+    /// without changing the original bindings or copying their values.
+    pub(crate) fn overlay(&'a self, documents: &'v Documents) -> Self {
+        Self {
+            base: Some(self),
+            values: Vec::new(),
+            documents,
+        }
     }
 
-    /// Binds a variable without copying its value, replacing any previous binding.
-    pub(crate) fn insert_borrowed(&mut self, name: String, value: &'a Value) {
-        self.values.insert(name, Cow::Borrowed(value));
+    /// Binds a variable, which these bindings can't have yet.
+    pub(crate) fn insert(&mut self, name: &'static str, value: impl Into<Val<'a, 'v>>) {
+        self.values.push((name, value.into()));
     }
 
-    fn get(&self, name: &str) -> Option<&Value> {
+    fn get(&self, name: &str) -> Option<At<'_, 'v>> {
         self.values
-            .get(name)
-            .map(Cow::as_ref)
+            .iter()
+            .find(|(other, _)| *other == name)
+            .map(|(_, value)| value.at())
             .or_else(|| self.base?.get(name))
     }
 }
 
-impl<const N: usize> From<[(String, Value); N]> for Variables<'_> {
-    fn from(values: [(String, Value); N]) -> Self {
-        Self {
-            base: None,
-            values: HashMap::from(values.map(|(name, value)| (name, Cow::Owned(value)))),
-        }
-    }
-}
-
 impl SelectionExt for Selection {
-    fn apply(
-        &self,
-        input: &Value,
-        variables: &Variables<'_>,
+    fn apply<'a, 'v>(
+        &'v self,
+        input: At<'a, 'v>,
+        variables: &'a Variables<'a, 'v>,
         problems: &mut usize,
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Json<'v>>, &'static str> {
         let mut eval = Eval {
             variables,
-            locals: Vec::new(),
             remaining: 64 * 1024 * 1024,
             depth: 0,
             problems: 0,
+            scanned: (&[], None),
         };
-        let value = eval.expr(&self.0, Scope::root(input));
+        let value = eval.value(&self.0, Scope::root(input));
         *problems += eval.problems;
         if eval.remaining == 0 {
             *problems += 1;
@@ -79,74 +75,131 @@ impl SelectionExt for Selection {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Scope<'a> {
-    pub(super) at: &'a Value,
-    dollar: &'a Value,
+/// Budget for a method call or a predicate, which take time even if they don't copy anything.
+pub(super) const CALL_COST: usize = 8;
+
+/// Budget for a value that a mapping builds or refers to in its output, without its contents.
+pub(super) const VALUE_COST: usize = size_of::<Json>();
+
+/// How deep values can be nested, in the output and in anything built along the way.
+const MAX_DEPTH: usize = 128;
+
+/// A variable bound by `->as`, visible to the rest of its path.
+struct Local<'a, 'v> {
+    name: &'v str,
+    value: Val<'a, 'v>,
+    outer: Option<&'a Local<'a, 'v>>,
 }
 
-impl<'a> Scope<'a> {
-    fn root(input: &'a Value) -> Self {
+/// `'v` is how long documents and the mapping live, `'a` is for intermediate results.
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a, 'v> {
+    pub(super) at: At<'a, 'v>,
+    dollar: At<'a, 'v>,
+    locals: Option<&'a Local<'a, 'v>>,
+}
+
+impl<'a, 'v> Scope<'a, 'v> {
+    fn root(input: At<'a, 'v>) -> Self {
         Self {
             at: input,
             dollar: input,
+            locals: None,
         }
     }
 
-    pub(super) fn at(self, at: &'a Value) -> Self {
+    pub(super) fn at(self, at: At<'a, 'v>) -> Self {
         Self { at, ..self }
+    }
+
+    fn local(self, name: &str) -> Option<At<'a, 'v>> {
+        std::iter::successors(self.locals, |local| local.outer)
+            .find(|local| local.name == name)
+            .map(|local| local.value.at())
     }
 }
 
-pub(super) struct Eval<'a> {
-    variables: &'a Variables<'a>,
-    locals: Vec<(String, Rc<Value>)>,
+/// Values are borrowed while they are only read, and become part of the output by reference if
+/// they come from a document.
+///
+/// The budget still covers the whole size of what the output refers to, because each reference is
+/// written out later. It also covers the work that produces no output, such as the comparisons of
+/// `contains`, so it bounds memory and time.
+pub(super) struct Eval<'a, 'v> {
+    pub(super) variables: &'a Variables<'a, 'v>,
     pub(super) remaining: usize,
     depth: usize,
     pub(super) problems: usize,
+    /// The list that `contains` last searched for a number, and its numbers once that happens
+    /// again. A filter usually looks up every item in the same list.
+    pub(super) scanned: (&'v [Value], Option<Vec<f64>>),
 }
 
-impl Eval<'_> {
+/// The size of the contents of a value, or `None` if they are nested more than `levels` deep.
+fn document_size(value: &Value, levels: usize) -> Option<usize> {
+    Some(match value.as_ref() {
+        ValueRef::String(text) => text.len(),
+        ValueRef::Array(items) if !items.is_empty() => {
+            let levels = levels.checked_sub(1)?;
+            let mut size = items.len() * size_of::<Value>();
+            for item in items.as_slice() {
+                size += document_size(item, levels)?;
+            }
+            size
+        }
+        ValueRef::Object(fields) if !fields.is_empty() => {
+            let levels = levels.checked_sub(1)?;
+            let mut size = fields.len() * size_of::<Value>();
+            for (key, item) in fields.iter() {
+                size += key.len() + document_size(item, levels)?;
+            }
+            size
+        }
+        _ => 0,
+    })
+}
+
+impl<'e, 'v> Eval<'e, 'v> {
+    #[inline(always)]
     pub(super) fn spend(&mut self, bytes: usize) -> Option<()> {
         self.remaining = self.remaining.saturating_sub(bytes);
         (self.remaining > 0).then_some(())
     }
 
-    // charge materialized values, including repeated copies of a local and stringified json
-    // only walk new trees. moving a child into its parent doesn't copy it.
-    pub(super) fn charge(&mut self, value: &Value, depth: usize) -> Option<()> {
-        if self.depth + depth > 128 {
-            self.remaining = 0;
-            return None;
-        }
-        self.spend(size_of::<Value>())?;
+    pub(super) fn fail<T>(&mut self) -> Option<T> {
+        self.problems += 1;
+        None
+    }
+
+    /// Charges for a copy of `value`, including everything that a document contributes to it.
+    fn charge(&mut self, value: At<'_, '_>, depth: usize) -> Option<()> {
+        // running out of levels also uses up the budget
+        let Some(levels) = MAX_DEPTH.checked_sub(self.depth + depth) else {
+            return self.spend(usize::MAX);
+        };
+        self.spend(VALUE_COST)?;
         match value {
-            Value::Array(items) => {
-                for item in items {
-                    self.charge(item, depth + 1)?;
-                }
-            }
-            Value::Object(fields) => {
-                for (key, item) in fields {
-                    self.spend(key.len())?;
-                    self.charge(item, depth + 1)?;
-                }
-            }
-            Value::String(text) => self.spend(text.len())?,
-            _ => {}
+            At::Doc(value) => self.spend(document_size(value, levels).unwrap_or(usize::MAX)),
+            At::Built(Json::String(text)) => self.spend(text.len()),
+            At::Built(Json::Array(items)) => items
+                .iter()
+                .try_for_each(|item| self.charge(item.at(), depth + 1)),
+            At::Built(Json::Object(fields)) => fields.iter().try_for_each(|(key, item)| {
+                self.spend(key.len())?;
+                self.charge(item.at(), depth + 1)
+            }),
+            At::Built(_) => Some(()),
         }
-        Some(())
     }
 
     pub(super) fn container(
         &mut self,
-        build: impl FnOnce(&mut Self) -> Option<Value>,
-    ) -> Option<Value> {
-        if self.depth >= 128 {
-            self.remaining = 0;
-            return None;
+        build: impl FnOnce(&mut Self) -> Option<Json<'v>>,
+    ) -> Option<Json<'v>> {
+        if self.depth >= MAX_DEPTH {
+            self.spend(usize::MAX)?;
         }
-        self.spend(size_of::<Value>())?;
+        self.spend(VALUE_COST)?;
         self.depth += 1;
         let result = build(self);
         self.depth -= 1;
@@ -155,54 +208,104 @@ impl Eval<'_> {
 
     pub(super) fn array<T>(
         &mut self,
-        items: &[T],
-        mut map: impl FnMut(&mut Self, &T) -> Option<Value>,
-    ) -> Option<Value> {
+        items: impl ExactSizeIterator<Item = T>,
+        mut map: impl FnMut(&mut Self, T) -> Option<Json<'v>>,
+    ) -> Option<Json<'v>> {
         self.container(|eval| {
-            let mut output = Vec::new();
+            let mut output = Vec::with_capacity(items.len());
             for item in items {
-                output.push(map(eval, item).or_else(|| eval.copy(&Value::Null))?);
+                output.push(match map(eval, item) {
+                    Some(value) => value,
+                    None => {
+                        eval.spend(VALUE_COST)?;
+                        Json::Null
+                    }
+                });
             }
-            Some(Value::Array(output))
+            Some(Json::Array(output))
         })
     }
 
-    pub(super) fn copy(&mut self, value: &Value) -> Option<Value> {
+    pub(super) fn copy(&mut self, value: At<'_, 'v>) -> Option<Json<'v>> {
         self.charge(value, 0)?;
-        Some(value.clone())
+        Some(value.to_json())
     }
 
-    fn materialize(&mut self, value: Cow<'_, Value>) -> Option<Value> {
+    pub(super) fn materialize(&mut self, value: Val<'_, 'v>) -> Option<Json<'v>> {
         match value {
-            Cow::Borrowed(value) => self.copy(value),
-            Cow::Owned(value) => Some(value),
+            Val::Doc(value) => self.copy(At::Doc(value)),
+            Val::Built(value) => self.copy(At::Built(value)),
+            Val::Owned(value) => {
+                // the others were charged when they were built. most scalars are only read by a
+                // predicate, so they are charged once they end up in the output
+                match &value {
+                    Json::Array(_) | Json::Object(_) | Json::String(Cow::Owned(_)) => {}
+                    Json::String(text) => self.spend(VALUE_COST + text.len())?,
+                    _ => self.spend(VALUE_COST)?,
+                }
+                Some(value)
+            }
         }
     }
 
-    pub(super) fn bind_local(&mut self, name: String, value: Value) {
-        self.locals.push((name, Rc::new(value)));
+    /// Ends a borrow of `source`, which is dropped or moved next. Returns `None` within `Some`
+    /// when `result` is `source` itself, so that the caller can move it instead of copying it.
+    fn detach<'a>(
+        &mut self,
+        result: Val<'_, 'v>,
+        source: At<'_, 'v>,
+    ) -> Option<Option<Val<'a, 'v>>> {
+        Some(match (result, source) {
+            (Val::Built(value), At::Built(source)) if std::ptr::eq(value, source) => None,
+            (Val::Built(value), _) => Some(self.copy(At::Built(value))?.into()),
+            (Val::Doc(value), _) => Some(Val::Doc(value)),
+            (Val::Owned(value), _) => Some(Val::Owned(value)),
+        })
     }
 
-    pub(super) fn expr(&mut self, expr: &Expr, scope: Scope<'_>) -> Option<Value> {
-        if self.remaining == 0 {
-            return None;
-        }
+    /// Evaluates an expression whose value becomes part of the output.
+    pub(super) fn value<'a>(&mut self, expr: &'v Expr, scope: Scope<'a, 'v>) -> Option<Json<'v>>
+    where
+        'e: 'a,
+    {
+        let value = self.expr(expr, scope)?;
+        self.materialize(value)
+    }
+
+    #[inline]
+    pub(super) fn expr<'a>(&mut self, expr: &'v Expr, scope: Scope<'a, 'v>) -> Option<Val<'a, 'v>>
+    where
+        'e: 'a,
+    {
+        // most arguments are a literal or `@`
         match expr {
-            Expr::Literal(value) => self.copy(value),
-            Expr::Array(items) => self.array(items, |eval, item| eval.expr(item, scope)),
+            _ if self.remaining == 0 => None,
+            Expr::Literal(value) => Some(Val::Owned(Json::from(value))),
+            Expr::Path(Head::At, steps, None) if steps.is_empty() => Some(scope.at.into()),
+            _ => self.compound(expr, scope),
+        }
+    }
+
+    fn compound<'a>(&mut self, expr: &'v Expr, scope: Scope<'a, 'v>) -> Option<Val<'a, 'v>>
+    where
+        'e: 'a,
+    {
+        match expr {
+            Expr::Literal(value) => Some(Json::from(value)),
+            Expr::Array(items) => self.array(items.iter(), |eval, item| eval.value(item, scope)),
             Expr::Fields(fields) => self.selection(fields, scope),
             // object literals share selection syntax but don't rebind $ or auto-map the input.
             Expr::Object(fields) => self.container(|eval| eval.object(fields, scope)),
             Expr::LegacyObject(fields) => self.container(|eval| {
-                let mut output = Map::new();
+                let mut output = ObjectBuilder::with_capacity(fields.len());
                 for member in fields {
-                    if let Some(value) = eval.expr(&member.value, scope) {
+                    if let Some(value) = eval.value(&member.value, scope) {
                         let name = member.name.as_ref().unwrap();
                         eval.spend(name.len())?;
-                        output.insert(name.clone(), value);
+                        output.insert(Cow::Borrowed(name), value);
                     }
                 }
-                Some(Value::Object(output))
+                Some(output.finish())
             }),
             Expr::Coalesce(operator, operands) => {
                 let start = self.problems;
@@ -210,116 +313,329 @@ impl Eval<'_> {
                 for (i, operand) in operands.iter().enumerate() {
                     let before = self.problems;
                     result = self.expr(operand, scope);
-                    if result.as_ref().is_some_and(|v| {
-                        !v.is_null() || *operator == Coalesce::Missing || i + 1 == operands.len()
+                    if result.as_ref().is_some_and(|value| {
+                        *operator == Coalesce::Missing
+                            || i + 1 == operands.len()
+                            || !value.at().is_null()
                     }) {
                         // problems of the skipped operands don't count
                         self.problems = start + self.problems - before;
                         break;
                     }
                 }
-                result
+                return result;
             }
-            Expr::Path(head, steps, fields) => self.path(head, steps, fields.as_deref(), scope),
+            Expr::Path(head, steps, fields) => {
+                return self.path(head, steps, fields.as_deref(), scope);
+            }
         }
+        .map(Val::from)
     }
 
-    fn path(
+    fn path<'a>(
         &mut self,
-        head: &Head,
-        steps: &[Step],
-        fields: Option<&[Member]>,
-        scope: Scope<'_>,
-    ) -> Option<Value> {
-        let local;
-        let mut value = match head {
-            Head::Dollar => Cow::Borrowed(scope.dollar),
-            Head::At => Cow::Borrowed(scope.at),
+        head: &'v Head,
+        steps: &'v [Step],
+        fields: Option<&'v [Member]>,
+        scope: Scope<'a, 'v>,
+    ) -> Option<Val<'a, 'v>>
+    where
+        'e: 'a,
+    {
+        let value = match head {
+            Head::Dollar => scope.dollar.into(),
+            Head::At => scope.at.into(),
             Head::Key(key) => self.key(
-                Cow::Borrowed(scope.dollar),
+                scope.dollar.into(),
                 key,
                 matches!(steps.first(), Some(Step::Optional)),
             )?,
             Head::Variable(name) => {
-                local = self
-                    .locals
-                    .iter()
-                    .rev()
-                    .find(|(var, _)| var == name)
-                    .map(|(_, value)| Rc::clone(value));
                 let variables = self.variables;
-                let Some(value) = local.as_deref().or_else(|| variables.get(name)) else {
-                    self.problems += 1;
-                    return None;
+                let Some(value) = scope.local(name).or_else(|| variables.get(name)) else {
+                    return self.fail();
                 };
-                Cow::Borrowed(value)
+                value.into()
             }
-            Head::Expression(expr) | Head::Literal(expr) => Cow::Owned(self.expr(expr, scope)?),
+            Head::Expression(expr) | Head::Literal(expr) => self.expr(expr, scope)?,
         };
-        let locals_start = self.locals.len();
-        let result = (|| {
-            for (index, step) in steps.iter().enumerate() {
-                match step {
-                    Step::Key(key) => {
-                        value = self.key(
-                            value,
-                            key,
-                            matches!(steps.get(index + 1), Some(Step::Optional)),
-                        )?;
-                    }
-                    Step::Optional if value.is_null() => return None,
-                    Step::Optional => {}
-                    Step::Method(method, args) => {
-                        value =
-                            Cow::Owned(self.method(*method, args.as_deref(), scope.at(&value))?);
-                    }
-                    Step::UnknownMethod(..) => {
-                        self.problems += 1;
-                        return None;
-                    }
-                }
-            }
-            if let Some(fields) = fields {
-                return self.selection(fields, scope.at(&value));
-            }
-            self.materialize(value)
-        })();
-        self.locals.truncate(locals_start);
-        result
+        self.steps(value, steps, fields, scope)
     }
 
-    fn key<'value>(
+    fn steps<'a>(
         &mut self,
-        input: Cow<'value, Value>,
-        key: &str,
-        optional: bool,
-    ) -> Option<Cow<'value, Value>> {
-        if let Value::Array(values) = input.as_ref() {
-            return self
-                .array(values, |eval, item| {
-                    let value = eval.key(Cow::Borrowed(item), key, false)?;
-                    eval.materialize(value)
-                })
-                .map(Cow::Owned);
+        mut value: Val<'a, 'v>,
+        mut steps: &'v [Step],
+        fields: Option<&'v [Member]>,
+        scope: Scope<'a, 'v>,
+    ) -> Option<Val<'a, 'v>>
+    where
+        'e: 'a,
+    {
+        while let Some((step, rest)) = steps.split_first() {
+            steps = rest;
+            let (method, args) = match step {
+                Step::Key(key) => {
+                    value = self.key(value, key, matches!(rest.first(), Some(Step::Optional)))?;
+                    continue;
+                }
+                Step::Optional if value.at().is_null() => return None,
+                Step::Optional => continue,
+                Step::Method(method, args) => (*method, args.as_deref()),
+                Step::UnknownMethod(..) => {
+                    return self.fail();
+                }
+            };
+            let input = match &value {
+                Val::Doc(input) => At::Doc(input),
+                Val::Built(input) => At::Built(input),
+                Val::Owned(input) => {
+                    let input = At::Built(input);
+                    let (result, done) =
+                        self.method_step(method, args, rest, fields, scope.at(input))?;
+                    match self.detach(result, input)? {
+                        Some(result) if done => return Some(result),
+                        Some(result) => value = result,
+                        None if done => return Some(value),
+                        None => {}
+                    }
+                    continue;
+                }
+            };
+            let (result, done) = self.method_step(method, args, rest, fields, scope.at(input))?;
+            if done {
+                return Some(result);
+            }
+            value = result;
         }
-        let report_missing = !optional || !input.is_object();
-        let result = match input {
-            Cow::Borrowed(input) => input.get(key).map(Cow::Borrowed),
-            Cow::Owned(Value::Object(mut fields)) => fields.swap_remove(key).map(Cow::Owned),
-            Cow::Owned(_) => None,
+        match fields {
+            Some(fields) => self.selection(fields, scope.at(value.at())).map(Val::from),
+            None => Some(value),
+        }
+    }
+
+    /// Applies a method to `scope.at`. Also returns whether that covered the rest of the path,
+    /// which it does when the rest has to see a new local or can read a list without copying it.
+    #[inline]
+    fn method_step<'a>(
+        &mut self,
+        method: Method,
+        args: Option<&'v [Expr]>,
+        rest: &'v [Step],
+        fields: Option<&'v [Member]>,
+        scope: Scope<'a, 'v>,
+    ) -> Option<(Val<'a, 'v>, bool)>
+    where
+        'e: 'a,
+    {
+        use Method::*;
+        self.spend(CALL_COST)?;
+        let result = match method {
+            As | Filter | Slice => return self.method_and_rest(method, args, rest, fields, scope),
+            Gt | Gte | Lt | Lte => self.order(method, args, scope),
+            Add | Sub | Mul | Div | Mod => self.math(method, args, scope),
+            _ => self.method(method, args, scope),
         };
-        if result.is_none() && report_missing {
+        Some((result?, false))
+    }
+
+    fn method_and_rest<'a>(
+        &mut self,
+        method: Method,
+        args: Option<&'v [Expr]>,
+        rest: &'v [Step],
+        fields: Option<&'v [Member]>,
+        scope: Scope<'a, 'v>,
+    ) -> Option<(Val<'a, 'v>, bool)>
+    where
+        'e: 'a,
+    {
+        let input = scope.at;
+        let (all, list) = match method {
+            Method::As => {
+                let local = match args.unwrap_or_default() {
+                    [Expr::Path(Head::Variable(name), steps, None), value @ ..]
+                        if steps.is_empty() && value.len() <= 1 =>
+                    {
+                        let value = match value.first() {
+                            Some(expr) => self.expr(expr, scope),
+                            None => Some(input.into()),
+                        };
+                        value.map(|value| Local {
+                            name,
+                            value,
+                            outer: scope.locals,
+                        })
+                    }
+                    _ => self.fail(),
+                };
+                let inner = Scope {
+                    locals: local.as_ref().or(scope.locals),
+                    ..scope
+                };
+                let result = self.steps(input.into(), rest, fields, inner)?;
+                let result = self.detach(result, input)?;
+                return Some((result.unwrap_or(input.into()), true));
+            }
+            Method::Filter | Method::Slice => {
+                let Some(items) = input.as_items() else {
+                    return Some((self.method(method, args, scope)?, false));
+                };
+                let args = args.unwrap_or_default();
+                let list = if method == Method::Filter {
+                    self.filter(items.iter(), args, scope)?
+                } else {
+                    let (start, end) = self.bounds(args, items.len(), scope);
+                    items.iter().skip(start).take(end - start).collect()
+                };
+                (items.len(), list)
+            }
+            _ => return Some((self.method(method, args, scope)?, false)),
+        };
+        if all == list.len() {
+            return Some((input.into(), false));
+        }
+        Some((self.list(list, rest, fields, scope)?, true))
+    }
+
+    fn filter<'a>(
+        &mut self,
+        items: impl Iterator<Item = At<'a, 'v>>,
+        args: &'v [Expr],
+        scope: Scope<'a, 'v>,
+    ) -> Option<Vec<At<'a, 'v>>>
+    where
+        'e: 'a,
+    {
+        let Some(expr) = args.first() else {
+            return self.fail();
+        };
+        let mut output = Vec::new();
+        let mut invalid = false;
+        for item in items {
+            self.spend(CALL_COST)?;
+            let result = self.expr(expr, scope.at(item));
+            if self.remaining == 0 {
+                return None;
+            }
+            match result.and_then(|value| value.at().as_bool()) {
+                Some(true) => output.push(item),
+                Some(false) => {}
+                None => {
+                    // predicate must be a boolean
+                    self.problems += 1;
+                    invalid = true;
+                }
+            }
+        }
+        (!invalid).then_some(output)
+    }
+
+    /// Evaluates the rest of a path on items picked from a list, which are only copied when a
+    /// step needs an actual JSON array.
+    fn list<'a>(
+        &mut self,
+        mut items: Vec<At<'a, 'v>>,
+        mut steps: &'v [Step],
+        fields: Option<&'v [Member]>,
+        scope: Scope<'a, 'v>,
+    ) -> Option<Val<'a, 'v>>
+    where
+        'e: 'a,
+    {
+        while let Some((Step::Method(Method::Filter, args), rest)) = steps.split_first() {
+            self.spend(CALL_COST)?;
+            items = self.filter(
+                items.into_iter(),
+                args.as_deref().unwrap_or_default(),
+                scope,
+            )?;
+            steps = rest;
+        }
+        if let ([], Some(fields)) = (steps, fields) {
+            let output = self.array(items.into_iter(), |eval, item| {
+                eval.selection(fields, scope.at(item))
+            })?;
+            return Some(output.into());
+        }
+        let (output, rest) = match steps.split_first() {
+            Some((Step::Key(key), rest)) => (self.key_of_items(items.into_iter(), key)?, rest),
+            Some((Step::Method(Method::Map, Some(args)), rest)) if !args.is_empty() => {
+                let output = self.array(items.into_iter(), |eval, item| {
+                    eval.value(&args[0], scope.at(item))
+                })?;
+                (output.into(), rest)
+            }
+            Some((Step::Method(Method::First, None), rest)) => ((*items.first()?).into(), rest),
+            Some((Step::Method(Method::Last, None), rest)) => ((*items.last()?).into(), rest),
+            Some((Step::Method(Method::Size, None), rest)) => {
+                (Json::Number(items.len().into()).into(), rest)
+            }
+            _ => {
+                let output = self.array(items.into_iter(), |eval, item| eval.copy(item))?;
+                (output.into(), steps)
+            }
+        };
+        self.steps(output, rest, fields, scope)
+    }
+
+    fn key<'a>(&mut self, input: Val<'a, 'v>, key: &str, optional: bool) -> Option<Val<'a, 'v>> {
+        let (result, is_object) = match input {
+            Val::Doc(value) => match value.as_object() {
+                Some(fields) => (fields.get(&key).map(Val::Doc), true),
+                None => match value.as_array() {
+                    Some(items) => return self.key_of_items(items.iter().map(At::Doc), key),
+                    None => (None, false),
+                },
+            },
+            Val::Built(value) => match value.at().view() {
+                View::Array(items) => return self.key_of_items(items.iter(), key),
+                View::Object(fields) => (fields.get(key).map(Val::from), true),
+                _ => (None, false),
+            },
+            Val::Owned(Json::Array(items)) => {
+                return self.key_of_items(items.iter().map(Json::at), key);
+            }
+            Val::Owned(Json::Object(fields)) => {
+                let field = fields.into_iter().find(|(name, _)| name == key);
+                (field.map(|(_, value)| value.into()), true)
+            }
+            Val::Owned(_) => (None, false),
+        };
+        if result.is_none() && !(optional && is_object) {
             self.problems += 1;
         }
         result
     }
 
-    fn selection(&mut self, fields: &[Member], scope: Scope<'_>) -> Option<Value> {
-        if let Value::Array(values) = scope.at {
-            return self.array(values, |eval, value| {
-                eval.selection(fields, scope.at(value))
-            });
-        }
+    fn key_of_items<'a, 'i>(
+        &mut self,
+        items: impl ExactSizeIterator<Item = At<'i, 'v>>,
+        key: &str,
+    ) -> Option<Val<'a, 'v>>
+    where
+        'v: 'i,
+    {
+        self.array(items, |eval, item| {
+            let value = eval.key(item.into(), key, false)?;
+            eval.materialize(value)
+        })
+        .map(Val::from)
+    }
+
+    fn selection<'a>(&mut self, fields: &'v [Member], scope: Scope<'a, 'v>) -> Option<Json<'v>>
+    where
+        'e: 'a,
+    {
+        let is_object = match scope.at.view() {
+            View::Array(items) => {
+                return self.array(items.iter(), |eval, value| {
+                    eval.selection(fields, scope.at(value))
+                });
+            }
+            View::Object(_) => true,
+            _ => false,
+        };
         let output = self.container(|eval| {
             eval.object(
                 fields,
@@ -329,79 +645,85 @@ impl Eval<'_> {
                 },
             )
         })?;
-        if !scope.at.is_object() && output.as_object().is_some_and(Map::is_empty) {
-            if let Value::String(text) = scope.at {
-                self.spend(text.len())?;
-            }
-            return Some(scope.at.clone());
+        if !is_object && matches!(&output, Json::Object(fields) if fields.is_empty()) {
+            return self.copy(scope.at);
         }
         Some(output)
     }
 
-    fn object(&mut self, fields: &[Member], scope: Scope<'_>) -> Option<Value> {
-        let mut result = Some(Map::new());
+    fn object<'a>(&mut self, fields: &'v [Member], scope: Scope<'a, 'v>) -> Option<Json<'v>>
+    where
+        'e: 'a,
+    {
+        let mut result = Some(ObjectBuilder::with_capacity(fields.len()));
         for member in fields {
-            let value = self.expr(&member.value, scope);
+            let value = self.value(&member.value, scope);
             if let Some(name) = &member.name {
                 if let (Some(result), Some(value)) = (&mut result, value) {
                     self.spend(name.len())?;
-                    self.merge_entry(result.entry(name.clone()), value);
+                    self.merge_entry(result, Cow::Borrowed(name), value);
                 }
             } else if member.explicit_spread || matches!(&member.value, Expr::Path(_, _, Some(_))) {
-                match value {
-                    Some(Value::Object(source)) => {
-                        if let Some(result) = &mut result {
-                            for (key, value) in source {
-                                self.merge_entry(result.entry(key), value);
+                match value.as_ref().map(|value| value.at().view()) {
+                    Some(View::Object(_)) => {
+                        if let (Some(result), Some(value)) = (&mut result, value) {
+                            for (key, value) in value.into_fields() {
+                                self.merge_entry(result, key, value);
                             }
                         }
                     }
-                    Some(Value::Null) => result = None,
+                    Some(View::Null) => result = None,
                     // spread needs an object or null
-                    Some(_) | None => self.problems += 1,
+                    _ => self.problems += 1,
                 }
             } else {
                 // an anonymous expression without a subselection must be the only member.
-                let mut output = result.map_or(Value::Null, Value::Object);
+                let mut output = result.map_or(Json::Null, ObjectBuilder::finish);
                 if let Some(value) = value {
                     self.merge(&mut output, value);
                 }
                 return Some(output);
             }
         }
-        Some(result.map_or(Value::Null, Value::Object))
+        Some(result.map_or(Json::Null, ObjectBuilder::finish))
     }
 
-    fn merge_entry(&mut self, entry: Entry<'_>, value: Value) {
-        match entry {
-            Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            Entry::Occupied(mut entry) => self.merge(entry.get_mut(), value),
+    fn merge_entry(&mut self, target: &mut ObjectBuilder<'v>, key: Cow<'v, str>, value: Json<'v>) {
+        if let Some((target, value)) = target.entry(key, value) {
+            self.merge(target, value);
         }
     }
 
-    fn merge(&mut self, target: &mut Value, source: Value) {
-        match (target, source) {
-            (Value::Object(target), Value::Object(source)) => {
-                for (key, value) in source {
-                    self.merge_entry(target.entry(key), value);
+    fn merge(&mut self, target: &mut Json<'v>, source: Json<'v>) {
+        match (target.at().view(), source.at().view()) {
+            (View::Object(fields), View::Object(_)) => {
+                if fields.len() == 0 {
+                    *target = source;
+                    return;
                 }
+                let fields = std::mem::replace(target, Json::Null).into_fields();
+                let mut merged = ObjectBuilder::from(fields);
+                for (key, value) in source.into_fields() {
+                    self.merge_entry(&mut merged, key, value);
+                }
+                *target = merged.finish();
             }
-            (Value::Array(target), Value::Array(source)) => {
-                for (i, value) in source.into_iter().enumerate() {
-                    if let Some(slot) = target.get_mut(i) {
+            (View::Array(_), View::Array(_)) => {
+                let mut items = std::mem::replace(target, Json::Null).into_items();
+                for (i, value) in source.into_items().into_iter().enumerate() {
+                    if let Some(slot) = items.get_mut(i) {
                         self.merge(slot, value);
                     } else {
-                        target.push(value);
+                        items.push(value);
                     }
                 }
+                *target = Json::Array(items);
             }
-            (Value::Null, _) => {}
-            (target, Value::Null) => *target = Value::Null,
-            (target, source) => {
+            (View::Null, _) => {}
+            (_, View::Null) => *target = Json::Null,
+            (left, right) => {
                 // lossy merge between different json types
-                if std::mem::discriminant(target) != std::mem::discriminant(&source) {
+                if std::mem::discriminant(&left) != std::mem::discriminant(&right) {
                     self.problems += 1;
                 }
                 *target = source;

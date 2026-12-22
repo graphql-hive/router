@@ -4,8 +4,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
 pub(crate) use hive_federation_composition::connectors::{
-    ConnectHttp, ConnectVersion, Connector, ConnectorPosition, Header, HeaderValue, Source,
-    SourceHttp,
+    Argument, ConnectHttp, ConnectVersion, Connector, ConnectorPosition, Header, HeaderValue,
+    Source, SourceHttp,
 };
 #[cfg(test)]
 pub(crate) use hive_federation_composition::connectors::{ConnectorHttpMethod, Errors};
@@ -334,44 +334,39 @@ fn list_or_single<'a, 'doc>(value: &'a Literal<'doc>) -> &'a [Literal<'doc>] {
     }
 }
 
-fn directive_args(directive: &Directive<'_, String>) -> Result<serde_json::Value, String> {
+fn directive_args(directive: &Directive<'_, String>) -> Result<Argument, String> {
     let args = argument(&directive.arguments, "args").ok_or("missing args")?;
     if !matches!(args, Value::Object(_)) {
         return Err("args must be an object".into());
     }
-    graphql_value_to_json(args)
+    directive_arg(args)
 }
 
-fn graphql_value_to_json(value: &Literal<'_>) -> Result<serde_json::Value, String> {
+fn directive_arg(value: &Literal<'_>) -> Result<Argument, String> {
     match value {
         Value::Variable(v) => Err(format!(
             "variables are not supported in join__directive values (got ${v})"
         )),
-        Value::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(
-            n.as_i64().ok_or("int overflow")?,
-        ))),
-        Value::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| "invalid float for JSON".to_string()),
-        Value::String(s) => Ok(serde_json::Value::String(s.clone())),
-        Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
-        Value::Null => Ok(serde_json::Value::Null),
+        Value::Int(n) => Ok(Argument::int(n.as_i64().ok_or("int overflow")?)),
+        Value::Float(f) => Argument::float(*f).ok_or_else(|| "invalid float for JSON".to_string()),
+        Value::String(s) => Ok(Argument::string(s.as_str())),
+        Value::Boolean(b) => Ok(Argument::bool(*b)),
+        Value::Null => Ok(Argument::null()),
         Value::Enum(_) => Err("expected a string, not an enum literal".into()),
-        Value::List(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(graphql_value_to_json(item)?);
-            }
-            Ok(serde_json::Value::Array(out))
-        }
+        Value::List(items) => items
+            .iter()
+            .map(directive_arg)
+            .collect::<Result<_, _>>()
+            .map(Argument::list),
         Value::Object(map) => {
-            let mut obj = serde_json::Map::new();
+            let mut fields: Vec<(String, Argument)> = Vec::with_capacity(map.len());
             for (k, v) in map {
-                if obj.insert(k.clone(), graphql_value_to_json(v)?).is_some() {
+                if fields.iter().any(|(name, _)| name == k) {
                     return Err(format!("duplicate object field {k}"));
                 }
+                fields.push((k.clone(), directive_arg(v)?));
             }
-            Ok(serde_json::Value::Object(obj))
+            Ok(Argument::object(fields))
         }
     }
 }
@@ -390,13 +385,28 @@ mod tests {
 
     #[test]
     fn sdl_headers_reject_transport_headers_except_host() {
+        let object = |fields: Vec<(&str, Argument)>| {
+            Argument::object(fields.into_iter().map(|(name, value)| (name.into(), value)))
+        };
         let header = |name: &str| {
             Source::compile(
                 ConnectVersion::V0_4,
-                serde_json::json!({
-                    "name": "api",
-                    "http": {"baseURL": "https://example.com", "headers": {"name": name, "value": ""}}
-                }),
+                object(vec![
+                    ("name", Argument::string("api")),
+                    (
+                        "http",
+                        object(vec![
+                            ("baseURL", Argument::string("https://example.com")),
+                            (
+                                "headers",
+                                object(vec![
+                                    ("name", Argument::string(name)),
+                                    ("value", Argument::string("")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
             )
         };
         assert!(header("proxy-connection").is_err());

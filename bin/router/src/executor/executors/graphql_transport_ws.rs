@@ -9,10 +9,7 @@ use strum::AsRefStr;
 use tracing::error;
 
 use crate::executor::{
-    executors::{
-        common::{FetchVariable, SubgraphExecutionRequest},
-        error::SubgraphExecutorError,
-    },
+    executors::{common::SubgraphExecutionRequest, error::SubgraphExecutorError},
     response::graphql_error::GraphQLError,
 };
 
@@ -101,14 +98,9 @@ impl TryFrom<SubgraphExecutionRequest<'_>> for SubscribePayload {
             .map(|(key, value)| (key.to_string(), (*value).clone()))
             .collect();
         for (key, value) in execution_request.raw_variable_values.unwrap_or_default() {
-            let FetchVariable::Json(bytes) = value else {
-                return Err(SubgraphExecutorError::ConnectorInvalidOperation(
-                    "expected a serialized GraphQL variable",
-                ));
-            };
             variables.insert(
                 key.to_string(),
-                sonic_rs::from_slice(&bytes).map_err(|error| {
+                sonic_rs::from_slice(&value).map_err(|error| {
                     SubgraphExecutorError::VariablesSerializationFailure(key.to_string(), error)
                 })?,
             );
@@ -526,7 +518,7 @@ mod tests {
     #[test]
     fn subscribe_payload_rejects_invalid_raw_variable_json() {
         let mut request = make_request("query($id: ID!) { user(id: $id) { id } }", 5, None);
-        request.raw_variable_values = Some(vec![("id", FetchVariable::Json(b"{".to_vec()))]);
+        request.raw_variable_values = Some(vec![("id", b"{".to_vec())]);
 
         assert!(matches!(
             SubscribePayload::try_from(request),

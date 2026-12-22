@@ -10,9 +10,8 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::{
     executor::{
         execution::{entity_reuse, rewrites::FetchRewriteExt},
-        executors::common::FetchVariable,
         introspection::schema::PossibleTypes,
-        projection::request::{connector_value, project},
+        projection::request::project_requires,
         response::{
             graphql_error::GraphQLErrorPathSegment, subgraph_response::SubgraphResponse,
             value::Value,
@@ -44,17 +43,9 @@ pub enum EntityRef {
 pub(super) type TargetEntities = Arc<Vec<Option<EntityRef>>>;
 
 pub(super) struct ContextGroup<'a> {
-    pub variables: Vec<(&'a str, FetchVariable)>,
-    pub representations: FetchVariable,
+    pub variables: Vec<(&'a str, Vec<u8>)>,
+    pub representations: Vec<u8>,
     pub count: usize,
-}
-
-fn representations(connector: bool) -> FetchVariable {
-    if connector {
-        FetchVariable::Value(Box::new(serde_json::Value::Array(Vec::new())))
-    } else {
-        FetchVariable::Json(vec![b'['])
-    }
 }
 
 /// What one fetch knows about an entity, by the hash of its representation.
@@ -72,21 +63,6 @@ enum SelectedValue<'a, 'v> {
     Borrowed(&'a Value<'v>),
     Array(Vec<SelectedValue<'a, 'v>>),
     Null,
-}
-
-impl SelectedValue<'_, '_> {
-    fn connector_value(&self) -> Option<serde_json::Value> {
-        match self {
-            Self::Null => Some(serde_json::Value::Null),
-            Self::Borrowed(value) => connector_value(value),
-            Self::Array(items) => Some(serde_json::Value::Array(
-                items
-                    .iter()
-                    .map(Self::connector_value)
-                    .collect::<Option<_>>()?,
-            )),
-        }
-    }
 }
 
 fn select_value<'a, 'v>(
@@ -136,8 +112,7 @@ struct ContextGroups<'a, 'd, 'v> {
     names: Vec<&'a str>,
     sources: Vec<Vec<ContextSource<'a>>>,
     groups: Vec<ContextGroup<'a>>,
-    group_by_values: AHashMap<Vec<FetchVariable>, usize>,
-    connector: bool,
+    group_by_values: AHashMap<Vec<Vec<u8>>, usize>,
     ancestor_depths: Vec<usize>,
     // ancestors the previous entity read from, one per depth in `ancestor_depths`.
     // `None` means the ancestor was missing
@@ -146,7 +121,7 @@ struct ContextGroups<'a, 'd, 'v> {
 }
 
 impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
-    fn new(context: &'a Option<Box<FetchContext>>, connector: bool) -> Self {
+    fn new(context: &'a Option<Box<FetchContext>>) -> Self {
         let names = FetchContext::group_variables(context);
         let rewrites = FetchContext::rewrites(context).unwrap_or_default();
         let sources: Vec<Vec<ContextSource<'a>>> = names
@@ -181,7 +156,7 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
         if names.is_empty() {
             groups.push(ContextGroup {
                 variables: Vec::new(),
-                representations: representations(connector),
+                representations: vec![b'['],
                 count: 0,
             });
         }
@@ -190,7 +165,6 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
             sources,
             groups,
             group_by_values: AHashMap::new(),
-            connector,
             last_ancestors: vec![None; ancestor_depths.len()],
             ancestor_depths,
             last_group: None,
@@ -232,7 +206,7 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
             return index;
         }
 
-        let values: Vec<_> = self
+        let values: Vec<Vec<u8>> = self
             .sources
             .iter()
             .map(|sources| {
@@ -240,14 +214,8 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
                     select_value(ancestor(source.parent_depth)?, source.path, possible_types)
                 });
                 // Send null like Apollo does; the subgraph enforces argument nullability.
-                let value = value.unwrap_or(SelectedValue::Null);
-                if self.connector {
-                    value.connector_value().map_or(FetchVariable::Invalid, |v| {
-                        FetchVariable::Value(Box::new(v))
-                    })
-                } else {
-                    FetchVariable::Json(sonic_rs::to_vec(&value).expect("context value serializes"))
-                }
+                sonic_rs::to_vec(&value.unwrap_or(SelectedValue::Null))
+                    .expect("context value serializes")
             })
             .collect();
         let index = *self
@@ -262,7 +230,7 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
                         .copied()
                         .zip(values.iter().cloned())
                         .collect(),
-                    representations: representations(self.connector),
+                    representations: vec![b'['],
                     count: 0,
                 });
                 index
@@ -294,9 +262,8 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
     possible_types: &PossibleTypes,
     subgraph_keys: Option<&KeysByType>,
     reuse: Option<&EntityReuse>,
-    connector: bool,
 ) -> Collected<'a, 'v> {
-    let mut contexts = ContextGroups::new(context, connector);
+    let mut contexts = ContextGroups::new(context);
     // the planner keeps fetches with context from copying. the hashes below mix in the group
     // there, so nothing would match anyway
     debug_assert!(reuse.is_none() || contexts.names.is_empty());
@@ -363,39 +330,17 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
                 } else {
                     entity
                 };
-                let first = group.count == 0;
-                let added = match &mut group.representations {
-                    FetchVariable::Json(buffer) => project(
-                        possible_types,
-                        required_selections,
-                        projected,
-                        buffer,
-                        first,
-                        None,
-                        false,
-                        subgraph_keys,
-                    ),
-                    FetchVariable::Value(values) => {
-                        let mut target = Some(values.take());
-                        let projected = project(
-                            possible_types,
-                            required_selections,
-                            projected,
-                            &mut target,
-                            first,
-                            None,
-                            false,
-                            subgraph_keys,
-                        );
-                        match target {
-                            Some(value) => **values = value,
-                            None => group.representations = FetchVariable::Invalid,
-                        }
-                        projected
-                    }
-                    FetchVariable::Invalid => true,
-                };
-                added.then(|| {
+                project_requires(
+                    possible_types,
+                    required_selections,
+                    projected,
+                    &mut group.representations,
+                    group.count == 0,
+                    None,
+                    false,
+                    subgraph_keys,
+                )
+                .then(|| {
                     group.count += 1;
                     EntityRef::Fetched {
                         context_group: group_index as u32,
@@ -412,9 +357,7 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
         path_entities.push(Arc::new(entities));
     }
     for group in &mut contexts.groups {
-        if let FetchVariable::Json(buffer) = &mut group.representations {
-            buffer.push(b']');
-        }
+        group.representations.push(b']');
     }
     Collected {
         groups: contexts.groups,
@@ -444,8 +387,8 @@ impl AliasedRequests {
     pub(super) fn write(
         &self,
         template: &ContextAliasTemplate,
-        groups: Vec<Vec<(&str, FetchVariable)>>,
-    ) -> (&SubgraphFetchOperation, Vec<(&str, FetchVariable)>) {
+        groups: Vec<Vec<(&str, Vec<u8>)>>,
+    ) -> (&SubgraphFetchOperation, Vec<(&str, Vec<u8>)>) {
         let count = groups.len();
         let variable_count = groups.iter().map(Vec::len).sum();
         let mut variable_names = Vec::with_capacity(variable_count);
@@ -559,13 +502,6 @@ mod tests {
         utils::parsing::parse_operation,
     };
 
-    fn bytes(value: &FetchVariable) -> &[u8] {
-        let FetchVariable::Json(bytes) = value else {
-            panic!("expected serialized variables")
-        };
-        bytes
-    }
-
     /// The context group a fetched entity was sent in
     fn group_of(entity: Option<EntityRef>) -> usize {
         let Some(EntityRef::Fetched { context_group, .. }) = entity else {
@@ -629,14 +565,10 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
-            false,
         );
         assert_eq!(groups.len(), 3);
         assert_eq!(
-            groups
-                .iter()
-                .map(|g| bytes(&g.variables[0].1))
-                .collect::<Vec<_>>(),
+            groups.iter().map(|g| &g.variables[0].1).collect::<Vec<_>>(),
             vec![
                 &b"\"USD\"".to_vec(),
                 &b"\"EUR\"".to_vec(),
@@ -693,7 +625,6 @@ mod tests {
             &possible_types,
             None,
             Some(&reuse),
-            false,
         );
         assert_eq!(
             targets[0].as_slice(),
@@ -747,7 +678,6 @@ mod tests {
             &possible_types,
             None,
             Some(&reuse),
-            false,
         );
         assert_eq!(
             targets[0].as_slice(),
@@ -815,11 +745,10 @@ mod tests {
             &possible_types,
             None,
             None,
-            false,
         );
         assert_eq!(groups.len(), 2);
-        assert_eq!(bytes(&groups[0].variables[1].1), b"\"A\"");
-        assert_eq!(bytes(&groups[1].variables[1].1), b"\"B\"");
+        assert_eq!(groups[0].variables[1].1, b"\"A\"");
+        assert_eq!(groups[1].variables[1].1, b"\"B\"");
         let entity_groups: Vec<usize> = targets[0].iter().map(|entity| group_of(*entity)).collect();
         assert_eq!(entity_groups[..3], [0, 1, 0]);
 
@@ -839,7 +768,7 @@ mod tests {
             panic!("posts");
         };
         let objects = [&data, user];
-        let mut contexts = ContextGroups::new(&context, false);
+        let mut contexts = ContextGroups::new(&context);
         let resolved: Vec<usize> = [0, 0, 1, 1, 2, 0]
             .into_iter()
             .map(|post| contexts.resolve(&posts[post], &objects, &possible_types))
@@ -921,14 +850,13 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
-            false,
         );
         assert_eq!(
             groups
                 .iter()
                 .map(|group| (
-                    std::str::from_utf8(bytes(&group.variables[0].1)).unwrap(),
-                    std::str::from_utf8(bytes(&group.variables[1].1)).unwrap(),
+                    std::str::from_utf8(&group.variables[0].1).unwrap(),
+                    std::str::from_utf8(&group.variables[1].1).unwrap(),
                 ))
                 .collect::<Vec<_>>(),
             vec![
@@ -975,16 +903,12 @@ mod tests {
             &PossibleTypes::default(),
             Some(&keys),
             None,
-            false,
         );
         assert_eq!(groups.len(), 1);
-        assert_eq!(
-            groups[0].variables,
-            vec![("__context_0", FetchVariable::Json(b"null".to_vec()))]
-        );
+        assert_eq!(groups[0].variables, vec![("__context_0", b"null".to_vec())]);
         assert_eq!(groups[0].count, 1);
         assert_eq!(
-            std::str::from_utf8(bytes(&groups[0].representations)).unwrap(),
+            std::str::from_utf8(&groups[0].representations).unwrap(),
             r#"[{"__typename":"Transaction","id":"1","missing":null}]"#
         );
     }
@@ -1019,15 +943,11 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
-            false,
         );
         assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].variables, vec![("__context_0", b"null".to_vec())]);
         assert_eq!(
-            groups[0].variables,
-            vec![("__context_0", FetchVariable::Json(b"null".to_vec()))]
-        );
-        assert_eq!(
-            bytes(&groups[0].representations),
+            groups[0].representations,
             br#"[{"__typename":"U","id":"1"}]"#
         );
         assert_eq!(targets[0].len(), 1);
@@ -1113,7 +1033,7 @@ mod tests {
         let requests: Vec<_> = (0..100)
             .map(|i| {
                 let groups = (0..i % 7 + 2)
-                    .map(|_| vec![("representations", FetchVariable::Json(b"[]".to_vec()))])
+                    .map(|_| vec![("representations", b"[]".to_vec())])
                     .collect();
                 store.write(template, groups)
             })

@@ -24,7 +24,7 @@ use graphql_tools::{
 use http::{response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri};
 use http_body_util::Full;
 use hyper::body::Body;
-use serde_json::{json, Map, Value};
+use sonic_rs::Value;
 use tokio::{sync::Semaphore, time::Instant};
 use tracing::{field::Empty, Instrument, Level};
 use xxhash_rust::xxh3::Xxh3;
@@ -39,11 +39,12 @@ use crate::{
         response::{
             graphql_error::{GraphQLError, GraphQLErrorPath},
             subgraph_response::SubgraphResponse,
+            value::Value as ResponseValue,
         },
     },
     query_planner::connectors::{
         expand::SyntheticSubgraph,
-        mapping::{Selection, SelectionExt, Variables},
+        mapping::{keep, to_document, At, Documents, Json, Selection, SelectionExt, Variables},
         Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{
@@ -61,6 +62,8 @@ use crate::{
     },
     vrl::expressions::DurationOrProgram,
 };
+
+use operation::FieldGroup;
 
 use super::{
     common::SubgraphExecutionRequest,
@@ -161,13 +164,13 @@ pub(super) enum BudgetKey {
     Application(Arc<str>),
 }
 
-struct Invocation<'a> {
+struct Invocation<'a, 'exec> {
     selection: &'a Selection,
     incoming: &'a HeaderMap,
     header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
     in_flight_requests: Option<&'a ConnectorRequests>,
-    operation: &'a ConnectorOperationState<'a>,
+    operation: &'exec ConnectorOperationState<'exec>,
     /// The number of failed calls of this fetch, for the one error line per fetch.
     failed_calls: AtomicUsize,
     /// The first failure of this fetch and its HTTP status, when it had one.
@@ -176,7 +179,7 @@ struct Invocation<'a> {
     unresolved: AtomicUsize,
 }
 
-impl Invocation<'_> {
+impl Invocation<'_, '_> {
     fn count_failure(&self, failure: ConnectorFailure, status: Option<u16>) {
         self.failed_calls.fetch_add(1, Ordering::Relaxed);
         let _ = self.first_failure.set((failure, status));
@@ -215,9 +218,9 @@ impl ConnectorExecutor {
     pub(super) async fn execute<'exec>(
         &self,
         service: &str,
-        mut request: SubgraphExecutionRequest<'_>,
+        mut request: SubgraphExecutionRequest<'exec>,
         timeout: Option<Duration>,
-        state: &'exec ConnectorOperationState<'_>,
+        state: &'exec ConnectorOperationState<'exec>,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         let parsed;
@@ -234,11 +237,13 @@ impl ConnectorExecutor {
                 (&parsed, &pruned)
             }
         };
-        let operation = operation::Operation::new(document, &mut request).map_err(|_| {
-            SubgraphExecutorError::ConnectorInvalidOperation(
-                "the fetch operation could not be read",
-            )
-        })?;
+        let documents = Documents::new();
+        let operation =
+            operation::Operation::new(document, &mut request, &documents).map_err(|_| {
+                SubgraphExecutorError::ConnectorInvalidOperation(
+                    "the fetch operation could not be read",
+                )
+            })?;
         let (mutation, selections, _) = operation.root().map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")
         })?;
@@ -253,7 +258,7 @@ impl ConnectorExecutor {
         ))?;
         let fields = operation.fields([selections], &self.schema, root_type);
         let context = if self.header_variables.context.is_empty() {
-            Map::new()
+            Vec::new()
         } else {
             let context = state
                 .request_context
@@ -263,24 +268,26 @@ impl ConnectorExecutor {
                 .context
                 .iter()
                 .filter_map(|key| {
-                    let value = sonic_rs::from_value(context.custom.get(key)?).ok()?;
-                    Some((key.clone(), value))
+                    let value = context.custom.get(key)?.clone();
+                    Some((
+                        Cow::Borrowed(key.as_str()),
+                        Json::Doc(keep(&documents, value)),
+                    ))
                 })
                 .collect()
         };
-        let mut vars = Variables::from([
-            (
-                "request".into(),
-                header_variable(&request.headers, &self.header_variables.request),
-            ),
-            ("context".into(), Value::Object(context)),
-            ("args".into(), json!({})),
-            ("this".into(), json!({})),
-            ("batch".into(), json!([])),
-        ]);
+        let mut vars = Variables::new(&documents);
+        vars.insert(
+            "request",
+            header_variable(&request.headers, &self.header_variables.request),
+        );
         // apollo treats these namespaces as empty when no values are supplied.
-        vars.insert_borrowed("config".into(), &self.mapping_config);
-        vars.insert_borrowed("env".into(), &self.env);
+        vars.insert("context", Json::Object(context));
+        vars.insert("args", Json::Object(Vec::new()));
+        vars.insert("this", Json::Object(Vec::new()));
+        vars.insert("batch", Json::Array(Vec::new()));
+        vars.insert("config", At::Doc(&self.mapping_config));
+        vars.insert("env", At::Doc(&self.env));
         let invocation = Invocation {
             selection,
             incoming: &request.headers,
@@ -299,34 +306,47 @@ impl ConnectorExecutor {
             .into_iter()
             .partition(|(_, group)| group[0].name == "_entities");
         let (mut data, mut errors) = if entities.is_empty() {
-            (Map::new(), Vec::new())
+            (Vec::new(), Vec::new())
         } else {
-            self.entities(&operation, entities, &vars, &invocation)
-                .await?
+            self.entities(
+                &operation,
+                entities,
+                &vars,
+                &invocation,
+                request.custom_scalar_paths,
+            )
+            .await?
         };
         let mut calls = fields.into_iter().map(|(key, group)| {
             let operation = &operation;
             let invocation = &invocation;
-            let mut vars = vars.overlay();
+            let vars = &vars;
+            let paths = request.custom_scalar_paths.and_then(|p| p.child(key));
             async move {
+                let mut projection = self.projection(operation, state);
+                let name = projection.name(key);
                 let field = group[0];
-                let mut untyped = operation::Untyped::new(&self.interface_objects);
                 if field.name == "__typename" {
-                    return (key, Ok(Value::from(root_type)), untyped);
+                    let value = ResponseValue::String(root_type.to_owned().into());
+                    return (name, Ok(value), Vec::new());
                 }
+                // the response is freed once its values are in the output
+                let documents = Documents::new();
+                let mut vars = vars.overlay(&documents);
                 vars.insert(
-                    "args".into(),
+                    "args",
                     operation.arguments(field, &self.arguments, &self.input_objects),
                 );
+                let field_type = self
+                    .schema
+                    .get_type_fields(root_type)
+                    .and_then(|fields| fields.get(&field.name));
+                let mut group = FieldGroup::new(group, &self.schema, field_type, paths);
                 let result = self.invoke(invocation, vars).await;
-                let result = result.map(|mapped| {
-                    let field_type = self
-                        .schema
-                        .get_type_fields(root_type)
-                        .and_then(|fields| fields.get(&field.name));
-                    operation.project(&mapped, &group, &self.schema, field_type, &mut untyped)
-                });
-                (key, result, untyped)
+                let result = result
+                    .map(|mapped| projection.field(mapped.at(), &mut group))
+                    .map_err(|err| (err, group.null()));
+                (name, result, projection.untyped)
             }
         });
         let results = if mutation {
@@ -339,30 +359,25 @@ impl ConnectorExecutor {
             join_all(calls).await
         };
         for (key, result, untyped) in results {
-            if !untyped.found.is_empty() {
+            if !untyped.is_empty() {
                 let mut path = GraphQLErrorPath::with_capacity(1);
                 path.push_field(key);
                 self.push_untyped_errors(&mut errors, &path, untyped, &invocation);
             }
             let value = match result {
                 Ok(value) => value,
-                Err(mut err) => {
+                Err((mut err, null)) => {
                     let mut path = GraphQLErrorPath::with_capacity(1);
                     path.push_field(key);
                     err.path = Some(path);
                     errors.push(*err);
-                    Value::Null
+                    null
                 }
             };
-            data.insert(key.to_owned(), value);
+            data.push((key, value));
         }
         let result = SubgraphResponse {
-            data: response::into_data(
-                Value::Object(data),
-                request.custom_scalar_paths,
-                &state.keys,
-                &mut HashSet::new(),
-            ),
+            data: ResponseValue::Object(data),
             errors: (!errors.is_empty()).then_some(errors),
             // cache-control counts responses with a buffer, even when no bytes were needed
             bytes: Some(Bytes::new()),
@@ -556,26 +571,26 @@ impl ConnectorExecutor {
         } else {
             client
         };
-        let mapping_config = Value::Object(
-            source_config.map_or_else(Map::new, |config| config.mapping_config.clone()),
-        );
+        let mapping_config = source_config.map_or_else(Value::new_object, |config| {
+            to_document(&config.mapping_config)
+        });
         let header_variables = HeaderVariables::new(
             &connector,
             source.as_deref(),
             &headers,
             override_url.is_some(),
         );
-        let env = Value::Object(
+        let env = to_document(&Json::Object(
             header_variables
                 .env
                 .iter()
                 .filter_map(|key| {
                     std::env::var(key)
                         .ok()
-                        .map(|value| (key.clone(), Value::String(value)))
+                        .map(|value| (Cow::Borrowed(key.as_str()), Json::String(value.into())))
                 })
                 .collect(),
-        );
+        ));
         let url_template = connector.http.as_ref().map_or_else(String::new, |http| {
             http.url.telemetry_path_template(source.is_none())
         });
@@ -646,14 +661,14 @@ impl ConnectorExecutor {
         }
     }
 
-    async fn invoke(
+    async fn invoke<'v>(
         &self,
-        invocation: &Invocation<'_>,
-        mut vars: Variables<'_>,
-    ) -> Result<Value, Box<GraphQLError>> {
+        invocation: &Invocation<'v, '_>,
+        mut vars: Variables<'_, 'v>,
+    ) -> Result<Json<'v>, Box<GraphQLError>> {
         let connector = &self.connector;
         let source = self.source.as_deref();
-        let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
+        let failure = |kind, context: Option<(u16, At<'_, '_>, &Variables<'_, '_>)>| {
             if !matches!(kind, ConnectorFailure::RequestLimit) {
                 invocation.count_failure(kind, context.map(|(status, _, _)| status));
             }
@@ -672,9 +687,9 @@ impl ConnectorExecutor {
             };
             return Ok(invocation
                 .selection
-                .apply(&json!({}), &vars, &mut problems.count)
+                .apply(Json::Object(Vec::new()).at(), &vars, &mut problems.count)
                 .map_err(|reason| mapping_failure(reason, None))?
-                .unwrap_or(Value::Null));
+                .unwrap_or(Json::Null));
         };
         let mut problems = MappingProblems {
             executor: self,
@@ -715,7 +730,10 @@ impl ConnectorExecutor {
             }
         }
         let send_failure = |(err, status): (ConnectorFailure, Option<u16>)| {
-            failure(err, status.map(|status| (status, &Value::Null, &vars)))
+            failure(
+                err,
+                status.map(|status| (status, At::Built(&Json::Null), &vars)),
+            )
         };
         let (shared, role);
         let single;
@@ -758,10 +776,12 @@ impl ConnectorExecutor {
             &single
         };
         let (parts, data) = result.as_ref().map_err(|&err| send_failure(err))?;
+        // the output refers to the response
+        let data = At::Doc(keep(vars.documents, data.clone()));
         let status = parts.status.as_u16();
-        vars.insert("status".into(), Value::from(status));
+        vars.insert("status", Json::Number(status.into()));
         vars.insert(
-            "response".into(),
+            "response",
             header_variable(&parts.headers, &self.header_variables.response),
         );
         let mut problems = MappingProblems {
@@ -783,9 +803,10 @@ impl ConnectorExecutor {
             match selection
                 .apply(data, &vars, &mut problems.count)
                 .map_err(mapping_failure)?
+                .and_then(|value| value.at().as_bool())
             {
-                Some(Value::Bool(success)) => success,
-                _ => {
+                Some(success) => success,
+                None => {
                     problems.count += 1;
                     false
                 }
@@ -798,7 +819,7 @@ impl ConnectorExecutor {
                 .selection
                 .apply(data, &vars, &mut problems.count)
                 .map_err(mapping_failure)?
-                .unwrap_or(Value::Null))
+                .unwrap_or(Json::Null))
         } else {
             if role == InFlightRole::Leader {
                 tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, http_status = status, reason, "connector response rejected");
@@ -1110,7 +1131,7 @@ impl HeaderVariables {
     }
 }
 
-fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Value {
+fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Json<'static> {
     let headers = headers
         .keys()
         .filter(|name| allowed.contains(name.as_str()))
@@ -1119,12 +1140,12 @@ fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Value {
                 .get_all(name)
                 .iter()
                 .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
-                .map(Value::from)
+                .map(|value| Json::String(value.to_owned().into()))
                 .collect();
-            (name.to_string(), Value::Array(values))
+            (Cow::Owned(name.to_string()), Json::Array(values))
         })
-        .collect::<Map<_, _>>();
-    json!({"headers": headers})
+        .collect();
+    Json::Object(vec![("headers".into(), Json::Object(headers))])
 }
 
 struct MappingProblems<'a> {

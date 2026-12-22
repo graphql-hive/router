@@ -5,11 +5,12 @@ use smallvec::SmallVec;
 
 use crate::executor::{
     introspection::schema::PossibleTypes,
+    json_writer::{write_and_escape_string, write_f64, write_i64, write_u64},
     projection::response::serialize_value_to_buffer,
     response::value::Value,
     utils::consts::{
-        CLOSE_BRACE, CLOSE_BRACKET, COLON, COMMA, OPEN_BRACE, OPEN_BRACKET, QUOTE,
-        TYPENAME_FIELD_NAME,
+        CLOSE_BRACE, CLOSE_BRACKET, COLON, COMMA, FALSE, NULL, OPEN_BRACE, OPEN_BRACKET, QUOTE,
+        TRUE, TYPENAME_FIELD_NAME, TYPENAME_JSON_FIELD,
     },
 };
 
@@ -25,103 +26,10 @@ fn write_response_key(first: bool, response_key: Option<&str>, buffer: &mut Vec<
     }
 }
 
-/// A representation is either written straight into a GraphQL request or built as a
-/// connector input. Keep the same selection, key validation and rollback rules for both.
-pub(crate) trait Projection {
-    type Parent;
-    fn start(&mut self, first: bool, key: Option<&str>, array: bool) -> Self::Parent;
-    fn finish(&mut self, parent: Self::Parent, key: Option<&str>, array: bool);
-    fn rewind(&mut self, parent: Self::Parent);
-    fn value(&mut self, first: bool, key: Option<&str>, value: &Value);
-}
-
-impl Projection for Vec<u8> {
-    type Parent = usize;
-
-    fn start(&mut self, first: bool, key: Option<&str>, array: bool) -> usize {
-        let offset = self.len();
-        write_response_key(first, key, self);
-        self.put(if array { OPEN_BRACKET } else { OPEN_BRACE });
-        offset
-    }
-
-    fn finish(&mut self, _: usize, _: Option<&str>, array: bool) {
-        self.put(if array { CLOSE_BRACKET } else { CLOSE_BRACE });
-    }
-
-    fn rewind(&mut self, offset: usize) {
-        self.truncate(offset);
-    }
-
-    fn value(&mut self, first: bool, key: Option<&str>, value: &Value) {
-        write_response_key(first, key, self);
-        serialize_value_to_buffer(value, self);
-    }
-}
-
-impl Projection for Option<serde_json::Value> {
-    type Parent = Self;
-
-    fn start(&mut self, _: bool, _: Option<&str>, array: bool) -> Self {
-        self.replace(if array {
-            serde_json::Value::Array(Vec::new())
-        } else {
-            serde_json::Value::Object(Default::default())
-        })
-    }
-
-    fn finish(&mut self, parent: Self, key: Option<&str>, _: bool) {
-        let value = std::mem::replace(self, parent);
-        insert(self, key, value);
-    }
-
-    fn rewind(&mut self, parent: Self) {
-        *self = parent;
-    }
-
-    fn value(&mut self, _: bool, key: Option<&str>, value: &Value) {
-        insert(self, key, connector_value(value));
-    }
-}
-
-fn insert(
-    target: &mut Option<serde_json::Value>,
-    key: Option<&str>,
-    value: Option<serde_json::Value>,
-) {
-    let Some(value) = value else {
-        *target = None;
-        return;
-    };
-    let Some(target) = target else { return };
-    match (target, key) {
-        (serde_json::Value::Array(items), None) => items.push(value),
-        (serde_json::Value::Object(fields), Some(key)) => {
-            fields.insert(key.into(), value);
-        }
-        _ => unreachable!("representations contain array items or object fields"),
-    }
-}
-
-pub(crate) fn connector_value(value: &Value) -> Option<serde_json::Value> {
-    Some(match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => (*b).into(),
-        Value::F64(n) => (*n).into(),
-        Value::I64(n) => (*n).into(),
-        Value::U64(n) => (*n).into(),
-        Value::String(s) => s.as_ref().into(),
-        Value::RawJson(raw) => serde_json::from_str(raw).ok()?,
-        Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(connector_value).collect::<Option<_>>()?)
-        }
-        Value::Object(fields) => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|(k, v)| Some((k.to_string(), connector_value(v)?)))
-                .collect::<Option<_>>()?,
-        ),
-    })
+#[inline]
+fn write_typename_field(buffer: &mut Vec<u8>, type_name: &str) {
+    buffer.put(TYPENAME_JSON_FIELD);
+    write_and_escape_string(buffer, type_name);
 }
 
 /// Writes the representation of `entity`. Returns `false`, and writes nothing, when the entity
@@ -142,39 +50,41 @@ pub fn project_requires(
     nested: bool,
     subgraph_keys: Option<&KeysByType>,
 ) -> bool {
-    project(
-        possible_types,
-        requires_selections,
-        entity,
-        buffer,
-        first,
-        response_key,
-        nested,
-        subgraph_keys,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project(
-    possible_types: &PossibleTypes,
-    requires_selections: RequiresSelectionSetRef<'_>,
-    entity: &Value,
-    buffer: &mut impl Projection,
-    first: bool,
-    response_key: Option<&str>,
-    nested: bool,
-    subgraph_keys: Option<&KeysByType>,
-) -> bool {
     match entity {
         Value::Null => {
             return false;
         }
+        Value::Bool(b) => {
+            write_response_key(first, response_key, buffer);
+            buffer.put(if b == &true { TRUE } else { FALSE });
+        }
+        Value::F64(n) => {
+            write_response_key(first, response_key, buffer);
+            write_f64(buffer, *n);
+        }
+        Value::I64(n) => {
+            write_response_key(first, response_key, buffer);
+            write_i64(buffer, *n);
+        }
+        Value::U64(n) => {
+            write_response_key(first, response_key, buffer);
+            write_u64(buffer, *n);
+        }
+        Value::String(s) => {
+            write_response_key(first, response_key, buffer);
+            write_and_escape_string(buffer, s);
+        }
+        Value::RawJson(raw) => {
+            write_response_key(first, response_key, buffer);
+            buffer.put_slice(raw.as_bytes());
+        }
         Value::Array(entity_array) => {
-            let parent = buffer.start(first, response_key, true);
+            write_response_key(first, response_key, buffer);
+            buffer.put(OPEN_BRACKET);
 
             let mut first = true;
             for entity_item in entity_array {
-                let projected = project(
+                let projected = project_requires(
                     possible_types,
                     requires_selections,
                     entity_item,
@@ -192,16 +102,20 @@ pub(crate) fn project(
                     // may read the list's length or positions. One with nothing to send, like a
                     // `null`, is sent as `null`. A list of entities still leaves out the ones
                     // that can't be sent.
-                    buffer.value(first, None, &Value::Null);
+                    if !first {
+                        buffer.put(COMMA);
+                    }
+                    buffer.put(NULL);
                     first = false;
                 }
             }
-            buffer.finish(parent, response_key, true);
+            buffer.put(CLOSE_BRACKET);
         }
         Value::Object(entity_obj) => {
             if requires_selections.is_empty() {
                 // It is probably a scalar with an object value, so we write it directly
-                buffer.value(first, response_key, entity);
+                write_response_key(first, response_key, buffer);
+                serialize_value_to_buffer(entity, buffer);
                 return true;
             }
             if entity_obj.is_empty() {
@@ -215,13 +129,12 @@ pub(crate) fn project(
                     .and_then(Value::as_str)
                     .and_then(|type_name| subgraph_keys.get(type_name))
             });
-            let mut parent = None;
+            let object_start_offset = buffer.len();
             let applied = project_requires_map_mut(
                 possible_types,
                 requires_selections,
                 entity_obj,
                 buffer,
-                &mut parent,
                 &mut first,
                 response_key,
                 parent_first,
@@ -239,17 +152,14 @@ pub(crate) fn project(
                         .all(|field| applied.found_response_keys.contains(&field.as_str()))
                 });
                 if !has_complete_key {
-                    if let Some(parent) = parent {
-                        buffer.rewind(parent);
-                    }
+                    buffer.truncate(object_start_offset);
                     return false;
                 }
             }
             if nested && applied.missing_field {
-                if let Some(parent) = parent {
-                    buffer.rewind(parent);
-                }
-                buffer.value(parent_first, response_key, &Value::Null);
+                buffer.truncate(object_start_offset);
+                write_response_key(parent_first, response_key, buffer);
+                buffer.put(NULL);
                 return true;
             }
             // `__typename` is written along with the object's first field. When nothing else
@@ -267,12 +177,9 @@ pub(crate) fn project(
                 if let Some(type_name) =
                     Value::object_get(entity_obj, TYPENAME_FIELD_NAME).and_then(Value::as_str)
                 {
-                    parent = Some(buffer.start(parent_first, response_key, false));
-                    buffer.value(
-                        true,
-                        Some(TYPENAME_FIELD_NAME),
-                        &Value::String(type_name.into()),
-                    );
+                    write_response_key(parent_first, response_key, buffer);
+                    buffer.put(OPEN_BRACE);
+                    write_typename_field(buffer, type_name);
                     first = false;
                 }
             }
@@ -282,10 +189,9 @@ pub(crate) fn project(
                 // so we skip writing the closing brace
                 return false;
             } else {
-                buffer.finish(parent.expect("started object"), response_key, false);
+                buffer.put(CLOSE_BRACE);
             }
         }
-        _ => buffer.value(first, response_key, entity),
     };
     true
 }
@@ -305,12 +211,11 @@ struct AppliedSelections<'r> {
 /// `keys_known` is whether `entity_obj` is the entity and its subgraph's keys are known. It has
 /// a complete key then, so a field it misses is sent as `null`.
 #[allow(clippy::too_many_arguments)]
-fn project_requires_map_mut<'r, P: Projection>(
+fn project_requires_map_mut<'r>(
     possible_types: &PossibleTypes,
     requires_selections: RequiresSelectionSetRef<'r>,
     entity_obj: &Vec<(&str, Value<'_>)>,
-    buffer: &mut P,
-    parent: &mut Option<P::Parent>,
+    buffer: &mut Vec<u8>,
     first: &mut bool,
     parent_response_key: Option<&str>,
     parent_first: bool,
@@ -352,28 +257,29 @@ fn project_requires_map_mut<'r, P: Projection>(
 
                 // In most requests, required fields are present and projection succeeds.
                 // If projection ends up writing nothing, we rewind to this offset.
+                let mut object_start_offset = None;
+
                 if *first {
-                    *parent = Some(buffer.start(parent_first, parent_response_key, false));
+                    object_start_offset = Some(buffer.len());
+                    write_response_key(parent_first, parent_response_key, buffer);
+                    buffer.put(OPEN_BRACE);
                     // Write __typename only if the object has other fields,
                     // and if it wasn't written before (first=true)
                     if let Some(type_name) = type_name {
-                        buffer.value(
-                            true,
-                            Some(TYPENAME_FIELD_NAME),
-                            &Value::String(type_name.into()),
-                        );
+                        write_typename_field(buffer, type_name);
                         *first = false;
                     }
                 }
 
                 if original.is_null() {
                     // The field exists and is null, so keep it in the representation.
-                    buffer.value(*first, Some(response_key), &Value::Null);
+                    write_response_key(*first, Some(response_key), buffer);
+                    buffer.put(NULL);
                     *first = false;
                     continue;
                 }
 
-                let projected = project(
+                let projected = project_requires(
                     possible_types,
                     selections,
                     original,
@@ -389,8 +295,8 @@ fn project_requires_map_mut<'r, P: Projection>(
                 } else if *first {
                     // We opened '{' but produced no field output.
                     // Roll back to keep valid JSON and avoid malformed '{...'.
-                    if let Some(parent) = parent.take() {
-                        buffer.rewind(parent);
+                    if let Some(offset) = object_start_offset {
+                        buffer.truncate(offset);
                     }
                 }
             }
@@ -409,7 +315,6 @@ fn project_requires_map_mut<'r, P: Projection>(
                         selections,
                         entity_obj,
                         buffer,
-                        parent,
                         first,
                         parent_response_key,
                         parent_first,
@@ -489,27 +394,9 @@ mod tests {
             keys,
         );
 
-        let mut values = Some(serde_json::json!([]));
-        let added = super::project(
-            &PossibleTypes::default(),
-            requires.root_selections(),
-            &entity,
-            &mut values,
-            true,
-            None,
-            false,
-            keys,
-        );
-        let values = values.unwrap();
-        assert_eq!(projected, added);
         if !projected {
-            assert_eq!(values, serde_json::json!([]));
             return None;
         }
-        assert_eq!(
-            values[0],
-            serde_json::from_slice::<serde_json::Value>(&buffer).unwrap()
-        );
 
         let json: Value = sonic_rs::from_slice(&buffer).unwrap();
         Some(sonic_rs::to_string_pretty(&json).unwrap())

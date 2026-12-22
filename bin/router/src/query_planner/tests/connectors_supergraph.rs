@@ -1,6 +1,9 @@
 use crate::query_planner::{
     connectors::{
-        mapping::{Selection, SelectionExt, StringTemplate, Variables},
+        mapping::{
+            test_values::{variables, ApplyToTestValue},
+            Selection, StringTemplate,
+        },
         ConnectVersion, ConnectorHttpMethod, HeaderValue,
     },
     graph::PlannerOverrideContext,
@@ -1219,7 +1222,7 @@ fn check_library(fixture: &str) {
     assert_eq!(
         virtual_connector
             .selection
-            .apply(&json!(null), &Variables::default(), &mut 0)
+            .apply_to(&json!(null), &variables([]), &mut 0)
             .unwrap(),
         Some(json!("v1"))
     );
@@ -1254,7 +1257,7 @@ fn check_library(fixture: &str) {
         assert_eq!(
             connector
                 .selection
-                .apply(&input, &Variables::default(), &mut 0)
+                .apply_to(&input, &variables([]), &mut 0)
                 .unwrap(),
             Some(expected)
         );
