@@ -441,6 +441,45 @@ mod tests {
         }
     }
 
+    // a variable's default can hold the same text as the `_entities` call: only the call is renamed
+    #[test]
+    fn batch_rename_leaves_strings_alone() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) {
+  first: Item @join__field(graph: A)
+  second: Item @join__field(graph: A)
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  label(text: String): String @join__field(graph: B)
+}
+"#;
+        // the same selection at two paths: one alias, which the plan nodes show as a batch
+        let query = r#"query($s: String = "_entities(representations:$representations)") {
+            first { label(text: $s) }
+            second { label(text: $s) }
+        }"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let state = crate::query_planner::state::supergraph_state::SupergraphState::new(
+            &crate::sdl::parse(SDL).unwrap(),
+        );
+        let (plan, _) = fast
+            .plan_and_program(&parse(query), None, &state, 0, &|_| usize::MAX, false)
+            .unwrap();
+        let plan = serde_json::to_value(&plan).unwrap();
+        let batch = &plan["node"]["nodes"][1];
+        assert_eq!(batch["kind"], "BatchFetch", "{plan:#}");
+        assert_eq!(
+            batch["operation"],
+            r#"query($__batch_reps_0:[_Any!]!,$s:String = "_entities(representations:$representations)"){_e0:_entities(representations:$__batch_reps_0){...on Item{label(text:$s)}}}"#
+        );
+    }
+
     // what authorization took out is where its name starts in the text, for the actual cost
     #[test]
     fn program_lists_the_masked_fields() {

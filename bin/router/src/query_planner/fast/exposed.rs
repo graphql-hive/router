@@ -215,15 +215,7 @@ pub(super) fn plan_nodes(
         } else {
             // one alias at several paths is written as a single `_entities` call
             let text = if r.aliases.len() == 1 {
-                let reps = p.batch_reps_name(0);
-                let own = p.reps_name();
-                r.text
-                    .replacen(&format!("${own}:"), &format!("${reps}:"), 1)
-                    .replacen(
-                        &format!("_entities(representations:${own})"),
-                        &format!("_e0:_entities(representations:${reps})"),
-                        1,
-                    )
+                as_batch(r, &p.reps_name(), &p.batch_reps_name(0)).ok_or(UNREADABLE)?
             } else {
                 r.text.clone()
             };
@@ -550,6 +542,17 @@ pub(super) fn context_rewrites(
         ));
         context_rewrites(p, sub, &path, &path, variable, out);
     }
+}
+
+/// The text of `r`, a request with one `_entities` call that reads `$own`, with the call named
+/// `_e0` and reading `$reps`. By position: a string in the text can hold the same words.
+fn as_batch(r: &print::Request, own: &str, reps: &str) -> Option<String> {
+    let (variables, body) = r.text.split_at(r.body_at as usize);
+    let variables = variables.strip_prefix(&format!("query(${own}:"))?;
+    let body = body.strip_prefix(&format!("{{_entities(representations:${own})"))?;
+    Some(format!(
+        "query(${reps}:{variables}{{_e0:_entities(representations:${reps}){body}"
+    ))
 }
 
 /// When the fetches run, from the planner's conditions.

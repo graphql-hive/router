@@ -36,6 +36,8 @@ pub struct Request {
     pub entity: bool,
     pub aliases: Vec<Alias>,
     pub text: String,
+    /// Where `text`'s selection set starts, after the variables
+    pub body_at: u32,
     /// `KeyStep`s of each fragment the text defines, by root node
     pub pieces: Vec<(u32, Vec<KeyStep>)>,
     /// The variables the text uses: indexes into `Op::vars`, then the router's own
@@ -103,6 +105,7 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
                     entity: x.is_entity(),
                     aliases: Vec::new(),
                     text: String::new(),
+                    body_at: 0,
                     pieces: Vec::new(),
                     vars: Vec::new(),
                     unlinked_ctx: false,
@@ -127,6 +130,7 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> V
         }
         let printed = print_request(p, &cls, r);
         r.text = printed.text;
+        r.body_at = printed.body_at;
         r.pieces = printed.pieces;
         r.vars = printed.vars;
         r.unlinked_ctx = printed.unlinked_ctx;
@@ -151,6 +155,7 @@ fn root_type(p: &Plan, f: u32) -> TypeId {
 /// What printing works out for a `Request`; the fields go into the ones of the same name
 struct PrintedRequest {
     text: String,
+    body_at: u32,
     /// per alias
     keys: Vec<Vec<KeyStep>>,
     pieces: Vec<(u32, Vec<KeyStep>)>,
@@ -271,6 +276,7 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> PrintedRequest {
         _ if p.op.subscription => "subscription",
         _ => "query",
     };
+    let mut body_at = 0;
     let mut text = if vars.is_empty() && kind == "query" {
         body
     } else {
@@ -284,12 +290,14 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> PrintedRequest {
             text.push_str(&definitions);
             text.push(')');
         }
+        body_at = text.len() as u32;
         text.push_str(&body);
         text
     };
     text.push_str(&frag_text);
     PrintedRequest {
         text,
+        body_at,
         keys,
         pieces,
         vars: var_ids,
