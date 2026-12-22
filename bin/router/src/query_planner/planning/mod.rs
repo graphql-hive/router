@@ -4415,6 +4415,22 @@ type Bio @join__type(graph: B) { text: String lang: String }
         );
     }
 
+    /// `@defer` is a hint: what plans without it plans with it.
+    #[test]
+    fn an_operation_that_plans_without_defer_plans_with_it() {
+        let sdl = std::fs::read_to_string("fixture/tests/shared-root.supergraph.graphql").unwrap();
+        for query in [
+            "{ ...A @defer ...A } fragment A on Query { product { category { name } ... { name { brand } } } }",
+            "{ product { category { name } ... { name { brand } } } ... @defer { product { category { name } ... { name { brand } } } } }",
+            "{ product { category { name } ... on Product { name { brand } } } ... @defer { product { ... on Product { name { brand } } category { name } } } }",
+        ] {
+            let (all, _) = run_deferred(&sdl, query, b"{}", |_| {
+                r#"{"data":{"product":{"category":{"name":"C"},"name":{"brand":"B"}}}}"#
+            });
+            assert!(all.contains(r#""brand":"B""#) && all.contains(r#""name":"C""#), "{query}: {all}");
+        }
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

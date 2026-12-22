@@ -1604,7 +1604,15 @@ pub fn plan_by<'s, 'o>(
     planner.deadline = deadline;
     // no `defer` anywhere in the text: nothing to look for
     planner.defer = defer && op.src.contains("defer");
-    planner.build(entity_reuse)
+    let deferring = planner.defer;
+    let plan = planner.build(entity_reuse);
+    let failed = |spot: &PlanningIssue| spot.kind != IssueKind::TimedOut;
+    // `@defer` is a hint: an operation only its deferred parts can't be planned for goes out
+    // in one part
+    if deferring && plan.spots.first().is_some_and(failed) {
+        return plan_by(s, op, entity_reuse, false, deadline);
+    }
+    plan
 }
 
 impl<'s, 'o> Plan<'s, 'o> {
