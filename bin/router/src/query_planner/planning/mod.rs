@@ -4431,6 +4431,32 @@ type Bio @join__type(graph: B) { text: String lang: String }
         }
     }
 
+    /// Requests for one path can be for different objects: the one that gets `c` for a `Q` isn't
+    /// what a part that reads the `c` of a `P` waits for.
+    #[test]
+    fn a_part_waits_for_the_request_of_its_own_object_type() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") C @join__graph(name: "c", url: "") }
+type Query @join__type(graph: A) { u: U @join__field(graph: A) }
+union U @join__type(graph: A) @join__unionMember(graph: A, member: "P") @join__unionMember(graph: A, member: "Q") = P | Q
+type P @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! n: N @join__field(graph: B) }
+type Q @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! n: N @join__field(graph: B) }
+type N @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") { id: ID! c: Int! @join__field(graph: C) }
+"#;
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let u = "u { ... on Q @defer { n { c } } ... on P { n { id ... @defer { c } } } }";
+        let query = format!("{{ ... @defer {{ {u} }} ... @defer {{ {u} }} }}");
+        let reply = r#"{"data":{"u":{"__typename":"P","id":"p"},"_entities":[{"n":{"__typename":"N","id":"n"},"c":5}]}}"#;
+        let mut slow = 0;
+        while let Some(all) = deferred_with_a_slow_request(&planner, &query, slow, reply) {
+            assert!(all.contains("\"c\":5"), "request {slow} slow: {all}");
+            assert!(!all.contains("null"), "request {slow} slow: {all}");
+            slow += 1;
+        }
+        assert!(slow > 2);
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

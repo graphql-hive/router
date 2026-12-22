@@ -18,7 +18,12 @@ struct Writer {
     at: WriterAt,
     /// what its fields there are under, an id of `Chains`
     guards: u32,
+    /// do the requests before it, whose objects it's below, all take an object of this type?
+    sure: bool,
 }
+
+/// A request that writes a field: its index, the conditions it does it under, and `Writer::sure`
+type Write = (u32, u32, bool);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum WriterAt {
@@ -109,8 +114,7 @@ struct Read {
     part: usize,
     /// the condition it's read under, one of the program's
     cond: usize,
-    /// requests, and what they write it under
-    writers: Rc<[(u32, u32)]>,
+    writers: Rc<[Write]>,
 }
 
 /// More variables than this around one field: it waits for every request that may write it
@@ -140,13 +144,14 @@ struct Missing<'w, 'o> {
 impl<'o> Missing<'_, 'o> {
     /// The requests to wait for besides the `ready` ones. A field can be written under `$a` by one
     /// and under `!$a` by another (`@defer(if: $a)` is planned so), so this goes through the values
-    /// the variables can have. For each one request that writes the field is enough.
+    /// the variables can have. For each one request that writes the field is enough, a sure one if
+    /// there is any: another may never be sent for this object.
     fn of(&self, read: &Read, ready: &[u64]) -> Vec<u32> {
         let none_of = |g: &Guard| {
             let k = self.own.iter().position(|&n| n == g.var);
             k.map(|k| &self.p.nones[k])
         };
-        let list = |w: &(u32, u32)| self.chains.get(w.1);
+        let list = |w: &Write| self.chains.get(w.1);
         let mut vars: Vec<&str> = Vec::new();
         for g in read.writers.iter().flat_map(list) {
             match none_of(g) {
@@ -178,7 +183,9 @@ impl<'o> Missing<'_, 'o> {
                 Some(atoms) => atoms.iter().all(is) != g.want,
                 None => is(g),
             };
-            let mut writers = read.writers.iter().filter(|w| list(w).iter().all(holds));
+            let writers = read.writers.iter().filter(|w| list(w).iter().all(holds));
+            let sure = writers.clone().any(|w| w.2);
+            let mut writers = writers.filter(|w| w.2 || !sure);
             if (writers.clone()).any(|w| has(ready, w.0) || out.contains(&w.0)) {
                 continue;
             }
@@ -211,7 +218,7 @@ struct Walk<'w, 's, 'o> {
     /// per fetch, the steps of its path
     paths: Vec<Vec<(u32, u8, TypeId)>>,
     writers: Lists<Writer>,
-    writes: Lists<(u32, u32)>,
+    writes: Lists<Write>,
     /// (layout, type of the position, id of `writers`) walked already
     seen: FxHashSet<(u32, TypeId, u32)>,
     chains: Chains<'o>,
@@ -278,6 +285,7 @@ pub(super) fn wait_for_writers(
             request,
             at: walk.at(fetch, 0),
             guards: ALWAYS,
+            sure: true,
         })
         .collect();
     walk.find_missed(program.root_layout);
@@ -451,6 +459,28 @@ impl<'o> Walk<'_, '_, 'o> {
         fits
     }
 
+    /// Do the fetches before `fetch` that start at the current object, `steps` down its path, take
+    /// one of type `ty`? What `fetch` is sent for is in their answers.
+    fn taken_before(&mut self, fetch: u32, steps: u32, ty: TypeId) -> bool {
+        let p = self.p;
+        let mut before = p.fetches[fetch as usize].parent;
+        while before != NONE && self.paths[before as usize].len() >= steps as usize {
+            let f = &p.fetches[before as usize];
+            if self.paths[before as usize].len() == steps as usize
+                && !f.reps.is_empty()
+                && !f
+                    .reps
+                    .iter()
+                    .flat_map(|r| r.types())
+                    .any(|&on| self.fits(on, ty))
+            {
+                return false;
+            }
+            before = f.parent;
+        }
+        true
+    }
+
     /// Would the walk that made `tests` go the same way for an object of type `ty`?
     fn alike(&self, tests: &[Test], ty: TypeId) -> bool {
         tests.iter().all(|test| match *test {
@@ -484,8 +514,9 @@ impl<'o> Walk<'_, '_, 'o> {
                     let (key, _, on) = self.paths[fetch as usize][steps as usize];
                     if self.fits(on, ty) {
                         let at = self.at(fetch, steps + 1);
+                        let sure = w.sure && self.taken_before(fetch, steps, ty);
                         let key = self.p.op.keys.get(self.p.key_name(key));
-                        self.add(key, false, Writer { at, ..*w });
+                        self.add(key, false, Writer { at, sure, ..*w });
                     }
                 }
                 WriterAt::Selection(node) => self.fields(node, ty, *w),
@@ -545,7 +576,7 @@ impl<'o> Walk<'_, '_, 'o> {
             below.extend(here.iter().map(|f| f.2));
             writes.clear();
             let own = here.iter().filter(|f| f.1);
-            writes.extend(own.map(|f| (f.2.request, f.2.guards)));
+            writes.extend(own.map(|f| (f.2.request, f.2.guards, f.2.sure)));
             writes.sort_unstable();
             writes.dedup();
             slots.push(Slot {
@@ -570,7 +601,9 @@ impl<'o> Walk<'_, '_, 'o> {
         let ready = self.ready.get(part);
         let writers = &self.writes.lists[writes as usize];
         if writers.iter().all(|w| has(ready, w.0))
-            || writers.iter().any(|w| w.1 == ALWAYS && has(ready, w.0))
+            || writers
+                .iter()
+                .any(|w| w.1 == ALWAYS && w.2 && has(ready, w.0))
         {
             return;
         }
