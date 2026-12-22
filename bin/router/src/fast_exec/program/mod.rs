@@ -25,6 +25,7 @@ mod conditions;
 mod requests;
 mod reuse;
 mod text;
+mod waits;
 pub use self::text::*;
 
 pub const NO_FIELD: u16 = u16::MAX;
@@ -736,7 +737,7 @@ fn build_inner(
         c.guesses = guesses;
         guesses += c.keys.len() as u32 + 1;
     }
-    let program = ExecutionProgram {
+    let mut program = ExecutionProgram {
         masked: masked_fields(p.op),
         guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
@@ -766,6 +767,9 @@ fn build_inner(
         deferred_requests: deferred_requests(p, requests, &b.blocks),
         blocks: std::mem::take(&mut b.blocks),
     };
+    if !program.deferred_requests.is_empty() {
+        waits::wait_for_writers(s, p, requests, &mut program);
+    }
     (program, described)
 }
 
@@ -773,7 +777,7 @@ fn build_inner(
 /// written (none at the root, say), so a planned block goes to every block of its fragment
 /// under a match of its parent. And it plans a selection written twice the same way once, for
 /// the first fragment in it: a fragment written like that one, where the request puts its
-/// data, is for it too.
+/// data, is for it too. `waits` adds the blocks that read a request's fields another way.
 fn deferred_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[RequestBlock]> {
     let mut out = Vec::new();
     for (i, r) in requests.iter().enumerate() {

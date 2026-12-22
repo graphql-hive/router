@@ -4102,6 +4102,133 @@ type Query @join__type(graph: A) { marker: String price: Int }
         (all, sent)
     }
 
+    /// Every payload for `query`, the requests answered in order except the `slow`th one, which
+    /// comes last. `None` when there are fewer requests.
+    fn deferred_with_a_slow_request(
+        fast: &PlannerSchemas,
+        query: &str,
+        slow: usize,
+        reply: &'static str,
+    ) -> Option<String> {
+        use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+        let program = fast
+            .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+            .unwrap();
+        let mut run = crate::fast_exec::OperationRun::new(&program, fast.schema(), b"{}");
+        let mut parts = Incremental::new(IncrementalFormat::Spec, program.blocks.len(), vec![]);
+        let (mut ready, mut payloads) = (Vec::new(), Vec::new());
+        let (mut sent, mut held) = (0, None);
+        loop {
+            let mut new = Vec::new();
+            run.prepare_ready_requests(&mut new);
+            for prepared in new {
+                if sent == slow {
+                    held = Some(prepared);
+                } else {
+                    ready.push(prepared);
+                }
+                sent += 1;
+            }
+            let next = if ready.is_empty() {
+                held.take()
+            } else {
+                Some(ready.remove(0))
+            };
+            let Some(prepared) = next else { break };
+            run.complete(prepared.ticket, bytes::Bytes::from_static(reply.as_bytes()));
+            loop {
+                let before = payloads.len();
+                if parts.step(&mut run, None, &mut payloads) || payloads.len() == before {
+                    break;
+                }
+            }
+        }
+        let text = |p| String::from_utf8(p).unwrap();
+        (sent > slow).then(|| payloads.into_iter().map(text).collect())
+    }
+
+    const REVIEW_SDL: &str = r#"
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) { query: Query }
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+scalar join__FieldSet
+scalar link__Import
+enum link__Purpose { SECURITY EXECUTION }
+enum join__Graph { A @join__graph(name: "a", url: "http://a") B @join__graph(name: "b", url: "http://b") C @join__graph(name: "c", url: "http://c") }
+type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) { review: Review @join__field(graph: A) }
+type Review @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  owner: Owner @join__field(graph: A) @join__field(graph: B, external: true)
+  stars: Int @join__field(graph: B)
+  rank: Int @join__field(graph: B, requires: "owner { region }")
+}
+type Owner @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  name: String @join__field(graph: B)
+  region: String @join__field(graph: B, external: true) @join__field(graph: C)
+}
+"#;
+
+    /// A part never goes out before a request that writes one of its fields, whichever part that
+    /// request was planned for.
+    #[test]
+    fn a_part_waits_for_every_request_that_writes_its_fields() {
+        let fast = PlannerSchemas::new(REVIEW_SDL).unwrap();
+        // the same for every request, each reads what it asked for
+        let reply = r#"{"data":{"review":{"__typename":"Review","id":"r","owner":{"__typename":"Owner","id":"o"}},"_entities":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}],"_e0":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}],"_e1":[{"__typename":"Review","stars":5,"rank":3,"name":"Ann","region":"EU"}]}}"#;
+        for query in [
+            // the first part reads it, before or after the deferred copy
+            "{ review { ... @defer { owner { name } } owner { name } } }",
+            "{ review { owner { name } ... @defer { owner { name } } } }",
+            // two parts, one of them with more in it
+            "{ review { ... @defer { owner { name } } ... @defer { stars owner { name } } } }",
+            "{ review { ... @defer { stars owner { name } } ... @defer { owner { name } } } }",
+            "{ review { ... @defer { owner { name } ... @defer { stars owner { name } } } } }",
+            // one fragment twice, once inside another part
+            "{ review { ...N @defer ... @defer { stars ...N @defer } } } fragment N on Review { stars owner { name } }",
+            // parts at the root
+            "{ ... @defer { review { owner { name } } } ... @defer { review { owner { name } } __typename } }",
+            "{ ... @defer { review { owner { name } } } ... @defer { __typename ... @defer { review { owner { name } } } } }",
+            // the way to the request goes through a field only the planner added
+            "{ review { id ... @defer { rank } ... @defer { id rank } } }",
+        ] {
+            let mut slow = 0;
+            while let Some(all) = deferred_with_a_slow_request(&fast, query, slow, reply) {
+                assert!(!all.contains("null"), "{query}, request {slow} last: {all}");
+                assert!(all.ends_with(r#""hasNext":false}"#), "{query}: {all}");
+                slow += 1;
+            }
+            assert!(slow > 1, "{query}");
+        }
+    }
+
+    /// A part with a request of its own doesn't wait for another part's that writes the same
+    /// field. `@defer(if:)` plans that field under one of two opposite conditions.
+    #[test]
+    fn a_part_with_its_own_request_doesnt_wait_for_another() {
+        let fast = PlannerSchemas::new(REVIEW_SDL).unwrap();
+        for query in [
+            "query($d: Boolean) { review { ... @defer { stars } ... @defer { owner { name } } ... @defer(if: $d) { stars } } }",
+            "query($d: Boolean!) { review { id ... @defer(if: $d) { stars } } ... @defer { review { id ... @defer(if: $d) { stars } } } }",
+        ] {
+            let program = fast
+                .program(&input(&parse(query), &[], true), None, |_| usize::MAX, None)
+                .unwrap();
+            let mut requests: Vec<u32> = program
+                .deferred_requests
+                .iter()
+                .map(|d| d.request)
+                .collect();
+            requests.sort_unstable();
+            let all = requests.len();
+            requests.dedup();
+            assert_eq!(all, requests.len(), "{query}: {:?}", program.deferred_requests);
+        }
+    }
+
     /// `run_deferred` with plugin hooks: `end` stands in for the end hooks (it gets the primary
     /// fetches' errors), each `_entities` reply comes with errors at `entity_errors` (JSON paths).
     /// Gives every payload, and the messages each `on_graphql_error` pass got: (for the primary
