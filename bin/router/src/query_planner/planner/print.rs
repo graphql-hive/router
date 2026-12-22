@@ -3,6 +3,7 @@
 use super::lex::{push_min, FxMap, Lex, Tk};
 use super::plan::{cond_dir_ranges, Plan, SelectionKind};
 use super::schema::{KeySel, Kind, SubgraphId, TypeId, NONE};
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
 pub struct Alias {
@@ -307,7 +308,6 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> PrintedRequest {
 
 /// Whether `text` has a `@defer`, read token by token: `@ defer` counts, a string holding
 /// "@defer" doesn't
-#[cold]
 pub(crate) fn has_defer(text: &str) -> bool {
     if !text.contains("defer") {
         return false;
@@ -325,6 +325,7 @@ pub(crate) fn has_defer(text: &str) -> bool {
 
 /// Directives without `@defer(...)`: deferring is the gateway's business,
 /// subgraphs get the fragment plain (with a leading space when any are left).
+#[cold]
 pub(crate) fn no_defer(text: &str) -> String {
     let mut out = String::new();
     let mut lx = Lex::new(text);
@@ -665,38 +666,84 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
     }
 }
 
-/// The leaves printed in one selection, to print each only once: where each sits in the
-/// output, by its text's hash
+/// The leaves and fields printed in one selection, to print each only once
 #[derive(Default)]
-struct Leaves(FxMap<u64, (u32, u32)>, FirstField);
+struct Leaves {
+    /// by hash: a leaf's by its text, a field's with a selection by its head (`FIELD_HEAD`) or
+    /// all of it (`FIELD_TEXT`). Two that share a hash keep the first: the second may print
+    /// twice, which is still a valid selection.
+    printed: FxMap<u64, Printed>,
+    first_field: FirstField,
+}
 
-/// The first field with a selection written in a selection, not hashed until a second one
-/// comes: (start, head, end), or none yet. `DONE` once hashed.
+/// The first field with a selection written in a selection
 #[derive(Default)]
-struct FirstField(Option<(u32, u32, u32)>);
+enum FirstField {
+    #[default]
+    None,
+    /// kept aside until a second one comes: most selections have one
+    Unhashed {
+        start: usize,
+        head: usize,
+        end: usize,
+    },
+    Hashed,
+}
 
-const DONE: (u32, u32, u32) = (u32::MAX, 0, 0);
+/// Keep the hashes of fields apart from the leaves' in `Leaves::printed`
+const FIELD_HEAD: u64 = 0x9e37_79b9_7f4a_7c15;
+const FIELD_TEXT: u64 = 0x6a09_e667_f3bc_c909;
 
-/// set in a `Leaves` entry's end: the client wrote that leaf
-const CLIENT: u32 = 1 << 31;
+fn text_hash(text: &str) -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<super::lex::FxHasher>::default().hash_one(text)
+}
+
+/// Where a leaf or field sits in the output
+#[derive(Clone, Copy)]
+struct Printed {
+    start: u32,
+    /// with `CLIENT` on top
+    end: u32,
+}
+
+impl Printed {
+    /// the client wrote that leaf
+    const CLIENT: u32 = 1 << 31;
+
+    fn new(start: usize, end: usize, client: bool) -> Self {
+        debug_assert!(end < Self::CLIENT as usize);
+        Printed {
+            start: start as u32,
+            end: end as u32 | if client { Self::CLIENT } else { 0 },
+        }
+    }
+
+    fn client(self) -> bool {
+        self.end & Self::CLIENT != 0
+    }
+
+    /// `None` when that part of the output was taken back since
+    fn text(self, out: &str) -> Option<&str> {
+        out.get(self.start as usize..(self.end & !Self::CLIENT) as usize)
+    }
+}
 
 impl Leaves {
-    /// Whether `out[start..]` repeats a leaf printed before; remembered when it doesn't. A
-    /// hash shared by two different leaves keeps the first: the second may print twice,
-    /// which is still a valid selection.
+    /// Whether the leaf `out[start..]` repeats one printed before; remembered when it doesn't.
     /// `client`: a leaf the client wrote (`has` finds only those)
     fn repeated(&mut self, out: &str, start: usize, client: bool) -> bool {
-        use std::hash::BuildHasher;
-        let text = &out[start..];
-        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default().hash_one(text);
-        match self.0.entry(h) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let (s, e) = *e.get();
-                out.get(s as usize..(e & !CLIENT) as usize) == Some(text)
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let end = out.len() as u32 | if client { CLIENT } else { 0 };
-                v.insert((start as u32, end));
+        let hash = text_hash(&out[start..]);
+        self.repeats(hash, out, Printed::new(start, out.len(), client))
+    }
+
+    /// Whether `out` has the same text at `at` as at the place remembered under `hash`; `at` is
+    /// remembered when there's none
+    fn repeats(&mut self, hash: u64, out: &str, at: Printed) -> bool {
+        match self.printed.entry(hash) {
+            Entry::Occupied(e) => e.get().text(out) == at.text(out),
+            Entry::Vacant(v) => {
+                v.insert(at);
                 false
             }
         }
@@ -705,62 +752,44 @@ impl Leaves {
     /// Whether the field written at `out[start..]` repeats one printed before, found by its
     /// head (`out[start..head]`, name to `{`): only a repeated head hashes the whole text.
     fn repeated_field(&mut self, out: &str, start: usize, head: usize) -> bool {
-        match self.1 .0 {
-            None => {
-                self.1 .0 = Some((start as u32, head as u32, out.len() as u32));
+        let end = out.len();
+        match self.first_field {
+            FirstField::None => {
+                self.first_field = FirstField::Unhashed { start, head, end };
                 return false;
             }
-            Some(DONE) => {}
-            Some((s, h, e)) => {
-                self.1 .0 = Some(DONE);
-                self.field_hash(out, s as usize, h as usize, e as usize);
+            FirstField::Unhashed { start, head, end } => {
+                self.first_field = FirstField::Hashed;
+                self.repeats_field(out, start, head, end);
             }
+            FirstField::Hashed => {}
         }
-        self.field_hash(out, start, head, out.len())
+        self.repeats_field(out, start, head, end)
     }
 
-    fn field_hash(&mut self, out: &str, start: usize, head: usize, end: usize) -> bool {
-        use std::hash::BuildHasher;
-        // apart from the leaves' hashes
-        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default()
-            .hash_one(&out[start..head])
-            ^ 0x9e37_79b9_7f4a_7c15;
-        match self.0.entry(h) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let (s, e) = *e.get();
-                if out.get(s as usize..(e & !CLIENT) as usize) == Some(&out[start..end]) {
-                    return true;
-                }
-                // the same head with another selection: by the whole text then, so a later
-                // copy of this one is still found
-                let full = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default()
-                    .hash_one(&out[start..end])
-                    ^ 0x6a09_e667_f3bc_c909;
-                match self.0.entry(full) {
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        let (s, e) = *e.get();
-                        out.get(s as usize..(e & !CLIENT) as usize) == Some(&out[start..end])
-                    }
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert((start as u32, end as u32));
-                        false
-                    }
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((start as u32, end as u32));
+    fn repeats_field(&mut self, out: &str, start: usize, head: usize, end: usize) -> bool {
+        let at = Printed::new(start, end, false);
+        let text = &out[start..end];
+        match self
+            .printed
+            .entry(text_hash(&out[start..head]) ^ FIELD_HEAD)
+        {
+            Entry::Vacant(v) => {
+                v.insert(at);
                 false
             }
+            Entry::Occupied(e) if e.get().text(out) == Some(text) => true,
+            // the same head with another selection: by the whole text then, so a later copy of
+            // this one is still found
+            Entry::Occupied(_) => self.repeats(text_hash(text) ^ FIELD_TEXT, out, at),
         }
     }
 
     /// Whether the client leaf `text` was printed in this selection
     fn has(&self, out: &str, text: &str) -> bool {
-        use std::hash::BuildHasher;
-        let h = std::hash::BuildHasherDefault::<super::lex::FxHasher>::default().hash_one(text);
-        (self.0.get(&h)).is_some_and(|&(s, e)| {
-            e & CLIENT != 0 && out.get(s as usize..(e & !CLIENT) as usize) == Some(text)
-        })
+        self.printed
+            .get(&text_hash(text))
+            .is_some_and(|at| at.client() && at.text(out) == Some(text))
     }
 }
 
