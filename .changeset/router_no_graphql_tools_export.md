@@ -18,4 +18,4 @@ The router doesn't depend on graphql-tools 0.5 anymore:
 - `query_planner` AST types can no longer be built `From` graphql-tools parser types (most of the AST is gone, see the `query_planner::ast` entry).
 - `query_planner::utils::parsing::parse_operation` checks the text parses and returns it; `safe_parse_operation` and friends are gone.
 - `executor::variables::ValidationOptions` is the router's own, same fields.
-- The graphql-tools based limit rules in `pipeline::validation` (`max_depth_rule` and the rest) and `pipeline::validation::fast::to_graphql_tools` are gone, the router's validator runs those checks.
+- The graphql-tools based limit rules in `pipeline::validation` (`max_depth_rule` and the rest) are gone, the router's validator runs those checks.
