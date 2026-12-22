@@ -198,6 +198,19 @@ pub struct Var {
     pub defer_none: bool,
 }
 
+impl Var {
+    /// The client's variable `name`
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            json_key: json_key(name),
+            default_bool: None,
+            none_of: None,
+            defer_none: false,
+        }
+    }
+}
+
 pub struct StoreClass {
     /// The cell of each key, by position
     pub keys: Box<[Key]>,
@@ -1184,11 +1197,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     _ => None,
                 });
                 Var {
-                    name: name.into(),
-                    json_key: json_key(name),
                     default_bool,
-                    none_of: None,
-                    defer_none: false,
+                    ..Var::new(name)
                 }
             })
             .collect::<Vec<_>>();
@@ -1216,11 +1226,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             };
             let name = crate::query_planner::planner::cond::none_var(op, k as u32);
             vars.push(Var {
-                name: name.into(),
-                json_key: json_key(name),
-                default_bool: None,
                 none_of: Some(atoms.iter().map(|a| (id(a.var), a.want)).collect()),
                 defer_none: p.defer_nones[k],
+                ..Var::new(name)
             });
         }
         // the builder's own maps, sized from the plan so they don't grow step by step (none of

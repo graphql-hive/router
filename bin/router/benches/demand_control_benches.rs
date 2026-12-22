@@ -5,6 +5,7 @@ use hive_router::executor::execution::demand_control::{
 };
 use hive_router::executor::response::value::Value;
 use hive_router::executor::variables::CoercedVariables;
+use hive_router::fast_exec::program::Var;
 use hive_router::query_planner::planner::doc;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use hive_router::sdl::parse as parse_schema;
@@ -19,6 +20,7 @@ fn build_subgraph_operation<'s>(
 }
 
 fn demand_control_benchmarks(c: &mut Criterion) {
+    let declared = [Var::new("includeDetails")];
     // --- Nested lists with conditional field ---
     let (nested_supergraph_state, nested_operation) = build_subgraph_operation(
         r#"
@@ -48,6 +50,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         &doc::parse(&nested_operation).unwrap(),
         "Query",
         &nested_supergraph_state,
+        declared.as_slice().into(),
     );
     let nested_response: Value<'static> = sonic_rs::from_str(
         r#"{
@@ -97,6 +100,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         &doc::parse(&entities_operation).unwrap(),
         "Query",
         &entities_supergraph_state,
+        declared.as_slice().into(),
     );
     let entities_response: Value<'static> = sonic_rs::from_str(
         r#"{
@@ -151,6 +155,7 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         &doc::parse(&batch_operation).unwrap(),
         "Query",
         &batch_supergraph_state,
+        declared.as_slice().into(),
     );
     let batch_response: Value<'static> = sonic_rs::from_str(
         r#"{

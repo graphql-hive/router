@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::formula::{CostGroup, CostVariable};
+use super::formula::{CostGroup, CostVariable, ProgramVariables};
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlConfig, DemandControlExposeHeadersConfig,
     DemandControlMode,
@@ -243,7 +243,7 @@ impl DemandControlRuntime {
         supergraph_state: &SupergraphState,
     ) -> DemandControlFormulaPlan {
         let by_subgraph = self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph;
-        let has_router_variables = program.vars.iter().any(|v| v.none_of.is_some());
+        let variables = ProgramVariables::from(program);
         let mut actual_by_request = AHashMap::new();
         let mut nodes = Vec::with_capacity(program.requests.len());
         for (i, request) in program.requests.iter().enumerate() {
@@ -267,11 +267,12 @@ impl DemandControlRuntime {
             };
             let root_type = supergraph_state.expect_root_type_name(Some(&kind));
             if by_subgraph {
-                let mut plan =
-                    compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state);
-                if has_router_variables {
-                    plan.resolve_variables(program);
-                }
+                let plan = compile_actual_subgraph_cost_plan(
+                    &document,
+                    root_type,
+                    supergraph_state,
+                    variables,
+                );
                 actual_by_request.insert(i as u64, plan);
             }
             let mutation = matches!(kind, OperationKind::Mutation);
@@ -308,6 +309,7 @@ impl DemandControlRuntime {
                     operation_name,
                     root_type_name,
                     supergraph_state,
+                    variables,
                     &program.masked,
                 ),
             )
@@ -332,7 +334,7 @@ impl DemandControlRuntime {
         let default_list_size = self.default_list_size_for_subgraph(&request.sg_name);
         let cost = |sels| {
             compile_cost_expr_for_doc(
-                program,
+                program.into(),
                 document,
                 sels,
                 root_type,
@@ -417,8 +419,8 @@ fn entity_groups(
     let groups = crate::query_planner::planner::plan_nodes::any_of(out)?;
     Some(
         groups
-            .into_iter()
-            .map(super::formula::client_conditions)
+            .iter()
+            .map(|group| ProgramVariables::from(program).conditions(group))
             .collect(),
     )
 }
@@ -495,7 +497,7 @@ fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -
             program.conds[id as usize]
                 .iter()
                 .filter_map(|&atom| match atom {
-                    Atom::Var { id, want } => Some((CostVariable::from_program(program, id), want)),
+                    Atom::Var { id, want } => Some((CostVariable::of(program.into(), id), want)),
                     Atom::Deferred(_) => None,
                 })
                 .collect()
@@ -628,7 +630,8 @@ type Node @join__type(graph: A) { id: ID next: Node }
         variables
             .iter()
             .map(|v| {
-                let variables = CoercedVariables::unchecked(v);
+                let names = program.vars.iter().map(|v| &*v.name);
+                let variables = CoercedVariables::unchecked_for(names, v.as_bytes());
                 evaluate_formula_plan(&plan, &state, &variables)
                     .unwrap()
                     .estimated_cost
@@ -642,7 +645,7 @@ enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", 
 type Query @join__type(graph: A) @join__type(graph: B) {
   me: User @join__field(graph: A)
   users: [User] @join__field(graph: A)
-  search(first: Int): [Post] @join__field(graph: B) @listSize(slicingArguments: ["first"])
+  search(first: Int): [Post] @join__field(graph: B) @listSize(slicingArguments: ["first"], requireOneSlicingArgument: false)
 }
 type Mutation @join__type(graph: A) @join__type(graph: B) {
   bump: Int @join__field(graph: B)
@@ -756,7 +759,8 @@ type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             r#"{"_entities":[{"__typename":"User","posts":[{"id":"1"},{"id":"2"}],"score":1}]}"#,
         )
         .unwrap();
-        let variables = CoercedVariables::unchecked(r#"{"a":false}"#);
+        let names = program.vars.iter().map(|v| &*v.name);
+        let variables = CoercedVariables::unchecked_for(names, br#"{"a":false}"#);
         let cost = crate::executor::execution::demand_control::estimate_actual_subgraph_response_cost_with_compiled_plan(
             &plans[&(index as u64)],
             &crate::executor::response::value::Value::from(json.as_ref()),
@@ -765,6 +769,24 @@ type Post @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         );
         // the user, its 2 posts and its score
         assert_eq!(cost, 1 + 2 + 5);
+    }
+
+    /// A list size is read from the slot of its variable, whichever place it's defined in
+    #[test]
+    fn list_size_is_read_from_its_own_variable() {
+        let estimate = |query: &str| {
+            let sent = [r#"{"n":10,"m":20}"#, r#"{"m":20}"#, r#"{"n":null,"m":20}"#];
+            estimates(COST_SDL, query, &sent.map(str::to_string))
+        };
+        let first = estimate("query($n: Int, $m: Int) { search(first: $n) { id } }");
+        let last = estimate("query($m: Int, $n: Int) { search(first: $n) { id } }");
+        assert_eq!(first, [10, 0, 0]);
+        assert_eq!(last, first);
+        // not declared, which only gets here without validation: like one that isn't sent
+        assert_eq!(
+            estimate("query($m: Int) { search(first: $n) { id } }"),
+            [0, 0, 0]
+        );
     }
 
     const MUTATION_SDL: &str = r#"

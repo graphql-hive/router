@@ -4,6 +4,7 @@ use crate::executor::execution::demand_control::{
     demand_control_definition_cost, gather, DocFields, DocFragments, SetLevel,
 };
 use crate::executor::variables::CoercedVariables;
+use crate::fast_exec::program::{DeferBlock, Var};
 use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
@@ -16,7 +17,7 @@ use crate::telemetry::logging::targets;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use tracing::warn;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 
@@ -27,16 +28,53 @@ type SizeOverrides = Vec<(Vec<String>, CostExpr)>;
 /// All variables in a group must match their expected values.
 pub(crate) type CostGroup = Vec<(CostVariable, bool)>;
 
-pub(crate) fn client_conditions(group: ConditionGroup) -> CostGroup {
-    let include = group
-        .include_if
-        .into_iter()
-        .map(|n| (CostVariable::Client(n.into()), true));
-    let skip = group
-        .skip_if
-        .into_iter()
-        .map(|n| (CostVariable::Client(n.into()), false));
-    include.chain(skip).collect()
+/// The variables of a program, for a formula to find the ones it reads by name. A formula keeps
+/// their ids: the operation's variables come first in the program, so an id is also a slot in
+/// `CoercedVariables`.
+#[derive(Clone, Copy, Default)]
+pub struct ProgramVariables<'p> {
+    vars: &'p [Var],
+    blocks: &'p [DeferBlock],
+}
+
+impl<'p> From<&'p ExecutionProgram> for ProgramVariables<'p> {
+    fn from(program: &'p ExecutionProgram) -> Self {
+        Self {
+            vars: &program.vars,
+            blocks: &program.blocks,
+        }
+    }
+}
+
+impl<'p> From<&'p [Var]> for ProgramVariables<'p> {
+    fn from(vars: &'p [Var]) -> Self {
+        Self { vars, blocks: &[] }
+    }
+}
+
+impl ProgramVariables<'_> {
+    /// The id of the variable `name`. One that isn't declared gets an id without a value.
+    fn id(self, name: &str) -> u16 {
+        let at = self.vars.iter().position(|v| &*v.name == name);
+        at.map_or(u16::MAX, |i| i as u16)
+    }
+
+    /// What `name` means in a condition: a router's own variable stands for its atoms, any other
+    /// is on when it's `true`
+    fn condition(self, name: &str) -> CostVariable {
+        let id = self.id(name);
+        match self.vars.get(id as usize) {
+            Some(var) if var.none_of.is_some() => CostVariable::of(self, id),
+            _ => CostVariable::Client(id),
+        }
+    }
+
+    /// `group` with the variables it names looked up
+    pub(crate) fn conditions(self, group: &ConditionGroup) -> CostGroup {
+        let include = group.include_if.iter().map(|n| (self.condition(n), true));
+        let skip = group.skip_if.iter().map(|n| (self.condition(n), false));
+        include.chain(skip).collect()
+    }
 }
 
 /// A mathematical cost expression compiled once per query shape.
@@ -75,17 +113,17 @@ pub(crate) enum CostExpr {
 #[derive(Clone, Debug)]
 pub(crate) enum SliceArg {
     Known(u64),
-    /// a variable, and the path into its value
-    Var(String, Vec<String>),
+    /// a variable's slot, and the path into its value
+    Var(u16, Vec<String>),
     /// not a number, a list or a variable: it never counts
     Unknown,
 }
 
 impl SliceArg {
     /// `value` at `path` (an argument's `@listSize` path after the argument name)
-    fn of(value: &DocValue, path: &[String]) -> Self {
+    fn of(value: &DocValue, path: &[String], variables: ProgramVariables) -> Self {
         match value {
-            DocValue::Var(name) => Self::Var(name.to_string(), path.to_vec()),
+            DocValue::Var(name) => Self::Var(variables.id(name), path.to_vec()),
             DocValue::Int(v) if path.is_empty() => Self::Known((*v).max(0) as u64),
             DocValue::List(items) if path.is_empty() => Self::Known(items.len() as u64),
             DocValue::Object(fields) => {
@@ -93,7 +131,7 @@ impl SliceArg {
                     return Self::Unknown;
                 };
                 match fields.iter().find(|(k, _)| *k == head) {
-                    Some((_, v)) => Self::of(v, tail),
+                    Some((_, v)) => Self::of(v, tail, variables),
                     None => Self::Unknown,
                 }
             }
@@ -104,8 +142,8 @@ impl SliceArg {
     fn resolve(&self, variable_payload: &CoercedVariables) -> Option<u64> {
         match self {
             Self::Known(n) => Some(*n),
-            Self::Var(name, path) => {
-                let value = variable_payload.get(name)?;
+            Self::Var(slot, path) => {
+                let value = variable_payload.at(*slot as usize)?;
                 resolve_integer_from_json_value(value, path)
             }
             Self::Unknown => None,
@@ -118,26 +156,38 @@ impl SliceArg {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputCost {
     constant: u64,
-    vars: Vec<(String, TypeNode)>,
+    /// Their slots and the types they're used as
+    vars: Vec<(u16, TypeNode)>,
 }
 
 impl InputCost {
-    pub(crate) fn of(value: &DocValue, ty: &Ty, schema: &SupergraphState) -> Self {
+    pub(crate) fn of(
+        value: &DocValue,
+        ty: &Ty,
+        schema: &SupergraphState,
+        variables: ProgramVariables,
+    ) -> Self {
         let mut cost = Self::default();
-        cost.add(value, ty, schema);
+        cost.add(value, ty, schema, variables);
         cost
     }
 
     /// Adds a literal's cost. A variable in it is priced per request, see `eval`.
-    fn add(&mut self, value: &DocValue, ty: &Ty, schema: &SupergraphState) {
+    fn add(
+        &mut self,
+        value: &DocValue,
+        ty: &Ty,
+        schema: &SupergraphState,
+        variables: ProgramVariables,
+    ) {
         match value {
-            DocValue::Var(name) => self.vars.push((name.to_string(), ty.into())),
+            DocValue::Var(name) => self.vars.push((variables.id(name), ty.into())),
             DocValue::List(items) => {
                 let Ty::List(inner) = ty.unwrap_non_null() else {
                     return;
                 };
                 for item in items {
-                    self.add(item, inner, schema);
+                    self.add(item, inner, schema, variables);
                 }
             }
             DocValue::Object(fields) => {
@@ -150,7 +200,7 @@ impl InputCost {
                         continue;
                     };
                     self.constant = self.constant.saturating_add(weight);
-                    self.add(v, field_type, schema);
+                    self.add(v, field_type, schema, variables);
                 }
             }
             _ => {}
@@ -158,9 +208,9 @@ impl InputCost {
     }
 
     pub(crate) fn eval(&self, schema: &SupergraphState, variables: &CoercedVariables) -> u64 {
-        self.vars.iter().fold(self.constant, |total, (name, ty)| {
+        self.vars.iter().fold(self.constant, |total, (slot, ty)| {
             let cost = variables
-                .get(name)
+                .at(*slot as usize)
                 .map(|json| json_input_cost(json, ty, schema))
                 .unwrap_or(0);
             total.saturating_add(cost)
@@ -203,106 +253,6 @@ impl CostExpr {
             _ => Self::Mul(Box::new(lhs), Box::new(rhs)),
         }
     }
-}
-
-impl fmt::Display for CostExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Const(n) => write!(f, "{n}"),
-            Self::Add(exprs) => {
-                write!(f, "(")?;
-                for (i, e) in exprs.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, " + ")?;
-                    }
-                    write!(f, "{e}")?;
-                }
-                write!(f, ")")
-            }
-            Self::Mul(lhs, rhs) => write!(f, "({lhs} * {rhs})"),
-            Self::Cond {
-                variable,
-                if_true,
-                if_false,
-            } => {
-                f.write_str("(if ")?;
-                write_atom(f, variable, true)?;
-                write!(f, " then {if_true} else {if_false})")
-            }
-            Self::AnyOf { groups, expr } => {
-                f.write_str("(if ")?;
-                write_any_of(f, groups)?;
-                write!(f, " then {expr} else 0)")
-            }
-            Self::ListSize {
-                field_name: _,
-                args,
-                require_one,
-                default,
-            } => {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|arg| match arg {
-                        SliceArg::Var(name, path) if path.is_empty() => format!("${name}"),
-                        SliceArg::Var(name, path) => format!("${name}.{}", path.join(".")),
-                        SliceArg::Known(n) => n.to_string(),
-                        SliceArg::Unknown => "?".to_string(),
-                    })
-                    .collect();
-                if parts.len() == 1 {
-                    write!(f, "{}", parts[0])
-                } else if *require_one {
-                    write!(f, "exactlyOne([{}], default={default})", parts.join(", "))
-                } else {
-                    write!(f, "max([{}], default={default})", parts.join(", "))
-                }
-            }
-            Self::InputArgCost(cost) => match cost.vars.as_slice() {
-                [(name, _)] if cost.constant == 0 => write!(f, "inputCost(${name})"),
-                _ => write!(f, "inputCost({{...}})"),
-            },
-        }
-    }
-}
-
-/// A condition as `ConditionGroup` prints it: `$a`, `!$a`. `Always` is a literal, not a variable.
-fn write_atom(f: &mut fmt::Formatter<'_>, var: &CostVariable, wanted: bool) -> fmt::Result {
-    match (var, wanted) {
-        (CostVariable::Always, wanted) => write!(f, "{wanted}"),
-        (var, true) => write!(f, "{var}"),
-        (var, false) => write!(f, "!{var}"),
-    }
-}
-
-/// `groups` the way `display_run_if` prints them: `$a || ($b && !$c)`, `false` for none. A
-/// group lists what has to be on before what has to be off.
-fn write_any_of(f: &mut fmt::Formatter<'_>, groups: &[CostGroup]) -> fmt::Result {
-    if groups.is_empty() {
-        return f.write_str("false");
-    }
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            f.write_str(" || ")?;
-        }
-        let parenthesize = groups.len() > 1 && group.len() > 1;
-        if parenthesize {
-            f.write_str("(")?;
-        }
-        let mut first = true;
-        for wanted in [true, false] {
-            for (var, _) in group.iter().filter(|(_, w)| *w == wanted) {
-                if !first {
-                    f.write_str(" && ")?;
-                }
-                first = false;
-                write_atom(f, var, wanted)?;
-            }
-        }
-        if parenthesize {
-            f.write_str(")")?;
-        }
-    }
-    Ok(())
 }
 
 pub struct DemandControlFormulaPlan {
@@ -380,16 +330,15 @@ fn evaluate_formula_plan_node(
 }
 
 /// The meaning of a condition variable, worked out once at compile time. That includes the
-/// router's own variables, which the client never sends. Only diagnostics print the compact
-/// prefixes.
+/// router's own variables, which the client never sends. Each number is a variable's slot.
 #[derive(Clone, Debug)]
 pub(crate) enum CostVariable {
     /// A variable of the client's operation: on when it's `true`.
-    Client(Box<str>),
+    Client(u16),
     /// A client variable with a default of `true`: on unless it's sent as something else.
-    DefaultTrue(Box<str>),
+    DefaultTrue(u16),
     /// A deferred block's variable: on unless it's sent as `false`, `null` counts as on.
-    Defer(Box<str>),
+    Defer(u16),
     /// A router variable that's on unless all the atoms hold.
     NoneOf(Box<[(CostVariable, bool)]>),
     /// Holds whatever the variables are.
@@ -397,29 +346,15 @@ pub(crate) enum CostVariable {
 }
 
 impl CostVariable {
-    /// The router's own variable called `name` (`None` for a client's), as the program defines it.
-    pub(crate) fn router_variable(program: &ExecutionProgram, name: &str) -> Option<Self> {
-        let id = program
-            .vars
-            .iter()
-            .position(|v| v.none_of.is_some() && &*v.name == name)?;
-        Some(Self::from_program(program, id as u16))
-    }
-
-    /// What `name` means in a condition: the router's variable of that name, else the client's.
-    fn named(program: &ExecutionProgram, name: &str) -> Self {
-        Self::router_variable(program, name).unwrap_or_else(|| Self::Client(name.into()))
-    }
-
     /// The program's variable `id`, read the way the run reads it
-    pub(super) fn from_program(program: &ExecutionProgram, id: u16) -> Self {
-        Self::of_var(program, id, false)
+    pub(super) fn of(variables: ProgramVariables, id: u16) -> Self {
+        Self::of_var(variables, id, false)
     }
 
     /// The program's variable `id`. `in_defer_none` is set for an atom of a router variable
     /// that reads deferred blocks' variables, where `null` defers.
-    fn of_var(program: &ExecutionProgram, id: u16, in_defer_none: bool) -> Self {
-        let var = &program.vars[id as usize];
+    fn of_var(variables: ProgramVariables, id: u16, in_defer_none: bool) -> Self {
+        let var = &variables.vars[id as usize];
         if let Some(atoms) = &var.none_of {
             // An undeclared atom never matches either polarity in OperationRun.
             if atoms.iter().any(|&(id, _)| id == u16::MAX) {
@@ -428,52 +363,29 @@ impl CostVariable {
             return Self::NoneOf(
                 atoms
                     .iter()
-                    .map(|&(id, wanted)| (Self::of_var(program, id, var.defer_none), wanted))
+                    .map(|&(id, wanted)| (Self::of_var(variables, id, var.defer_none), wanted))
                     .collect(),
             );
         }
-        if in_defer_none && program.blocks.iter().any(|b| b.var == Some(id)) {
-            Self::Defer(var.name.clone())
+        if in_defer_none && variables.blocks.iter().any(|b| b.var == Some(id)) {
+            Self::Defer(id)
         } else if var.default_bool == Some(true) {
-            Self::DefaultTrue(var.name.clone())
+            Self::DefaultTrue(id)
         } else {
-            Self::Client(var.name.clone())
+            Self::Client(id)
         }
     }
 
     pub(crate) fn holds(&self, vars: &CoercedVariables) -> bool {
-        let value = |name: &str| vars.get(name);
+        let value = |slot: &u16| vars.at(*slot as usize);
         match self {
-            Self::Client(name) => value(name).is_some_and(|v| v.as_bool() == Some(true)),
-            Self::DefaultTrue(name) => value(name).is_none_or(|v| v.as_bool() == Some(true)),
-            Self::Defer(name) => {
-                value(name).is_none_or(|v| v.is_null() || v.as_bool() == Some(true))
+            Self::Client(slot) => value(slot).is_some_and(|v| v.as_bool() == Some(true)),
+            Self::DefaultTrue(slot) => value(slot).is_none_or(|v| v.as_bool() == Some(true)),
+            Self::Defer(slot) => {
+                value(slot).is_none_or(|v| v.is_null() || v.as_bool() == Some(true))
             }
             Self::NoneOf(atoms) => !atoms.iter().all(|(var, wanted)| var.holds(vars) == *wanted),
             Self::Always => true,
-        }
-    }
-}
-
-/// A condition variable as diagnostics print it: `$a`, `default($a)`, `defer($a)`,
-/// `noneOf($a, !$b)`, `true`
-impl fmt::Display for CostVariable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Client(name) => write!(f, "${name}"),
-            Self::DefaultTrue(name) => write!(f, "default(${name})"),
-            Self::Defer(name) => write!(f, "defer(${name})"),
-            Self::Always => f.write_str("true"),
-            Self::NoneOf(atoms) => {
-                f.write_str("noneOf(")?;
-                for (i, (var, wanted)) in atoms.iter().enumerate() {
-                    if i != 0 {
-                        f.write_str(", ")?;
-                    }
-                    write_atom(f, var, *wanted)?;
-                }
-                f.write_str(")")
-            }
         }
     }
 }
@@ -576,7 +488,7 @@ const MUTATION_COST: u64 = 10;
 /// The cost formula of selections `sels` of a request text, read with the router's parser.
 /// A mutation adds `MUTATION_COST`.
 pub(crate) fn compile_cost_expr_for_doc(
-    program: &ExecutionProgram,
+    variables: ProgramVariables<'_>,
     doc: &Doc<'_>,
     sels: &[DocSel],
     root_type_name: &str,
@@ -585,7 +497,7 @@ pub(crate) fn compile_cost_expr_for_doc(
     default_list_size: usize,
 ) -> CostExpr {
     let walk = CostWalk {
-        program,
+        variables,
         doc,
         schema: supergraph_state,
         default_list_size,
@@ -599,7 +511,7 @@ pub(crate) fn compile_cost_expr_for_doc(
 }
 
 struct CostWalk<'d> {
-    program: &'d ExecutionProgram,
+    variables: ProgramVariables<'d>,
     doc: &'d Doc<'d>,
     schema: &'d SupergraphState<'d>,
     default_list_size: usize,
@@ -656,7 +568,9 @@ impl<'d> CostWalk<'d> {
             .filter(|(_, expr)| !matches!(expr, CostExpr::Const(0)));
         let exprs = by_conditions(priced)
             .into_iter()
-            .map(|(when, exprs)| apply_conditions(self.program, when, CostExpr::add_nonzero(exprs)))
+            .map(|(when, exprs)| {
+                apply_conditions(self.variables, when, CostExpr::add_nonzero(exprs))
+            })
             .collect();
         CostExpr::add_nonzero(exprs)
     }
@@ -704,6 +618,7 @@ impl<'d> CostWalk<'d> {
                         &a.value,
                         arg_type,
                         self.schema,
+                        self.variables,
                     )));
                 }
             }
@@ -716,6 +631,7 @@ impl<'d> CostWalk<'d> {
                     field.name,
                     arg,
                     self.default_list_size,
+                    self.variables,
                 );
                 if let Some(sized_fields) = &directive.sized_fields {
                     for path in sized_fields {
@@ -799,20 +715,20 @@ fn per_item_terms(type_cost: u64, children: CostExpr) -> Vec<CostExpr> {
 
 /// `expr` under `when`, its variables read as the program defines them.
 fn apply_conditions(
-    program: &ExecutionProgram,
+    variables: ProgramVariables,
     when: &ConditionGroup,
     mut expr: CostExpr,
 ) -> CostExpr {
     for variable in &when.include_if {
         expr = CostExpr::Cond {
-            variable: CostVariable::named(program, variable),
+            variable: variables.condition(variable),
             if_true: Box::new(expr),
             if_false: Box::new(CostExpr::Const(0)),
         };
     }
     for variable in &when.skip_if {
         expr = CostExpr::Cond {
-            variable: CostVariable::named(program, variable),
+            variable: variables.condition(variable),
             if_true: Box::new(CostExpr::Const(0)),
             if_false: Box::new(expr),
         };
@@ -825,6 +741,7 @@ fn compile_cost_expr_for_list_size<'a>(
     field_name: &str,
     arg: impl Fn(&str) -> Option<&'a DocValue<'a>>,
     default_list_size: usize,
+    variables: ProgramVariables,
 ) -> CostExpr {
     if let Some(assumed_size) = directive.assumed_size {
         return CostExpr::Const(assumed_size as u64);
@@ -834,7 +751,7 @@ fn compile_cost_expr_for_list_size<'a>(
     };
     let args: Vec<_> = slicing_arguments
         .iter()
-        .filter_map(|segments| Some(SliceArg::of(arg(&segments[0])?, &segments[1..])))
+        .filter_map(|path| Some(SliceArg::of(arg(&path[0])?, &path[1..], variables)))
         .collect();
     // With `requireOneSlicingArgument` it's always checked at request time, so "exactly one
     // slicing argument" holds (0 or 2+ is an error), even with none of them on the field.
@@ -983,60 +900,20 @@ mod tests {
 
     #[test]
     fn defer_conditions_distinguish_null_from_missing_defaults() {
-        let default = CostVariable::DefaultTrue("d".into());
-        let defer = CostVariable::Defer("d".into());
+        let default = CostVariable::DefaultTrue(0);
+        let defer = CostVariable::Defer(0);
         for (json, expected) in [
             ("{}", (true, true)),
             (r#"{"d":null}"#, (false, true)),
             (r#"{"d":false}"#, (false, false)),
             (r#"{"d":true}"#, (true, true)),
         ] {
-            let vars = CoercedVariables::unchecked(json);
+            let vars = CoercedVariables::unchecked_for(["d"].into_iter(), json.as_bytes());
             assert_eq!(
                 (default.holds(&vars), defer.holds(&vars)),
                 expected,
                 "{json}"
             );
         }
-    }
-
-    #[test]
-    fn conditions_display_without_a_condition_group() {
-        use CostVariable::{Always, Client, DefaultTrue, Defer, NoneOf};
-        let expr = |groups: Vec<CostGroup>| CostExpr::AnyOf {
-            groups,
-            expr: Box::new(CostExpr::Const(7)),
-        };
-        // `Always` is a literal, not a variable named `true`
-        let cond = CostExpr::Cond {
-            variable: Always,
-            if_true: Box::new(CostExpr::Const(1)),
-            if_false: Box::new(CostExpr::Const(0)),
-        };
-        assert_eq!(cond.to_string(), "(if true then 1 else 0)");
-        assert_eq!(expr(vec![]).to_string(), "(if false then 7 else 0)");
-        assert_eq!(
-            expr(vec![vec![(Always, true)], vec![(Always, false)]]).to_string(),
-            "(if true || false then 7 else 0)"
-        );
-        // includes before skips, a group is parenthesized only next to another one
-        let group = vec![
-            (Client("s".into()), false),
-            (DefaultTrue("d".into()), true),
-            (Defer("f".into()), true),
-        ];
-        assert_eq!(
-            expr(vec![group.clone()]).to_string(),
-            "(if default($d) && defer($f) && !$s then 7 else 0)"
-        );
-        assert_eq!(
-            expr(vec![group, vec![(Client("a".into()), true)]]).to_string(),
-            "(if (default($d) && defer($f) && !$s) || $a then 7 else 0)"
-        );
-        let none_of = NoneOf(vec![(Client("a".into()), true), (Client("b".into()), false)].into());
-        assert_eq!(
-            expr(vec![vec![(none_of, false)]]).to_string(),
-            "(if !noneOf($a, !$b) then 7 else 0)"
-        );
     }
 }

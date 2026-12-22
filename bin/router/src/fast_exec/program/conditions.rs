@@ -114,13 +114,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return i as u16;
         }
         // not declared: never true
-        self.vars.push(Var {
-            name: name.into(),
-            json_key: json_key(name),
-            default_bool: None,
-            none_of: None,
-            defer_none: false,
-        });
+        self.vars.push(Var::new(name));
         (self.vars.len() - 1) as u16
     }
 
