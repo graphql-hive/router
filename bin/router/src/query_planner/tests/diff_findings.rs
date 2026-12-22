@@ -1,5 +1,5 @@
 use crate::query_planner::{
-    tests::testkit::{build_query_plan_with_defaults, init_logger},
+    tests::testkit::{build_query_plan_from_sdl, build_query_plan_with_defaults, init_logger},
     utils::parsing::parse_operation,
 };
 use std::error::Error;
@@ -1547,6 +1547,120 @@ fn conditional_leaf_next_to_the_plain_one_is_written_once() -> Result<(), Box<dy
     [0] a
       out
         { me { profile { b a } } }
+    ");
+    Ok(())
+}
+
+/// The deferred `related` reads the context like the one next to it, so its own `related`
+/// goes in the same entity fetch: below a field of the very unit it's planned as.
+#[test]
+fn deferred_field_holds_the_same_context_field_as_the_primary() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(plan_in(
+        "context-entity-reuse",
+        "{ store { featured {
+            ... on Product @defer { related { related { __typename } } }
+            related { __typename }
+        } } }",
+    )?, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { store { featured { __typename id } __typename currency } }
+
+    [1] b   after [0]
+      merge
+        store.featured
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product {
+          related(currency: $__context_0) {
+            ..._s18
+            related(currency: $__context_0) { ..._s18 }
+            __typename
+            id
+          }
+        }
+      context
+        $__context_0 = store { currency }
+        fragment _s18 on Product { __typename }
+    ");
+    Ok(())
+}
+
+/// One subgraph, no context: `Product` has a key, the connection in between doesn't.
+const CONNECTION: &str = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
+  query: Query
+}
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+scalar join__FieldSet
+scalar link__Import
+enum join__Graph { PRODUCTS @join__graph(name: "products", url: "none") }
+enum link__Purpose { SECURITY EXECUTION }
+type Query @join__type(graph: PRODUCTS) { product: Product }
+type Product @join__type(graph: PRODUCTS, key: "id") { id: ID! related: ProductConnection }
+type ProductConnection @join__type(graph: PRODUCTS) { total: Int nodes: [Product] }
+"#;
+
+fn connection_plan(query: &str) -> Result<String, Box<dyn Error>> {
+    Ok(build_query_plan_from_sdl(
+        CONNECTION,
+        parse_operation(query),
+        Default::default(),
+        Default::default(),
+    )?
+    .to_string())
+}
+
+/// `Card` is in the primary part and again below the field `Detail` adds to: the loop goes
+/// through a fragment variant.
+#[test]
+fn deferred_fragment_spreads_the_fragment_it_reads_from() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(connection_plan(
+        "{ product { ...Card ...Detail @defer } }
+         fragment Card on Product { related { total } }
+         fragment Detail on Product { related { nodes { ...Card } } }",
+    )?, @r"
+    fetches
+      fetch               after
+      [0] products        -
+
+    [0] products
+      out
+        { product { related { ..._s5 nodes { related { ..._s5 } } } __typename id } }
+        fragment _s5 on ProductConnection { total }
+    ");
+    Ok(())
+}
+
+/// The same with the selections written out: the loop goes through a shared selection.
+#[test]
+fn deferred_selection_holds_the_selection_it_reads_from() -> Result<(), Box<dyn Error>> {
+    insta::assert_snapshot!(connection_plan(
+        "{
+          product { related { total } }
+          product { ... @defer { related { nodes { related { total } } } } }
+        }",
+    )?, @r"
+    fetches
+      fetch               after
+      [0] products        -
+
+    [0] products
+      out
+        { product { related { ..._s4 nodes { related { ..._s4 } } } __typename id } }
+        fragment _s4 on ProductConnection { total }
     ");
     Ok(())
 }

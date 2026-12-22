@@ -835,7 +835,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         // The escaped field is planned once per (field, subgraph, type) like a
         // fragment; here we only point at it and replay its own escapes.
-        let (unit, (a, b)) = self.escape_unit(e.field, e.sg, e.ty);
+        let mut piece = self.escape_unit(e.field, e.sg, e.ty);
+        if here && self.defer_walk.wrote_in_piece {
+            piece = self.without_loop(node, piece, |me| me.escape_unit(e.field, e.sg, e.ty));
+        }
+        let (unit, (a, b)) = piece;
         if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
             self.note_unit_objs(node, unit, e.at);
         }

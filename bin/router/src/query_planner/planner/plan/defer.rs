@@ -849,10 +849,75 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.defer_walk.reader = b;
         }
         let mark = self.pending.len();
+        // the owner's field can sit in a piece other places share, or in a unit
+        self.defer_walk.wrote_in_piece = true;
         self.defer_below(dc, fid);
         self.finish_pending(mark);
         self.defer_walk.reader = reader;
         true
+    }
+
+    /// `piece` (root node, escapes) as it can go below `node`. Pieces, units and fragment
+    /// variants are planned once and referenced, and `defer_in_primary` adds to a field inside
+    /// one. When what it adds holds that same piece again (`related { nodes { ...Card } }` below
+    /// the `related` in `Card`), the reference would close a loop, a selection without an end.
+    /// Then `plan` plans the piece again without any of the ones planned so far. Nothing leads
+    /// from the copy to `node`, so the selection stays finite.
+    ///
+    /// Only a node in a finished piece can close a loop, so the other places that attach one
+    /// don't ask: a piece still being planned isn't referenced yet, and nothing references a
+    /// fetch's own root. A fragment variant is never put in a finished piece: what
+    /// `defer_in_primary` adds is deferred, and there `defer_spread` writes the fragment out.
+    /// `plan` works on a piece of its own too, so planning a copy doesn't make another.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn without_loop(
+        &mut self,
+        node: u32,
+        piece: (u32, (u32, u32)),
+        plan: impl FnOnce(&mut Self) -> (u32, (u32, u32)),
+    ) -> (u32, (u32, u32)) {
+        if let Some(&copy) = self.defer_walk.copies.get(&(node, piece.0)) {
+            return copy;
+        }
+        if !self.leads_to(piece.0, node) {
+            return piece;
+        }
+        let pieces = std::mem::take(&mut self.piece_memo);
+        let units = std::mem::take(&mut self.unit_memo);
+        let variants = std::mem::take(&mut self.variant_memo);
+        let copy = plan(self);
+        self.piece_memo = pieces;
+        self.unit_memo = units;
+        self.variant_memo = variants;
+        self.defer_walk.copies.insert((node, piece.0), copy);
+        copy
+    }
+
+    /// Is `node` in the selection below `root`, through the pieces it references?
+    fn leads_to(&self, root: u32, node: u32) -> bool {
+        let mut seen = FxSet::default();
+        let mut todo = vec![root];
+        while let Some(n) = todo.pop() {
+            if n == node {
+                return true;
+            }
+            for c in self.plan.children(n) {
+                let next = match self.plan.nodes[c as usize].kind {
+                    SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => r,
+                    SelectionKind::Spread(v, _) => self.plan.variants[v as usize].root,
+                    // only a piece can be reached twice
+                    _ => {
+                        todo.push(c);
+                        continue;
+                    }
+                };
+                if seen.insert(next) {
+                    todo.push(next);
+                }
+            }
+        }
+        false
     }
 
     /// (fetch, node, field node) of `fid`'s list at `e`'s place: in the part's entity fetch,
@@ -1235,6 +1300,11 @@ pub(super) struct DeferWalk {
     pub(super) reader: u32,
     /// fragment -> the first fragment written like it (`Planner::defer_class`)
     classes: FxMap<u32, u32>,
+    /// `defer_in_primary` planned into another selection's field, so a piece may lead back to
+    /// the place it's put at (`Planner::without_loop`)
+    pub(super) wrote_in_piece: bool,
+    /// (node, piece) -> the copy of the piece that goes there instead (`Planner::without_loop`)
+    copies: FxMap<(u32, u32), (u32, (u32, u32))>,
 }
 
 impl DeferWalk {
@@ -1264,6 +1334,8 @@ impl Default for DeferWalk {
             later: Vec::new(),
             reader: NONE,
             classes: FxMap::default(),
+            wrote_in_piece: false,
+            copies: FxMap::default(),
         }
     }
 }

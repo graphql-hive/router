@@ -1004,7 +1004,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         let prov = self.child_prov(c, fd);
         let scope = self.child_scope(c, fd);
         let set = self.op.fields[fid as usize].set;
-        let (root, range) = self.set_piece(set, c.sg, ty, prov, scope);
+        let mut piece = self.set_piece(set, c.sg, ty, prov, scope);
+        if self.defer_walk.wrote_in_piece && c.fetch != NONE {
+            piece = self.without_loop(node, piece, |me| me.set_piece(set, c.sg, ty, prov, scope));
+        }
+        let (root, range) = piece;
         // planned on the subgraph's narrower type, but the response's is abstract: it needs
         // the object types
         let sup = self.s.fields[fd as usize].ret;
