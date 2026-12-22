@@ -86,7 +86,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 });
                 continue;
             }
-            let ci = self.chain(fid, i, g);
+            let ci = self.chains.add(fid, i, g);
             self.rec.push(Escape {
                 conds: c.conds,
                 at,
@@ -376,7 +376,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // the one below it
             let mut k = i;
             for &(f, t) in up[1..].iter().rev() {
-                let ci = self.chain(f, k, g);
+                let ci = self.chains.add(f, k, g);
                 self.escapes.push(Escape {
                     at: s.object_or_none(t),
                     ..Escape::new(t, g, Item::chain(ci))
@@ -847,7 +847,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let key = match e.field.kind() {
             ItemKind::Field(f) => self.op.fields[f as usize].key,
-            ItemKind::Chain(ci) => self.op.fields[self.chains[ci as usize].0 as usize].key,
+            ItemKind::Chain(ci) => self.op.fields[self.chains.get(ci).0 as usize].key,
             _ => NONE,
         };
         match if key == NONE {
@@ -893,7 +893,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some(ci) = e.field.chain_index() else {
             return;
         };
-        let name = self.op.fields[self.chains[ci as usize].0 as usize].name;
+        let name = self.op.fields[self.chains.get(ci).0 as usize].name;
         let Some(fd) = self.s.field(e.ty, name) else {
             return;
         };
@@ -963,7 +963,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             {
                 continue;
             }
-            let ci = self.chain(fid, k, picked.map_or(g0, |p| p.0));
+            let ci = self.chains.add(fid, k, picked.map_or(g0, |p| p.0));
             let at = s.object_or_none(c.ty);
             let mut e = Escape {
                 rel: c.path,
@@ -1049,7 +1049,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             return false;
         }
         for (o, g, key) in picks {
-            let ci = self.chain(fid, k, g);
+            let ci = self.chains.add(fid, k, g);
             let pend = PendingKeySelection {
                 node: c.node,
                 node_ty: c.ty,
@@ -1088,16 +1088,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.pending.push(keys);
             NONE
         }
-    }
-
-    fn chain(&mut self, fid: u32, k: u32, g: SubgraphId) -> u32 {
-        if let Some(&ci) = self.chain_memo.get(&(fid, k, g)) {
-            return ci;
-        }
-        self.chains.push((fid, k));
-        let ci = self.chains.len() as u32 - 1;
-        self.chain_memo.insert((fid, k, g), ci);
-        ci
     }
 
     /// `keyless_in` for planning them: one inside a fragment spread under
@@ -1217,7 +1207,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // lifted inside the unit already: that chain is `e`'s field with it
             let ci = match child.field.chain_index() {
                 Some(ci) => ci,
-                None => self.chain(e.field.field_id(), k, g),
+                None => self.chains.add(e.field.field_id(), k, g),
             };
             self.escape_at(
                 c,
@@ -1284,7 +1274,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         });
         let ci = match child.field.chain_index() {
             Some(ci) => ci,
-            None => self.chain(e.field.field_id(), k, g),
+            None => self.chains.add(e.field.field_id(), k, g),
         };
         self.escape_at(
             ec,
@@ -1309,7 +1299,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     fn chain_unit(&mut self, c: SelectionContext, ci: u32) {
         let s = self.s;
-        let (pfid, k) = self.chains[ci as usize];
+        let (pfid, k) = self.chains.get(ci);
         let child = self.escapes[k as usize];
         let Some(pfd) = s.field(c.ty, self.op.fields[pfid as usize].name) else {
             return;
@@ -1339,7 +1329,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn root_chain(&mut self, c: SelectionContext, fid: u32, k: u32, g: SubgraphId) {
-        let ci = self.chain(fid, k, g);
+        let ci = self.chains.add(fid, k, g);
         self.root_unit(c, ci, g);
     }
 
@@ -1374,13 +1364,13 @@ impl<'s, 'o> Planner<'s, 'o> {
             return;
         }
         // split again below: the same root field from yet another owner
-        let fid = self.chains[ci as usize].0;
+        let fid = self.chains.get(ci).0;
         let mut found = Vec::new();
         self.keyless_conds(range, NONE, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
             match child.field.chain_index() {
-                Some(ci) if child.sg != NOBODY && self.chains[ci as usize].0 == fid => {
+                Some(ci) if child.sg != NOBODY && self.chains.get(ci).0 == fid => {
                     self.root_unit(c, ci, child.sg)
                 }
                 _ => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
@@ -1660,6 +1650,30 @@ pub(super) enum DeepPass {
     },
     /// moves the ones `deep_choose` picked, in the order the dry pass met them
     Picked(std::vec::IntoIter<Option<SubgraphId>>),
+}
+
+/// Fields fetched through their parent field, numbered (`Item::chain`)
+#[derive(Default)]
+pub(super) struct Chains {
+    /// (written parent field, keyless escape it lifts)
+    list: Vec<(u32, u32)>,
+    /// by those two and the subgraph they go to
+    ids: FxMap<(u32, u32, SubgraphId), u32>,
+}
+
+impl Chains {
+    /// Escape `child` lifted onto its written parent field, both from `sg`
+    fn add(&mut self, parent: u32, child: u32, sg: SubgraphId) -> u32 {
+        *self.ids.entry((parent, child, sg)).or_insert_with(|| {
+            self.list.push((parent, child));
+            self.list.len() as u32 - 1
+        })
+    }
+
+    /// (written parent field, keyless escape it lifts)
+    fn get(&self, id: u32) -> (u32, u32) {
+        self.list[id as usize]
+    }
 }
 
 /// What an escape fetches, planned on its own (`unit`), and `unit_memo`'s key

@@ -22,7 +22,7 @@ mod walk;
 
 use self::context::{ContextReads, ContextSet};
 use self::defer::DeferWalk;
-use self::escape::{DeepPass, UnitKey};
+use self::escape::{Chains, DeepPass, UnitKey};
 use self::requires::ReqSite;
 use self::root::{DeferredRoot, MutationKey, RootSeq};
 use self::select::Found;
@@ -1359,9 +1359,7 @@ struct Planner<'s, 'o> {
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
     unit_memo: FxMap<UnitKey, (u32, (u32, u32))>,
-    /// (written parent field, keyless escape it lifts)
-    chains: Vec<(u32, u32)>,
-    chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
+    chains: Chains,
     /// (escape, conditions above it) -> its copy under them, or for a list the conditions
     /// its escapes are under, see `keyless_conds`
     cond_copies: FxMap<(u32, u32), u32>,
@@ -1540,8 +1538,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             // sized from the operation: these grow with every replay
             same_field: map_for(op.fields.len() * 12),
             unit_memo: FxMap::default(),
-            chains: Vec::new(),
-            chain_memo: FxMap::default(),
+            chains: Chains::default(),
             cond_copies: FxMap::default(),
             stashed: FxMap::default(),
             root_issues: FxMap::default(),
