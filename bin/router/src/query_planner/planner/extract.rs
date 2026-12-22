@@ -61,7 +61,7 @@ pub fn extract(
         .push(header(doc, op, &definitions.join(", "))?);
     // the other operations go: the new variables would be undefined in the fragments they
     // share. A definition ends where the next one starts.
-    for (start, end) in dropped_operations(doc, op) {
+    for Range { start, end } in dropped_operations(doc, op) {
         extractor
             .edits
             .push((start as usize, end as usize, String::new()));
@@ -105,7 +105,7 @@ pub(crate) fn dropped_operations<'d>(
             Some(Def::Frag(n)) => doc.frags[n as usize].pos,
             None => doc.src.len() as u32,
         };
-        Some((start, end))
+        Some(Range::new(start, end))
     })
 }
 
@@ -198,7 +198,7 @@ impl<'d, 'a> Extractor<'d, 'a> {
             let gap = if glued { " " } else { "" };
             self.edits.push((start, end, format!("${name}{gap}")));
         }
-        if field.set.0 != field.set.1 {
+        if !field.set.is_empty() {
             self.set(field.set, definition.field_type.inner());
         }
     }
@@ -296,9 +296,9 @@ fn literal_key(doc: &Doc<'_>, value: &Value<'_>, out: &mut String) {
 }
 
 /// Where each argument's value is, in the text of a field's `(...)`
-fn value_spans(src: &str, (start, end): Range) -> Vec<(usize, usize)> {
-    let at = start as usize;
-    let mut lx = Lex::new(&src[at..end as usize]);
+fn value_spans(src: &str, span: Range) -> Vec<(usize, usize)> {
+    let at = span.start as usize;
+    let mut lx = Lex::new(&src[span.indexes()]);
     let mut spans = Vec::new();
     // the `(`
     lx.bump();

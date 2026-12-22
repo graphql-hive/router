@@ -7,7 +7,29 @@
 use crate::lex::{Lex, Tk};
 use std::fmt::{self, Write as _};
 
-pub type Range = (u32, u32);
+/// Some of a table's entries (`Doc::sels`, `Doc::args`, ...), or a piece of the text: from `start`
+/// up to `end`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Range {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Range {
+    pub fn new(start: u32, end: u32) -> Self {
+        Range { start, end }
+    }
+    pub fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+    pub fn len(self) -> usize {
+        (self.end - self.start) as usize
+    }
+    /// To index the table or the text with
+    pub fn indexes(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value<'a> {
@@ -127,7 +149,7 @@ pub struct Field<'a> {
     pub args: Range,
     pub dirs: Range,
     pub set: Range,
-    /// the text of `(...)`, `(0, 0)` without arguments
+    /// the text of `(...)`, `0..0` without arguments
     pub args_span: Range,
     /// the text of the directives, empty without them
     pub dirs_span: Range,
@@ -225,16 +247,16 @@ impl<'a> Doc<'a> {
     }
 
     pub fn set(&self, r: Range) -> &[Sel] {
-        &self.sels[r.0 as usize..r.1 as usize]
+        &self.sels[r.indexes()]
     }
     pub fn dirs(&self, r: Range) -> &[Dir<'a>] {
-        &self.dirs[r.0 as usize..r.1 as usize]
+        &self.dirs[r.indexes()]
     }
     pub fn args(&self, r: Range) -> &[Arg<'a>] {
-        &self.args[r.0 as usize..r.1 as usize]
+        &self.args[r.indexes()]
     }
     pub fn vars(&self, r: Range) -> &[VarDef<'a>] {
-        &self.vars[r.0 as usize..r.1 as usize]
+        &self.vars[r.indexes()]
     }
     pub fn sel_dirs(&self, s: Sel) -> &[Dir<'a>] {
         match s {
@@ -408,7 +430,14 @@ impl<'a> Parser<'a> {
         if self.lexer.tk == Tk::Punct(b'{') {
             let pos = self.at();
             let set = self.selection_set()?;
-            self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
+            self.push_op(
+                OpKind::Shorthand,
+                pos,
+                None,
+                Range::default(),
+                Range::default(),
+                set,
+            );
             return Ok(());
         }
         let kind = match self.lexer.text() {
@@ -478,7 +507,7 @@ impl<'a> Parser<'a> {
     fn var_defs(&mut self) -> Result<Range, String> {
         let start = self.doc.vars.len() as u32;
         if self.lexer.tk != Tk::Punct(b'(') {
-            return Ok((start, start));
+            return Ok(Range::new(start, start));
         }
         self.open(b'(')?;
         loop {
@@ -503,14 +532,14 @@ impl<'a> Parser<'a> {
                 name,
                 ty,
                 default,
-                span: (dollar, self.lexer.prev_end() as u32),
+                span: Range::new(dollar, self.lexer.prev_end() as u32),
             });
             if self.lexer.tk == Tk::Punct(b')') {
                 break;
             }
         }
         self.close(b')')?;
-        Ok((start, self.doc.vars.len() as u32))
+        Ok(Range::new(start, self.doc.vars.len() as u32))
     }
 
     fn directives(&mut self) -> Result<Range, String> {
@@ -534,13 +563,13 @@ impl<'a> Parser<'a> {
         } else {
             self.lexer.prev_end() as u32
         };
-        Ok(((start, end), (text_start, text_end)))
+        Ok((Range::new(start, end), Range::new(text_start, text_end)))
     }
 
     fn arguments(&mut self) -> Result<Range, String> {
         let start = self.doc.args.len() as u32;
         if self.lexer.tk != Tk::Punct(b'(') {
-            return Ok((start, start));
+            return Ok(Range::new(start, start));
         }
         self.open(b'(')?;
         loop {
@@ -553,7 +582,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.close(b')')?;
-        Ok((start, self.doc.args.len() as u32))
+        Ok(Range::new(start, self.doc.args.len() as u32))
     }
 
     fn selection_set(&mut self) -> Result<Range, String> {
@@ -568,7 +597,7 @@ impl<'a> Parser<'a> {
         self.close(b'}')?;
         let start = self.doc.sels.len() as u32;
         self.doc.sels.extend(self.stack.drain(mark..));
-        Ok((start, self.doc.sels.len() as u32))
+        Ok(Range::new(start, self.doc.sels.len() as u32))
     }
 
     fn selection(&mut self) -> Result<(), String> {
@@ -622,16 +651,16 @@ impl<'a> Parser<'a> {
         };
         let args_start = self.at();
         let args = self.arguments()?;
-        let args_span = if args.0 == args.1 && self.lexer.start as u32 == args_start {
-            (0, 0)
+        let args_span = if args.is_empty() && self.lexer.start as u32 == args_start {
+            Range::default()
         } else {
-            (args_start, self.lexer.prev_end() as u32)
+            Range::new(args_start, self.lexer.prev_end() as u32)
         };
         let (dirs, dirs_span) = self.directives_spanned()?;
         let set = if self.lexer.tk == Tk::Punct(b'{') {
             self.selection_set()?
         } else {
-            (0, 0)
+            Range::default()
         };
         self.stack.push(Sel::Field(self.doc.fields.len() as u32));
         self.doc.fields.push(Field {
@@ -874,7 +903,7 @@ fn print_set(out: &mut String, document: &Doc<'_>, set: Range, depth: usize) {
                 out.push_str(field.name);
                 print_arguments(out, document.args(field.args));
                 print_directives(out, document, field.dirs);
-                if field.set.0 != field.set.1 {
+                if !field.set.is_empty() {
                     out.push(' ');
                     print_set(out, document, field.set, depth + 1);
                 }

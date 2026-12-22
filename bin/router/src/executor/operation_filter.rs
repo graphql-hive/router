@@ -396,7 +396,7 @@ impl<'exec> DocContext<'exec> {
         };
         let merged = !self.quiet
             && self.copies
-            && field.set.0 != field.set.1
+            && !field.set.is_empty()
             && matches!(decision, FilterDecision::Keep);
         self.path.push(PathSegment::Field(response_key));
         let gone = match decision {
@@ -408,7 +408,7 @@ impl<'exec> DocContext<'exec> {
                 }
                 true
             }
-            FilterDecision::Keep if field.set.0 == field.set.1 => false,
+            FilterDecision::Keep if field.set.is_empty() => false,
             FilterDecision::Keep => {
                 // children that are out get nulled on their own, the field stays an object
                 // around them. Only a non-null child's null takes it down.
@@ -630,7 +630,7 @@ impl<'exec> DocContext<'exec> {
 /// copy tracking.
 fn has_repeated_keys(doc: &Doc<'_>) -> bool {
     let mut sets = (doc.ops.iter().map(|op| op.set))
-        .chain(doc.fields.iter().map(|f| f.set).filter(|s| s.0 != s.1));
+        .chain(doc.fields.iter().map(|f| f.set).filter(|s| !s.is_empty()));
     sets.any(|set| repeated_key(doc, doc.set(set), &mut 0, 0))
 }
 
@@ -642,7 +642,7 @@ fn repeated_key(doc: &Doc<'_>, sels: &[DocSel], seen: &mut u64, depth: u8) -> bo
         let inner = match sel {
             DocSel::Field(i) => {
                 let f = &doc.fields[i as usize];
-                if f.set.0 == f.set.1 {
+                if f.set.is_empty() {
                     continue;
                 }
                 let key = f.alias.unwrap_or(f.name).as_bytes();

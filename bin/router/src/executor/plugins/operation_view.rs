@@ -316,7 +316,7 @@ impl<'a> FieldRef<'a> {
 
     /// Whether the field selects fields under it
     pub fn is_leaf(&self) -> bool {
-        self.field.set.0 == self.field.set.1
+        self.field.set.is_empty()
     }
 
     /// Whether the field runs with these variables: `@skip` and `@include` on it, or on a

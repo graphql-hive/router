@@ -202,7 +202,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
                 )));
             }
         }
-        if f1.set.0 == f1.set.1 || f2.set.0 == f2.set.1 {
+        if f1.set.is_empty() || f2.set.is_empty() {
             return None;
         }
         let p1 = t1.and_then(|t| v.schema.type_id(t.inner()));
@@ -549,7 +549,7 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
         let mut out = Vec::new();
         for e in fields {
             let set = self.v.doc.fields[e.field as usize].set;
-            if set.0 == set.1 {
+            if set.is_empty() {
                 continue;
             }
             let p = e.def.and_then(|x| self.v.schema.type_id(x.ty.inner()));
@@ -621,7 +621,7 @@ impl<'x, 'a> Quick<'_, 'x, 'a> {
             let doc = self.v.doc;
             let deep = g.iter().any(|e| {
                 let set = doc.fields[e.field as usize].set;
-                self.obj(e).is_none() && set.0 != set.1
+                self.obj(e).is_none() && !set.is_empty()
             });
             if deep {
                 return false;

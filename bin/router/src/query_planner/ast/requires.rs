@@ -208,7 +208,7 @@ impl RequiresSelectionSet {
                             children: SelectionRange::default(),
                             omit_from_response: false,
                         };
-                        (node, (field.set.0 < field.set.1).then_some(field.set))
+                        (node, (!field.set.is_empty()).then_some(field.set))
                     }
                     Sel::Inline(i) => {
                         let inline = &doc.inlines[i as usize];

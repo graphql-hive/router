@@ -190,7 +190,7 @@ impl<'a> Collector<'a> {
                 self.argument(parent, definition, arg);
             }
         }
-        if field.set.0 != field.set.1 {
+        if !field.set.is_empty() {
             self.selection_set(self.doc.set(field.set), output)?;
         }
         Ok(())
@@ -586,7 +586,7 @@ impl<'d, 'a> Minified<'d, 'a> {
                     self.word(field.name);
                     self.arguments(doc.args(field.args), true);
                     self.directives(doc.dirs(field.dirs), true);
-                    if field.set.0 != field.set.1 {
+                    if !field.set.is_empty() {
                         self.selection_set(field.set);
                     }
                 }

@@ -787,7 +787,7 @@ impl<'a> Run<'a> {
         let mut kept_args = vec![false; document.args.len()];
         for dir in &mut document.dirs {
             if is_kept_directive(dir.name) {
-                kept_args[dir.args.0 as usize..dir.args.1 as usize].fill(true);
+                kept_args[dir.args.indexes()].fill(true);
             } else {
                 dir.name = self.name(Kind::Directive, dir.name);
             }

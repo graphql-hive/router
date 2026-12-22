@@ -482,7 +482,7 @@ impl<'x, 'a> Validator<'x, 'a> {
                     self.push_output(root, None);
                     self.enter_op(i);
                     self.directives(op.dirs);
-                    for var_index in op.vars.0..op.vars.1 {
+                    for var_index in op.vars.start..op.vars.end {
                         let var = &doc.vars[var_index as usize];
                         self.push_in(Some(&var.ty), false);
                         self.enter_var_def(var_index);
@@ -510,7 +510,7 @@ impl<'x, 'a> Validator<'x, 'a> {
 
     fn directives(&mut self, r: Range) {
         let doc = self.doc;
-        for dir_index in r.0..r.1 {
+        for dir_index in r.start..r.end {
             let dir = &doc.dirs[dir_index as usize];
             let defs = self
                 .schema
@@ -866,7 +866,7 @@ impl<'x, 'a> Validator<'x, 'a> {
     }
 
     fn enter_selection_set(&mut self, r: Range) {
-        if r.0 == r.1 {
+        if r.is_empty() {
             return;
         }
         let parent = self.parent_stack.last().copied().flatten();
@@ -880,7 +880,7 @@ impl<'x, 'a> Validator<'x, 'a> {
         let f = &doc.fields[i as usize];
         // LeafFieldSelections
         if let (Some(t), Some(lit)) = (self.output_type(), self.output_written_type()) {
-            let n = f.set.1 - f.set.0;
+            let n = f.set.end - f.set.start;
             if t.is_leaf() && n > 0 {
                 let msg = format!(
                     "Field \"{}\" must not have a selection since type \"{}\" has no subfields.",
@@ -1708,7 +1708,7 @@ impl<'x, 'a> Validator<'x, 'a> {
             Node::Frag(i) => doc.frags[i as usize].dirs,
             Node::Sel(s) => return doc.sel_dirs(s).len(),
         };
-        (r.1 - r.0) as usize
+        r.len()
     }
 
     fn max_depth(&mut self, cfg: &MaxDepth) {

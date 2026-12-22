@@ -222,7 +222,7 @@ impl SubgraphMock {
             None => return JsonValue::Null,
         };
 
-        if field.set.0 == field.set.1 {
+        if field.set.is_empty() {
             return value;
         }
         self.walk_value(ctx, &value, field.set)

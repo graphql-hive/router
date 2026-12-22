@@ -100,7 +100,7 @@ impl GraphQLNormalizationPayload {
         let mut mapped = Vec::new();
         let mut field = 0;
         let mut removed = 0;
-        for (start, end) in dropped_operations(doc, self.op()) {
+        for Range { start, end } in dropped_operations(doc, self.op()) {
             if start > last {
                 break;
             }
@@ -518,7 +518,7 @@ fn push_guard(doc: &Doc<'_>, dir: &Dir<'_>, out: &mut Vec<Guard>) -> bool {
         "defer" => Expect::DeferNotFalse,
         _ => return true,
     };
-    let (start, _) = dir.args;
+    let start = dir.args.start;
     let Some(n) = doc.args(dir.args).iter().position(|a| a.name == "if") else {
         return true;
     };

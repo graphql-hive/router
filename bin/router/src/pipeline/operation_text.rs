@@ -144,7 +144,7 @@ impl TokenWriter {
                     self.word(field.name);
                     self.arguments(doc, field.args, true);
                     self.directives(doc, field.dirs, true, true);
-                    if field.set.0 != field.set.1 {
+                    if !field.set.is_empty() {
                         self.set(doc, field.set);
                     }
                 }

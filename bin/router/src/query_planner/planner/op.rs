@@ -229,7 +229,7 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
         op.vars.extend(
             doc.vars(o.vars)
                 .iter()
-                .map(|v| (span_of(src, v.name), v.span)),
+                .map(|v| (span_of(src, v.name), span(v.span))),
         );
         op.root = b.set(o.set, &mut op);
     }
@@ -245,6 +245,10 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
         return Err(OpError::NoOperation);
     }
     Ok(op)
+}
+
+fn span(r: doc::Range) -> Span {
+    (r.start, r.end)
 }
 
 /// Where `s`, a slice of `src`, sits in it
@@ -345,7 +349,7 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Spread(i) => {
                 let s = &self.doc.spreads[i as usize];
                 let name = span_of(src, s.name);
-                let dirs = plan_dirs(src, s.dirs_span);
+                let dirs = plan_dirs(src, span(s.dirs_span));
                 let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
                 let raw = &src[name.0 as usize..end as usize];
                 let code = 3 << 60 | self.sig(op, raw, None) as u64;
@@ -356,7 +360,7 @@ impl<'a> Build<'_, '_, 'a> {
             doc::Sel::Inline(i) => {
                 let inl = &self.doc.inlines[i as usize];
                 let cond = inl.cond.map(|c| span_of(src, c));
-                let dirs = plan_dirs(src, inl.dirs_span);
+                let dirs = plan_dirs(src, span(inl.dirs_span));
                 let set = self.set(inl.set, op);
                 let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
                 let d = self.sig(op, op.text(dirs), None) as u64;
@@ -375,9 +379,8 @@ impl<'a> Build<'_, '_, 'a> {
         // `id: id` is just `id`
         let alias = f.alias.filter(|&a| a != f.name).map(|a| span_of(src, a));
         let first = alias.unwrap_or(name_span);
-        let (args, dirs) = (f.args_span, plan_dirs(src, f.dirs_span));
-        // a field always has a selection set range when it has a sub-selection, never (0, 0)
-        let set = if f.set == (0, 0) {
+        let (args, dirs) = (span(f.args_span), plan_dirs(src, span(f.dirs_span)));
+        let set = if f.set.is_empty() {
             NONE
         } else {
             self.set(f.set, op)
@@ -391,12 +394,11 @@ impl<'a> Build<'_, '_, 'a> {
             .unwrap_or(name_span.1);
         // more than one argument, or an input object: the order of their fields doesn't
         // matter either
-        let sorted = (f.args.1 - f.args.0 > 1
-            || src[args.0 as usize..args.1 as usize].contains('{'))
-        .then(|| {
-            let at = first.0 as usize;
-            (args.0 as usize - at, args.1 as usize - at)
-        });
+        let sorted = (f.args.len() > 1 || src[args.0 as usize..args.1 as usize].contains('{'))
+            .then(|| {
+                let at = first.0 as usize;
+                (args.0 as usize - at, args.1 as usize - at)
+            });
         let sig = self.sig(op, &src[first.0 as usize..end as usize], sorted);
         let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
