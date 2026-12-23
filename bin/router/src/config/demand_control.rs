@@ -46,8 +46,9 @@ pub struct DemandControlConfig {
     /// How fragments on a union or an interface are costed, in both the estimated and the
     /// actual cost.
     ///
-    /// - `sum` (default): every fragment adds its fields, and a field selected twice, like `id`
-    ///   and `... on User { id }`, counts twice.
+    /// - `sum` (default): the fields of every fragment add up, though an object only gets those
+    ///   of its own type. A field selected in more than one place, like `id` and
+    ///   `... on User { id }`, counts for each, unless the router merges them into one selection.
     /// - `max`: an object is of one type, so it costs as much as its costliest type's fields,
     ///   and a field selected twice counts once.
     #[serde(default)]
@@ -59,7 +60,8 @@ pub struct DemandControlConfig {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DemandControlAbstractTypes {
-    /// Every fragment adds its fields, a field selected twice counts twice
+    /// The fields of every fragment add up, a field selected in several of them counts for each
+    /// that the router doesn't merge
     #[default]
     Sum,
     /// The costliest type's fields, a field selected twice counts once
