@@ -142,84 +142,47 @@ impl AuthorizationMetadata {
         !self.policies.is_empty()
     }
 
-    /// Computes whether each type has auth rules in its subtree.
+    /// Computes whether each type has auth rules in its subtree: whether its fields and possible
+    /// types lead to a type with a rule. Walks back from the types with rules, so every type and
+    /// every step between two is looked at once, however few rules there are.
     fn compute_type_auth_metadata(
         definitions: &ahash::HashMap<&str, SupergraphDefinition>,
         schema_metadata: &SchemaMetadata,
         type_rules: &TypeRulesMap,
         field_rules: &TypeFieldRulesMap,
     ) -> HashMap<String, bool> {
-        let mut result = HashMap::default();
-        // one set for all types, cleared in between, borrowing names from the schema
-        let mut visited = HashSet::default();
+        let mut result: HashMap<String, bool> = (definitions.keys())
+            .map(|name| (name.to_string(), false))
+            .collect();
 
-        for type_name in definitions.keys() {
-            visited.clear();
-            let has_auth = Self::type_has_any_auth_recursive(
-                type_name,
-                schema_metadata,
-                type_rules,
-                field_rules,
-                &mut visited,
-            );
-            result.insert(type_name.to_string(), has_auth);
+        // the types one step before each type
+        let mut leads_here: HashMap<&str, Vec<&str>> = HashMap::default();
+        for &name in definitions.keys() {
+            let fields = schema_metadata.get_type_fields(name).into_iter().flatten();
+            let outputs = fields.map(|(_, field)| field.output_type_name);
+            for next in outputs.chain(schema_metadata.possible_types.of(name)) {
+                let before = leads_here.entry(next).or_default();
+                // one entry, however many of its fields lead there
+                if before.last() != Some(&name) {
+                    before.push(name);
+                }
+            }
+        }
+
+        let mut queue: Vec<&str> = (type_rules.keys())
+            .chain(field_rules.keys())
+            .map(String::as_str)
+            .collect();
+        while let Some(name) = queue.pop() {
+            let Some(has_auth) = result.get_mut(name) else {
+                continue;
+            };
+            if !std::mem::replace(has_auth, true) {
+                queue.extend(leads_here.get(name).into_iter().flatten());
+            }
         }
 
         result
-    }
-
-    fn type_has_any_auth_recursive<'s>(
-        type_name: &'s str,
-        schema_metadata: &'s SchemaMetadata,
-        type_rules: &TypeRulesMap,
-        field_rules: &TypeFieldRulesMap,
-        visited: &mut HashSet<&'s str>,
-    ) -> bool {
-        if !visited.insert(type_name) {
-            return false;
-        }
-
-        if type_rules.contains_key(type_name) {
-            return true;
-        }
-
-        if field_rules
-            .get(type_name)
-            .is_some_and(|fields_map| !fields_map.is_empty())
-        {
-            return true;
-        }
-
-        // look for implementing types (for interfaces and unions)
-        if let Some(implementing_types) = schema_metadata.get_possible_types(type_name) {
-            for implementing_type in implementing_types {
-                if Self::type_has_any_auth_recursive(
-                    implementing_type,
-                    schema_metadata,
-                    type_rules,
-                    field_rules,
-                    visited,
-                ) {
-                    return true;
-                }
-            }
-        }
-
-        if let Some(type_fields) = schema_metadata.get_type_fields(type_name) {
-            for field_info in type_fields.values() {
-                if Self::type_has_any_auth_recursive(
-                    field_info.output_type_name,
-                    schema_metadata,
-                    type_rules,
-                    field_rules,
-                    visited,
-                ) {
-                    return true;
-                }
-            }
-        }
-
-        false
     }
 
     /// Makes an interface's fields require what the objects behind them do: the object field's

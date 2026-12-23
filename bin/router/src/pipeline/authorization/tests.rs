@@ -3724,3 +3724,86 @@ mod interface_without_the_rules_of_its_implementations {
         assert!(rejected(&data, None, "{ node { ... on Doc { x } } }").is_empty());
     }
 }
+
+/// `type_has_any_auth` is worked out for all types at once, walking back from the ones with
+/// rules. Checked here against looking for a rule from each type on its own, on random schemas
+/// with cycles, interfaces of interfaces, unions and types nothing leads to.
+#[test]
+fn types_that_lead_to_a_rule_are_found_from_the_rules() {
+    fn leads_to_a_rule<'a>(
+        data: &'a SupergraphTestData,
+        name: &'a str,
+        seen: &mut std::collections::HashSet<&'a str>,
+    ) -> bool {
+        let rules = &data.auth_metadata;
+        if rules.type_rules.contains_key(name) || rules.field_rules.contains_key(name) {
+            return true;
+        }
+        let schema = &data.schema_metadata;
+        let fields = schema.get_type_fields(name).into_iter().flatten();
+        let outputs = fields.map(|(_, field)| field.output_type_name);
+        seen.insert(name)
+            && outputs
+                .chain(schema.possible_types.of(name))
+                .any(|next| leads_to_a_rule(data, next, seen))
+    }
+
+    let mut seed = 7u64;
+    let mut random = |below: usize| {
+        seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % below
+    };
+    let (mut with, mut without) = (0, 0);
+    for schema in 0..300 {
+        // none, one or a few rules
+        let mut rules = schema % 4;
+        let mut rule = |left: usize| {
+            if rules > 0 && random(left) < rules {
+                rules -= 1;
+                return " @authenticated";
+            }
+            ""
+        };
+        let on: Vec<(&str, &str)> = (0..12)
+            .map(|i| match rule(12 - i) {
+                "" => ("", ""),
+                on if i % 2 == 0 => (on, ""),
+                on => ("", on),
+            })
+            .collect();
+        // O0 to O5 are objects, I6 to I8 interfaces, U9 and U10 unions, S11 a scalar
+        let name = |i: usize| format!("{}{i}", ["O", "O", "I", "U"][i / 3]).replace("U11", "S11");
+        let mut sdl = format!("type Query {{ q: {} }}\n", name(random(12)));
+        for (i, (on_type, on_field)) in on.iter().enumerate() {
+            let fields = format!(
+                "{{ a: [{}]{on_field} b: {} c: String }}",
+                name(random(12)),
+                name(random(12))
+            );
+            sdl += &match i {
+                0..=5 => format!(
+                    "type O{i} implements I{}{on_type} {fields}\n",
+                    6 + random(3)
+                ),
+                // I7 and I8 implement the one before
+                6 => format!("interface I6{on_type} {fields}\n"),
+                7 | 8 => format!("interface I{i} implements I{}{on_type} {fields}\n", i - 1),
+                9 | 10 => format!("union U{i} = O{} | O{}\n", random(3), 3 + random(3)),
+                _ => format!("scalar S11{on_type}\n"),
+            };
+        }
+        let data = build_supergraph_data(&sdl);
+        let found = &data.auth_metadata.type_has_any_auth;
+        // an entry for every type, a missing one would count as `true`
+        assert!(found.len() > 12);
+        for (name, &has_auth) in found {
+            let expected = leads_to_a_rule(&data, name, &mut Default::default());
+            assert_eq!(has_auth, expected, "{name} in\n{sdl}");
+            *if expected { &mut with } else { &mut without } += 1;
+        }
+    }
+    assert!(
+        with > 500 && without > 500,
+        "{with} with, {without} without"
+    );
+}
