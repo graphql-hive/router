@@ -865,11 +865,12 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let plain = self.plan.paths.plain[self.plan.fetches[ef as usize].path as usize];
                 if self.clash.typed_exact.contains(&plain) {
                     // same type conditions, still can't merge: would need aliases
-                    self.record_issue(
-                        IssueKind::UnmergeableFields,
-                        e.ty,
-                        self.op.fields[e.field.field_id() as usize].name,
-                    );
+                    let field = match e.field.chain_index() {
+                        Some(ci) => self.chains.get(ci).0,
+                        None => e.field.field_id(),
+                    };
+                    let name = self.op.fields[field as usize].name;
+                    self.record_issue(IssueKind::UnmergeableFields, e.ty, name);
                 }
                 self.clash.record(plain, &self.plan.paths);
             }

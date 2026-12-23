@@ -2680,3 +2680,36 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
     ");
     Ok(())
 }
+
+/// `Cat.name` and `Dog.nick` share the key `x`. `animals` is fetched again from `c` for both, and
+/// can't have both in one selection: that's an error, not a panic
+#[test]
+fn fields_that_cant_merge_in_a_parent_fetched_again_are_an_error() {
+    let supergraph = read_supergraph("fixture/tests/provides-on-interface.supergraph.graphql")
+        .replace(
+            "  age: Int @join__field(graph: C)",
+            "  age: Int @join__field(graph: C)\n  nick: String @join__field(graph: C)",
+        );
+    let plan = |query: &str| {
+        build_query_plan_from_sdl(
+            &supergraph,
+            parse_operation(query),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let issue = "fields that can't merge in one entity selection at Book.animals";
+    for query in [
+        "{ book { animals { ... on Cat { x: name } ... on Dog { x: nick } } } }",
+        "{ book { animals { ... on Cat { nick: name } ... on Dog { nick } } } }",
+        "{ book { ... @defer { id } animals { ... on Cat { x: name } ... on Dog { x: nick } } } }",
+        "{ book { animals { ... on Cat { x: name } ... @defer { ... on Dog { x: nick } } } } }",
+    ] {
+        let plan = plan(query);
+        assert!(plan.contains(issue), "{query}\n{plan}");
+    }
+    let plan = plan("{ book { animals { ... on Cat { x: name } ... on Dog { y: nick } } } }");
+    assert!(!plan.contains(issue), "{plan}");
+}
