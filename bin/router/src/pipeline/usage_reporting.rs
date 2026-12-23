@@ -349,6 +349,7 @@ mod tests {
     // the process.
     #[ntex::test]
     async fn dropping_usage_agent_does_not_panic_on_ntex_current_thread_runtime() {
+        crate::init_rustls_crypto_provider();
         let agent = UsageAgent::builder()
             .token("token".into())
             .endpoint("http://localhost/usage".into())
