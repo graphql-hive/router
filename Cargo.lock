@@ -4756,6 +4756,7 @@ dependencies = [
 name = "node-addon"
 version = "0.0.64"
 dependencies = [
+ "graphql-tools",
  "hive-router",
  "napi",
  "napi-build",

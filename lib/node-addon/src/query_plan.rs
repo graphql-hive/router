@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
+use graphql_tools::validation::walkable;
 use hive_router::schemas::LoadedSchemas;
 use hive_router::{
     executor::{
@@ -110,6 +111,8 @@ pub fn query_plan(
     cancellation_token: &CancellationToken,
 ) -> core::result::Result<JsQueryPlan, QueryPlanError> {
     let parsed = Parsed::new(query.into())?;
+    // nobody validated the operation: planning never ends on a fragment that spreads itself
+    walkable(parsed.doc()).map_err(|why| QueryPlanError::Plan(why.error().message))?;
     let labels = planner.labels(active_labels, percentage_value);
     if cancellation_token.bail_if_cancelled().is_err() {
         return Err(QueryPlanError::Cancelled);
@@ -128,6 +131,11 @@ pub fn query_plan(
         )
     });
     let (plan, program) = planned.map_err(QueryPlanError::Plan)?;
+    if reads_undeclared(&program, declared(&parsed, operation_name)) {
+        return Err(QueryPlanError::Plan(
+            "an @include or @skip uses a variable the operation doesn't declare".into(),
+        ));
+    }
     let overrides = JsOverrides::new(asked);
     let schema = schemas.schema();
     let context_groups = program
@@ -152,6 +160,24 @@ pub fn query_plan(
             root_type: program.root_type.to_string(),
             fields: fields(&program, schema, program.root_layout, program.root_class),
         },
+    })
+}
+
+/// How many variables the planned operation declares
+fn declared(parsed: &Parsed, name: Option<&str>) -> usize {
+    let doc = parsed.doc();
+    let op = doc.ops.iter().find(|op| name.is_none() || op.name == name);
+    op.map_or(0, |op| doc.vars(op.vars).len())
+}
+
+/// Does a condition use a variable that isn't one of the first `declared`? The router's own
+/// variables come after those: a `none_of` reads the client's, anything else is a name nobody
+/// declared
+fn reads_undeclared(program: &ExecutionProgram, declared: usize) -> bool {
+    let mut after = program.vars.iter().skip(declared);
+    after.any(|var| match &var.none_of {
+        Some(atoms) => atoms.iter().any(|&(id, _)| id as usize >= declared),
+        None => true,
     })
 }
 

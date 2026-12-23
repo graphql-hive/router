@@ -540,3 +540,57 @@ it("should tell which overrides a plan depends on", async (t) => {
     t.assert.deepEqual(overridesOf("{ cost product { name } }", labels), { labels: ["y"], percentages: [20] });
   }
 });
+
+describe("operations nobody validated", () => {
+  const error = (message: string) => ({ message: `Failed to plan query: ${message}` });
+  const cycle = error("Cannot spread a fragment within itself.");
+  const undeclared = error("an @include or @skip uses a variable the operation doesn't declare");
+  const clash = error("nothing can fetch some of the fields");
+
+  const cases = [
+    ["provides-on-interface", "{ book { ...F } } fragment F on Book { id ...F }", cycle],
+    ["provides-on-interface", "{ book { ...F } } fragment F on Book { ...G } fragment G on Book { id ...F }", cycle],
+    ["provides-on-interface", "{ book { id @include(if: $c) } }", undeclared],
+    ["provides-on-interface", "query A { book { id @skip(if: $c) } } query B($c: Boolean!) { book { id @skip(if: $c) } }", undeclared, "A"],
+    [
+      "mutation-stops-on-null",
+      `mutation ($d: Boolean!) {
+        multiply(by: 2)
+        x: multiply(by: 0) @skip(if: $c)
+        y: multiply(by: 2)
+        y: multiply(by: 2) @skip(if: $d)
+        x: multiply(by: 2)
+      }`,
+      undeclared,
+    ],
+    ["provides-on-interface", "{ book { animals { id id: name } } }", clash],
+  ] as const;
+  for (const planMethod of PLAN_METHODS) {
+    for (const [fixture, query, message, name] of cases) {
+      it(`should throw from ${planMethod}: ${query.replace(/\s+/g, " ")}`, async (t) => {
+        const planner = new QueryPlanner(
+          await fs.readFile(`../../bin/router/fixture/tests/${fixture}.supergraph.graphql`, "utf-8"),
+        );
+        const plan = async (query: string, name?: string) => planner[planMethod](query, name, new Set(), 0);
+        await t.assert.rejects(plan(query, name), message);
+        // the process and the planner are fine
+        await t.assert.doesNotReject(plan("query ($c: Boolean!) { __typename @include(if: $c) }"));
+      });
+    }
+  }
+
+  it("should plan declared variables in every kind of condition", async (t) => {
+    const planner = new QueryPlanner(
+      await fs.readFile("../../bin/router/fixture/tests/mutation-stops-on-null.supergraph.graphql", "utf-8"),
+    );
+    const query = `mutation B($d: Boolean!, $c: Boolean!) {
+      multiply(by: 2)
+      x: multiply(by: 0) @skip(if: $c)
+      y: multiply(by: 2)
+      y: multiply(by: 2) @skip(if: $d)
+      x: multiply(by: 2)
+    }`;
+    const plan: any = planner.plan(`query A { __typename } ${query}`, "B", new Set(), 0);
+    t.assert.ok(Object.keys(plan.computedVariables).length > 0);
+  });
+});

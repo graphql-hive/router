@@ -8,6 +8,7 @@ publish = true
 crate-type = ["cdylib"]
 
 [dependencies]
+graphql-tools = { path = "../graphql-tools" }
 hive-router = { path = "../../bin/router" }
 napi = { version = "3.9.0", features = ["async", "serde-json"] }
 napi-derive = "3.5.6"
