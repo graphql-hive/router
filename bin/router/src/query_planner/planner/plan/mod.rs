@@ -1724,8 +1724,15 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// doesn't matter, the plan is thrown away
     #[inline]
     pub(super) fn step_out_of_time(&mut self) -> bool {
-        self.plan.stats.steps += 1;
-        self.late || (self.plan.stats.steps & 1023 == 0 && self.past_deadline())
+        self.steps_out_of_time(1)
+    }
+
+    /// `step_out_of_time` for the next `n` steps at once
+    #[inline]
+    pub(super) fn steps_out_of_time(&mut self, n: usize) -> bool {
+        let before = self.plan.stats.steps;
+        self.plan.stats.steps += n;
+        self.late || (before / 1024 != self.plan.stats.steps / 1024 && self.past_deadline())
     }
 
     #[cold]
@@ -1933,6 +1940,37 @@ pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// A set that's most often tiny: no allocation up to 16 entries
+struct SmallSet<K> {
+    first: smallvec::SmallVec<[K; 16]>,
+    rest: FxSet<K>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> SmallSet<K> {
+    fn new() -> Self {
+        SmallSet {
+            first: smallvec::SmallVec::new(),
+            rest: FxSet::default(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.first.len() + self.rest.len()
+    }
+
+    /// Adds `k`. Wasn't it in yet?
+    fn insert(&mut self, k: K) -> bool {
+        if self.first.contains(&k) {
+            return false;
+        }
+        if self.first.len() < 16 {
+            self.first.push(k);
+            return true;
+        }
+        self.rest.insert(k)
+    }
+}
+
 type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 fn map_for<K, V>(n: usize) -> FxMap<K, V> {
@@ -1961,6 +1999,8 @@ impl<'s, 'o> Planner<'s, 'o> {
         id
     }
 
+    // in the hottest loops, where the compiler inlines it or not depending on what else is there
+    #[inline(always)]
     fn get_or_append_child(&mut self, parent: u32, kind: SelectionKind) -> u32 {
         let mut child_id = self.plan.nodes[parent as usize].first_child;
         while child_id != NONE {

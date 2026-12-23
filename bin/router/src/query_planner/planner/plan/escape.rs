@@ -1399,7 +1399,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if let Some(&r) = self.clash.memo.get(&k) {
             return r;
         }
-        let r = self.clashes(a, b, &mut FxSet::default());
+        let r = self.clashes(a, b, &mut SmallSet::new());
         self.clash.memo.insert(k, r);
         r
     }
@@ -1409,7 +1409,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// here or below fields both select? `seen`: the pairs looked at so far. The first clash
     /// ends the search, so a pair met again has none. Out of time the answer doesn't matter,
     /// the plan is thrown away
-    fn clashes(&mut self, a: u32, b: u32, seen: &mut FxSet<(u32, u32)>) -> bool {
+    fn clashes(&mut self, a: u32, b: u32, seen: &mut SmallSet<(u32, u32)>) -> bool {
         if !seen.insert((a.min(b), a.max(b))) {
             return false;
         }
@@ -1420,12 +1420,16 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.fields_of(a, &mut fa);
         self.fields_of(b, &mut fb);
         self.plan.stats.compared += fa.len() + fb.len();
+        let leaf = |p: &Planner, n: u32| p.plan.nodes[n as usize].first_child == NONE;
         for &(ka, na) in &fa {
             for &(kb, nb) in &fb {
                 if ka != kb {
                     continue;
                 }
-                if !self.same_field(na, nb) || self.clashes(na, nb, seen) {
+                if !self.same_field(na, nb) {
+                    return true;
+                }
+                if !leaf(self, na) && !leaf(self, nb) && self.clashes(na, nb, seen) {
                     return true;
                 }
             }
@@ -1436,11 +1440,11 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (response key, node) for the fields selected right under `n`, through
     /// shared pieces, fragments and type conditions.
     pub(super) fn fields_of(&self, n: u32, out: &mut Vec<(u32, u32)>) {
-        self.fields_below(n, &mut FxSet::default(), out);
+        self.fields_below(n, &mut SmallSet::new(), out);
     }
 
     /// `fields_of`, each piece and fragment once however often it's referenced (`seen`)
-    fn fields_below(&self, n: u32, seen: &mut FxSet<u32>, out: &mut Vec<(u32, u32)>) {
+    fn fields_below(&self, n: u32, seen: &mut SmallSet<u32>, out: &mut Vec<(u32, u32)>) {
         for c in self.plan.children(n) {
             let below = match self.plan.nodes[c as usize].kind {
                 SelectionKind::Field(fid) => {
@@ -1451,7 +1455,11 @@ impl<'s, 'o> Planner<'s, 'o> {
                 SelectionKind::Added(_) | SelectionKind::Req(_) => continue,
                 SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => r,
                 SelectionKind::Spread(v, _) => self.plan.variants[v as usize].root,
-                _ => c,
+                // only met here, below the one selection it's in
+                _ => {
+                    self.fields_below(c, seen, out);
+                    continue;
+                }
             };
             if seen.insert(below) {
                 self.fields_below(below, seen, out);

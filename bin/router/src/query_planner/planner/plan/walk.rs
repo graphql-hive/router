@@ -52,7 +52,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         true
     }
 
-    /// Can object type `o` show up at a `cur` position in `sg`?
+    /// Can object type `o` show up at a `cur` position in `sg`? Asked for every escape replayed,
+    /// a call of its own shows in the planning time
+    #[inline(always)]
     fn can_be(&mut self, cur: TypeId, sg: SubgraphId, o: TypeId) -> bool {
         if self.s.is_object(cur) {
             return cur == o;
@@ -497,13 +499,23 @@ impl<'s, 'o> Planner<'s, 'o> {
         let rank =
             |e: &Escape| (e.defer != NONE) as u8 * 2 + ((e.req || e.hop) && !e.is_list()) as u8;
         let mut later = 0u8;
-        for i in a..b {
-            let r = rank(&self.escapes[i as usize]);
-            if r != 0 {
-                later |= 1 << r;
-                continue;
+        // the clock once per list and again every 1024 escapes in it: this is the hottest loop,
+        // a look in `replay_at` shows in the planning time
+        let mut at = a;
+        while at < b {
+            let end = b.min(at + 1024);
+            if self.steps_out_of_time((end - at) as usize) {
+                return;
             }
-            self.replay_at(c, i, base, conds, from, on);
+            for i in at..end {
+                let r = rank(&self.escapes[i as usize]);
+                if r != 0 {
+                    later |= 1 << r;
+                    continue;
+                }
+                self.replay_at(c, i, base, conds, from, on);
+            }
+            at = end;
         }
         if later == 0 {
             return;
@@ -515,6 +527,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             for i in a..b {
                 if rank(&self.escapes[i as usize]) != r {
                     continue;
+                }
+                if self.step_out_of_time() {
+                    return;
                 }
                 if r < 2 || !self.hold {
                     self.replay_at(c, i, base, conds, from, on);
@@ -540,6 +555,9 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn replay_held(&mut self, mark: usize) {
         let pending = self.pending_keys.len();
         for h in self.held.split_off(mark) {
+            if self.step_out_of_time() {
+                break;
+            }
             let from = self.replays.filters.len();
             self.replays.filters.extend(h.filters);
             let cur = std::mem::replace(&mut self.defer_walk.cur, h.block);
@@ -712,9 +730,6 @@ impl<'s, 'o> Planner<'s, 'o> {
         from: usize,
         on: TypeId,
     ) {
-        if self.step_out_of_time() {
-            return;
-        }
         {
             let e = self.escapes[i as usize];
             let at_root = e.rel == 0;

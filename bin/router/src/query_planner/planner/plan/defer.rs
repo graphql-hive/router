@@ -1099,7 +1099,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         {
             return None;
         }
-        let (want, mut tried) = (&want[have.len()..], FxSet::default());
+        let (want, mut tried) = (&want[have.len()..], SmallSet::new());
         let (n, x) = self.list_below(c.node, c.ty, want, place, fid, &mut tried)?;
         Some((c.fetch, n, x))
     }
@@ -1116,7 +1116,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         want: &[(u32, u8, TypeId)],
         place: TypeId,
         fid: u32,
-        tried: &mut FxSet<(u32, usize, TypeId)>,
+        tried: &mut SmallSet<(u32, usize, TypeId)>,
     ) -> Option<(u32, u32)> {
         if !tried.insert((node, want.len(), ty)) {
             return None;
