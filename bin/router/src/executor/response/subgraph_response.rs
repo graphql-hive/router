@@ -579,7 +579,7 @@ mod tests {
         let plan = planner
             .plan_from_normalized_operation(
                 normalized.executable_operation(),
-                PlannerOverrideContext::default(),
+                &PlannerOverrideContext::default(),
                 &CancellationToken::new(),
             )
             .expect("query plan");

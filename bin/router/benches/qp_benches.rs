@@ -48,7 +48,7 @@ fn bench_query_plan(
             let query_plan = black_box(planner)
                 .plan_from_normalized_operation(
                     black_box(operation),
-                    PlannerOverrideContext::default(),
+                    &PlannerOverrideContext::default(),
                     &cancellation_token,
                 )
                 .unwrap();
@@ -169,7 +169,7 @@ fn cache_preparation(c: &mut Criterion) {
         let plan = planner
             .plan_from_normalized_operation(
                 &operation,
-                PlannerOverrideContext::default(),
+                &PlannerOverrideContext::default(),
                 &CancellationToken::new(),
             )
             .unwrap();

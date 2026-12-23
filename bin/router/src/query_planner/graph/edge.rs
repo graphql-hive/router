@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fmt::{Debug, Display},
     hash::Hash,
@@ -109,6 +110,8 @@ type ActiveFlags = HashSet<String>;
 pub struct PlannerOverrideContext {
     active_flags: ActiveFlags,
     request_percentage_value: Percentage,
+    /// The labels the planner asked about, see `recording`.
+    asked: Option<RefCell<HashSet<OverrideLabel>>>,
 }
 
 impl PlannerOverrideContext {
@@ -116,11 +119,28 @@ impl PlannerOverrideContext {
         Self {
             active_flags,
             request_percentage_value,
+            asked: None,
         }
+    }
+
+    /// Also records the labels the planner asks about. Nothing else about the overrides decides
+    /// how a plan looks, so every request that has the same ones of these labels on gets the same
+    /// plan.
+    pub fn recording(active_flags: ActiveFlags, request_percentage_value: Percentage) -> Self {
+        Self {
+            asked: Some(RefCell::default()),
+            ..Self::new(active_flags, request_percentage_value)
+        }
+    }
+
+    /// The labels the planner asked about, none when they weren't recorded.
+    pub fn into_asked(self) -> HashSet<OverrideLabel> {
+        self.asked.map(RefCell::into_inner).unwrap_or_default()
     }
 
     pub fn from_percentage(value: f64) -> Self {
         Self {
+            asked: None,
             active_flags: Default::default(),
             request_percentage_value: (value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
         }
@@ -128,6 +148,7 @@ impl PlannerOverrideContext {
 
     pub fn from_flag(value: String) -> Self {
         Self {
+            asked: None,
             active_flags: HashSet::from([value]),
             request_percentage_value: 0,
         }
@@ -143,6 +164,11 @@ impl PlannerOverrideContext {
 
     /// Whether an `@override` label is on for the request.
     fn is_active(&self, label: &OverrideLabel) -> bool {
+        if let Some(asked) = &self.asked {
+            if !asked.borrow().contains(label) {
+                asked.borrow_mut().insert(label.clone());
+            }
+        }
         match label {
             OverrideLabel::Custom(flag_name) => self.is_flag_active(flag_name),
             OverrideLabel::Percentage(percentage) => self.is_in_range(percentage),
