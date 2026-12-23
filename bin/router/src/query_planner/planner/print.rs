@@ -3,6 +3,7 @@
 use super::lex::{push_min, FxMap, Lex, Tk};
 use super::plan::{cond_dir_ranges, Plan, SelectionKind};
 use super::schema::{KeySel, Kind, SubgraphId, TypeId, NONE};
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
@@ -364,8 +365,9 @@ fn top_fields(sel: &str) -> Vec<&str> {
             b'"' => i = crate::query_planner::planner::text::skip_string(b, i),
             b'(' | b'{' | b'[' => depth += 1,
             b')' | b'}' | b']' => depth -= 1,
-            b' ' if depth == 0 => item = true,
-            c if depth == 0 && item && c != b'.' && c != b'@' && c != b' ' => {
+            // a directive belongs to the item before it
+            b' ' if depth == 0 => item = b.get(i + 1) != Some(&b'@'),
+            c if depth == 0 && item && c != b'.' && c != b' ' => {
                 item = false;
                 let len = sel[i..]
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -402,6 +404,39 @@ fn top_fields(sel: &str) -> Vec<&str> {
         }
         i += 1;
     }
+    out
+}
+
+/// A printed fragment on an object type: the type, its directives, its selection
+type Frag<'t> = (TypeId, &'t str, &'t str);
+
+/// What's between the brackets of a printed selection
+fn inner(set: &str) -> &str {
+    &set[1..set.len() - 1]
+}
+
+/// The fields and fragments right in a printed selection, as written
+fn top_items(sel: &str) -> Vec<&str> {
+    let b = sel.as_bytes();
+    let (mut out, mut depth, mut start, mut i) = (Vec::new(), 0i32, 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = crate::query_planner::planner::text::skip_string(b, i),
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            // a directive belongs to the item before it, a type to its `...on`
+            b' ' if depth == 0
+                && b.get(i + 1) != Some(&b'@')
+                && !sel[start..i].ends_with("...on") =>
+            {
+                out.push(&sel[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&sel[start..]);
     out
 }
 
@@ -884,6 +919,9 @@ struct Printer<'a, 'p> {
     /// client leaves under `@include` / `@skip` of the selections being printed, innermost
     /// last: (mark, start, where its conditions start, end), for `drop_covered`
     leaves: Vec<(usize, usize, usize, usize)>,
+    /// (type, length without its name) of each fragment on an object type right in the
+    /// selections being printed, innermost last, for `may_merge`
+    opened: smallvec::SmallVec<[(TypeId, u32); 8]>,
     /// a @fromContext argument was printed with no value for it (see `ctx_args`)
     unlinked: bool,
 }
@@ -936,6 +974,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             ctx: Vec::new(),
             keys: Vec::new(),
             leaves: Vec::new(),
+            opened: Default::default(),
             unlinked: false,
         }
     }
@@ -981,10 +1020,16 @@ impl<'a, 'p> Printer<'a, 'p> {
         let start = self.out.len();
         let mut seen = Leaves::default();
         let mut first = true;
-        let mine = self.leaves.len();
+        let (mine, opened) = (self.leaves.len(), self.opened.len());
         self.items(n, ty, &mut seen, &mut first);
         self.drop_covered(start, mine, &seen);
         self.leaves.truncate(mine);
+        if self.opened.len() > opened {
+            if self.may_merge(opened, ty) {
+                self.merge_members(start, ty);
+            }
+            self.opened.truncate(opened);
+        }
         if self.p.s.fold {
             self.fold(start);
         }
@@ -1038,7 +1083,81 @@ impl<'a, 'p> Printer<'a, 'p> {
             self.out.truncate(mark);
             self.keys.truncate(keys);
             *first = was_first;
+        } else if ty != NONE && self.p.s.is_object(ty) {
+            let head = self.p.s.type_name(ty).len() + !was_first as usize;
+            let len = self.out.len() - mark - head;
+            self.opened.push((ty, len as u32));
         }
+    }
+
+    /// Could `merge_members` find something in the selection on `ty` whose fragments start at
+    /// `self.opened[from]`: equally long ones on every object type `ty` has here?
+    fn may_merge(&self, from: usize, ty: TypeId) -> bool {
+        let (s, opened) = (self.p.s, &self.opened[from..]);
+        if opened.len() < 2 || ty == NONE || s.ty(ty).kind != Kind::Interface {
+            return false;
+        }
+        let has = |o, len| opened.contains(&(o, len));
+        !s.ty(ty).iobj.contains(&self.sg)
+            && opened.iter().any(|&(first, len)| {
+                let members = s.ty(ty).possible.iter().filter(|p| p.1 == self.sg);
+                let mut members = members.filter(|p| s.is_object(p.0)).peekable();
+                members.next_if(|p| p.0 == first).is_some()
+                    && members.peek().is_some()
+                    && members.all(|p| has(p.0, len))
+            })
+    }
+
+    /// `...on T{…}` fragments that ask for the same thing under the same directives, one per
+    /// object type the interface `ty` has in this subgraph, become one selection on `ty`. Only
+    /// the text changes: the subgraph sends the same keys back.
+    fn merge_members(&mut self, start: usize, ty: TypeId) {
+        let s = self.p.s;
+        let text = &self.out[start..];
+        let mut members = Vec::new();
+        s.possible_in(ty, self.sg, &mut members);
+        let items = top_items(text);
+        let mut frags: Vec<Option<Frag>> = Vec::with_capacity(items.len());
+        for item in &items {
+            let frag = item
+                .starts_with("...on ")
+                .then(|| self.object_fragment(item, 0));
+            frags.push(frag.flatten().map(|(_, ty, dirs, body)| (ty, dirs, body)));
+        }
+        let mut merged: Vec<(&str, &str)> = Vec::new();
+        let mut out: Vec<Cow<str>> = Vec::with_capacity(items.len());
+        for (&item, frag) in items.iter().zip(&frags) {
+            let Some((_, dirs, body)) = *frag else {
+                out.push(item.into());
+                continue;
+            };
+            if merged.contains(&(dirs, body)) {
+                continue;
+            }
+            let same = || (frags.iter().flatten()).filter(|f| (f.1, f.2) == (dirs, body));
+            let all = members.iter().all(|&m| same().any(|f| f.0 == m))
+                && same().all(|f| members.contains(&f.0));
+            if !all || !self.declares(ty, &members, body) {
+                out.push(item.into());
+                continue;
+            }
+            merged.push((dirs, body));
+            if dirs.is_empty() {
+                for new in top_items(inner(body)) {
+                    if !items.contains(&new) && !out.iter().any(|o| o == new) {
+                        out.push(new.into());
+                    }
+                }
+            } else {
+                out.push(format!("...on {}{dirs}{body}", s.type_name(ty)).into());
+            }
+        }
+        if merged.is_empty() {
+            return;
+        }
+        let out = out.join(" ");
+        self.out.truncate(start);
+        self.out.push_str(&out);
     }
 
     /// `query_planner.experimental_abstract_type_folding`: the `...on T{…}` fragments written
@@ -1149,37 +1268,35 @@ impl<'a, 'p> Printer<'a, 'p> {
     /// `body` asks for typed on it as on each of them
     fn interface_of(&self, types: &[TypeId], body: &str) -> Option<TypeId> {
         let (s, sg) = (self.p.s, self.sg);
-        let fields = top_fields(&body[1..body.len() - 1]);
         (0..s.types.len() as TypeId).find(|&i| {
             let def = s.ty(i);
             if def.kind != Kind::Interface || !def.sgs.contains(&sg) || def.iobj.contains(&sg) {
                 return false;
             }
-            let members = def
-                .possible
-                .iter()
-                .filter(|(_, g)| *g == sg)
-                .map(|(o, _)| *o);
-            if !members.eq(types.iter().copied()) {
-                return false;
+            let mut members = Vec::new();
+            s.possible_in(i, sg, &mut members);
+            members == types && self.declares(i, types, body)
+        })
+    }
+
+    /// Does interface `i` of this subgraph have every field `body` asks for, with the type and
+    /// arguments it has on each of its members `types`?
+    fn declares(&self, i: TypeId, types: &[TypeId], body: &str) -> bool {
+        let (s, sg) = (self.p.s, self.sg);
+        top_fields(inner(body)).iter().all(|&name| {
+            if name == "__typename" {
+                return true;
             }
-            fields.iter().all(|&name| {
-                if name == "__typename" {
-                    return true;
-                }
-                let Some(nm) = s.names.get(name) else {
-                    return false;
-                };
-                // the subgraph's own interface has to declare it too, not just the supergraph's
-                let Some(fi) = s.field(i, nm).filter(|&fi| s.owns(fi, sg)) else {
-                    return false;
-                };
-                types.iter().all(|&t| {
-                    s.field(t, nm).is_some_and(|fo| {
-                        same_type(s, fi, fo) && !s.sg_typed.contains_key(&(fo, sg))
-                    })
-                }) && !s.sg_typed.contains_key(&(fi, sg))
-            })
+            let Some(nm) = s.names.get(name) else {
+                return false;
+            };
+            // the subgraph's own interface has to declare it too, not just the supergraph's
+            let Some(fi) = s.field(i, nm).filter(|&fi| s.owns(fi, sg)) else {
+                return false;
+            };
+            let own = |f| s.sg_typed.contains_key(&(f, sg)) || s.ctx_args.contains_key(&(f, sg));
+            let same = |fo| same_type(s, fi, fo) && s.args(fi) == s.args(fo) && !own(fo);
+            !own(fi) && types.iter().all(|&t| s.field(t, nm).is_some_and(same))
         })
     }
 

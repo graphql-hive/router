@@ -133,6 +133,8 @@ pub struct Schema<'a> {
     pub typename: u32,
     /// some name here looks like one of our generated aliases, see `push_req_alias`
     pub names_like_ours: bool,
+    /// (field, its arguments as written) for the fields that have any, sorted
+    args: Vec<(u32, &'a str)>,
     /// (field, subgraph) -> its @fromContext arguments
     pub ctx_args: FxMap<(u32, SubgraphId), Vec<CtxArg<'a>>>,
     /// type -> names of the contexts it sets (interned)
@@ -165,6 +167,11 @@ impl<'a> Schema<'a> {
     }
     pub fn owns(&self, f: u32, sg: SubgraphId) -> bool {
         self.owners(f).contains(&sg)
+    }
+    /// `f`'s arguments as written, empty when it has none
+    pub fn args(&self, f: u32) -> &'a str {
+        let at = self.args.binary_search_by_key(&f, |a| a.0);
+        at.map_or("", |i| self.args[i].1)
     }
     /// Does field `f` have a `@requires` in subgraph `sg`?
     pub fn has_req(&self, f: u32, sg: SubgraphId) -> bool {
@@ -422,6 +429,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         requires: FxMap::default(),
         provides: FxMap::default(),
         sg_typed: FxMap::default(),
+        args: Vec::new(),
         sg_ret: FxMap::default(),
         sg_names: Vec::new(),
         iobjs: Vec::new(),
@@ -946,7 +954,9 @@ fn parse_fields<'a>(
         }
         let fname = lx.name()?;
         if lx.tk == Tk::Punct(b'(') {
-            lx.skip_group();
+            let (a, b) = lx.group_span();
+            let field = s.fields.len() as u32;
+            s.args.push((field, &lx.src[a as usize..b as usize]));
         }
         lx.expect(b':')?;
         let mut written = String::new();

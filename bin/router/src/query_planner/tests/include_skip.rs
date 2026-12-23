@@ -1247,8 +1247,6 @@ fn qp_abstract_interface_mixed_conditions_stay_scoped() -> Result<(), Box<dyn Er
             ... on Book @include(if: $showReviews) { __typename id }
             ... on Magazine @skip(if: $hideSku) { __typename id }
             __typename
-            ... on Book { __typename id }
-            ... on Magazine { __typename id }
           }
         }
       vars
@@ -1322,7 +1320,7 @@ fn qp_abstract_interface_shared_condition_can_skip_remote_fetch() -> Result<(), 
 
     [0] products
       out
-        { products { id __typename ... on Book { __typename id } ... on Magazine { __typename id } } }
+        { products { id __typename } }
 
     [1] reviews   after [0]
       merge
@@ -2086,13 +2084,7 @@ fn condition_kept_on_every_type_of_a_batched_call_under_a_type_condition(
 
     [0] products
       out
-        {
-          similar(id: "x") {
-            __typename
-            ... on Book { __typename id }
-            ... on Magazine { __typename id }
-          }
-        }
+        { similar(id: "x") { __typename id } }
 
     [1] reviews   after [0]
       merge
@@ -2102,9 +2094,7 @@ fn condition_kept_on_every_type_of_a_batched_call_under_a_type_condition(
       out
         ... on Book { reviews @include(if: $a) { ..._s12 } }
         ... on Magazine { reviews @include(if: $a) { ..._s12 } }
-        fragment _s12 on Review {
-          product { __typename ... on Book { __typename id } ... on Magazine { __typename id } }
-        }
+        fragment _s12 on Review { product { __typename id } }
       vars
         $a
 

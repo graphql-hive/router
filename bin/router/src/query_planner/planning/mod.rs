@@ -4489,6 +4489,59 @@ type Person implements Owner @join__implements(graph: A, interface: "Owner") @jo
         }
     }
 
+    // the same fields for every type A's `Media` has are asked for on `Media` itself. `Paper` is
+    // only in B, A doesn't know it
+    #[test]
+    fn fragments_for_every_type_of_an_interface_become_one() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) {
+  media: [Media] @join__field(graph: A)
+  either: [Either] @join__field(graph: A)
+  papers: [Media] @join__field(graph: B)
+}
+union Either @join__type(graph: A) @join__unionMember(graph: A, member: "Book") @join__unionMember(graph: A, member: "Movie") = Book | Movie
+interface Media @join__type(graph: A) @join__type(graph: B) { id: ID title: String cover(size: Int): String next: Media @join__field(graph: A) tag: String @join__field(graph: B) }
+type Book implements Media @join__type(graph: A) @join__type(graph: B) @join__implements(graph: A, interface: "Media") @join__implements(graph: B, interface: "Media") { id: ID! title: String cover(size: Int): String next: Media @join__field(graph: A) tag: String }
+type Movie implements Media @join__type(graph: A) @join__type(graph: B) @join__implements(graph: A, interface: "Media") @join__implements(graph: B, interface: "Media") { id: ID title: String cover(size: Int, dark: Boolean): String next: Media @join__field(graph: A) tag: String }
+type Paper implements Media @join__type(graph: B) @join__implements(graph: B, interface: "Media") { id: ID title: String cover(size: Int): String next: Media tag: String }
+"#;
+        for (query, want) in [
+            // one selection
+            ("{ media { ... on Book { title } ... on Movie { title } } }", "{media{title __typename}}"),
+            ("{ media { ... on Book { t: title } title ... on Movie { t: title } } }", "{media{t:title title __typename}}"),
+            (
+                "{ media { ... on Book { next { ... on Book { title } ... on Movie { title } } } ... on Movie { next { title } } } }",
+                "{media{next{title __typename} __typename}}",
+            ),
+            (
+                "query($a: Boolean!) { media { ... on Book @include(if: $a) { title } ... on Movie @include(if: $a) { title } } }",
+                "query($a:Boolean!){media{...on Media @include(if:$a){title} __typename}}",
+            ),
+            // not every type
+            ("{ media { ... on Book { title } } }", "{media{...on Book{title} __typename}}"),
+            ("{ papers { ... on Book { title } ... on Movie { title } } }", "{papers{...on Book{title} ...on Movie{title} __typename}}"),
+            // no interface
+            ("{ either { ... on Book { title } ... on Movie { title } } }", "{either{...on Book{title} ...on Movie{title} __typename}}"),
+            // another alias, other conditions
+            ("{ media { ... on Book { t: title } ... on Movie { title } } }", "{media{...on Book{t:title} ...on Movie{title} __typename}}"),
+            (
+                "query($a: Boolean!) { media { ... on Book @include(if: $a) { title } ... on Movie @skip(if: $a) { title } } }",
+                "query($a:Boolean!){media{...on Book @include(if:$a){title} ...on Movie @skip(if:$a){title} __typename}}",
+            ),
+            // `tag` isn't on A's `Media`, `cover` has other arguments on `Movie`, `id` another type on `Book`
+            ("{ media { ... on Book { tag } ... on Movie { tag } } }", "{media{...on Book{tag} ...on Movie{tag} __typename}}"),
+            ("{ media { ... on Book { cover(size: 1) } ... on Movie { cover(size: 1) } } }", "{media{...on Book{cover(size:1)} ...on Movie{cover(size:1)} __typename}}"),
+            ("{ media { ... on Book { id } ... on Movie { id } } }", "{media{...on Book{id} ...on Movie{id__Movie:id} __typename}}"),
+        ] {
+            assert_eq!(request_texts(SDL, query), [want], "{query}");
+        }
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]
@@ -6881,13 +6934,13 @@ type Movie implements Node @join__type(graph: A, key: "id") @join__type(graph: B
         let texts = request_texts_folded(SDL, q, true);
         assert_eq!(texts.len(), 1, "{texts:#?}");
         assert!(!texts[0].contains("...on Node"), "{texts:#?}");
-        // `id` is on A's `Node`: that one still folds
+        // `id` is on A's `Node`: asked for once
         let texts = request_texts_folded(
             SDL,
             "{ nodes { ... on Book { id } ... on Movie { id } } }",
             true,
         );
-        assert!(texts[0].contains("...on Node{id}"), "{texts:#?}");
+        assert_eq!(texts, ["{nodes{id __typename}}"]);
     }
 
     // A provides only `... on Book { title }` below `item`, C requires `... on Book { isbn }`:

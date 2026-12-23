@@ -492,7 +492,7 @@ fn type_expand_interface_field() -> Result<(), Box<dyn Error>> {
 
     [0] products
       out
-        { products { id __typename ... on Book { __typename id } ... on Magazine { __typename id } } }
+        { products { id __typename } }
 
     [1] reviews   after [0]
       merge
@@ -547,13 +547,7 @@ fn requires_on_field_with_args_test() -> Result<(), Box<dyn Error>> {
     [0] products
       out
         { book: similar(id: "p1") { ..._s2 } magazine: similar(id: "p2") { ..._s2 } }
-        fragment _s2 on Product {
-          id
-          sku
-          __typename
-          ... on Book { __typename id dimensions { size weight } }
-          ... on Magazine { __typename id dimensions { size weight } }
-        }
+        fragment _s2 on Product { id sku __typename dimensions { size weight } }
 
     [1] inventory   after [0]
       merge
@@ -613,7 +607,7 @@ fn nested_interface_field_with_inline_fragments() -> Result<(), Box<dyn Error>> 
 
     [0] products
       out
-        { products { id __typename ... on Book { __typename id } ... on Magazine { __typename id } } }
+        { products { id __typename } }
 
     [1] reviews   after [0]
       merge
@@ -700,7 +694,7 @@ fn nested_interface_field_with_redundant_inline_fragments() -> Result<(), Box<dy
 
     [0] products
       out
-        { products { id __typename ... on Book { __typename id } ... on Magazine { __typename id } } }
+        { products { id __typename } }
 
     [1] reviews   after [0]
       merge
@@ -796,7 +790,7 @@ fn nested_interface_field_with_redundant_inline_fragments_other_type_order(
 
     [0] products
       out
-        { products { id __typename ... on Tome { __typename id } ... on Magazine { __typename id } } }
+        { products { id __typename } }
 
     [1] reviews   after [0]
       merge
@@ -1213,7 +1207,7 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_override_leaves() -> Result<(
 
     [0] b
       out
-        { shelf { media { ... on Book { title } ... on Movie { title } __typename } } }
+        { shelf { media { title __typename } } }
     ");
     Ok(())
 }
@@ -2627,7 +2621,7 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
 
     [0] b
       out
-        { wideShelf { media { __typename ... on Book { title } ... on Movie { title } } } }
+        { wideShelf { media { __typename title } } }
 
     { aShelf { media { ... on Book { title } ... on Movie { title } } } }
     fetches
@@ -2664,7 +2658,7 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
 
     [0] b
       out
-        { wideShelf { media { __typename ... on Book { title } ... on Movie { title } } } }
+        { wideShelf { media { __typename title } } }
 
     { aShelf { media { ... on Book { title } ... on Movie { title } } } }
     fetches

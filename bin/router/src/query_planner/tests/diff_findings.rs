@@ -360,7 +360,7 @@ fn deferred_copy_for_other_objects_of_a_fetched_entity_field() -> Result<(), Box
 
     [0] a
       out
-        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+        { accounts { title id __typename } }
 
     [1] b   after [0]
       merge
@@ -379,7 +379,7 @@ fn deferred_copy_for_other_objects_of_a_fetched_entity_field() -> Result<(), Box
 
     [0] a
       out
-        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+        { accounts { title id __typename } }
 
     [1] b   after [0]
       merge
@@ -486,14 +486,7 @@ fn deferred_requires_field_fetched_for_other_objects() -> Result<(), Box<dyn Err
 
     [0] a
       out
-        {
-          accounts {
-            title
-            ... on Admin { __typename id tier }
-            ... on Guest { __typename id tier }
-            __typename
-          }
-        }
+        { accounts { title id tier __typename } }
 
     [1] b   after [0]
       defer
@@ -529,7 +522,7 @@ fn deferred_list_field_fetched_for_other_objects() -> Result<(), Box<dyn Error>>
 
     [0] a
       out
-        { accounts { title ... on Admin { __typename id } ... on Guest { __typename id } __typename } }
+        { accounts { title id __typename } }
 
     [1] b   after [0]
       merge
@@ -1335,7 +1328,7 @@ fn deferred_fetch_below_a_field_two_fetches_bring() -> Result<(), Box<dyn Error>
 
     [0] a
       out
-        { items { id __typename ... on P { __typename id } ... on Q { __typename id } } }
+        { items { id __typename } }
 
     [1] c   after [0]
       defer

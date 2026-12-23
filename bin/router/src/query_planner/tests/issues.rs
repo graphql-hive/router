@@ -1800,13 +1800,7 @@ fn requires_abstract_input_reached_through_members() -> Result<(), Box<dyn Error
 
     [0] b
       out
-        {
-          products {
-            __typename
-            id
-            item { __typename ... on Book { __typename id } ... on Movie { __typename id } }
-          }
-        }
+        { products { __typename id item { __typename id } } }
 
     [1] c   after [0]
       merge
