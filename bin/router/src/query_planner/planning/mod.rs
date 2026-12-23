@@ -4457,6 +4457,38 @@ type N @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") { id: I
         assert!(slow > 2);
     }
 
+    /// One fragment under two types of a union: the requests below its deferred field are sent for
+    /// the objects under either type.
+    #[test]
+    fn a_nested_deferred_request_is_sent_under_every_type() {
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) { feed: Item @join__field(graph: A) }
+union Item @join__type(graph: A) @join__unionMember(graph: A, member: "Post") @join__unionMember(graph: A, member: "Ad") = Post | Ad
+type Post @join__type(graph: A) { page: Page }
+type Ad @join__type(graph: A) { page: Page }
+type Page @join__type(graph: A, key: "id") { id: ID! owner: Owner }
+interface Owner @join__type(graph: A) @join__type(graph: B) { id: ID! name: String @join__field(graph: B) }
+type Person implements Owner @join__implements(graph: A, interface: "Owner") @join__implements(graph: B, interface: "Owner") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! name: String @join__field(graph: B) }
+"#;
+        let query = "{ feed { ... on Post { page { ...F } } ... on Ad { page { __typename ...F } } } } fragment F on Page { ... @defer { owner { name } } }";
+        for ty in ["Post", "Ad"] {
+            let (all, sent) = run_deferred(SDL, query, b"{}", |body| {
+                if body.contains("on Person{name}") {
+                    r#"{"data":{"_entities":[{"name":"Ann"}]}}"#
+                } else if body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"owner":{"__typename":"Person","id":"o"}}]}}"#
+                } else if ty == "Ad" {
+                    r#"{"data":{"feed":{"__typename":"Ad","page":{"__typename":"Page","id":"p"}}}}"#
+                } else {
+                    r#"{"data":{"feed":{"__typename":"Post","page":{"__typename":"Page","id":"p"}}}}"#
+                }
+            });
+            assert!(all.contains("Ann"), "{ty}: {all} {sent:#?}");
+        }
+    }
+
     /// However many ways there are down through fragments that spread the next one at two depths, the
     /// walk goes over each layout once. Past its limit the walk gives up: nothing is deferred then, and nothing is lost.
     #[test]

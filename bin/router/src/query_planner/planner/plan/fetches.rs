@@ -258,8 +258,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         self.unit_keys.clear();
         self.path_units.clear();
         // place again what went into them, now keyed by typed paths
-        let placed = std::mem::take(&mut self.replays.placed);
-        for &(ef, c, e) in &placed {
+        let mut placed = std::mem::take(&mut self.replays.placed_before);
+        placed.push(std::mem::take(&mut self.replays.placed));
+        for &(ef, c, e) in placed.iter().flatten() {
             if dead[ef as usize] && !dead[c.fetch as usize] {
                 self.escape_at(c, e);
             }

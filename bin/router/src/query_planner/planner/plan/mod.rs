@@ -129,10 +129,22 @@ impl AtNode {
         self.0.insert(key, root).is_none()
     }
 
-    /// `add_piece` for a unit
-    fn add_unit(&mut self, node: u32, root: u32) -> bool {
+    /// `add_piece` for a unit, planned there for `path`
+    fn add_unit(&mut self, node: u32, root: u32, path: u32) -> bool {
         let key = Self::key(node, root, Self::UNIT);
-        self.0.insert(key, root).is_none()
+        let mut added = false;
+        self.0.entry(key).or_insert_with(|| {
+            added = true;
+            path
+        });
+        added
+    }
+
+    /// Is the unit that's at `node` reached at a second path now? True once: from then on the
+    /// fetches below it aren't kept to one path
+    fn another_path(&mut self, node: u32, root: u32, path: u32) -> bool {
+        let first = self.0.get_mut(&Self::key(node, root, Self::UNIT));
+        first.is_some_and(|p| *p != path && std::mem::replace(p, NONE) != NONE)
     }
 
     fn has_unit(&self, node: u32, root: u32) -> bool {
@@ -1397,14 +1409,26 @@ struct Replays {
     skipped: Vec<(SelectionContext, Escape, u32, u32)>,
     /// replay filters, as a stack (see `replay`)
     filters: Vec<(TypeId, TypeId)>,
-    /// first pass: every escape placed into an entity fetch (see `skipped`)
+    /// first pass: every escape placed into an entity fetch (see `skipped`). The last few, the
+    /// ones before are in `placed_before`
     placed: Vec<(u32, SelectionContext, Escape)>,
+    /// a long list in parts: one that doubles takes up to twice the memory it needs
+    placed_before: Vec<Vec<(u32, SelectionContext, Escape)>>,
     /// @fromContext values linked so far (`ctx_link_at`): a list that linked some is planned
     /// again for each branch, see `replayed_end`
     ctx_links: u32,
 }
 
 impl Replays {
+    fn note_placed(&mut self, fetch: u32, c: SelectionContext, e: Escape) {
+        const PART: usize = 256;
+        if self.placed.len() == PART {
+            let full = std::mem::replace(&mut self.placed, Vec::with_capacity(PART));
+            self.placed_before.push(full);
+        }
+        self.placed.push((fetch, c, e));
+    }
+
     /// sized from the operation: `done` grows with every replay
     fn for_op(op: &Op) -> Self {
         Replays {
@@ -1415,6 +1439,7 @@ impl Replays {
             skipped: Vec::new(),
             filters: Vec::new(),
             placed: Vec::new(),
+            placed_before: Vec::new(),
             ctx_links: 0,
         }
     }

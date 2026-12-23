@@ -775,7 +775,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.entity_fetch(e.sg, e.rel, c.fetch, false)
         };
         if !self.plan.stats.second_pass {
-            self.replays.placed.push((ef, c, e));
+            self.replays.note_placed(ef, c, e);
         }
         if self.cur_unit != NONE && ef != c.fetch {
             self.branches.from_unit.push((ef, c.fetch, self.cur_unit));
@@ -839,8 +839,17 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.keyless > 0 {
             self.unlifted(c, &e, a, b, ef, node);
         }
-        if !self.at_node.add_unit(node, unit) {
-            return; // already here, escapes already replayed for this path
+        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
+        if !self.at_node.add_unit(node, unit, e.rel) {
+            // already here, escapes already replayed, for this path or for one under another
+            // type condition: then a deferred part's fetches below only take that branch's
+            // entities. Once more, and they take every branch's (`widen`)
+            if self.plan.fetches[ef as usize].defer != NONE
+                && self.at_node.another_path(node, unit, e.rel)
+            {
+                self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
+            }
+            return;
         }
         let key = match e.field.kind() {
             ItemKind::Field(f) => self.op.fields[f as usize].key,
@@ -875,7 +884,6 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.clash_across(ef, e.ty, key, unit);
         }
         self.append_node(node, SelectionKind::Unit(unit, e.ty));
-        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
         let prev = std::mem::replace(&mut self.cur_unit, unit);
         // escapes below keep the conditions this one is under
         self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
@@ -1345,7 +1353,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         for guard in self.cond_list(c.conds) {
             node = self.find_cond(node, guard);
         }
-        if !self.at_node.add_unit(node, u) {
+        if !self.at_node.add_unit(node, u, NONE) {
             return;
         }
         self.append_node(node, SelectionKind::Unit(u, c.ty));
