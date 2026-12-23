@@ -7,6 +7,8 @@ mod authorization_directives_filter;
 #[cfg(test)]
 mod authorization_directives_reject;
 #[cfg(test)]
+mod authorization_interface_implementations;
+#[cfg(test)]
 mod authorization_plugin_authentication;
 #[cfg(test)]
 mod authorization_rejected_paths;

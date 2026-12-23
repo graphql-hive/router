@@ -1,0 +1,137 @@
+# `Node` lacks the rules of the objects behind it, unlike in a supergraph from a current composition
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/requiresScopes/v0.1", for: SECURITY)
+  @link(url: "https://specs.apollo.dev/authenticated/v0.1", for: SECURITY)
+  @link(url: "https://specs.apollo.dev/policy/v0.1", for: SECURITY) {
+  query: Query
+}
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @requiresScopes(
+  scopes: [[requiresScopes__Scope!]!]!
+) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+directive @policy(
+  policies: [[policy__Policy!]!]!
+) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+directive @authenticated on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+scalar requiresScopes__Scope
+
+scalar policy__Policy
+
+directive @join__field(
+  graph: join__Graph
+  requires: join__FieldSet
+  provides: join__FieldSet
+  type: String
+  external: Boolean
+  override: String
+  usedOverridden: Boolean
+) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(
+  graph: join__Graph!
+  interface: String!
+) repeatable on OBJECT | INTERFACE
+
+directive @join__type(
+  graph: join__Graph!
+  key: join__FieldSet
+  extension: Boolean! = false
+  resolvable: Boolean! = true
+  isInterfaceObject: Boolean! = false
+) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(
+  graph: join__Graph!
+  member: String!
+) repeatable on UNION
+
+directive @link(
+  url: String
+  as: String
+  for: link__Purpose
+  import: [link__Import]
+) repeatable on SCHEMA
+
+scalar join__FieldSet
+
+enum join__Graph {
+  MAIN @join__graph(name: "main", url: "http://0.0.0.0:4200/main")
+  STATS @join__graph(name: "stats", url: "http://0.0.0.0:4200/stats")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query @join__type(graph: MAIN) @join__type(graph: STATS) {
+  node: Node @join__field(graph: MAIN)
+  nodes: [[Node]] @join__field(graph: MAIN)
+  search: [Result] @join__field(graph: MAIN)
+  entry: Entry @join__field(graph: MAIN)
+  popular: [Node] @join__field(graph: STATS)
+}
+
+interface Node
+  @join__type(graph: MAIN, key: "id")
+  @join__type(graph: STATS, key: "id", isInterfaceObject: true) {
+  id: ID!
+  title: String @join__field(graph: MAIN)
+  secret: String @join__field(graph: MAIN)
+  scoped: String @join__field(graph: MAIN)
+  ruled: String @join__field(graph: MAIN)
+  views: Int @join__field(graph: STATS)
+}
+
+type Doc implements Node
+  @join__implements(graph: MAIN, interface: "Node")
+  @join__type(graph: MAIN, key: "id") {
+  id: ID!
+  title: String
+  secret: String @authenticated
+  scoped: String @requiresScopes(scopes: [["doc"]])
+  ruled: String @policy(policies: [["doc"]])
+  views: Int @join__field
+}
+
+type Img implements Node
+  @join__implements(graph: MAIN, interface: "Node")
+  @join__type(graph: MAIN, key: "id") {
+  id: ID!
+  title: String
+  secret: String
+  scoped: String @requiresScopes(scopes: [["img"]])
+  ruled: String
+  views: Int @join__field
+}
+
+union Result
+  @join__type(graph: MAIN)
+  @join__unionMember(graph: MAIN, member: "Doc")
+  @join__unionMember(graph: MAIN, member: "Img") = Doc | Img
+
+interface Entry @join__type(graph: MAIN) {
+  title: String
+}
+
+type Post implements Entry
+  @join__implements(graph: MAIN, interface: "Entry")
+  @join__type(graph: MAIN)
+  @requiresScopes(scopes: [["post"]]) {
+  title: String
+}
+
+type Page implements Entry
+  @join__implements(graph: MAIN, interface: "Entry")
+  @join__type(graph: MAIN) {
+  title: String
+}

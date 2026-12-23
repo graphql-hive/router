@@ -119,7 +119,7 @@ impl<'op> AuthorizationChecker<'_, 'op> {
                 return false;
             }
 
-            if let Some(scopes) = &rule.scopes {
+            for scopes in &rule.scopes {
                 let has_scopes = scopes.0.iter().any(|and_group| {
                     and_group
                         .0
@@ -133,7 +133,7 @@ impl<'op> AuthorizationChecker<'_, 'op> {
             }
         }
 
-        if let Some(policies) = &rule.policies {
+        for policies in &rule.policies {
             let has_policies = policies.0.iter().any(|and_group| {
                 and_group
                     .0
@@ -178,11 +178,9 @@ pub fn collect_required_policies(
     let mut required: HashSet<String> = HashSet::new();
 
     let mut collect = |rule: Option<&AuthorizationRule>| {
-        let Some(policies) = rule.and_then(|rule| rule.policies.as_ref()) else {
-            return;
-        };
+        let policies = rule.into_iter().flat_map(|rule| &rule.policies);
 
-        for and_group in &policies.0 {
+        for and_group in policies.flat_map(|policies| &policies.0) {
             for policy_id in &and_group.0 {
                 required.insert(auth_metadata.policies.resolve(policy_id).to_string());
             }

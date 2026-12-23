@@ -47,16 +47,64 @@ pub struct RequiredPolicies(pub Vec<PolicyAndGroup>);
 pub struct AuthorizationRule {
     /// `@authenticated` - User must have valid JWT token.
     pub authenticated: bool,
-    /// `@requiresScopes` - User must be authenticated with the required scopes.
-    pub scopes: Option<RequiredScopes>,
-    /// `@policy` - The required policies must have been granted for this request.
-    pub policies: Option<RequiredPolicies>,
+    /// `@requiresScopes` - User must be authenticated with the required scopes. Each entry has
+    /// to hold: an interface field has one per distinct requirement of its implementations.
+    pub scopes: Vec<RequiredScopes>,
+    /// `@policy` - The required policies must have been granted for this request, for each
+    /// entry like in `scopes`.
+    pub policies: Vec<RequiredPolicies>,
 }
 
 impl AuthorizationRule {
     pub fn is_empty(&self) -> bool {
-        !self.authenticated && self.scopes.is_none() && self.policies.is_none()
+        !self.authenticated && self.scopes.is_empty() && self.policies.is_empty()
     }
+
+    /// Adds what `other` requires, except what this rule or `enclosing`, a rule checked
+    /// together with it, already does. Returns whether that was anything.
+    pub(super) fn require(&mut self, other: &Self, enclosing: Option<&Self>) -> bool {
+        let mut added = false;
+        if other.authenticated
+            && !self.authenticated
+            && !enclosing.is_some_and(|rule| rule.authenticated)
+        {
+            self.authenticated = true;
+            added = true;
+        }
+        for needed in &other.scopes {
+            let enclosing = enclosing.map_or(&[][..], |rule| &rule.scopes);
+            if !(self.scopes.iter().chain(enclosing)).any(|held| held.implies(needed)) {
+                self.scopes.push(needed.clone());
+                added = true;
+            }
+        }
+        for needed in &other.policies {
+            let enclosing = enclosing.map_or(&[][..], |rule| &rule.policies);
+            if !(self.policies.iter().chain(enclosing)).any(|held| held.implies(needed)) {
+                self.policies.push(needed.clone());
+                added = true;
+            }
+        }
+        added
+    }
+}
+
+impl RequiredScopes {
+    /// Whether everyone this lets through, `other` lets through too
+    fn implies(&self, other: &Self) -> bool {
+        (self.0.iter()).all(|held| other.0.iter().any(|group| is_subset(&group.0, &held.0)))
+    }
+}
+
+impl RequiredPolicies {
+    /// Whether everyone this lets through, `other` lets through too
+    fn implies(&self, other: &Self) -> bool {
+        (self.0.iter()).all(|held| other.0.iter().any(|group| is_subset(&group.0, &held.0)))
+    }
+}
+
+fn is_subset<Id: PartialEq>(part: &[Id], whole: &[Id]) -> bool {
+    part.iter().all(|id| whole.contains(id))
 }
 
 pub type TypeRulesMap = HashMap<String, AuthorizationRule>;
@@ -68,7 +116,8 @@ pub type TypeFieldRulesMap = HashMap<String, FieldRulesMap>;
 pub struct AuthorizationMetadata {
     /// Type-level authorization rules
     pub type_rules: TypeRulesMap,
-    /// Field-level authorization rules
+    /// Field-level authorization rules. An interface's fields have their implementations' too,
+    /// see `inherit_implementation_rules`.
     pub field_rules: TypeFieldRulesMap,
     /// Interner for scope strings
     pub scopes: ScopeInterner,

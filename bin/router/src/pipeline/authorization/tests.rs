@@ -3406,3 +3406,321 @@ fn walk_over_parse_expands_a_fragment_on_an_interface() {
         ]
     );
 }
+
+/// An interface without the rules its implementations have, as in supergraphs composed before
+/// composition copied them, or written by hand
+mod interface_without_the_rules_of_its_implementations {
+    use super::*;
+
+    static SCHEMA: &str = r#"
+        type Query {
+          node: Node
+          nodes: [[Node]]
+          named: Named
+          search: [Result]
+          doc: Doc
+        }
+
+        interface Node {
+          id: ID!
+          secret: String
+          scoped: String
+          ruled: String
+          child: Node
+        }
+
+        interface Named implements Node {
+          id: ID!
+          secret: String
+          scoped: String
+          ruled: String
+          child: Node
+          name: String
+        }
+
+        type Doc implements Node & Named {
+          id: ID!
+          secret: String @authenticated
+          scoped: String @requiresScopes(scopes: [["a"], ["b"]])
+          ruled: String @policy(policies: [["p"]])
+          child: Node
+          name: String
+        }
+
+        type Img implements Node {
+          id: ID!
+          secret: String
+          scoped: String @requiresScopes(scopes: [["c"]])
+          ruled: String @policy(policies: [["q"]])
+          child: Img
+        }
+
+        union Result = Doc | Img
+    "#;
+
+    /// `Post` and `Draft` have a rule on the type
+    static TYPE_RULES_SCHEMA: &str = r#"
+        type Query {
+          entry: Entry
+          entries: [Entry]
+          strict: Entry!
+        }
+
+        interface Entry {
+          id: ID!
+          title: String
+        }
+
+        type Post implements Entry @requiresScopes(scopes: [["post"]]) {
+          id: ID!
+          title: String
+          body: String
+        }
+
+        type Draft implements Entry @requiresScopes(scopes: [["draft"]]) {
+          id: ID!
+          title: String
+          notes: String
+        }
+
+        type Page implements Entry {
+          id: ID!
+          title: String
+        }
+    "#;
+
+    fn rejected(
+        data: &SupergraphTestData,
+        scopes: Option<Vec<&str>>,
+        query: &'static str,
+    ) -> Vec<String> {
+        match data.decide(scopes, query) {
+            AuthorizationDecision::NoChange => vec![],
+            AuthorizationDecision::Modified {
+                mut rejected,
+                errors,
+            } => {
+                // the types of an interface come in no fixed order
+                rejected.sort();
+                assert!(!errors.is_empty(), "{query}");
+                rejected
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_through_the_interface_needs_what_the_objects_field_does() {
+        let data = build_supergraph_data(SCHEMA);
+        for (query, denied) in [
+            ("{ node { id secret } }", "node.secret"),
+            ("{ node { id s: secret } }", "node.s"),
+            ("{ nodes { id secret } }", "nodes.secret"),
+            (
+                "{ node { child { child { secret } } } }",
+                "node.child.child.secret",
+            ),
+            ("{ node { ... on Node { secret } } }", "node.secret"),
+            (
+                "{ node { ...F } } fragment F on Node { secret }",
+                "node.secret",
+            ),
+            ("{ node { ... @defer { secret } } }", "node.secret"),
+            // through an interface that implements the interface
+            ("{ named { secret } }", "named.secret"),
+            // by object type, as before
+            (
+                "{ search { ... on Node { secret } } }",
+                "search.<Doc>.secret",
+            ),
+            ("{ node { ... on Named { secret } } }", "node.<Doc>.secret"),
+            ("{ named { ... on Node { secret } } }", "named.<Doc>.secret"),
+            ("{ node { ... on Doc { secret } } }", "node.<Doc>.secret"),
+            ("{ doc { ... on Node { secret } } }", "doc.secret"),
+        ] {
+            assert_eq!(rejected(&data, None, query), [denied], "{query}");
+            assert!(rejected(&data, Some(vec![]), query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn what_no_implementation_protects_stays_open() {
+        let data = build_supergraph_data(SCHEMA);
+        for query in [
+            "{ node { __typename id child { id } } }",
+            "{ node { ... on Img { secret } } }",
+            "{ search { __typename ... on Node { id } } }",
+        ] {
+            assert!(rejected(&data, None, query).is_empty(), "{query}");
+        }
+    }
+
+    /// `Img`'s own copy is open, so it's still answered for an `Img`
+    #[test]
+    fn a_denied_interface_field_keeps_the_fragment_of_an_open_type() {
+        let data = build_supergraph_data(SCHEMA);
+        let query = "{ node { ... on Node { secret } ... on Img { secret } } }";
+        assert_eq!(
+            rejected(&data, None, query),
+            // every type of `Node` but `Img`
+            ["node.<Doc>.secret", "node.<Named>.secret"]
+        );
+    }
+
+    #[test]
+    fn scopes_of_every_implementation_are_needed() {
+        let data = build_supergraph_data(SCHEMA);
+        let query = "{ node { scoped } }";
+        for scopes in [vec![], vec!["a"], vec!["c"], vec!["a", "b"]] {
+            assert_eq!(rejected(&data, Some(scopes), query), ["node.scoped"]);
+        }
+        for scopes in [vec!["a", "c"], vec!["b", "c"]] {
+            assert!(rejected(&data, Some(scopes), query).is_empty());
+        }
+        // one type's are enough where only that type is asked for
+        let query = "{ named { scoped } }";
+        assert!(rejected(&data, Some(vec!["b"]), query).is_empty());
+    }
+
+    #[test]
+    fn policies_of_every_implementation_are_needed_and_asked_for() {
+        let data = build_supergraph_data(SCHEMA);
+        let query = "{ node { ruled } }";
+        assert_eq!(data.required_policies(query), ["p", "q"]);
+        for (granted, open) in [(&["p"][..], false), (&["q"], false), (&["p", "q"], true)] {
+            let decision = data.decide_with_policies(None, granted, query);
+            assert_eq!(
+                matches!(decision, AuthorizationDecision::NoChange),
+                open,
+                "{granted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_through_the_interface_needs_what_the_object_type_does() {
+        let data = build_supergraph_data(TYPE_RULES_SCHEMA);
+        for scopes in [None, Some(vec!["post"]), Some(vec!["draft"])] {
+            let query = "{ entry { title } }";
+            assert_eq!(rejected(&data, scopes.clone(), query), ["entry.title"]);
+            let query = "{ entries { title } }";
+            assert_eq!(rejected(&data, scopes.clone(), query), ["entries.title"]);
+            // `id` is non-null, so its parent goes
+            let query = "{ entry { id } }";
+            assert_eq!(rejected(&data, scopes, query), ["entry", "entry.id"]);
+        }
+        let both = Some(vec!["post", "draft"]);
+        assert!(rejected(&data, both, "{ entry { id title } }").is_empty());
+    }
+
+    /// The rule is on the interface's fields and not on the interface: a client that may read
+    /// one of the types gets it, and `__typename` stays open like on a union
+    #[test]
+    fn a_type_rule_leaves_the_other_types_and_typename_open() {
+        let data = build_supergraph_data(TYPE_RULES_SCHEMA);
+        let query = "{ strict { __typename ... on Post { body } ... on Draft { notes } } }";
+        let post = Some(vec!["post"]);
+        assert_eq!(rejected(&data, post, query), ["strict.<Draft>.notes"]);
+        assert!(rejected(
+            &data,
+            None,
+            "{ entry { __typename ... on Page { title } } }"
+        )
+        .is_empty());
+    }
+
+    /// Nothing is added where the interface requires it already, on the field or on the type
+    #[test]
+    fn composed_rules_stay_as_they_are() {
+        let data = build_supergraph_data(
+            r#"
+            type Query { a: A b: B }
+
+            interface A {
+              x: String @requiresScopes(scopes: [["a", "c"], ["b", "c"]])
+              y: String @authenticated
+              z: String @policy(policies: [["p", "q"]])
+            }
+            type A1 implements A {
+              x: String @requiresScopes(scopes: [["a"], ["b"]])
+              y: String @authenticated
+              z: String @policy(policies: [["p"]])
+            }
+            type A2 implements A {
+              x: String @requiresScopes(scopes: [["c"]])
+              y: String
+              z: String @policy(policies: [["q"]])
+            }
+
+            interface B @requiresScopes(scopes: [["a", "b"]]) { x: String y: String }
+            type B1 implements B @requiresScopes(scopes: [["a"]]) { x: String y: String }
+            type B2 implements B @requiresScopes(scopes: [["b"]]) { x: String y: String @authenticated }
+            "#,
+        );
+        let rules = &data.auth_metadata.field_rules;
+        assert!(!rules.contains_key("B"));
+        let rule = |field: &str| &rules["A"][field];
+        assert_eq!(rules["A"].len(), 3);
+        assert_eq!(
+            (rule("x").scopes.len(), rule("x").scopes[0].0.len()),
+            (1, 2)
+        );
+        assert!(rule("x").policies.is_empty());
+        assert!(rule("y").authenticated && rule("y").scopes.is_empty());
+        assert!(!rule("z").authenticated && rule("z").policies.len() == 1);
+    }
+
+    /// Written out as one list of groups, 200 choices of two would be 2^200 of them
+    #[test]
+    fn many_implementations_with_a_choice_of_scopes() {
+        let mut sdl = "type Query { node: Node }\ninterface Node { x: String }\n".to_string();
+        for i in 0..200 {
+            sdl += &format!(
+                "type T{i} implements Node {{ x: String @requiresScopes(scopes: [[\"a{i}\"], [\"b{i}\"]]) }}\n"
+            );
+        }
+        let data = build_supergraph_data(&sdl);
+        let names: Vec<String> = (0..200)
+            .map(|i| format!("{}{i}", if i % 2 == 0 { "a" } else { "b" }))
+            .collect();
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        let query = "{ node { x } }";
+        assert_eq!(rejected(&data, Some(all[1..].to_vec()), query), ["node.x"]);
+        assert!(rejected(&data, Some(all), query).is_empty());
+    }
+
+    /// An `@inaccessible` object isn't in the public schema, only `@join__implements` names it.
+    /// Composition counts it too.
+    #[test]
+    fn an_implementation_the_public_schema_leaves_out_counts() {
+        let data = build_supergraph_data(
+            r#"
+            directive @inaccessible on OBJECT
+            directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT
+            enum join__Graph { A }
+            type Query { node: Node }
+            interface Node { x: String }
+            type Open implements Node @join__implements(graph: A, interface: "Node") { x: String }
+            type Hidden implements Node @join__implements(graph: A, interface: "Node") @inaccessible {
+              x: String @authenticated
+            }
+            "#,
+        );
+        assert!(!data.schema_metadata.is_object_type("Hidden"));
+        assert_eq!(rejected(&data, None, "{ node { x } }"), ["node.x"]);
+    }
+
+    /// The other way around isn't covered: a rule only the interface has doesn't apply to
+    /// `... on Object`
+    #[test]
+    fn a_rule_only_the_interface_has_stays_off_its_implementations() {
+        let data = build_supergraph_data(
+            r#"
+            type Query { node: Node }
+            interface Node { x: String @authenticated }
+            type Doc implements Node { x: String }
+            "#,
+        );
+        assert_eq!(rejected(&data, None, "{ node { x } }"), ["node.x"]);
+        assert!(rejected(&data, None, "{ node { ... on Doc { x } } }").is_empty());
+    }
+}

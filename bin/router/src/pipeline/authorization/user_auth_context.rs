@@ -110,6 +110,12 @@ impl AuthorizationMetadata {
                 &mut policies,
             )?;
         }
+        Self::inherit_implementation_rules(
+            supergraph,
+            schema_metadata,
+            &type_rules,
+            &mut field_rules,
+        );
 
         // Compute which types have any auth rules in their subtree
         let type_has_any_auth = Self::compute_type_auth_metadata(
@@ -216,6 +222,69 @@ impl AuthorizationMetadata {
         false
     }
 
+    /// Makes an interface's fields require what the objects behind them do: the object field's
+    /// rule and the object type's. `{ node { secret } }` reads `Doc.secret` as much as
+    /// `... on Doc { secret }` does, but only `Node.secret`'s rule is checked for it.
+    ///
+    /// Composition copies these to the interface itself since `@theguild/federation-composition`
+    /// 0.21.0 and Apollo's fix for GHSA-mx7m-j9xf-62hw. This is for the supergraphs that don't
+    /// have them, others stay as they are. Like there, only objects pass their rules on, not
+    /// interfaces that implement the interface.
+    ///
+    /// Composition puts an object type's rule on the interface type, here it's on the
+    /// interface's fields. They hold the data, and a client allowed to read just one of the
+    /// types can still ask for that one with a fragment.
+    fn inherit_implementation_rules(
+        supergraph: &SupergraphState,
+        schema_metadata: &SchemaMetadata,
+        type_rules: &TypeRulesMap,
+        field_rules: &mut TypeFieldRulesMap,
+    ) {
+        if type_rules.is_empty() && field_rules.is_empty() {
+            return;
+        }
+        for interface in supergraph.definitions.values() {
+            if interface.kind != Kind::Interface {
+                continue;
+            }
+            // `@join__implements` has the types the public schema leaves out, a supergraph
+            // written by hand may only have `implements`
+            let joined = supergraph.all_possible_types(interface.name);
+            let written = schema_metadata.possible_types.of(interface.name);
+            let mut objects: Vec<&str> = (joined.into_iter().flatten().copied())
+                .chain(written)
+                .filter(|name| type_rules.contains_key(*name) || field_rules.contains_key(*name))
+                .filter(|name| {
+                    let definition = supergraph.definitions.get(name);
+                    definition.is_some_and(|definition| definition.kind == Kind::Object)
+                })
+                .collect();
+            objects.sort_unstable();
+            objects.dedup();
+            if objects.is_empty() {
+                continue;
+            }
+            let interface_rule = type_rules.get(interface.name);
+            for field_name in interface.fields.keys() {
+                let rule_of = |type_name| field_rules.get(type_name)?.get(*field_name);
+                let mut rule = rule_of(interface.name).cloned().unwrap_or_default();
+                let mut added = false;
+                for object in &objects {
+                    let object_rules = [type_rules.get(*object), rule_of(object)];
+                    for object_rule in object_rules.into_iter().flatten() {
+                        added |= rule.require(object_rule, interface_rule);
+                    }
+                }
+                if added {
+                    field_rules
+                        .entry(interface.name.to_string())
+                        .or_default()
+                        .insert(field_name.to_string(), rule);
+                }
+            }
+        }
+    }
+
     /// Processes a type definition, extracting authorization rules for the type and its fields.
     fn process_type_definition(
         type_def: &SupergraphDefinition,
@@ -297,8 +366,8 @@ impl AuthorizationMetadata {
         let rule = AuthorizationRule {
             // `@requiresScopes` implies `@authenticated`, `@policy` does not.
             authenticated: !authenticated_directives.is_empty() || scopes.is_some(),
-            scopes,
-            policies,
+            scopes: scopes.into_iter().collect(),
+            policies: policies.into_iter().collect(),
         };
 
         Ok((!rule.is_empty()).then_some(rule))
