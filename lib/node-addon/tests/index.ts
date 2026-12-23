@@ -515,3 +515,28 @@ it("should write abstract types, enums and nulls like the router", async (t) => 
     '{"data":{"pets":null,"favorite":null},"errors":[]}',
   );
 });
+
+it("should tell which overrides a plan depends on", async (t) => {
+  const planner = new QueryPlanner(`
+    enum join__Graph { A @join__graph(name: "a", url: "http://a") B @join__graph(name: "b", url: "http://b") }
+    type Query @join__type(graph: A) @join__type(graph: B) {
+      plain: Int @join__field(graph: A)
+      price: Int @join__field(graph: A, overrideLabel: "x") @join__field(graph: B, override: "a", overrideLabel: "x")
+      cost: Int @join__field(graph: A, overrideLabel: "percent(20)") @join__field(graph: B, override: "a", overrideLabel: "percent(20)")
+      product: Product @join__field(graph: A)
+    }
+    type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+      id: ID!
+      name: String @join__field(graph: A, overrideLabel: "y") @join__field(graph: B, override: "a", overrideLabel: "y")
+    }
+  `);
+  const overridesOf = (query: string, labels: string[] = []) =>
+    planner.plan(query, undefined, new Set(labels), 50).overrides;
+
+  t.assert.equal(overridesOf("{ plain }", ["x"]), undefined);
+  t.assert.equal(overridesOf("{ product { id } }"), undefined);
+  for (const labels of [[], ["x"], ["y"]]) {
+    t.assert.deepEqual(overridesOf("{ price }", labels), { labels: ["x"], percentages: [] });
+    t.assert.deepEqual(overridesOf("{ cost product { name } }", labels), { labels: ["y"], percentages: [20] });
+  }
+});

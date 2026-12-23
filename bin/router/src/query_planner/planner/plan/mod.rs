@@ -1833,7 +1833,7 @@ impl<'s, 'o> Planner<'s, 'o> {
 }
 
 /// Every field name in `sel`, at any depth
-fn key_sel_names(sel: &KeySel, out: &mut Vec<u32>) {
+pub(super) fn key_sel_names(sel: &KeySel, out: &mut Vec<u32>) {
     for (n, sub) in sel.fields.iter().chain(&sel.on) {
         out.push(*n);
         key_sel_names(sub, out);

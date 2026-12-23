@@ -90,6 +90,8 @@ pub struct FieldDef {
     pub own_start: u32,
     pub own_len: u32,
     pub flags: u8,
+    /// who owns it depends on progressive override labels, see `field_labels`
+    labelled: bool,
     /// bit `i` set: level `i` of the type is non-null, 0 the outermost (the field
     /// itself), the list depth the innermost (the items)
     pub non_null: u16,
@@ -153,8 +155,37 @@ pub struct Schema<'a> {
     field_apart: Vec<u64>,
     /// every progressive override label the supergraph has, sorted
     pub override_labels: Vec<&'a str>,
+    /// labelled field -> its labels (bit `i`: label `i` of `override_labels`)
+    field_labels: FxMap<u32, u64>,
+    /// labelled fields with `@fromContext` arguments in some subgraph, also when it doesn't own
+    /// them with these labels, see `ask_reader_labels`
+    labelled_readers: Vec<u32>,
+    /// labelled fields and their `@requires` as written, same
+    labelled_requires: Vec<(u32, &'a str)>,
     /// `query_planner.experimental_abstract_type_folding`, see `print`'s `fold`
     pub fold: bool,
+}
+
+thread_local! {
+    /// The labels asked about so far, `None` when nobody records them, see `asked_labels`
+    static ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `plan`, and tells which labels (as bits, see `Schema::override_labels`) it asked about:
+/// those of every field it looked up the owners of, and what `Schema::ask_reader_labels` finds.
+/// Nothing else in a schema depends on labels, so with the same ones of these on, `plan` gives
+/// the same.
+pub fn asked_labels<R>(plan: impl FnOnce() -> R) -> (R, u64) {
+    /// Puts back what was there, also when `plan` panics
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASKED.set(self.0);
+        }
+    }
+    let _restore = Restore(ASKED.replace(Some(0)));
+    let planned = plan();
+    (planned, ASKED.get().unwrap_or_default())
 }
 
 impl<'a> Schema<'a> {
@@ -163,7 +194,48 @@ impl<'a> Schema<'a> {
     }
     pub fn owners(&self, f: u32) -> &[SubgraphId] {
         let fd = &self.fields[f as usize];
+        if fd.labelled {
+            self.ask_labels(f);
+        }
         &self.owners[fd.own_start as usize..(fd.own_start + fd.own_len) as usize]
+    }
+    /// Someone asks who owns `f`, a field with labels, see `asked_labels`
+    #[cold]
+    #[inline(never)]
+    fn ask_labels(&self, f: u32) {
+        ASKED.with(|asked| {
+            if let Some(labels) = asked.get() {
+                let own = self.field_labels.get(&f).copied().unwrap_or_default();
+                asked.set(Some(labels | own));
+            }
+        });
+    }
+    /// Fields with `@fromContext` arguments are found by their name in the operation, or in a
+    /// `@requires` of a field it names (see `plan::context`), with no look at who owns them.
+    /// This asks about the labels that decide if they have any.
+    #[cold]
+    pub fn ask_reader_labels(&self, op: &super::op::Op) {
+        if self.labelled_readers.is_empty() || ASKED.get().is_none() {
+            return;
+        }
+        let name = |f: u32| self.fields[f as usize].name;
+        let in_op = |f: u32| op.fields.iter().any(|x| x.name == name(f));
+        let mut required: Vec<u32> = Vec::new();
+        for (&(f, _), sel) in &self.requires {
+            if in_op(f) {
+                super::plan::key_sel_names(sel, &mut required);
+            }
+        }
+        // the ones of a label that's off aren't in `requires`
+        for &(_, set) in self.labelled_requires.iter().filter(|r| in_op(r.0)) {
+            let words = set.split(|c: char| c != '_' && !c.is_ascii_alphanumeric());
+            required.extend(words.filter_map(|word| self.names.get(word)));
+        }
+        for &f in &self.labelled_readers {
+            if in_op(f) || required.contains(&name(f)) {
+                self.ask_labels(f);
+            }
+        }
     }
     pub fn owns(&self, f: u32, sg: SubgraphId) -> bool {
         self.owners(f).contains(&sg)
@@ -410,6 +482,8 @@ struct Pending<'a> {
     ctx_args: Vec<(u32, SubgraphId, &'a str)>,
     /// progressive override labels that are on; all others are off
     labels: Vec<&'a str>,
+    /// (field, a label it has)
+    field_labels: Vec<(u32, &'a str)>,
 }
 
 pub fn load(src: &str) -> Result<Schema<'_>, String> {
@@ -448,6 +522,9 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         added: std::sync::OnceLock::new(),
         field_apart: Vec::new(),
         override_labels: Vec::new(),
+        field_labels: FxMap::default(),
+        labelled_readers: Vec::new(),
+        labelled_requires: Vec::new(),
         fold: false,
     };
     s.typename = s.names.intern("__typename");
@@ -495,6 +572,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         provides: Vec::new(),
         ctx_args: Vec::new(),
         labels,
+        field_labels: Vec::new(),
     };
     let (mut qname, mut mname, mut sname) = ("Query", "Mutation", "Subscription");
     let mut lx = Lex::new(src);
@@ -641,7 +719,6 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     mark_same(&mut s);
     mark_typed_apart(&mut s);
 
-    s.override_labels.sort_unstable();
     s.names_like_ours = s
         .names
         .names
@@ -984,6 +1061,7 @@ fn parse_fields<'a>(
         let own_start = s.owners.len() as u32;
         let mut flags = if list { F_LIST } else { 0 } | depth << LIST_SHIFT;
         let mut any_join = false;
+        let mut labelled = false;
         for d in dirs.iter().filter(|d| d.name == "join__field") {
             // a bare `@join__field`: no subgraph that has the type resolves
             // it, it comes from an interface object
@@ -994,6 +1072,13 @@ fn parse_fields<'a>(
             // with a label: the overriding subgraph (the one with `override:`)
             // owns it when the label is on, the overridden one when it's off
             if let Some(l) = d.args.label {
+                labelled = true;
+                p.field_labels.push((fid, l));
+                s.labelled_requires
+                    .extend(d.args.requires.map(|set| (fid, set)));
+                if d.args.ctx_args.is_some() {
+                    s.labelled_readers.push(fid);
+                }
                 if !s.override_labels.contains(&l) {
                     s.override_labels.push(l);
                 }
@@ -1046,6 +1131,7 @@ fn parse_fields<'a>(
             own_start,
             own_len,
             flags,
+            labelled,
             non_null,
         });
         p.rets.push((fid, ret));
@@ -1061,6 +1147,13 @@ fn finish<'a>(
     m: &str,
     sub: &str,
 ) -> Result<(), String> {
+    s.override_labels.sort_unstable();
+    for (fid, label) in p.field_labels {
+        // more than 64 labels are refused, see `PlannerSchemas::new`
+        if let Ok(i @ 0..64) = s.override_labels.binary_search(&label) {
+            *s.field_labels.entry(fid).or_default() |= 1 << i;
+        }
+    }
     for (fid, ret) in p.rets {
         s.fields[fid as usize].ret = s
             .type_by_name(ret)

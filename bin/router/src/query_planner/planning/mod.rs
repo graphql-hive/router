@@ -91,6 +91,19 @@ impl<'s> PlannerSchemas<'s> {
         mask
     }
 
+    /// Runs `plan`, a `plan_and_program` of these schemas, and tells which labels the result
+    /// depends on: a request with the same ones of these on gets the same, whatever other
+    /// labels it has.
+    pub fn with_asked_labels<R>(
+        &self,
+        plan: impl FnOnce() -> R,
+    ) -> (R, impl Iterator<Item = &OverrideLabel>) {
+        let (planned, asked) = schema::asked_labels(plan);
+        let labels = self.labels.iter().enumerate();
+        let asked = labels.filter_map(move |(i, l)| (asked & 1 << i != 0).then_some(l));
+        (planned, asked)
+    }
+
     /// The schema with labels `on`, None when it can't load (it loaded with all of them off,
     /// so it shouldn't happen).
     fn schema_for_mask(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'s>>> {
@@ -274,6 +287,7 @@ impl<'s> PlannerSchemas<'s> {
             defer: false,
         };
         self.with_plan(supergraph, &input, max_aliases, |s, p, requests, plan| {
+            s.ask_reader_labels(p.op);
             if !entity_reuse {
                 let mut program =
                     crate::executor::program::build_for(s, p, requests, Default::default())
@@ -412,7 +426,7 @@ impl PlanningInput<'_> {
 #[cfg(test)]
 mod tests {
 
-    use super::{PlannerSchemas, PlanningInput};
+    use super::{OverrideLabel, PlannerSchemas, PlanningInput, SupergraphState};
     use crate::query_planner::planner::doc::Parsed;
 
     fn parse(query: &str) -> Parsed {
@@ -485,6 +499,92 @@ type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             batch["operation"],
             r#"query($__batch_reps_0:[_Any!]!,$s:String = "_entities(representations:$representations)"){_e0:_entities(representations:$__batch_reps_0){...on Item{label(text:$s)}}}"#
         );
+    }
+
+    /// The labels `query`'s plan depends on, for every set of labels on. Checks they're enough,
+    /// with and without entity reuse: two sets with the same ones of them have to get the same
+    /// plan.
+    fn asked_labels(sdl: &str, query: &str) -> Vec<Vec<String>> {
+        let state = SupergraphState::new(&crate::sdl::parse(sdl).unwrap());
+        let planner = PlannerSchemas::new(sdl).unwrap();
+        let bit = |l: &OverrideLabel| 1u64 << planner.labels.iter().position(|x| x == l).unwrap();
+        let plan = |on: u64, reuse: bool| {
+            let (planned, asked) = planner.with_asked_labels(|| {
+                planner.plan_and_program(&parse(query), None, &state, on, &|_| usize::MAX, reuse)
+            });
+            let (plan, _) = planned.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let asked: Vec<_> = asked.collect();
+            let mask = asked.iter().fold(0, |mask, l| mask | bit(l));
+            let names: Vec<String> = asked.iter().map(|l| l.to_string()).collect();
+            (serde_json::to_string(&plan).unwrap(), mask, names)
+        };
+        let sets = 0..1u64 << planner.labels.len();
+        for reuse in [true, false] {
+            let plans: Vec<_> = sets.clone().map(|on| plan(on, reuse)).collect();
+            for (a, (plan, mask, _)) in plans.iter().enumerate() {
+                for (b, (other, other_mask, _)) in plans.iter().enumerate() {
+                    if (a ^ b) as u64 & mask == 0 {
+                        assert_eq!((plan, mask), (other, other_mask), "{query}: {a:b} {b:b}");
+                    }
+                }
+            }
+        }
+        sets.map(|on| plan(on, false).2).collect()
+    }
+
+    #[test]
+    fn plans_tell_which_labels_they_depend_on() {
+        let sdl = |name: &str| {
+            std::fs::read_to_string(format!("fixture/tests/{name}.supergraph.graphql")).unwrap()
+        };
+        let simple = sdl("simple-progressive-overrides");
+        let none: [&str; 0] = [];
+        for labels in asked_labels(&simple, "{ aFeed { id } }") {
+            assert_eq!(labels, none);
+        }
+        // a deferred part is planned with the rest
+        for query in [
+            "{ aFeed { createdAt } }",
+            "{ aFeed { id ... @defer { createdAt } } }",
+        ] {
+            for labels in asked_labels(&simple, query) {
+                assert_eq!(labels, ["75%"], "{query}");
+            }
+        }
+        // what a label turns on can depend on another one: only asked about when it's on
+        let nested = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") C @join__graph(name: "c", url: "") }
+type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) { item: Item @join__field(graph: A) }
+type Item @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: A, overrideLabel: "x") @join__field(graph: B, override: "a", requires: "weight", overrideLabel: "x")
+  weight: Int @join__field(graph: B, external: true) @join__field(graph: A, overrideLabel: "percent(5)") @join__field(graph: C, override: "a", overrideLabel: "percent(5)")
+}"#;
+        let asked = asked_labels(nested, "{ item { price } }");
+        let on = |labels: &[&str]| asked.iter().filter(|a| *a == labels).count();
+        assert_eq!((on(&["x"]), on(&["5%", "x"])), (2, 2), "{asked:?}");
+    }
+
+    // fields with `@fromContext` arguments are looked up by name: `field` changes how `k` is
+    // written, though `b` has no `B` to ask it on
+    #[test]
+    fn plans_tell_the_labels_of_context_readers() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph { A @join__graph(name: "a", url: "") B @join__graph(name: "b", url: "") }
+type Query @join__type(graph: A) @join__type(graph: B) { k: K @join__field(graph: B) }
+union K @join__type(graph: A) @join__type(graph: B) @join__unionMember(graph: A, member: "A") @join__unionMember(graph: A, member: "B") @join__unionMember(graph: B, member: "A") @context(name: "a__k") = A | B
+type A @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! prop: String }
+type B @join__type(graph: A, key: "id") { id: ID! prop: String v: V }
+type V @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  field: Int @join__field(graph: A, contextArguments: [{context: "a__k", name: "a", type: "String", selection: "... on A { prop } ... on B { prop }"}], overrideLabel: "field") @join__field(graph: B, override: "a", overrideLabel: "field")
+}"#;
+        let query = "query($c: Boolean!) { k { ... on A { id } } k @include(if: $c) { ... on B { v { field } } } }";
+        for labels in asked_labels(sdl, query) {
+            assert_eq!(labels, ["field"]);
+        }
     }
 
     // what authorization took out is where its name starts in the text, for the actual cost

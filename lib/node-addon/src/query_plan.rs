@@ -10,7 +10,7 @@ use hive_router::{
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
-        federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
+        federation_spec::join_field::{OverrideLabel, PERCENTAGE_SCALE_FACTOR},
         planner::{
             doc::{ParseError, Parsed},
             plan_nodes::planning::{
@@ -116,9 +116,9 @@ pub fn query_plan(
     }
     // one plan and one response, like a router without `@defer`: the deferred fields are
     // planned and written with the rest
-    let (plan, program) = planner
-        .planner_schemas()
-        .plan_and_program(
+    let schemas = planner.planner_schemas();
+    let (planned, asked) = schemas.with_asked_labels(|| {
+        schemas.plan_and_program(
             &parsed,
             operation_name,
             planner.supergraph(),
@@ -126,8 +126,10 @@ pub fn query_plan(
             &|sg| planner.alias_limit(sg).unwrap_or(usize::MAX),
             planner.entity_reuse,
         )
-        .map_err(QueryPlanError::Plan)?;
-    let schema = planner.planner_schemas().schema();
+    });
+    let (plan, program) = planned.map_err(QueryPlanError::Plan)?;
+    let overrides = JsOverrides::new(asked);
+    let schema = schemas.schema();
     let context_groups = program
         .requests
         .iter()
@@ -143,6 +145,7 @@ pub fn query_plan(
         .collect();
     Ok(JsQueryPlan {
         plan,
+        overrides,
         context_groups,
         computed_variables: computed_variables(&program),
         projection: JsProjection {
@@ -161,10 +164,42 @@ pub fn query_plan(
 /// both read off the router's program for the same plan.
 pub struct JsQueryPlan {
     plan: QueryPlan,
+    overrides: JsOverrides,
     /// Per fetch id - 1: the most context groups one request of it carries, `None` for no limit
     context_groups: Vec<Option<u32>>,
     computed_variables: BTreeMap<String, JsComputedVariable>,
     projection: JsProjection,
+}
+
+/// The progressive overrides the planner asked about. Only these decide which plan a request gets.
+#[derive(Default, Serialize)]
+struct JsOverrides {
+    labels: Vec<String>,
+    percentages: Vec<f64>,
+}
+
+impl JsOverrides {
+    fn new<'a>(asked: impl Iterator<Item = &'a OverrideLabel>) -> Self {
+        let mut overrides = Self::default();
+        for label in asked {
+            match label {
+                OverrideLabel::Custom(label) => overrides.labels.push(label.clone()),
+                OverrideLabel::Percentage(percentage) => overrides
+                    .percentages
+                    .push(*percentage as f64 / PERCENTAGE_SCALE_FACTOR as f64),
+            }
+        }
+        overrides.labels.sort_unstable();
+        overrides.percentages.sort_unstable_by(f64::total_cmp);
+        // one label can be written in several ways, `percent(5)` and `percent(5.0)`
+        overrides.labels.dedup();
+        overrides.percentages.dedup();
+        overrides
+    }
+
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.percentages.is_empty()
+    }
 }
 
 impl Serialize for JsQueryPlan {
@@ -178,6 +213,8 @@ impl Serialize for JsQueryPlan {
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             computed_variables: &'a BTreeMap<String, JsComputedVariable>,
             projection: &'a JsProjection,
+            #[serde(skip_serializing_if = "JsOverrides::is_empty")]
+            overrides: &'a JsOverrides,
         }
         Plan {
             kind: self.plan.kind,
@@ -187,6 +224,7 @@ impl Serialize for JsQueryPlan {
                 .map(|node| JsPlanNode(node, &self.context_groups)),
             computed_variables: &self.computed_variables,
             projection: &self.projection,
+            overrides: &self.overrides,
         }
         .serialize(serializer)
     }
