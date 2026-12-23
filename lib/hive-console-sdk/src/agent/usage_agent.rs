@@ -1759,6 +1759,19 @@ mod js_parity_tests {
                 "String",
             ],
         );
+
+        let empty_input = collect(NESTED, "query { random(a: { b: {} }) }", false, None).await;
+        assert_coordinates(
+            empty_input,
+            &[
+                "Query.random",
+                "Query.random.a",
+                "Query.random.a!",
+                "A.b",
+                "A.b!",
+                "B",
+            ],
+        );
     }
 
     #[tokio::test]
@@ -1888,6 +1901,25 @@ mod js_parity_tests {
                 "C.d",
                 "C.d!",
                 "String",
+            ],
+        );
+
+        let empty_input = collect(
+            NESTED,
+            "query Random($a: A) { random(a: $a) }",
+            true,
+            Some(json!({ "a": { "b": {} } })),
+        )
+        .await;
+        assert_coordinates(
+            empty_input,
+            &[
+                "Query.random",
+                "Query.random.a",
+                "Query.random.a!",
+                "A.b",
+                "A.b!",
+                "B",
             ],
         );
     }
