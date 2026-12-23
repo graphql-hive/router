@@ -441,3 +441,104 @@ fn fragment_spread() -> Result<(), Box<dyn Error>> {
 
     Ok(())
 }
+
+/// A fragment is written once for the two places it's used, but nothing in it is this subgraph's:
+/// its only field is behind another fragment. `fragment F1 on Cat {}` isn't valid GraphQL
+#[test]
+fn a_shared_fragment_with_nothing_left_in_it_is_left_out() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        query { book { animals { ...F1 ...F2 } animals { ...F1 } } }
+        fragment F0 on Cat { id }
+        fragment F1 on Cat { ...F0 }
+        fragment F2 on Dog { id }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/provides-typename-interface.supergraph.graphql",
+        document,
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { book { animals { __typename } __typename id } }
+
+    [1] c   after [0]
+      merge
+        book
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { ..._u22 animals { __typename ... on Dog { id } } }
+        fragment _u22 on Book { animals { __typename ... on Cat { id } } }
+    ");
+
+    Ok(())
+}
+
+/// Every wrapper around it is left out too, and what's next to it stays
+#[test]
+fn nested_fragments_with_nothing_left_in_them_are_left_out() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        query($a: Boolean!) {
+          book { animals { ...F1 ...F3 } animals { ...F1 ...F2 @include(if: $a) ...F3 } }
+        }
+        fragment F0 on Cat { id }
+        fragment F1 on Cat { ... on Cat { ...F0 } ... @include(if: $a) { ...F0 } }
+        fragment F2 on Animal { ...F1 }
+        fragment F3 on Cat { __typename ...F0 }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/provides-typename-interface.supergraph.graphql",
+        document,
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { book { animals { ...F3 __typename } __typename id } }
+        fragment F3 on Cat { __typename }
+
+    [1] c   after [0]
+      merge
+        book
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book {
+          ..._u31
+          ..._u39
+          animals {
+            __typename
+            ... on Cat { ... on Cat @include(if: $a) { ... on Cat @include(if: $a) { ..._u35 } } }
+          }
+        }
+        fragment _u31 on Book { animals { __typename ... on Cat { ..._u35 } } }
+        fragment _u39 on Book {
+          animals { __typename ... on Cat { ... on Cat @include(if: $a) { ..._u35 } } }
+        }
+        fragment _u35 on Cat { id }
+      vars
+        $a
+    ");
+
+    Ok(())
+}

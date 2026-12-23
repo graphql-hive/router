@@ -2002,7 +2002,7 @@ impl<K: Copy + Eq + std::hash::Hash> SmallSet<K> {
     }
 }
 
-type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
+pub(super) type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 fn map_for<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())

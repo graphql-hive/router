@@ -1,7 +1,7 @@
 // Turns a plan into requests (merged per subgraph + wave) and operation text.
 
 use super::lex::{push_min, FxMap, Lex, Tk};
-use super::plan::{cond_dir_ranges, Plan, SelectionKind};
+use super::plan::{cond_dir_ranges, FxSet, Plan, SelectionKind};
 use super::schema::{KeySel, Kind, SubgraphId, TypeId, NONE};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -910,6 +910,8 @@ struct Printer<'a, 'p> {
     defs: Vec<(u32, TypeId, String)>,
     /// root -> its place in `defs`
     defined: FxMap<u32, u32>,
+    /// nodes with nothing left in them, see `prints_nothing`
+    blank: FxSet<u32>,
     /// subgraph of the request (for @fromContext arguments)
     sg: SubgraphId,
     /// fetches whose @fromContext variable names go into what's printed
@@ -970,6 +972,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             uses: FxMap::default(),
             defs: Vec::new(),
             defined: FxMap::default(),
+            blank: FxSet::default(),
             sg: 0,
             ctx: Vec::new(),
             keys: Vec::new(),
@@ -981,9 +984,13 @@ impl<'a, 'p> Printer<'a, 'p> {
 
     /// The place in `defs` of piece `root`, added when it's new. Two pieces can get one
     /// name (two `@provides` variants of a fragment): the later one gets `_2`, `_3`…
-    fn define(&mut self, root: u32, ty: TypeId, kind: SelectionKind) -> usize {
+    /// `None` when nothing is left in it: `fragment F on T {}` isn't valid
+    fn define(&mut self, root: u32, ty: TypeId, kind: SelectionKind) -> Option<usize> {
         if let Some(&at) = self.defined.get(&root) {
-            return at as usize;
+            return Some(at as usize);
+        }
+        if self.prints_nothing(root) {
+            return None;
         }
         let base = piece_name(self.p, kind);
         let mut name = base.clone();
@@ -994,7 +1001,7 @@ impl<'a, 'p> Printer<'a, 'p> {
         }
         self.defined.insert(root, self.defs.len() as u32);
         self.defs.push((root, ty, name));
-        self.defs.len() - 1
+        Some(self.defs.len() - 1)
     }
 
     fn count(&mut self, n: u32) {
@@ -1300,6 +1307,26 @@ impl<'a, 'p> Printer<'a, 'p> {
         })
     }
 
+    /// Is nothing left of the piece or type condition at `n`: no children, or only ones nothing
+    /// is left of
+    fn prints_nothing(&mut self, n: u32) -> bool {
+        let p = self.p;
+        if self.blank.contains(&n) {
+            return true;
+        }
+        let blank = p.children(n).all(|c| match p.nodes[c as usize].kind {
+            SelectionKind::Field(_)
+            | SelectionKind::Typed(..)
+            | SelectionKind::Added(_)
+            | SelectionKind::Req(_) => false,
+            kind => self.prints_nothing(shared_piece(p, kind).map_or(c, |piece| piece.0)),
+        });
+        if blank {
+            self.blank.insert(n);
+        }
+        blank
+    }
+
     fn sep(&mut self, first: &mut bool) {
         if !*first {
             self.out.push(' ');
@@ -1327,7 +1354,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                 }
                 let named = self.uses.get(&root).copied().unwrap_or(0) > 1;
                 if named {
-                    let at = self.define(root, fty, name);
+                    let Some(at) = self.define(root, fty, name) else {
+                        continue; // only fragments with nothing in them
+                    };
                     self.sep(first);
                     let start = self.out.len();
                     self.out.push_str("...");
