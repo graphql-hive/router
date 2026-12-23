@@ -287,6 +287,9 @@ impl<'a> Collector<'a> {
     }
 
     fn object_fields(&mut self, input_type: &'a TypeDef<'a>, fields: &'a [(&'a str, Value<'a>)]) {
+        if fields.is_empty() {
+            self.coordinates.insert(input_type.name.to_string());
+        }
         for (name, value) in fields {
             let Some(field) = input_type.inputs.iter().find(|f| f.name == *name) else {
                 continue;
@@ -439,6 +442,9 @@ impl<'a> Collector<'a> {
         let Some(entries) = value.as_object() else {
             return;
         };
+        if entries.is_empty() {
+            self.coordinates.insert(input.name.to_string());
+        }
         for (key, field_value) in entries.iter() {
             let Some(field) = input.inputs.iter().find(|field| field.name == key) else {
                 continue;

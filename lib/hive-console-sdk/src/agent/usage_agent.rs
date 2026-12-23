@@ -1754,6 +1754,39 @@ mod js_parity_tests {
                 "String",
             ],
         );
+
+        let empty_input = collect(NESTED, "query { random(a: { b: {} }) }", false, None).await;
+        assert_coordinates(
+            empty_input,
+            &[
+                "Query.random",
+                "Query.random.a",
+                "Query.random.a!",
+                "A.b",
+                "A.b!",
+                "B",
+            ],
+        );
+
+        // a variable's default and an item of a list too
+        let default = collect(
+            NESTED,
+            "query ($a: A = { b: {} }) { random(a: $a) }",
+            true,
+            None,
+        )
+        .await;
+        assert!(default.iter().any(|c| c == "B"), "{default:?}");
+        let in_list = collect(
+            PROJECTS,
+            "{ projects(and: [{}, { pagination: {} }]) { id } }",
+            false,
+            None,
+        )
+        .await;
+        for name in ["FilterInput", "PaginationInput"] {
+            assert!(in_list.iter().any(|c| c == name), "{in_list:?}");
+        }
     }
 
     #[tokio::test]
@@ -1883,6 +1916,25 @@ mod js_parity_tests {
                 "C.d",
                 "C.d!",
                 "String",
+            ],
+        );
+
+        let empty_input = collect(
+            NESTED,
+            "query Random($a: A) { random(a: $a) }",
+            true,
+            Some(json!({ "a": { "b": {} } })),
+        )
+        .await;
+        assert_coordinates(
+            empty_input,
+            &[
+                "Query.random",
+                "Query.random.a",
+                "Query.random.a!",
+                "A.b",
+                "A.b!",
+                "B",
             ],
         );
     }
