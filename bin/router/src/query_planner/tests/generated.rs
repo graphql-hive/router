@@ -94,7 +94,7 @@ pub(super) fn plan(planner: &Planner, operation: &str) -> Result<String, String>
     let plan = planner
         .plan_from_normalized_operation(
             normalized.executable_operation(),
-            PlannerOverrideContext::default(),
+            &PlannerOverrideContext::default(),
             &CancellationToken::new(),
         )
         .map_err(|err| format!("planning: {err}"))?;

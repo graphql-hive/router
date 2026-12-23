@@ -3,6 +3,20 @@ export interface QueryPlan {
   node?: PlanNode;
   /** How the router shapes the operation's response out of the data the fetches brought. */
   projection: ResponseProjection;
+  /** The progressive overrides that decide which plan a request gets, missing when it's always this one. */
+  overrides?: PlanOverrides;
+}
+
+/**
+ * The progressive overrides the planner had to know about for a plan. A request gets the same plan
+ * when the same ones of these are on for it, whatever other labels it has. With another one on or off
+ * the plan can be different, and can depend on other overrides too.
+ */
+export interface PlanOverrides {
+  /** Labels, each is on when it's one of the `activeLabels`. */
+  labels: string[];
+  /** Percentages, each is on when the `percentageValue` is below it. */
+  percentages: number[];
 }
 
 /**

@@ -22,7 +22,7 @@ use hive_router::{
             operation::PlanningFetchOperation,
             requires::RequiresSelectionSet,
         },
-        graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
+        graph::{OverrideLabel, PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
         planner::{
             plan_nodes::planning::{
                 CustomScalarPaths, DeferDependency, EntityBatchAlias, EntityReuse, FetchContext,
@@ -97,14 +97,14 @@ pub fn query_plan(
     // planned and projected with the rest
     ignore_defers(&mut normalized_operation.operation);
 
-    let request_override_context = PlannerOverrideContext::new(
+    let override_context = PlannerOverrideContext::recording(
         active_labels,
         (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
     );
 
     let plan = planner.plan_from_normalized_operation(
         &normalized_operation.operation,
-        request_override_context,
+        &override_context,
         cancellation_token,
     )?;
 
@@ -112,8 +112,21 @@ pub fn query_plan(
     let (root_type, projection) =
         ProjectionPlan::from_operation(&normalized_operation.operation, metadata);
 
+    let mut overrides = JsOverrides::default();
+    for label in override_context.into_asked() {
+        match label {
+            OverrideLabel::Custom(label) => overrides.labels.push(label),
+            OverrideLabel::Percentage(percentage) => overrides
+                .percentages
+                .push(percentage as f64 / PERCENTAGE_SCALE_FACTOR as f64),
+        }
+    }
+    overrides.labels.sort_unstable();
+    overrides.percentages.sort_unstable_by(f64::total_cmp);
+
     Ok(JsQueryPlan {
         plan,
+        overrides,
         root_type: root_type.to_string(),
         projection,
     })
@@ -128,8 +141,22 @@ pub fn query_plan(
 /// `projection` the router shapes the operation's response with.
 pub struct JsQueryPlan {
     plan: QueryPlan,
+    overrides: JsOverrides,
     root_type: String,
     projection: ProjectionPlan,
+}
+
+/// The progressive overrides the planner asked about. Only these decide which plan a request gets.
+#[derive(Default, Serialize)]
+struct JsOverrides {
+    labels: Vec<String>,
+    percentages: Vec<f64>,
+}
+
+impl JsOverrides {
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.percentages.is_empty()
+    }
 }
 
 impl Serialize for JsQueryPlan {
@@ -140,6 +167,8 @@ impl Serialize for JsQueryPlan {
             #[serde(skip_serializing_if = "Option::is_none")]
             node: Option<JsPlanNode<'a>>,
             projection: JsProjection<'a>,
+            #[serde(skip_serializing_if = "JsOverrides::is_empty")]
+            overrides: &'a JsOverrides,
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -154,6 +183,7 @@ impl Serialize for JsQueryPlan {
                 root_type: &self.root_type,
                 fields: JsProjectionFields(&self.projection, self.projection.root_fields()),
             },
+            overrides: &self.overrides,
         }
         .serialize(serializer)
     }

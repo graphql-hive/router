@@ -162,7 +162,7 @@ impl Planner {
     pub fn plan_from_normalized_operation(
         &self,
         normalized_operation: &OperationDefinition,
-        override_context: PlannerOverrideContext,
+        override_context: &PlannerOverrideContext,
         cancellation_token: &CancellationToken,
     ) -> Result<QueryPlan<Planning>, PlannerError> {
         // A field asked on a keyless interface can leave a subgraph only through the objects
@@ -172,7 +172,7 @@ impl Planner {
         let mut split = None;
         loop {
             let operation = split.as_ref().unwrap_or(normalized_operation);
-            let result = self.plan(operation, &override_context, cancellation_token);
+            let result = self.plan(operation, override_context, cancellation_token);
             let next = match &result {
                 Err(PlannerError::PathLocatorError(WalkOperationError::NoPathsFound(
                     Unreachable::Field {
