@@ -71,14 +71,6 @@ impl<T: Copy + Eq + std::hash::Hash> Lists<T> {
     }
 }
 
-/// A response key at an object: the requests that write it with the conditions they do it under,
-/// and those that have something below it. Ids of `Walk::writes` and `Walk::writers`.
-struct Slot {
-    key: u32,
-    writes: u32,
-    below: u32,
-}
-
 /// Lists of conditions, by id
 struct Chains<'o>(Lists<Guard<'o>>);
 
@@ -215,15 +207,22 @@ struct Walk<'w, 's, 'o> {
     s: &'w Schema<'s>,
     p: &'w Plan<'s, 'o>,
     program: &'w ExecutionProgram,
-    /// per fetch, the steps of its path
-    paths: Vec<Vec<(u32, u8, TypeId)>>,
+    /// the steps of every fetch's path, and per fetch where its own end
+    paths: Vec<(u32, u8, TypeId)>,
+    path_ends: Vec<u32>,
     writers: Lists<Writer>,
     writes: Lists<Write>,
     /// (layout, type of the position, id of `writers`) walked already
     seen: FxHashSet<(u32, TypeId, u32)>,
     chains: Chains<'o>,
-    /// what's found at the current object
+    /// what's found at the current object, after what was at those it's in
     found: Vec<Found>,
+    /// per item of `found`, for the first with its key: the ids in `writes` and `writers` of what
+    /// has the key, `NONE` until asked for
+    lists: Vec<(u32, u32)>,
+    /// for making those lists
+    write_buf: Vec<Write>,
+    writer_buf: Vec<Writer>,
     /// the type conditions looked at for the current object
     tests: Vec<Test>,
     /// fragments gone into at the current object: request, fragment, conditions
@@ -255,18 +254,25 @@ pub(super) fn wait_for_writers(
             writers.push((request as u32, fetch));
         }
     }
+    let (mut paths, mut path_ends) = (Vec::new(), Vec::new());
+    for f in &p.fetches {
+        p.paths.add_segments(f.path, &mut paths);
+        path_ends.push(paths.len() as u32);
+    }
     let mut walk = Walk {
         s,
         p,
         program,
-        paths: (p.fetches.iter())
-            .map(|f| p.paths.segments(f.path))
-            .collect(),
+        paths,
+        path_ends,
         writers: Lists::new(),
         writes: Lists::new(),
         seen: FxHashSet::default(),
         chains: Chains::new(),
         found: Vec::new(),
+        lists: Vec::new(),
+        write_buf: Vec::new(),
+        writer_buf: Vec::new(),
         tests: Vec::new(),
         pieces: FxHashSet::default(),
         reads: Vec::new(),
@@ -406,8 +412,15 @@ fn ready(program: &ExecutionProgram) -> Sets {
 }
 
 impl<'o> Walk<'_, '_, 'o> {
+    /// The steps of `fetch`'s path
+    fn path(&self, fetch: u32) -> &[(u32, u8, TypeId)] {
+        let fetch = fetch as usize;
+        let start = fetch.checked_sub(1).map_or(0, |f| self.path_ends[f]);
+        &self.paths[start as usize..self.path_ends[fetch] as usize]
+    }
+
     fn at(&self, fetch: u32, steps: u32) -> WriterAt {
-        if steps as usize == self.paths[fetch as usize].len() {
+        if steps as usize == self.path(fetch).len() {
             WriterAt::Selection(self.p.fetches[fetch as usize].root)
         } else {
             WriterAt::Above { fetch, steps }
@@ -464,9 +477,9 @@ impl<'o> Walk<'_, '_, 'o> {
     fn taken_before(&mut self, fetch: u32, steps: u32, ty: TypeId) -> bool {
         let p = self.p;
         let mut before = p.fetches[fetch as usize].parent;
-        while before != NONE && self.paths[before as usize].len() >= steps as usize {
+        while before != NONE && self.path(before).len() >= steps as usize {
             let f = &p.fetches[before as usize];
-            if self.paths[before as usize].len() == steps as usize
+            if self.path(before).len() == steps as usize
                 && !f.reps.is_empty()
                 && !f
                     .reps
@@ -506,12 +519,12 @@ impl<'o> Walk<'_, '_, 'o> {
     /// An object of type `ty`, written as `layout`. Returns the type conditions it went by.
     fn object(&mut self, layout: u32, ty: TypeId, writers: &[Writer]) -> Vec<Test> {
         self.tests.clear();
-        self.found.clear();
         self.pieces.clear();
+        let start = self.found.len();
         for w in writers {
             match w.at {
                 WriterAt::Above { fetch, steps } => {
-                    let (key, _, on) = self.paths[fetch as usize][steps as usize];
+                    let (key, _, on) = self.path(fetch)[steps as usize];
                     if self.fits(on, ty) {
                         let at = self.at(fetch, steps + 1);
                         let sure = w.sure && self.taken_before(fetch, steps, ty);
@@ -522,10 +535,8 @@ impl<'o> Walk<'_, '_, 'o> {
                 WriterAt::Selection(node) => self.fields(node, ty, *w),
             }
         }
-        self.found.sort_unstable();
-        // fragments that spread each other lead to one field many ways: once is enough
-        self.found.dedup();
-        let slots = self.slots();
+        self.found[start..].sort_unstable();
+        self.lists.resize(self.found.len(), (NONE, NONE));
         let mut tests = std::mem::take(&mut self.tests);
         let program = self.program;
         let entries = program.layouts[layout as usize].entries.iter();
@@ -544,48 +555,45 @@ impl<'o> Walk<'_, '_, 'o> {
             if !fits {
                 continue;
             }
-            let key = self.p.op.keys.get(e.response_key());
-            let slot = key.and_then(|key| slots.binary_search_by_key(&key, |s| s.key).ok());
-            let Some(slot) = slot.map(|i| &slots[i]) else {
+            let Some(key) = self.p.op.keys.get(e.response_key()) else {
                 continue;
             };
-            self.read(e.cond, slot.writes);
+            let found = &self.found[start..];
+            let from = start + found.partition_point(|f| f.0 < key);
+            let to = start + found.partition_point(|f| f.0 <= key);
+            if from == to {
+                continue;
+            }
+            self.read(e.cond, from..to);
             let Some(children) = e.kind.children() else {
                 continue;
             };
             let children = &program.children[children as usize];
-            let next = (children.layout, children.ty, slot.below);
-            if children.ty != NONE && self.seen.insert(next) {
-                let below = self.writers.lists[slot.below as usize].clone();
-                if self.may_miss(children.layout, &below) {
-                    self.objects(children.layout, children.ty, &below);
-                }
+            let missed = self.missed.get(children.layout as usize);
+            let mut here = self.found[from..to].iter();
+            if children.ty == NONE || !here.any(|f| has(missed, f.2.request)) {
+                continue;
+            }
+            if self.lists[from].1 == NONE {
+                let below = &mut self.writer_buf;
+                below.clear();
+                below.extend(self.found[from..to].iter().map(|f| f.2));
+                // fragments that spread each other lead to one field many ways: once is enough
+                below.sort_unstable();
+                below.dedup();
+                self.lists[from].1 = self.writers.id(below);
+            }
+            let id = self.lists[from].1;
+            if self.seen.insert((children.layout, children.ty, id)) {
+                let below = self.writers.lists[id as usize].clone();
+                self.objects(children.layout, children.ty, &below);
             }
         }
+        self.found.truncate(start);
+        self.lists.truncate(start);
         tests.sort_unstable();
         tests.dedup();
         tests
-    }
-
-    /// `found` by response key
-    fn slots(&mut self) -> Vec<Slot> {
-        let (mut below, mut writes) = (Vec::new(), Vec::new());
-        let mut slots = Vec::new();
-        for here in self.found.chunk_by(|a, b| a.0 == b.0) {
-            below.clear();
-            below.extend(here.iter().map(|f| f.2));
-            writes.clear();
-            let own = here.iter().filter(|f| f.1);
-            writes.extend(own.map(|f| (f.2.request, f.2.guards, f.2.sure)));
-            writes.sort_unstable();
-            writes.dedup();
-            slots.push(Slot {
-                key: here[0].0,
-                writes: self.writes.id(&writes),
-                below: self.writers.id(&below),
-            });
-        }
-        slots
     }
 
     /// Notes a field at the current object
@@ -594,19 +602,30 @@ impl<'o> Walk<'_, '_, 'o> {
         self.found.extend(key.map(|key| (key, writes, writer)));
     }
 
-    /// Notes a field read under `cond` that `writes` has, unless a request its part waits for always
-    /// writes it
-    fn read(&mut self, cond: Option<std::num::NonZeroU32>, writes: u32) {
+    /// Notes the field at `found[here]`, read under `cond`, unless a request its part waits for
+    /// always writes it
+    fn read(&mut self, cond: Option<std::num::NonZeroU32>, here: std::ops::Range<usize>) {
         let part = self.part(cond);
         let ready = self.ready.get(part);
-        let writers = &self.writes.lists[writes as usize];
-        if writers.iter().all(|w| has(ready, w.0))
+        let writers = (self.found[here.clone()].iter())
+            .filter(|f| f.1)
+            .map(|f| (f.2.request, f.2.guards, f.2.sure));
+        if writers.clone().all(|w| has(ready, w.0))
             || writers
-                .iter()
+                .clone()
                 .any(|w| w.1 == ALWAYS && w.2 && has(ready, w.0))
         {
             return;
         }
+        if self.lists[here.start].0 == NONE {
+            self.write_buf.clear();
+            self.write_buf.extend(writers);
+            self.write_buf.sort_unstable();
+            self.write_buf.dedup();
+            self.lists[here.start].0 = self.writes.id(&self.write_buf);
+        }
+        let writes = self.lists[here.start].0;
+        let writers = &self.writes.lists[writes as usize];
         let cond = cond.map_or(0, |c| c.get());
         if self.known.insert((cond, writes)) {
             // what `Missing::of` takes

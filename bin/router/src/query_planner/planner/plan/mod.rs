@@ -922,15 +922,21 @@ impl Paths {
         n
     }
     /// (response key, list, type condition) from the root down
-    pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
+    pub fn segments(&self, p: u32) -> Vec<(u32, u8, TypeId)> {
         let mut v = Vec::new();
+        self.add_segments(p, &mut v);
+        v
+    }
+
+    /// `segments`, after what's in `v`
+    pub fn add_segments(&self, mut p: u32, v: &mut Vec<(u32, u8, TypeId)>) {
+        let start = v.len();
         while p != 0 {
             let (parent, k, l, on) = self.nodes[p as usize];
             v.push((k, l, on));
             p = parent;
         }
-        v.reverse();
-        v
+        v[start..].reverse();
     }
 }
 
