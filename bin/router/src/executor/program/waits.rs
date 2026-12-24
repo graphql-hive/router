@@ -18,7 +18,8 @@ struct Writer {
     at: WriterAt,
     /// what its fields there are under, an id of `Chains`
     guards: u32,
-    /// do the requests before it, whose objects it's below, all take an object of this type?
+    /// do the requests before it, whose objects it's below, all take an object of this type and
+    /// write what it's below there?
     sure: bool,
 }
 
@@ -210,6 +211,8 @@ struct Walk<'w, 's, 'o> {
     /// the steps of every fetch's path, and per fetch where its own end
     paths: Vec<(u32, u8, TypeId)>,
     path_ends: Vec<u32>,
+    /// per fetch, the request it's in
+    request_of: Vec<u32>,
     writers: Lists<Writer>,
     writes: Lists<Write>,
     /// (layout, type of the position, id of `writers`) walked already
@@ -249,9 +252,11 @@ pub(super) fn wait_for_writers(
     program: &mut ExecutionProgram,
 ) {
     let mut writers = Vec::new();
+    let mut request_of = vec![NONE; p.fetches.len()];
     for (request, r) in requests.iter().enumerate() {
         for &fetch in r.aliases.iter().flat_map(|a| &a.fetches) {
             writers.push((request as u32, fetch));
+            request_of[fetch as usize] = request as u32;
         }
     }
     let (mut paths, mut path_ends) = (Vec::new(), Vec::new());
@@ -265,6 +270,7 @@ pub(super) fn wait_for_writers(
         program,
         paths,
         path_ends,
+        request_of,
         writers: Lists::new(),
         writes: Lists::new(),
         seen: FxHashSet::default(),
@@ -296,7 +302,7 @@ pub(super) fn wait_for_writers(
         .collect();
     walk.find_missed(program.root_layout);
     if walk.may_miss(program.root_layout, &writers) {
-        walk.object(program.root_layout, program.root_ty, &writers);
+        walk.object(program.root_layout, program.root_ty, false, &writers);
     }
     let (mut reads, mut ready) = (walk.reads, walk.ready);
     #[cfg(test)]
@@ -494,6 +500,23 @@ impl<'o> Walk<'_, '_, 'o> {
         true
     }
 
+    /// Does the fetch before `fetch` that selects from the current object, `steps` down its path,
+    /// write `key` there? An object of another type can get that field from another request.
+    /// `written`: what's written at the object, sorted
+    fn written_before(&self, fetch: u32, steps: u32, key: u32, written: &[Found]) -> bool {
+        let mut before = self.p.fetches[fetch as usize].parent;
+        while before != NONE && self.path(before).len() > steps as usize {
+            before = self.p.fetches[before as usize].parent;
+        }
+        if before == NONE {
+            return true;
+        }
+        let request = self.request_of[before as usize];
+        let from = written.partition_point(|f| f.0 < key);
+        let mut here = written[from..].iter().take_while(|f| f.0 == key);
+        here.any(|f| f.2.request == request && f.2.sure)
+    }
+
     /// Would the walk that made `tests` go the same way for an object of type `ty`?
     fn alike(&self, tests: &[Test], ty: TypeId) -> bool {
         tests.iter().all(|test| match *test {
@@ -509,31 +532,45 @@ impl<'o> Walk<'_, '_, 'o> {
     fn objects(&mut self, layout: u32, ty: TypeId, writers: &[Writer]) {
         // an interface can have hundreds of types, and most fragments don't tell them apart
         let mut walked: Vec<Vec<Test>> = Vec::new();
-        for &ty in self.s.written_types(ty) {
+        let types = self.s.written_types(ty);
+        for &ty in types {
             if !walked.iter().any(|tests| self.alike(tests, ty)) {
-                walked.push(self.object(layout, ty, writers));
+                walked.push(self.object(layout, ty, types.len() > 1, writers));
             }
         }
     }
 
-    /// An object of type `ty`, written as `layout`. Returns the type conditions it went by.
-    fn object(&mut self, layout: u32, ty: TypeId, writers: &[Writer]) -> Vec<Test> {
+    /// An object of type `ty`, written as `layout`. `others`: it could be of another type.
+    /// Returns the type conditions it went by.
+    fn object(&mut self, layout: u32, ty: TypeId, others: bool, writers: &[Writer]) -> Vec<Test> {
         self.tests.clear();
         self.pieces.clear();
         let start = self.found.len();
         for w in writers {
-            match w.at {
-                WriterAt::Above { fetch, steps } => {
-                    let (key, _, on) = self.path(fetch)[steps as usize];
-                    if self.fits(on, ty) {
-                        let at = self.at(fetch, steps + 1);
-                        let sure = w.sure && self.taken_before(fetch, steps, ty);
-                        let key = self.p.op.keys.get(self.p.key_name(key));
-                        self.add(key, false, Writer { at, sure, ..*w });
-                    }
-                }
-                WriterAt::Selection(node) => self.fields(node, ty, *w),
+            if let WriterAt::Selection(node) = w.at {
+                self.fields(node, ty, *w);
             }
+        }
+        self.found[start..].sort_unstable();
+        let written = start..self.found.len();
+        for w in writers {
+            let WriterAt::Above { fetch, steps } = w.at else {
+                continue;
+            };
+            let (key, _, on) = self.path(fetch)[steps as usize];
+            if !self.fits(on, ty) {
+                continue;
+            }
+            // a key the operation doesn't have is never read
+            let Some(key) = self.p.op.keys.get(self.p.key_name(key)) else {
+                continue;
+            };
+            let at = self.at(fetch, steps + 1);
+            let sure = w.sure
+                && self.taken_before(fetch, steps, ty)
+                && (!others
+                    || self.written_before(fetch, steps, key, &self.found[written.clone()]));
+            self.found.push((key, false, Writer { at, sure, ..*w }));
         }
         self.found[start..].sort_unstable();
         self.lists.resize(self.found.len(), (NONE, NONE));

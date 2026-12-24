@@ -1997,6 +1997,59 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         assert!(before.iter().all(|l| !l.contains("Bob")), "{log:#?}");
     }
 
+    // the plain part gets `Big`'s and `Small`'s `owner` from B, for a pet A gives it. A `Tiny`'s
+    // pet comes with the deferred parts, so its `owner` does too: both wait for that request
+    #[test]
+    fn deferred_part_waits_for_its_own_request_when_another_type_has_the_field_first() {
+        let sdl = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+type Query @join__type(graph: A) { box: Box @join__field(graph: A) }
+interface Box @join__type(graph: A) { pet: Pet }
+type Big implements Box @join__implements(graph: A, interface: "Box") @join__type(graph: A, key: "id") { id: ID! pet: Pet }
+type Small implements Box @join__implements(graph: A, interface: "Box") @join__type(graph: A, key: "id") { id: ID! pet: Pet }
+type Tiny implements Box @join__implements(graph: A, interface: "Box") @join__type(graph: A, key: "id") { id: ID! pet: Pet }
+type Pet @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  tag: String @join__field(graph: A)
+  owner: Owner! @join__field(graph: B)
+}
+type Owner @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  age: Int! @join__field(graph: C)
+}
+"#;
+        let q = "{ box {
+            ... on Tiny @defer { pet { tag owner { age } } }
+            ... on Tiny @defer { pet { tag owner { id } } }
+            ... on Big { pet { owner { id } } }
+            ... on Small { pet { owner { age } } }
+        } }";
+        let is_owner = |body: &str| body.contains("...on Pet{");
+        let (log, _) = held_run(sdl, q, is_owner, |body| {
+            if is_owner(body) {
+                r#"{"data":{"_entities":[{"owner":{"__typename":"Owner","id":"o1"}}]}}"#.into()
+            } else if body.contains("...on Owner{") {
+                r#"{"data":{"_entities":[{"age":7}]}}"#.into()
+            } else if is_entities(body) {
+                r#"{"data":{"_entities":[{"pet":{"__typename":"Pet","id":"p1","tag":"t"}}]}}"#
+                    .into()
+            } else {
+                r#"{"data":{"box":{"__typename":"Tiny","id":"b1"}}}"#.into()
+            }
+        });
+        let all = log.join("\n");
+        assert!(!all.contains("errors"), "{all}");
+        assert!(
+            all.contains(r#""id":"o1""#) && all.contains(r#""age":7"#),
+            "{all}"
+        );
+    }
+
     // B fails on user 2: the error goes to `b`'s part, at `b`'s path
     #[test]
     fn error_of_a_shared_deferred_request_goes_to_its_own_part() {
