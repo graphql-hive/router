@@ -460,7 +460,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             let keys = PendingKeySelection {
                 node: c.node,
-                node_ty: c.ty,
+                node_ty: self.keyed_on(c, et, key, req.then_some((fd, g))),
                 o,
                 key_type: et,
                 key,
@@ -528,7 +528,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let req_fd = if req { fd } else { NONE };
         let keys = PendingKeySelection {
             node: c.node,
-            node_ty: c.ty,
+            node_ty: self.keyed_on(c, et, key, req.then_some((fd, g))),
             o,
             key_type: et,
             key,
@@ -991,7 +991,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             e.key = key;
             let keys = PendingKeySelection {
                 node: c.node,
-                node_ty: c.ty,
+                node_ty: self.keyed_on(c, c.ty, key, None),
                 o: c.ty,
                 key_type: c.ty,
                 key,
@@ -1058,7 +1058,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             let ci = self.chains.add(fid, k, g);
             let keys = PendingKeySelection {
                 node: c.node,
-                node_ty: c.ty,
+                node_ty: self.keyed_on(c, o, key, None),
                 o,
                 key_type: o,
                 key,

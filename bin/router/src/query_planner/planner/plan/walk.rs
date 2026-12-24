@@ -1,5 +1,6 @@
 //! Walking the operation: fields, inline fragments and spreads, deciding what each subgraph resolves where it is.
 
+use super::defer::Place;
 use super::*;
 
 impl<'s, 'o> Planner<'s, 'o> {
@@ -64,7 +65,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     }
 
     /// How a fragment with type condition `cond` applies at a `cur` position in `sg`.
-    pub(super) fn applies(&mut self, c: SelectionContext, cond: TypeId) -> Apply {
+    pub(super) fn applies(&mut self, c: SelectionContext, cond: TypeId, set: u32) -> Apply {
         let (s, cur, outer, sg) = (self.s, c.ty, c.outer, c.sg);
         if cond == cur {
             return Apply::Plain(cond);
@@ -89,7 +90,10 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             // The subgraph must also know `cur` implements `cond`, or we can't
             // write the condition there and just select the fields directly.
-            let known = in_sg && s.ty(cond).possible.binary_search(&(cur, sg)).is_ok();
+            // Same when its `cond` doesn't have what's selected on `cur`.
+            let known = in_sg
+                && s.ty(cond).possible.binary_search(&(cur, sg)).is_ok()
+                && (c.defer == NONE && !s.is_partial(cond, sg) || self.fits(c, cond, set));
             return if known {
                 Apply::Plain(cur)
             } else {
@@ -118,6 +122,36 @@ impl<'s, 'o> Planner<'s, 'o> {
             return Apply::Plain(cond);
         }
         Apply::Split(objs)
+    }
+
+    /// Can `set`, planned for the object type `c` is at, go under `... on held`: does the
+    /// subgraph's `held` have the fields, and the keys for what's fetched apart?
+    #[cold]
+    #[inline(never)]
+    fn fits(&mut self, c: SelectionContext, held: TypeId, set: u32) -> bool {
+        let (s, op) = (self.s, self.op);
+        if c.defer == NONE {
+            let at = Place {
+                prov: c.prov,
+                defer: false,
+            };
+            return self.selectable_on(held, c.ty, c.sg, at, set, &mut SmallSet::new());
+        }
+        if !s.is_partial(held, c.sg) {
+            return true;
+        }
+        // a field right in `set` that's fetched apart isn't written there, any other is
+        op.set(set).iter().all(|&sel| {
+            let Sel::Field(fid) = sel else {
+                return true;
+            };
+            let name = op.fields[fid as usize].name;
+            let here = |&fd: &u32| s.owns(fd, c.sg) || self.provided(c.prov, c.ty, name).is_some();
+            let Some(fd) = s.field(c.ty, name).filter(here) else {
+                return true;
+            };
+            s.field(held, name).is_some_and(|x| s.owns(x, c.sg)) || self.forced(c, fid, fd)
+        })
     }
 
     pub(super) fn walk_inline(&mut self, c: SelectionContext, iid: u32) {
@@ -150,7 +184,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if t != c.ty && self.s.is_iobj(c.ty, c.sg) {
             return self.fetch_real(c, Item::inline(iid));
         }
-        match self.applies(c, t) {
+        match self.applies(c, t, inl.set) {
             Apply::Skip => {}
             Apply::Plain(ty) => {
                 let node = self.inline_node(c.node, iid);
@@ -158,6 +192,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let on = self.branch_on(c, t);
                 self.walk_set(
                     SelectionContext {
+                        under: self.under(t, ty),
                         node,
                         ty,
                         conds,
@@ -195,6 +230,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                             node,
                             ty: o,
                             outer: o,
+                            under: NONE,
                             conds,
                             root_obj,
                             on,
@@ -338,7 +374,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 return;
             }
         }
-        match self.applies(c, t) {
+        match self.applies(c, t, fr.set) {
             Apply::Skip => {}
             Apply::Plain(_) => {
                 // a spread right at its own type keeps what the site was narrowed to
@@ -972,6 +1008,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         node: on,
                         ty: o,
                         outer: o,
+                        under: NONE,
                         ..c
                     },
                     fid,
@@ -991,6 +1028,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         node: on,
                         ty: o,
                         outer: o,
+                        under: NONE,
                         ..c
                     },
                     fid,
@@ -1073,6 +1111,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             outer: ty,
             prov,
             on: NONE,
+            under: NONE,
             ..c
         };
         // the same field written again later in this selection: its list may be what the

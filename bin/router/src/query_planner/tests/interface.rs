@@ -2713,3 +2713,106 @@ fn fields_that_cant_merge_in_a_parent_fetched_again_are_an_error() {
     let plan = plan("{ book { animals { ... on Cat { x: name } ... on Dog { y: nick } } } }");
     assert!(!plan.contains(issue), "{plan}");
 }
+
+/// a narrows `media` to `[Book]`, and its `Media` has no `title`: `Book`'s goes under `... on
+/// Book`, not under the `... on Media` it's written in. `id` can stay there
+#[test]
+fn fragment_on_an_interface_without_the_field() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let plans = narrowed_plans(
+        "interface-field-narrowed-provides",
+        &[
+            "{ media { ... on Media { title } } }",
+            "{ media { ...F } } fragment F on Media { title }",
+            "{ media { ... on Media { id } } }",
+            "{ media { id ... on Media @defer { title } } }",
+            "{ media { ... on Media { ... @defer { title } } } }",
+        ],
+    )?;
+    insta::assert_snapshot!(plans.join("\n"), @r"
+    { media { ... on Media { title } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title __typename } } }
+
+    { media { ...F } } fragment F on Media { title }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title __typename } } }
+
+    { media { ... on Media { id } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { ... on Media { id } __typename } } }
+
+    { media { id ... on Media @defer { title } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { id title __typename } } }
+
+    { media { ... on Media { ... @defer { title } } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title __typename } } }
+    ");
+    // `Similar` has no `id`: the key for the deferred part goes under `... on Book` there, however
+    // deep the `@defer` is
+    let key = |fragment: &str| {
+        build_query_plan_with_defaults(
+            "fixture/tests/abstract-types.supergraph.graphql",
+            parse_operation(&format!(
+                "{{ products {{ ... on Book {{ {fragment} }} }} }}"
+            )),
+        )
+        .map(|plan| plan.to_string())
+    };
+    let deferred = key("... on Similar @defer { similar { hidden } }")?;
+    let nested = key("... on Similar { ... @defer { similar { hidden } } }")?;
+    assert_eq!(deferred, nested);
+    insta::assert_snapshot!(deferred, @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] products        [0]
+
+    [0] products
+      out
+        {
+          products {
+            ... on Book { ... on Similar { __typename ... on Book { __typename id } } }
+            __typename
+          }
+        }
+
+    [1] products   after [0]
+      defer
+        [0] at products.@
+      merge
+        products.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { similar { hidden } }
+    ");
+    Ok(())
+}

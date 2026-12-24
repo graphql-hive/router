@@ -165,6 +165,9 @@ pub struct Schema<'a> {
     /// bit per field: typed unlike the first sibling object's field of that name, see
     /// `field_apart`
     field_apart: Vec<u64>,
+    /// bit per interface and subgraph (`is_partial`): what's selected on the interface can't
+    /// always go under `... on` it in that subgraph, see `mark_partial`
+    partial: Vec<u64>,
     /// every progressive override label the supergraph has, sorted
     pub override_labels: Vec<&'a str>,
     /// labelled field -> its labels (bit `i`: label `i` of `override_labels`)
@@ -260,6 +263,14 @@ impl<'a> Schema<'a> {
     /// Does field `f` have a `@requires` in subgraph `sg`?
     pub fn has_req(&self, f: u32, sg: SubgraphId) -> bool {
         self.fields[f as usize].flags & F_REQUIRES != 0 && self.requires.contains_key(&(f, sg))
+    }
+    /// Is there something on interface `t` that can't go under `... on t` in subgraph `sg`?
+    #[inline]
+    pub fn is_partial(&self, t: TypeId, sg: SubgraphId) -> bool {
+        bit(&self.partial, self.type_in(t, sg))
+    }
+    fn type_in(&self, t: TypeId, sg: SubgraphId) -> u32 {
+        t * self.sg_names.len() as u32 + sg as u32
     }
     /// Is field `f` typed unlike another it could end up next to, in the supergraph or a subgraph?
     #[inline]
@@ -556,6 +567,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         typed_apart: Vec::new(),
         added: std::sync::OnceLock::new(),
         field_apart: Vec::new(),
+        partial: Vec::new(),
         override_labels: Vec::new(),
         field_labels: FxMap::default(),
         labelled_readers: Vec::new(),
@@ -753,6 +765,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     }
     mark_same(&mut s);
     mark_typed_apart(&mut s);
+    mark_partial(&mut s);
 
     s.names_like_ours = s
         .names
@@ -781,6 +794,37 @@ fn ctx_to_objects(s: &mut Schema) {
             v.push(c);
         }
     }
+}
+
+/// Finds the interfaces a subgraph has without some field of theirs, or that have an object type
+/// there with one of the fields returning another type, needing `@requires` or coming from
+/// elsewhere
+#[cold]
+fn mark_partial(s: &mut Schema) {
+    let mut partial = Vec::new();
+    let mut mark = |t: TypeId, g| set_bit(&mut partial, s.type_in(t, g));
+    for (&(t, n), &f) in &s.field_map {
+        if s.types[t as usize].kind != Kind::Interface {
+            continue;
+        }
+        let ret = s.fields[f as usize].ret;
+        let same = |o: TypeId, g: SubgraphId| {
+            s.field_map.get(&(o, n)).is_some_and(|&x| {
+                s.fields[x as usize].ret == ret && s.owns(x, g) && !s.has_req(x, g)
+            })
+        };
+        for &g in &s.types[t as usize].sgs {
+            if !s.owns(f, g) {
+                mark(t, g);
+            }
+        }
+        for &(o, g) in &s.types[t as usize].possible {
+            if !same(o, g) {
+                mark(t, g);
+            }
+        }
+    }
+    s.partial = partial;
 }
 
 #[cold]

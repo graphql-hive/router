@@ -4,6 +4,15 @@ use super::*;
 use crate::query_planner::planner::op::same_tokens;
 use crate::query_planner::planner::text;
 
+/// What `selectable_on` has to know of the place a selection is written at
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    /// the parent field's `@provides`
+    pub(super) prov: u32,
+    /// is it in a `... @defer` fragment
+    pub(super) defer: bool,
+}
+
 impl<'s, 'o> Planner<'s, 'o> {
     /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
     /// `fid { ... @defer { … } }`, the field here and what's below it fetched apart where it
@@ -37,6 +46,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 outer: ty,
                 prov,
                 on: NONE,
+                under: NONE,
                 ..c
             },
             set,
@@ -590,7 +600,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     #[inline(never)]
     pub(super) fn defer_spread(&mut self, c: SelectionContext, sid: u32, t: TypeId) -> bool {
         let set = self.op.frags[self.op.spreads[sid as usize].frag as usize].set;
-        match self.applies(c, t) {
+        match self.applies(c, t, set) {
             Apply::Skip => {}
             // a fragment narrowing an abstract place (`...F` on `User` or `Named` at a `Node`):
             // deferred under `... on F's type`, like the inline fragment would be
@@ -600,6 +610,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                 let (root_obj, on) = (self.root_of(c, ty), self.branch_on(c, t));
                 self.walk_set(
                     SelectionContext {
+                        under: self.under(t, ty),
                         node,
                         ty,
                         outer,
@@ -635,6 +646,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                             node,
                             ty: o,
                             outer: o,
+                            under: NONE,
                             ..c
                         },
                         set,
@@ -893,8 +905,19 @@ impl<'s, 'o> Planner<'s, 'o> {
         // of `Car`), without the fields selected here
         let ret = self.ret_in(fd, e.sg);
         let held = s.field(on, f.name).map(|x| self.ret_in(x, e.sg));
-        let narrow = held
-            .is_some_and(|held| !self.selectable_on(held, ret, e.sg, f.set, &mut SmallSet::new()));
+        let narrow = held.is_some_and(|held| {
+            !self.selectable_on(
+                held,
+                ret,
+                e.sg,
+                Place {
+                    prov: NONE,
+                    defer: true,
+                },
+                f.set,
+                &mut SmallSet::new(),
+            )
+        });
         self.defer_below(dc, fid, narrow);
         self.finish_pending(mark);
         self.defer_walk.reader = reader;
@@ -962,12 +985,14 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// Can `set`, planned for type `ty`, be written right in a selection on type `held` of
     /// `sg`? Its fields, and the key for what other subgraphs have, are fields of `held` then.
-    /// `seen`: places looked at already, a fragment can be spread many times
-    fn selectable_on(
+    /// `at`: what else is known of the place. `seen`: places looked at already, a fragment can be
+    /// spread many times
+    pub(super) fn selectable_on(
         &self,
         held: TypeId,
         ty: TypeId,
         sg: SubgraphId,
+        at: Place,
         set: u32,
         seen: &mut SmallSet<(TypeId, TypeId, u32)>,
     ) -> bool {
@@ -976,38 +1001,91 @@ impl<'s, 'o> Planner<'s, 'o> {
             return true;
         }
         let has = |name| s.field(held, name).filter(|&x| s.owns(x, sg));
+        // does `held` have the keys for what's fetched apart? the same for every field
+        let mut keyed = None;
         op.set(set).iter().all(|&sel| match sel {
             Sel::Field(fid) => {
                 let f = &op.fields[fid as usize];
                 let Some(fd) = s.field(ty, f.name) else {
                     return true;
                 };
-                if s.owns(fd, sg) {
+                if s.owns(fd, sg) || self.provided(at.prov, ty, f.name).is_some() {
                     return has(f.name).is_some_and(|x| {
                         let (held, ty) = (self.ret_in(x, sg), self.ret_in(fd, sg));
-                        self.selectable_on(held, ty, sg, f.set, seen)
+                        self.selectable_on(held, ty, sg, Place { prov: NONE, ..at }, f.set, seen)
                     });
                 }
                 // an interface's field `sg` doesn't have is selected under each object's type
                 !s.is_object(ty)
-                    || s.ty(ty)
-                        .keys
-                        .iter()
-                        .filter(|k| k.sg != sg && self.key_selectable(ty, &k.sel, sg))
-                        .all(|k| k.sel.fields.iter().all(|(n, _)| has(*n).is_some()))
+                    || *keyed.get_or_insert_with(|| {
+                        s.ty(ty).keys.iter().filter(|k| k.sg != sg).all(|k| {
+                            k.sel.fields.iter().all(|(n, _)| has(*n).is_some())
+                                || !self.key_selectable(ty, &k.sel, sg)
+                        })
+                    })
             }
-            // one on another type keeps its condition
+            // a condition stays where it's written
             Sel::Inline(i) => {
                 let i = &op.inlines[i as usize];
-                let on = i.cond.and_then(|cs| s.type_by_name(op.text(cs)));
-                on.is_some_and(|on| on != ty) || self.selectable_on(held, ty, sg, i.set, seen)
+                i.cond.is_some() || self.selectable_on(held, ty, sg, at, i.set, seen)
             }
+            // so does a fragment's, but a deferred one is written out (see `defer_spread`)
             Sel::Spread(sp) => {
                 let fr = &op.frags[op.spreads[sp as usize].frag as usize];
-                s.type_by_name(op.text(fr.cond)) != Some(ty)
-                    || self.selectable_on(held, ty, sg, fr.set, seen)
+                !at.defer
+                    || s.type_by_name(op.text(fr.cond)) != Some(ty)
+                    || self.selectable_on(held, ty, sg, at, fr.set, seen)
             }
         })
+    }
+
+    /// `SelectionContext::under` for what's written under `... on t` for a `ty`
+    pub(super) fn under(&self, t: TypeId, ty: TypeId) -> TypeId {
+        if self.defer && t != ty && self.s.is_object(ty) {
+            t
+        } else {
+            NONE
+        }
+    }
+
+    /// The type `c`'s node is written on, as far as `key` of `ty` goes (and what `req`, a field of
+    /// `to`, requires): the interface when it doesn't have them, so they go under `... on` the
+    /// object there
+    #[inline]
+    pub(super) fn keyed_on(
+        &self,
+        c: SelectionContext,
+        ty: TypeId,
+        key: u32,
+        req: Option<(u32, SubgraphId)>,
+    ) -> TypeId {
+        if c.under == NONE {
+            return c.ty;
+        }
+        self.keyed_under(c, ty, key, req)
+    }
+
+    /// `keyed_on` for an object's fields written under `... on` an interface
+    #[cold]
+    #[inline(never)]
+    fn keyed_under(
+        &self,
+        c: SelectionContext,
+        ty: TypeId,
+        key: u32,
+        req: Option<(u32, SubgraphId)>,
+    ) -> TypeId {
+        let s = self.s;
+        let has = |sel: &KeySel| {
+            let mut fields = sel.fields.iter();
+            fields.all(|(n, _)| s.field(c.under, *n).is_some_and(|x| s.owns(x, c.sg)))
+        };
+        let required = req.and_then(|req| s.requires.get(&req));
+        if has(&s.ty(ty).keys[key as usize].sel) && required.is_none_or(has) {
+            c.ty
+        } else {
+            c.under
+        }
     }
 
     /// (fetch, node, field node, type the field is selected on) of `fid`'s list at `e`'s place:

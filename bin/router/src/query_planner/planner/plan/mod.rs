@@ -1420,6 +1420,9 @@ struct SelectionContext {
     /// written type condition this selection is under, relative to its
     /// field (NONE if none); goes into the paths of fields selected here
     on: TypeId,
+    /// with `@defer`: the interface of the `... on` that object `ty`'s fields are written under,
+    /// NONE when they're right on `ty`
+    under: TypeId,
     /// right inside a `... @defer` fragment (its index): every field goes
     /// to an entity fetch of its own, in a deferred block
     defer: u32,
@@ -1445,6 +1448,7 @@ impl SelectionContext {
             root_obj: NONE,
             prov: NONE,
             on: NONE,
+            under: NONE,
             defer: NONE,
             local_guards: NONE,
             scope: NONE,
