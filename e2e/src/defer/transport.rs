@@ -14,6 +14,7 @@ async fn accept_missing() {
     assert_snapshot!(demo().await.raw(ACCEPT_QUERY, None, None).await, @r#"
     200 OK
     multipart/mixed;boundary="-";incrementalSpec=v0.2
+
     ---
     Content-Type: application/json
 
@@ -89,6 +90,7 @@ async fn multipart_client_gets_a_response_without_defer() {
         .await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-";deferSpec=20220824
+
     ---
     Content-Type: application/json
 
@@ -254,6 +256,7 @@ async fn too_many_defers() {
     assert_snapshot!(setup.raw(three, None, Some("multipart/mixed")).await, @r#"
     200 OK
     multipart/mixed;boundary="-"
+
     ---
     Content-Type: application/json
 
@@ -292,6 +295,7 @@ async fn rejected_when_disabled() {
     assert_snapshot!(setup.raw(LABELED_QUERY, None, Some("multipart/mixed")).await, @r#"
     200 OK
     multipart/mixed;boundary="-"
+
     ---
     Content-Type: application/json
 
@@ -325,6 +329,7 @@ async fn ignored_when_disabled_and_the_supergraph_defines_it() {
     assert_snapshot!(setup.raw(LABELED_QUERY, None, Some("multipart/mixed")).await, @r#"
     200 OK
     multipart/mixed;boundary="-"
+
     ---
     Content-Type: application/json
 

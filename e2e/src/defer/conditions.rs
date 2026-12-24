@@ -228,6 +228,7 @@ async fn missing_if_variable_defers() {
         .await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-"
+
     ---
     Content-Type: application/json
 
@@ -268,6 +269,7 @@ async fn if_variable_default_applies() {
         .await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-"
+
     ---
     Content-Type: application/json
 
@@ -279,6 +281,7 @@ async fn if_variable_default_applies() {
         .await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-";deferSpec=20220824
+
     ---
     Content-Type: application/json
 

@@ -694,6 +694,7 @@ async fn extensions_of_a_deferred_call_go_with_its_part() {
         @r#"
     200 OK
     multipart/mixed;boundary="-";incrementalSpec=v0.2
+
     ---
     Content-Type: application/json
 

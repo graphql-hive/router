@@ -139,6 +139,7 @@ async fn empty_object_stays_in_the_initial_part() {
     let (content_type, body) = setup.send_raw(query, None, LEGACY).await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-";deferSpec=20220824
+
     ---
     Content-Type: application/json
 
@@ -179,6 +180,7 @@ async fn each_list_item_gets_its_own_part() {
     let (content_type, body) = setup.send_raw(query, None, LEGACY).await;
     assert_snapshot!(format!("{content_type}\n{body}"), @r#"
     multipart/mixed;boundary="-";deferSpec=20220824
+
     ---
     Content-Type: application/json
 

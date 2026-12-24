@@ -44,7 +44,9 @@ pub const INCREMENTAL_DELIVERY_LEGACY_DEFER_CONTENT_TYPE: &str = concat!(
 pub fn create_incremental_delivery_stream(
     input: impl Stream<Item = Vec<u8>> + Send + Unpin + 'static,
 ) -> impl Stream<Item = Result<ntex::util::Bytes, std::io::Error>> + Unpin {
-    const OPEN_DELIMITER: &str = concat!("--", INCREMENTAL_DELIVERY_BOUNDARY);
+    // the RFC wants a line break before the first delimiter and after the last one too. without
+    // them `fetch-multipart-graphql` (Relay) loses the first and the last part, Apollo iOS the first
+    const OPEN_DELIMITER: &str = concat!("\r\n--", INCREMENTAL_DELIVERY_BOUNDARY);
     // closes a part. written right after the part, not before the next one, because
     // clients hand a part on only once they see the delimiter that closes it
     const PART_DELIMITER: &str = concat!("\r\n--", INCREMENTAL_DELIVERY_BOUNDARY);
@@ -69,7 +71,7 @@ pub fn create_incremental_delivery_stream(
                 }
                 None => {
                     // turns the last part delimiter into the close delimiter
-                    yield Ok(Bytes::from("--"));
+                    yield Ok(Bytes::from("--\r\n"));
                     break;
                 },
             }
@@ -187,19 +189,19 @@ mod tests {
 
         assert_eq!(
             read_ready(&mut output),
-            "---\r\nContent-Type: application/json\r\n\r\n{\"data\":{\"a\":1}}\r\n---"
+            "\r\n---\r\nContent-Type: application/json\r\n\r\n{\"data\":{\"a\":1}}\r\n---"
         );
     }
 
     #[tokio::test]
-    async fn ended_streams_are_framed_as_before() {
+    async fn ended_streams_are_framed_as_the_rfc_says() {
         let input = stream::iter([b"{}".to_vec(), b"{}".to_vec()]);
         let output = create_incremental_delivery_stream(input);
         let read: Vec<u8> = output.map(|chunk| chunk.unwrap().to_vec()).concat().await;
 
         assert_eq!(
             std::str::from_utf8(&read).unwrap(),
-            "---\r\nContent-Type: application/json\r\n\r\n{}\r\n---\r\nContent-Type: application/json\r\n\r\n{}\r\n-----"
+            "\r\n---\r\nContent-Type: application/json\r\n\r\n{}\r\n---\r\nContent-Type: application/json\r\n\r\n{}\r\n-----\r\n"
         );
     }
 }
