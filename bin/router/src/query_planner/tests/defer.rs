@@ -714,3 +714,38 @@ fn entity_calls_of_different_deferred_parts_are_not_batched() -> Result<(), Box<
     ");
     Ok(())
 }
+
+/// `Node`'s `box` is a `Box`, `Car`'s is a `Big`, and only `Big` has a `name`. The deferred
+/// `name` goes into the `box` of `Node` the first part has, under `... on Big`: `Box` doesn't
+/// have the field, the subgraph would reject the whole request. `kind` is on both, it needs no
+/// condition
+#[test]
+fn deferred_field_goes_in_a_wider_copy_under_its_type() -> Result<(), Box<dyn Error>> {
+    let plan = |q| {
+        build_query_plan_with_defaults(
+            "fixture/tests/defer-narrower-copy.supergraph.graphql",
+            parse_operation(q),
+        )
+    };
+    let name = plan("{ node { box { kind } ... on Car @defer { box { name } } } }")?;
+    insta::assert_snapshot!(format!("{name}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { node { box { kind __typename ... on Big { name } } ... on Car { __typename id } __typename } }
+    ");
+    let kind = plan("{ node { box { __typename } ... on Car @defer { box { kind } } } }")?;
+    insta::assert_snapshot!(format!("{kind}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { node { box { __typename kind } ... on Car { __typename id } __typename } }
+    ");
+    Ok(())
+}

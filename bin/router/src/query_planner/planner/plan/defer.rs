@@ -7,10 +7,11 @@ use crate::query_planner::planner::text;
 impl<'s, 'o> Planner<'s, 'o> {
     /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
     /// `fid { ... @defer { … } }`, the field here and what's below it fetched apart where it
-    /// can be keyed. False for a leaf
+    /// can be keyed. `narrow`: what's below goes under a condition on the field's type. False
+    /// for a leaf
     #[cold]
     #[inline(never)]
-    pub(super) fn defer_below(&mut self, c: SelectionContext, fid: u32) -> bool {
+    pub(super) fn defer_below(&mut self, c: SelectionContext, fid: u32, narrow: bool) -> bool {
         let (s, op) = (self.s, self.op);
         let f = &op.fields[fid as usize];
         if f.set == NONE || f.name == s.typename || op.masked(fid) {
@@ -19,10 +20,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let Some(fd) = s.field(c.ty, f.name) else {
             return false;
         };
-        let Some(node) = self.field_node(c, fid, false) else {
+        let Some(mut node) = self.field_node(c, fid, false) else {
             return true;
         };
         let (path, ty) = self.child_pos(c, fid, fd);
+        if narrow {
+            node = self.get_or_append_child(node, SelectionKind::On(ty));
+        }
         let prov = self.child_prov(c, fd);
         let set = f.set;
         self.walk_set(
@@ -845,7 +849,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             return false;
         }
         let path = self.fetch_path(e.rel);
-        let Some((pf, node, field)) = self.list_owner(c, e, path, fid) else {
+        let Some((pf, node, field, on)) = self.list_owner(c, e, path, fid) else {
             return false;
         };
         // a `@requires` or hop fetch there for other objects only: what they need isn't
@@ -885,7 +889,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let mark = self.pending_keys.len();
         // the owner's field can sit in a piece other places share, or in a unit
         self.defer_walk.wrote_in_piece = true;
-        self.defer_below(dc, fid);
+        // the owner's field can return a wider type (`box: Box` of `Node`, here it's `box: Big`
+        // of `Car`), without the fields selected here
+        let ret = self.ret_in(fd, e.sg);
+        let held = s.field(on, f.name).map(|x| self.ret_in(x, e.sg));
+        let narrow = held
+            .is_some_and(|held| !self.selectable_on(held, ret, e.sg, f.set, &mut SmallSet::new()));
+        self.defer_below(dc, fid, narrow);
         self.finish_pending(mark);
         self.defer_walk.reader = reader;
         true
@@ -950,15 +960,65 @@ impl<'s, 'o> Planner<'s, 'o> {
         false
     }
 
-    /// (fetch, node, field node) of `fid`'s list at `e`'s place: in the part's entity fetch,
-    /// else in the first sibling block's that has it
+    /// Can `set`, planned for type `ty`, be written right in a selection on type `held` of
+    /// `sg`? Its fields, and the key for what other subgraphs have, are fields of `held` then.
+    /// `seen`: places looked at already, a fragment can be spread many times
+    fn selectable_on(
+        &self,
+        held: TypeId,
+        ty: TypeId,
+        sg: SubgraphId,
+        set: u32,
+        seen: &mut SmallSet<(TypeId, TypeId, u32)>,
+    ) -> bool {
+        let (s, op) = (self.s, self.op);
+        if held == ty || set == NONE || !seen.insert((held, ty, set)) {
+            return true;
+        }
+        let has = |name| s.field(held, name).filter(|&x| s.owns(x, sg));
+        op.set(set).iter().all(|&sel| match sel {
+            Sel::Field(fid) => {
+                let f = &op.fields[fid as usize];
+                let Some(fd) = s.field(ty, f.name) else {
+                    return true;
+                };
+                if s.owns(fd, sg) {
+                    return has(f.name).is_some_and(|x| {
+                        let (held, ty) = (self.ret_in(x, sg), self.ret_in(fd, sg));
+                        self.selectable_on(held, ty, sg, f.set, seen)
+                    });
+                }
+                // an interface's field `sg` doesn't have is selected under each object's type
+                !s.is_object(ty)
+                    || s.ty(ty)
+                        .keys
+                        .iter()
+                        .filter(|k| k.sg != sg && self.key_selectable(ty, &k.sel, sg))
+                        .all(|k| k.sel.fields.iter().all(|(n, _)| has(*n).is_some()))
+            }
+            // one on another type keeps its condition
+            Sel::Inline(i) => {
+                let i = &op.inlines[i as usize];
+                let on = i.cond.and_then(|cs| s.type_by_name(op.text(cs)));
+                on.is_some_and(|on| on != ty) || self.selectable_on(held, ty, sg, i.set, seen)
+            }
+            Sel::Spread(sp) => {
+                let fr = &op.frags[op.spreads[sp as usize].frag as usize];
+                s.type_by_name(op.text(fr.cond)) != Some(ty)
+                    || self.selectable_on(held, ty, sg, fr.set, seen)
+            }
+        })
+    }
+
+    /// (fetch, node, field node, type the field is selected on) of `fid`'s list at `e`'s place:
+    /// in the part's entity fetch, else in the first sibling block's that has it
     fn list_owner(
         &mut self,
         c: SelectionContext,
         e: &Escape,
         path: u32,
         fid: u32,
-    ) -> Option<(u32, u32, u32)> {
+    ) -> Option<(u32, u32, u32, TypeId)> {
         // the list is in the parent's own fetch already
         if e.sg == c.sg {
             if let Some(found) = self.local_list(c, e.rel, e.ty, fid) {
@@ -1016,16 +1076,17 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// `node`, the shared pieces right in it, and the fragments and type conditions in it
     /// that always apply to a `place` object (no directives, a type that covers it), and so on
-    /// down. Each once: a fragment can be spread by many others
-    fn level(&self, node: u32, place: TypeId, out: &mut Vec<u32>) {
-        if out.contains(&node) {
+    /// down, each with its type (`node` is on `ty`). Each once: a fragment can be spread by many
+    /// others
+    fn level(&self, node: u32, ty: TypeId, place: TypeId, out: &mut Vec<(u32, TypeId)>) {
+        if out.iter().any(|&(n, _)| n == node) {
             return;
         }
-        out.push(node);
+        out.push((node, ty));
         for n in self.plan.children(node) {
             match self.plan.nodes[n as usize].kind {
-                SelectionKind::Shared(r, _) => self.level(r, place, out),
-                SelectionKind::On(t) if self.covers(t, place) => self.level(n, place, out),
+                SelectionKind::Shared(r, _) => self.level(r, ty, place, out),
+                SelectionKind::On(t) if self.covers(t, place) => self.level(n, t, place, out),
                 SelectionKind::Inline(iid) => {
                     let i = &self.op.inlines[iid as usize];
                     if i.dirs.0 != i.dirs.1 {
@@ -1033,15 +1094,16 @@ impl<'s, 'o> Planner<'s, 'o> {
                     }
                     let t = i.cond.and_then(|cs| self.s.type_by_name(self.op.text(cs)));
                     if t.is_none_or(|t| self.covers(t, place)) {
-                        self.level(n, place, out);
+                        self.level(n, t.unwrap_or(ty), place, out);
                     }
                 }
                 SelectionKind::Spread(v, sid) => {
                     let sp = &self.op.spreads[sid as usize];
                     let written = self.op.frags[sp.frag as usize].cond;
                     let t = self.s.type_by_name(self.op.text(written));
-                    if sp.dirs.0 == sp.dirs.1 && t.is_some_and(|t| self.covers(t, place)) {
-                        self.level(self.plan.variants[v as usize].root, place, out);
+                    if let Some(t) = t.filter(|&t| sp.dirs.0 == sp.dirs.1 && self.covers(t, place))
+                    {
+                        self.level(self.plan.variants[v as usize].root, t, place, out);
                     }
                 }
                 _ => {}
@@ -1058,29 +1120,30 @@ impl<'s, 'o> Planner<'s, 'o> {
         !objs.is_empty() && objs.iter().all(|o| all.contains(o))
     }
 
-    /// The child of `level(node, place)` that `pick` matches
+    /// The child of `level(node, ty, place)` that `pick` matches: (its node there, the child,
+    /// the type it's selected on)
     fn find_in_level(
         &self,
         node: u32,
+        ty: TypeId,
         place: TypeId,
         pick: impl Fn(u32) -> bool,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(u32, u32, TypeId)> {
         let mut nodes = Vec::new();
-        self.level(node, place, &mut nodes);
-        nodes.into_iter().find_map(|n| {
+        self.level(node, ty, place, &mut nodes);
+        nodes.into_iter().find_map(|(n, on)| {
             self.plan
                 .children(n)
                 .find(|&x| match self.plan.nodes[x as usize].kind {
                     SelectionKind::Field(y) | SelectionKind::Typed(y, _) => pick(y),
                     _ => false,
                 })
-                .map(|x| (n, x))
+                .map(|x| (n, x, on))
         })
     }
 
-    /// (fetch, node, field node) of `fid`'s list right in the selection at `rel` (or a shared
-    /// piece of it, or a fragment that always applies to a `place` object), unconditionally.
-    /// Replaying a shared piece keeps the context of the field it's in, the escape can sit
+    /// `list_owner` for a list right in the selection at `rel` (or a shared piece of it, or a
+    /// fragment that always applies to a `place` object), unconditionally. Replaying a shared piece keeps the context of the field it's in, the escape can sit
     /// deeper: then it's looked up from `c`'s node down
     fn local_list(
         &mut self,
@@ -1088,7 +1151,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         rel: u32,
         place: TypeId,
         fid: u32,
-    ) -> Option<(u32, u32, u32)> {
+    ) -> Option<(u32, u32, u32, TypeId)> {
         let paths = &self.plan.paths;
         let (have, want) = (paths.segments(c.path), paths.segments(rel));
         if want.len() < have.len()
@@ -1100,24 +1163,24 @@ impl<'s, 'o> Planner<'s, 'o> {
             return None;
         }
         let (want, mut tried) = (&want[have.len()..], SmallSet::new());
-        let (n, x) = self.list_below(c.node, c.ty, want, place, fid, &mut tried)?;
-        Some((c.fetch, n, x))
+        let (n, x, on) = self.list_below(c.node, (c.ty, c.ty), want, place, fid, &mut tried)?;
+        Some((c.fetch, n, x, on))
     }
 
-    /// `local_list` from `node` (of type `ty`) down the path `want`. Plain field nodes only
-    /// (no `@include`), through fragments that always apply. Every field with the key is
+    /// `local_list` from `node` (of type `ty`, `written` where it's selected: `Car`'s `box: Big`
+    /// can be in `Node`'s `box: Box`) down the path `want`. Plain field nodes only (no `@include`), through fragments that always apply. Every field with the key is
     /// tried, a later copy of the parent can be the one with the list. `tried`: (node, steps
     /// left, type) looked at so far. The first list found ends the search, so a place reached
     /// again has none. Out of time the answer doesn't matter, the plan is thrown away
     fn list_below(
         &mut self,
         node: u32,
-        ty: TypeId,
+        (ty, written): (TypeId, TypeId),
         want: &[(u32, u8, TypeId)],
         place: TypeId,
         fid: u32,
         tried: &mut SmallSet<(u32, usize, TypeId)>,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(u32, u32, TypeId)> {
         if !tried.insert((node, want.len(), ty)) {
             return None;
         }
@@ -1126,16 +1189,16 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         self.plan.stats.searched += 1;
         let Some((&(key, _, on), rest)) = want.split_first() else {
-            return self.find_in_level(node, place, |y| self.same_written(y, fid));
+            return self.find_in_level(node, written, place, |y| self.same_written(y, fid));
         };
         let (s, op) = (self.s, self.op);
         // the type a fragment on this level must cover: the one the field is selected under
         let here = if on != NONE { on } else { ty };
         let mut nodes = Vec::new();
-        self.level(node, here, &mut nodes);
+        self.level(node, written, here, &mut nodes);
         self.plan.stats.searched += nodes.len();
         let mut steps = Vec::new();
-        for n in nodes {
+        for (n, on) in nodes {
             for x in self.plan.children(n) {
                 let (SelectionKind::Field(y) | SelectionKind::Typed(y, _)) =
                     self.plan.nodes[x as usize].kind
@@ -1148,20 +1211,21 @@ impl<'s, 'o> Planner<'s, 'o> {
                     continue;
                 }
                 // not known: no fragment below covers it, only shared pieces count
-                let ty = s
-                    .field(here, f.name)
-                    .map_or(NONE, |fd| s.fields[fd as usize].ret);
-                steps.push((x, ty));
+                let ret = |t| {
+                    s.field(t, f.name)
+                        .map_or(NONE, |fd| s.fields[fd as usize].ret)
+                };
+                steps.push((x, (ret(here), ret(on))));
             }
         }
         steps
             .into_iter()
-            .find_map(|(x, ty)| self.list_below(x, ty, rest, place, fid, tried))
+            .find_map(|(x, types)| self.list_below(x, types, rest, place, fid, tried))
     }
 
-    /// (f, node, field node): the node in fetch `f` under `...on ty` (or a unit placed there)
+    /// (f, node, field node, `ty`): the node in fetch `f` under `...on ty` (or a unit placed there)
     /// that holds the same field as `fid`, unconditionally
-    fn primary_parent(&self, f: u32, ty: TypeId, fid: u32) -> Option<(u32, u32, u32)> {
+    fn primary_parent(&self, f: u32, ty: TypeId, fid: u32) -> Option<(u32, u32, u32, TypeId)> {
         let root = self.plan.fetches[f as usize].root;
         let on = self.plan.children(root).find(
             |&n| matches!(self.plan.nodes[n as usize].kind, SelectionKind::On(t) if t == ty),
@@ -1182,7 +1246,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                     }
                     _ => false,
                 })
-                .map(|x| (f, n, x))
+                .map(|x| (f, n, x, ty))
         })
     }
 

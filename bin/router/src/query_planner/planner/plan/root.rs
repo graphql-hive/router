@@ -533,7 +533,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             ..SelectionContext::new(sg, fetch, node, root_ty, 0)
         };
         let mark = self.pending_keys.len();
-        if defer == NONE || !self.defer_below(c, fid) {
+        if defer == NONE || !self.defer_below(c, fid, false) {
             self.walk_field(c, fid);
         }
         self.finish_pending(mark);

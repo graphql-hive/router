@@ -1423,15 +1423,18 @@ impl<'s, 'o> Planner<'s, 'o> {
             fdef.list_depth(),
             c.on,
         );
-        // a subgraph that returns its own type (`[Book]` where the supergraph has `[Media]`):
-        // what's under the field is planned on that one there
+        (path, self.ret_in(fd, c.sg))
+    }
+
+    /// The type field `fd` returns in `sg`. A subgraph can return its own (`[Book]` where the
+    /// supergraph has `[Media]`): what's under the field is planned on that one there
+    pub(super) fn ret_in(&self, fd: u32, sg: SubgraphId) -> TypeId {
         let narrowed = if self.s.sg_ret.is_empty() {
             None
         } else {
-            self.s.sg_ret.get(&(fd, c.sg))
+            self.s.sg_ret.get(&(fd, sg))
         };
-        let ret = narrowed.copied().unwrap_or(fdef.ret);
-        (path, ret)
+        narrowed.copied().unwrap_or(self.s.fields[fd as usize].ret)
     }
 }
 
