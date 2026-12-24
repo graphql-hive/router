@@ -131,22 +131,22 @@ impl AtNode {
         self.0.insert(key, root).is_none()
     }
 
-    /// `add_piece` for a unit, planned there for `path`
-    fn add_unit(&mut self, node: u32, root: u32, path: u32) -> bool {
-        let key = Self::key(node, root, Self::UNIT);
-        let mut added = false;
-        self.0.entry(key).or_insert_with(|| {
-            added = true;
-            path
-        });
-        added
+    /// `add_piece` for a unit, planned there for `path`: what's noted of it when it was there, and
+    /// None when not. That's the path, with `Replays::SPAN` set a span (see `replay_unit`), or
+    /// NONE once the fetches below it aren't kept to one path
+    fn add_unit(&mut self, node: u32, root: u32, path: u32) -> Option<&mut u32> {
+        use std::collections::hash_map::Entry;
+        match self.0.entry(Self::key(node, root, Self::UNIT)) {
+            Entry::Occupied(at) => Some(at.into_mut()),
+            Entry::Vacant(at) => {
+                at.insert(path);
+                None
+            }
+        }
     }
 
-    /// Is the unit that's at `node` reached at a second path now? True once: from then on the
-    /// fetches below it aren't kept to one path
-    fn another_path(&mut self, node: u32, root: u32, path: u32) -> bool {
-        let first = self.0.get_mut(&Self::key(node, root, Self::UNIT));
-        first.is_some_and(|p| *p != path && std::mem::replace(p, NONE) != NONE)
+    fn unit(&mut self, node: u32, root: u32) -> Option<&mut u32> {
+        self.0.get_mut(&Self::key(node, root, Self::UNIT))
     }
 
     fn has_unit(&self, node: u32, root: u32) -> bool {
@@ -1009,6 +1009,39 @@ impl Paths {
         let b = self.concat_on(base, p, on);
         self.child(b, k, l, o)
     }
+    /// Is every object at `b` one at `a`? They're the same but for their type conditions
+    fn covers(&self, s: &Schema, mut a: u32, mut b: u32) -> bool {
+        while a != b && a != 0 && b != 0 {
+            let ((up_a, .., x), (up_b, .., y)) = (self.nodes[a as usize], self.nodes[b as usize]);
+            let within = x == NONE
+                || x == y
+                || y != NONE
+                    && s.possible_all(y)
+                        .iter()
+                        .all(|o| *o == x || s.possible_all(x).binary_search(o).is_ok());
+            if !within {
+                return false;
+            }
+            (a, b) = (up_a, up_b);
+        }
+        a == b
+    }
+    /// `p` with type condition `on` on the segment right below its prefix `at`, unless it has one
+    pub fn with_on(&mut self, p: u32, at: u32, on: TypeId) -> u32 {
+        if p == 0 {
+            return p;
+        }
+        let (parent, k, l, o) = self.nodes[p as usize];
+        if parent == at {
+            return if o == NONE {
+                self.child(at, k, l, on)
+            } else {
+                p
+            };
+        }
+        let b = self.with_on(parent, at, on);
+        self.child(b, k, l, o)
+    }
     /// `p` with its prefix `from` swapped for `to` (NONE when `from` isn't a prefix)
     pub fn rebase(&mut self, p: u32, from: u32, to: u32) -> u32 {
         if p == from {
@@ -1257,8 +1290,8 @@ fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
 struct Branches {
     /// plain escapes into entity fetches: what a split fetch is rebuilt from
     units: Vec<UnitAt>,
-    /// entity fetches with more than units in them: never split
-    unsplit: FxSet<u32>,
+    /// bit per entity fetch: more than units in it, never split
+    unsplit: Vec<u64>,
     /// (fetch, parent fetch, unit) for each fetch placed from a unit's escapes: a split moves
     /// the fetch under the branch holding the unit
     from_unit: Vec<(u32, u32, u32)>,
@@ -1275,11 +1308,12 @@ impl Branches {
             (*f, *parent) = (ids[*f as usize], ids[*parent as usize]);
             *f != NONE && *parent != NONE
         });
-        self.unsplit = std::mem::take(&mut self.unsplit)
-            .into_iter()
-            .map(|f| ids[f as usize])
-            .filter(|&f| f != NONE)
-            .collect();
+        let unsplit = std::mem::take(&mut self.unsplit);
+        for (f, &id) in ids.iter().enumerate() {
+            if id != NONE && bit(&unsplit, f as u32) {
+                set_bit(&mut self.unsplit, id);
+            }
+        }
     }
 }
 
@@ -1502,8 +1536,16 @@ impl Clashes {
 struct Replays {
     /// nested escape lists already replayed (see `ReplayKey`)
     done: FxMap<ReplayKey, ReplayDone>,
-    /// entity fetches reached at a typed path, in order (see `replayed`)
+    /// entity fetches reached at a typed path, in order (see `replayed`). With `SPAN` set, one of
+    /// `spans`: what was reached there was planned before. With `NOTED`, a fetch that was made for
+    /// something else and has these objects too (`widen_noted`)
     narrowed: Vec<u32>,
+    /// ranges of `narrowed`
+    spans: Vec<Reached>,
+    /// counts what another branch can't just widen: a list that reached some is planned again
+    plan_again: u32,
+    /// counts the spans reached again that left fields for `pick_owners`
+    left: u32,
     /// bumped when fetches are dropped (see `ReplayDone::gen`)
     gen: u32,
     /// `multi_q` entries `pick_owners` took so far
@@ -1523,7 +1565,83 @@ struct Replays {
     ctx_links: u32,
 }
 
+/// A range of `Replays::narrowed`
+struct Reached {
+    /// the branch it was planned for
+    path: u32,
+    start: u32,
+    end: u32,
+    /// the `multi_q` entries it added, as in `ReplayDone`
+    multi: (u32, u32),
+    /// it left some fields for `pick_owners`, or has a span in it that did
+    left: bool,
+    /// `Replays::multi_off` when it was planned
+    off: u32,
+    /// its fetches were widened already
+    wide: bool,
+    /// widening isn't enough: it linked @fromContext values, or has a span like that in it
+    again: bool,
+    /// `Replays::gen` when made
+    gen: u32,
+}
+
 impl Replays {
+    const SPAN: u32 = 1 << 31;
+    const NOTED: u32 = 1 << 30;
+
+    fn span(&mut self, reached: Reached) -> u32 {
+        self.spans.push(reached);
+        self.spans.len() as u32 - 1
+    }
+
+    /// `d`'s range as a span
+    fn list_span(&mut self, d: &walk::ReplayDone) -> u32 {
+        let known = d.start != NONE;
+        let range = if known { d.start..d.end } else { 0..0 };
+        let (mut left, mut again) = (d.multi.0 != d.multi.1, !known || d.multi.0 < self.multi_off);
+        for f in range.map(|i| self.narrowed[i as usize]) {
+            if f != NONE && f & Self::SPAN != 0 {
+                let span = f & !Self::SPAN;
+                left |= self.spans[span as usize].left;
+                again |= !self.widens(span);
+            }
+        }
+        self.span(Reached {
+            path: d.typed,
+            start: d.start,
+            end: d.end,
+            multi: d.multi,
+            left,
+            off: self.multi_off,
+            wide: false,
+            again,
+            gen: d.gen,
+        })
+    }
+
+    /// What's in `span` is reached again, for the same branch: the lists being replayed have it
+    /// too
+    fn note_span(&mut self, span: u32) {
+        let s = &self.spans[span as usize];
+        if s.wide {
+            return;
+        }
+        if self.widens(span) {
+            self.left += s.left as u32;
+            self.narrowed.push(Self::SPAN | span);
+        } else {
+            self.plan_again += 1;
+        }
+    }
+
+    /// Can another branch go into `span` by `widen_all`? Not when it's too late for the fields it
+    /// left for `pick_owners`
+    fn widens(&self, span: u32) -> bool {
+        let s = &self.spans[span as usize];
+        let picked = s.left && s.off != self.multi_off;
+        s.wide || !s.again && s.gen == self.gen && !picked
+    }
+
     fn note_placed(&mut self, fetch: u32, c: SelectionContext, e: Escape) {
         const PART: usize = 256;
         if self.placed.len() == PART {
@@ -1538,6 +1656,9 @@ impl Replays {
         Replays {
             done: FxMap::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
             narrowed: Vec::new(),
+            spans: Vec::new(),
+            plan_again: 0,
+            left: 0,
             gen: 0,
             multi_off: 0,
             skipped: Vec::new(),

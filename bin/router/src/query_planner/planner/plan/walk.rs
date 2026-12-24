@@ -634,7 +634,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             start: NONE,
             end: NONE,
             multi: (NONE, NONE),
-            wide: false,
+            span: NONE,
             gen: self.replays.gen,
         };
         self.replays.done.insert(key, done).is_none()
@@ -661,14 +661,30 @@ impl<'s, 'o> Planner<'s, 'o> {
                 start,
                 end: NONE,
                 multi: (self.multi_at(), NONE),
-                wide: false,
+                span: NONE,
                 gen: self.replays.gen,
             };
             self.replays.done.insert(key, done);
             return false;
         };
-        // the same branch, or still being planned
-        if d.typed == typed || (d.start != NONE && d.end == NONE) {
+        // still being planned
+        if d.start != NONE && d.end == NONE {
+            return true;
+        }
+        // the same branch
+        if d.typed == typed {
+            let some = d.start != d.end || d.multi.0 != d.multi.1 || d.start == NONE;
+            if some && d.span != ReplayDone::WIDE && self.plan.paths.plain[typed as usize] != typed
+            {
+                let mut span = d.span;
+                if span == NONE {
+                    span = self.replays.list_span(&d);
+                    if let Some(d) = self.replays.done.get_mut(&key) {
+                        d.span = span;
+                    }
+                }
+                self.replays.note_span(span);
+            }
             return true;
         }
         // noted without its fetches (see `again`), or before fetches were dropped and
@@ -682,53 +698,185 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         let (start, end) = (
             d.start as usize,
-            if d.wide { d.start } else { d.end } as usize,
+            if d.span == ReplayDone::WIDE {
+                d.start
+            } else {
+                d.end
+            } as usize,
         );
+        // for objects the first branch has: what's below its units is right already
+        let known = self.in_branch(d.typed, typed);
+        let exact = !self.clash.typed_exact.is_empty();
         for i in start..end {
             let f = self.replays.narrowed[i];
             if f == NONE {
                 continue;
             }
-            let p = self.plan.fetches[f as usize].path;
+            if f & Replays::SPAN != 0 {
+                if known {
+                    continue;
+                }
+                if exact || !self.replays.widens(f & !Replays::SPAN) {
+                    return false;
+                }
+                continue;
+            }
+            let p = self.plan.fetches[(f & !Replays::NOTED) as usize].path;
             if self.plan.paths.plain[p as usize] != p && self.fetch_path(p) == p {
                 return false;
             }
         }
-        for i in start..end {
+        if known {
+            for i in start..end {
+                let f = self.replays.narrowed[i];
+                if f & (Replays::SPAN | Replays::NOTED) == 0 {
+                    self.widen_fetch(f);
+                }
+            }
+            self.queue_again(d.multi, d.typed, typed);
+            return true;
+        }
+        self.widen_all(start..end, d.multi, d.typed, typed);
+        self.queue_again(d.multi, d.typed, typed);
+        if let Some(d) = self.replays.done.get_mut(&key) {
+            d.span = ReplayDone::WIDE;
+        }
+        true
+    }
+
+    /// The fetches in this range of `Replays::narrowed`, made for branch `from`, take every
+    /// branch's entities from now on, `to`'s too. `queued`: the part of `multi_q` that's queued
+    /// for `to` with it
+    fn widen_all(&mut self, range: std::ops::Range<usize>, queued: (u32, u32), from: u32, to: u32) {
+        for i in range {
             let f = self.replays.narrowed[i];
             if f == NONE {
                 continue;
             }
-            let p = self.plan.fetches[f as usize].path;
-            self.plan.fetches[f as usize].path = self.fetch_path(p);
-            // stays one fetch: this branch's units aren't noted, so a split per branch
-            // (`split_branches`) would leave them out
-            self.branches.unsplit.insert(f);
+            if f & Replays::SPAN != 0 {
+                let span = f & !Replays::SPAN;
+                let path = self.replays.spans[span as usize].path;
+                let to = match to {
+                    NONE => NONE,
+                    to => self.plan.paths.rebase(path, from, to),
+                };
+                self.widen_span(span, queued, to);
+                continue;
+            }
+            self.widen_fetch(f & !Replays::NOTED);
         }
-        // the fields it left for `pick_owners` are queued for this branch too: the fetches
-        // they make come after this, and must take this branch's entities as well
-        for i in d.multi.0..d.multi.1 {
+    }
+
+    /// Fetch `f` takes every branch's entities from now on. It stays one fetch: the other branch's
+    /// units aren't noted, so a split per branch (`split_branches`) would leave them out
+    #[inline(always)]
+    fn widen_fetch(&mut self, f: u32) {
+        let p = self.plan.fetches[f as usize].path;
+        let plain = self.fetch_path(p);
+        if plain != p || !bit(&self.branches.unsplit, f) {
+            self.plan.fetches[f as usize].path = plain;
+            set_bit(&mut self.branches.unsplit, f);
+        }
+    }
+
+    fn widen_span(&mut self, span: u32, queued: (u32, u32), to: u32) {
+        let s = &mut self.replays.spans[span as usize];
+        if std::mem::replace(&mut s.wide, true) {
+            return;
+        }
+        let (range, multi, path) = (s.start as usize..s.end as usize, s.multi, s.path);
+        self.widen_all(range, multi, path, to);
+        if to != NONE && (multi.0 < queued.0 || multi.1 > queued.1) {
+            self.queue_again(multi, path, to);
+        }
+    }
+
+    /// The fields that were left for `pick_owners` at `from` are queued for branch `to` too: the
+    /// fetches they make come after this, and must take this branch's entities as well
+    fn queue_again(&mut self, multi: (u32, u32), from: u32, to: u32) {
+        for i in multi.0..multi.1 {
             let (c, e) = self.multi_q[(i - self.replays.multi_off) as usize];
-            let rel = self.plan.paths.rebase(e.rel, d.typed, typed);
+            let rel = self.plan.paths.rebase(e.rel, from, to);
             if rel == NONE {
                 continue;
             }
-            let at = self.plan.paths.rebase(c.path, d.typed, typed);
+            let at = self.plan.paths.rebase(c.path, from, to);
             let c = SelectionContext {
                 path: if at == NONE { c.path } else { at },
                 ..c
             };
             self.multi_q.push((c, Escape { rel, ..e }));
         }
-        if let Some(d) = self.replays.done.get_mut(&key) {
-            d.wide = true;
+    }
+
+    /// The unit at `c`'s node, planned for one branch only, is reached again. `noted`: the span of
+    /// the fetches below it. When its objects aren't all `covered` by the first branch, the fetches
+    /// take this one's too, or are placed again when that's not enough
+    pub(super) fn unit_again(
+        &mut self,
+        c: SelectionContext,
+        unit: u32,
+        range: (u32, u32),
+        e: &Escape,
+        noted: u32,
+        covered: bool,
+    ) {
+        let span = noted & !Replays::SPAN;
+        if covered {
+            return self.replays.note_span(span);
         }
-        true
+        if let Some(at) = self.at_node.unit(c.node, unit) {
+            *at = NONE;
+        }
+        if self.clash.typed_exact.is_empty() && self.replays.widens(span) {
+            self.widen_span(span, (NONE, 0), e.rel);
+        } else {
+            self.replay_one(c, range, e.rel, e.conds, (e.ty, e.ty), NONE);
+        }
+    }
+
+    /// Replays what's below a unit at `node`, planned there for the first time, and remembers the
+    /// fetches it reaches when they're for one branch only (see `unit_again`)
+    pub(super) fn replay_unit(
+        &mut self,
+        c: SelectionContext,
+        unit: u32,
+        range: (u32, u32),
+        e: &Escape,
+    ) {
+        if range.0 == range.1 || self.plan.paths.plain[e.rel as usize] == e.rel {
+            return self.replay_one(c, range, e.rel, e.conds, (e.ty, e.ty), NONE);
+        }
+        let (start, multi) = (self.replays.narrowed.len() as u32, self.multi_at());
+        let (again, links) = (self.replays.plan_again, self.replays.ctx_links);
+        let (left, off) = (self.replays.left, self.replays.multi_off);
+        self.replay_one(c, range, e.rel, e.conds, (e.ty, e.ty), NONE);
+        let end = self.replays.narrowed.len() as u32;
+        let multi = (multi, self.multi_at());
+        let again = self.replays.plan_again != again || self.replays.ctx_links != links;
+        if start == end && multi.0 == multi.1 && !again {
+            return;
+        }
+        let gen = self.replays.gen;
+        let span = self.replays.span(Reached {
+            path: e.rel,
+            start,
+            end,
+            multi,
+            left: self.replays.left != left || multi.0 != multi.1,
+            off,
+            wide: false,
+            again,
+            gen,
+        });
+        if let Some(at) = self.at_node.unit(c.node, unit) {
+            *at = Replays::SPAN | span;
+        }
     }
 
     /// Closes the range of fetches `replayed` noted for this list, when it opened it.
     /// `ctx`: it linked @fromContext values, which hang off this branch's own path, so
-    /// another branch has to plan it again to link its own.
+    /// another branch has to plan it again to link its own (or see `Replays::plan_again`).
     fn replayed_end(
         &mut self,
         e: &Escape,
@@ -830,8 +978,9 @@ impl<'s, 'o> Planner<'s, 'o> {
             } else {
                 let start = self.replays.narrowed.len() as u32;
                 let links = self.replays.ctx_links;
+                let again = self.replays.plan_again;
                 self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
-                let ctx = self.replays.ctx_links != links;
+                let ctx = self.replays.ctx_links != links || self.replays.plan_again != again;
                 self.replayed_end(&e, fp, &c, econds, start, ctx);
             }
         }
@@ -1545,10 +1694,15 @@ pub(super) struct ReplayDone {
     pub(super) end: u32,
     /// the range of `multi_q` it added (counted as `multi_at`)
     pub(super) multi: (u32, u32),
-    /// its fetches were widened to their plain paths already
-    pub(super) wide: bool,
+    /// its range as one of `Replays::spans`, NONE until it's reached again, `WIDE` once its
+    /// fetches were widened to their plain paths
+    pub(super) span: u32,
     /// `Replays::gen` when noted: fetch ids are only good within one
     pub(super) gen: u32,
+}
+
+impl ReplayDone {
+    const WIDE: u32 = NONE - 1;
 }
 
 /// A selection set planned in a subgraph (`set_piece`): the same one again, in the same place,

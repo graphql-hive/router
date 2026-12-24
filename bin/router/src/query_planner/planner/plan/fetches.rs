@@ -46,7 +46,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
             group.sort_unstable_by_key(|x| (x.path as u64) << 32 | x.key as u64);
             let group = &*group;
-            if !unsplit.contains(&(ef as u32)) && self.splits(ef as u32, group) {
+            if !bit(&unsplit, ef as u32) && self.splits(ef as u32, group) {
                 let m = self.split(ef as u32, group, &mut held);
                 made.push((ef as u32, m));
             }
@@ -455,6 +455,14 @@ impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn widen(&mut self, f: u32, typed: u32) {
         if self.plan.fetches[f as usize].path != typed {
             self.plan.fetches[f as usize].path = self.fetch_path(typed);
+        }
+    }
+
+    /// `widen`, and noted for the list being replayed (see `replayed`)
+    pub(super) fn widen_noted(&mut self, f: u32, typed: u32) {
+        self.widen(f, typed);
+        if self.plan.paths.plain[typed as usize] != typed {
+            self.replays.narrowed.push(Replays::NOTED | f);
         }
     }
 

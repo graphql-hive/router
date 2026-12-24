@@ -2816,3 +2816,37 @@ fn fragment_on_an_interface_without_the_field() -> Result<(), Box<dyn Error>> {
     ");
     Ok(())
 }
+
+/// `Cat`s of `Big`'s pets and of any box's: `friend` is the same field in both places and goes in
+/// one fetch, and so does `name` below it. That one is for every box then, not for `Big`s only
+#[test]
+fn field_below_one_type_and_then_below_all() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let friend = "friend { ... on Cat { name } }";
+    for query in [
+        format!("{{ boxes {{ ... on Big {{ pet {{ {friend} }} }} pet {{ ... on Pet {{ {friend} }} }} }} }}"),
+        format!("{{ boxes {{ ... on Big {{ pet {{ {friend} }} }} ... on Small {{ pet {{ ... on Pet {{ {friend} }} }} }} }} }}"),
+        format!("{{ boxes {{ ... on Big {{ pet {{ {friend} }} }} pet {{ ... on Pet @defer {{ {friend} }} }} }} }}"),
+        format!("{{ boxes {{ ... on Big {{ pet {{ {friend} }} }} ... on Small @defer {{ pet {{ {friend} }} }} }} }}"),
+        // the second `Big` copy adds nothing, and `Small`'s is written like it
+        format!("{{ boxes {{ ... on Big {{ pet {{ friend {{ __typename }} {friend} }} }} ... on Big {{ pet {{ {friend} }} }} ... on Small {{ pet {{ {friend} }} }} }} }}"),
+    ] {
+        let plan = build_query_plan_with_defaults(
+            "fixture/tests/narrowed-then-wide.supergraph.graphql",
+            parse_operation(&query),
+        )?;
+        let plan = format!("{plan}");
+        let (_, names) = plan.split_once("[2] c   after [1]").expect(&plan);
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(names, @r"
+            merge
+              boxes.@.pet.friend
+            in
+              ... on Cat { __typename id }
+            out
+              ... on Cat { name }
+            ");
+        }
+    }
+    Ok(())
+}

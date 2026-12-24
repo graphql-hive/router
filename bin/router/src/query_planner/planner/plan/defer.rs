@@ -877,7 +877,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         // an entity fetch there for other objects only (`... on Guest` next to this
         // `... on Admin`, one entity type): these go in too, and the field runs for them
         if pf != c.fetch && !e.req && !e.hop {
-            self.widen(pf, e.rel);
+            self.widen_noted(pf, e.rel);
             self.add_rep(pf, e.ty, e.key, NONE, e.at);
             let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
             if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
@@ -885,7 +885,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         }
         // what's below the field now reads the items this fetch got, it mustn't move
-        self.branches.unsplit.insert(pf);
+        set_bit(&mut self.branches.unsplit, pf);
         // spelled another way (an alias the same as the name): still that field
         self.at_node.add_field(node, f.field_signature, field);
         let dc = SelectionContext {
@@ -918,7 +918,9 @@ impl<'s, 'o> Planner<'s, 'o> {
                 &mut SmallSet::new(),
             )
         });
+        self.defer_walk.within.push((e.rel, e.ty));
         self.defer_below(dc, fid, narrow);
+        self.defer_walk.within.pop();
         self.finish_pending(mark);
         self.defer_walk.reader = reader;
         true
@@ -1345,7 +1347,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         if !self.part_fetches(e.sg, path, c.fetch).any(|f| in_part(&f)) {
             return false;
         }
-        let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
+        let (unit, range) = self.escape_unit(e.field, e.sg, e.ty);
         let in_part = |f: &u32| self.plan.fetches[*f as usize].defer == part;
         // right in `... on T`, or below conditions the deferred copy is under too
         let conds = self.cond_list(e.conds);
@@ -1381,15 +1383,41 @@ impl<'s, 'o> Planner<'s, 'o> {
         // it may be there for other objects only (`... on Guest` next to this `... on Admin`,
         // one entity type, or under another union member): these go in too, and the field
         // runs for them
-        self.widen(f, e.rel);
+        self.widen_noted(f, e.rel);
         self.add_rep(f, e.ty, e.key, NONE, e.at);
         if (e.at != NONE || !self.plan.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
             self.note_unit_objs(n, unit, e.at);
         }
         // a split per branch would keep the field for the branch written outside the
         // `... @defer` only, and these objects would never get it
-        self.branches.unsplit.insert(f);
+        set_bit(&mut self.branches.unsplit, f);
+        // the fetches below it may be for the first type condition only
+        let first = self.at_node.unit(n, unit).map_or(NONE, |at| *at);
+        if first != NONE && first & Replays::SPAN != 0 {
+            let ec = SelectionContext::new(e.sg, f, n, e.ty, e.rel);
+            let from = self.replays.spans[(first & !Replays::SPAN) as usize].path;
+            let path = self.path_within(e.rel);
+            let covered = self.plan.paths.covers(self.s, from, path);
+            self.unit_again(ec, unit, range, e, first, covered);
+        }
         true
+    }
+
+    /// `path` with the types it's for. One from below a field another part has doesn't say them.
+    fn path_within(&mut self, mut path: u32) -> u32 {
+        for &(at, ty) in self.defer_walk.within.iter().rev() {
+            path = self.plan.paths.with_on(path, at, ty);
+        }
+        path
+    }
+
+    /// Is `path`, from below a field another part has, for objects at `branch` only?
+    pub(super) fn in_branch(&mut self, branch: u32, path: u32) -> bool {
+        if self.defer_walk.within.is_empty() {
+            return false;
+        }
+        let path = self.path_within(path);
+        self.plan.paths.covers(self.s, branch, path)
     }
 
     /// Does `@requires` or hop fetch `f` have `e`'s objects at `e`'s very place already (with
@@ -1492,6 +1520,9 @@ pub(super) struct DeferWalk {
     /// `defer_in_primary` planned into another selection's field, so a piece may lead back to
     /// the place it's put at (`Planner::without_loop`)
     pub(super) wrote_in_piece: bool,
+    /// (path, type) of the objects of each deferred copy being walked inside a field another part
+    /// has: paths from in there don't say it's for that type only
+    pub(super) within: Vec<(u32, TypeId)>,
     /// (node, piece) -> the copy of the piece that goes there instead (`Planner::without_loop`)
     copies: FxMap<(u32, u32), (u32, (u32, u32))>,
     /// (subgraph, type, selection set) -> `Planner::reach`'s answer. It reads only the schema
@@ -1525,6 +1556,7 @@ impl Default for DeferWalk {
             reader: NONE,
             classes: FxMap::default(),
             wrote_in_piece: false,
+            within: Vec::new(),
             copies: FxMap::default(),
             reached: Default::default(),
         }
