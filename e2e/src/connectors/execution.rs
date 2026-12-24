@@ -151,7 +151,7 @@ async fn should_prune_unrequested_fields_before_mapping_abstract_results() {
     let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
     let mut fields = String::from("  id: ID!");
     let mut mapping =
-        String::from("id: sku __typename: kind->match(['book', 'Book'], ['film', 'Film'])");
+        String::from("id: sku __typename: kind->match(['book', 'Book'], [@, 'Film'])");
     for i in 0..48 {
         fields.push_str(&format!(" extra{i}: String"));
         mapping.push_str(&format!(" extra{i}: text->split('')->joinNotNull($.text)"));

@@ -96,7 +96,7 @@ harness = false
 # without its `ring` feature: the SDK's clients use the crypto provider the process installed
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.25", default-features = false }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
-hive-federation-composition = { git = "https://github.com/graphql-hive/federation-composition-rs", rev = "98db3e41206d7cc79e541b34596c980b72f963ce", version = "0.1.11" }
+hive-federation-composition = { git = "https://github.com/graphql-hive/federation-composition-rs", rev = "024bfba6471abcc8d70c9be31299fd13c0e991b6", version = "0.1.11" }
 
 tokio = { workspace = true }
 futures = { workspace = true }

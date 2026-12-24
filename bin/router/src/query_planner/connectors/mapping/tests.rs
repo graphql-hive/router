@@ -182,7 +182,7 @@ fn repeated_local_copies_are_bounded() {
     }
     text.push_str("->echo($a25)");
     let selection = Selection::parse(&text, V0_4).unwrap();
-    assert_eq!(selection.output_shape(), OutputShape::Unknown);
+    assert_eq!(selection.output_shape(), Err(ShapeError::TooLarge));
     let mut problems = 0;
     assert_eq!(
         selection.apply_to(&Value::Null, &variables([]), &mut problems),
@@ -492,7 +492,7 @@ fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
         Some(json!({"local": 1, "derived": "fern", "original": 7}))
     );
     assert_eq!(
-        selection.output_shape(),
+        selection.output_shape().unwrap(),
         OutputShape::Object(
             [
                 ("local".into(), OutputShape::Integer),
@@ -702,7 +702,7 @@ fn camel_case_key_collisions_have_unknown_shape() {
     )
     .unwrap();
     assert_eq!(
-        selection.output_shape(),
+        selection.output_shape().unwrap(),
         OutputShape::Object([("fooBar".into(), OutputShape::Unknown)].into())
     );
     let mut problems = 0;

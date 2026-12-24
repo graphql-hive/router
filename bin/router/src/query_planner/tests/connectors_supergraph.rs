@@ -1608,7 +1608,7 @@ fn invalid_connector_declarations_fail_load_with_coordinates() {
             r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id""#,
             r#"http: {GET: "/", headers: [{name: "x", value: "{"}, {name: "connection"}]}, selection: "{""#,
             "Plant.observations",
-            "header is reserved for the HTTP transport",
+            "http.headers[0].value: unterminated template expression at byte 0",
         ),
         (
             r#"as: "rest", import:"#,
