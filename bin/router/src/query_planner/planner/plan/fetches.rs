@@ -328,6 +328,11 @@ impl<'s, 'o> Planner<'s, 'o> {
         } else {
             self.plan.fetches[parent as usize].defer
         };
+        // doubling thousands of them leaves megabytes unused
+        let fetches = &mut self.plan.fetches;
+        if fetches.len() >= 1024 && fetches.len() == fetches.capacity() {
+            fetches.reserve_exact(fetches.len() / 4);
+        }
         self.plan.fetches.push(Fetch {
             sg,
             root,
