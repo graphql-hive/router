@@ -2789,6 +2789,29 @@ mod circuit_breaker_e2e_tests {
     }
 
     #[ntex::test]
+    async fn websocket_protocol_violations_do_not_affect_the_circuit_breaker() {
+        // failures would open the breaker before the first 4503. successes would fill
+        // its sample, so the first 4503 would hit 50% instead of needing three failures.
+        let codes = [4401, 4429, 4401, 4429, 4503, 4503, 4503];
+        let subgraph = MockWebSocketSubgraph::builder()
+            .init_replies(codes.map(InitReply::Close))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        for (i, code) in codes.into_iter().enumerate() {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "attempt {} ({code}): {body}",
+                i + 1
+            );
+        }
+        let body = subscribe_over_sse(&router).await;
+        assert!(body.contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"), "{body}");
+    }
+
+    #[ntex::test]
     async fn should_open_circuit_breaker_on_listed_websocket_subscription_statuses() {
         for (code, error_status_codes) in [(4503, ""), (4403, "error_status_codes: [403]")] {
             let subgraph = MockWebSocketSubgraph::builder()

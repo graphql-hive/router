@@ -95,11 +95,15 @@ impl From<CloseCode> for ws::Message {
     }
 }
 
+pub(super) fn is_protocol_violation(code: u16) -> bool {
+    matches!(code, 4401 | 4429)
+}
+
 /// Returns the HTTP status encoded by a subgraph close code in `4400` to `4599`, or `None`
 /// for other codes and two protocol violations: the router subscribed before `connection_ack`
 /// (`4401`) or sent `connection_init` twice (`4429`).
 pub fn status_from_close_code(code: u16) -> Option<http::StatusCode> {
-    if !(4400..=4599).contains(&code) || matches!(code, 4401 | 4429) {
+    if !(4400..=4599).contains(&code) || is_protocol_violation(code) {
         return None;
     }
     http::StatusCode::from_u16(code - 4000).ok()

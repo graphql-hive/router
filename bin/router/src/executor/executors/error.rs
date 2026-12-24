@@ -7,7 +7,7 @@ use strum::IntoStaticStr;
 
 use crate::executor::{
     executors::{
-        graphql_transport_ws::{status_from_close_code, RetryableClose},
+        graphql_transport_ws::{is_protocol_violation, status_from_close_code, RetryableClose},
         http_callback::CallbackFailure,
         multipart_subscribe, sse,
         websocket_client::WsClientError,
@@ -224,6 +224,17 @@ impl SubgraphExecutorError {
             | Self::HttpCallbackNoSingle
             | Self::HttpCallbackNotConfigured
             | Self::CostEstimatedTooExpensive => None,
+        }
+    }
+
+    pub(super) fn excluded_from_circuit_breaker(&self) -> bool {
+        match self {
+            Self::RequestSlotTimeout => true,
+            Self::WebSocketHandshakeFailure(_, _, code)
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
+                code.is_some_and(is_protocol_violation)
+            }
+            _ => false,
         }
     }
 
