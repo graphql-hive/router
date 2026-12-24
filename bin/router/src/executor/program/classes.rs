@@ -429,6 +429,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 };
                 let key = Key::new(&self.key_names[alias as usize], keys[at].child, at);
                 keys.push(key);
+                keys[at].cell = SHARED;
             }
             self.classes_out.push(StoreClass {
                 keys: keys.into(),

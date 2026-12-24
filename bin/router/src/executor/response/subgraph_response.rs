@@ -859,12 +859,13 @@ impl<'a, 'p> Parser<'a, 'p> {
         if key.cell as usize == index {
             self.arena.cells[first as usize + index] = value;
         } else {
-            self.aliased(first as usize + key.cell as usize, value);
+            self.aliased(first as usize + key.cell_at(index) as usize, value);
         }
         Ok(())
     }
 
-    /// A field aliased per type shares its plain key's cell: merges the two
+    /// A field aliased per type shares its plain key's cell: merges the two, whichever comes
+    /// first
     #[cold]
     #[inline(never)]
     fn aliased(&mut self, at: usize, value: Cell) {

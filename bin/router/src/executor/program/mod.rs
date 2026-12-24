@@ -240,9 +240,13 @@ pub struct Key {
     /// The class of objects under it, `NO_CLASS` for a leaf
     pub child: u32,
     /// Its cell: its own position, or for a field the planner aliased per type (`key__Type`)
-    /// the cell of the key it stands for
+    /// the cell of the key it stands for. That key has `SHARED` here: its cell is its position
+    /// too, but the alias may have written there first
     pub cell: u16,
 }
+
+/// See `Key::cell`
+pub const SHARED: u16 = u16::MAX;
 
 impl Key {
     pub(crate) fn new(name: &str, child: u32, cell: usize) -> Key {
@@ -283,8 +287,17 @@ impl Key {
         // bytes, not `name()`: no UTF-8 check per key compared
         let name = name.as_bytes();
         keys.iter()
-            .find(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
-            .map_or(NO_FIELD, |k| k.cell)
+            .position(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
+            .map_or(NO_FIELD, |at| keys[at].cell_at(at))
+    }
+
+    /// The cell of this key, the `at`th of its class
+    pub fn cell_at(&self, at: usize) -> u16 {
+        if self.cell == SHARED {
+            at as u16
+        } else {
+            self.cell
+        }
     }
 }
 

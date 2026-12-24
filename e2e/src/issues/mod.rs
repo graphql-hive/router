@@ -5447,4 +5447,71 @@ mod issues_e2e_tests {
         }
         "#);
     }
+
+    #[ntex::test]
+    /// `a` has `owner: Owner!` on `Dog` and `owner: Owner` on `Pet`, so `Dog`'s is asked for as
+    /// `owner__Dog`. Both are the same `owner` of the same dog: what they bring is merged,
+    /// whichever comes first. The plain `owner` used to replace what `owner__Dog` had brought,
+    /// and `name` came back `null`.
+    async fn field_aliased_per_type_before_the_plain_one() {
+        use crate::testkit::ResponseLike;
+
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap();
+                assert_eq!(
+                    body["query"],
+                    "{pet{...on Dog{owner__Dog:owner{name}} owner{id} __typename}}"
+                );
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                let pet = r#"{"owner__Dog":{"name":"Ann"},"owner":{"id":"1"},"__typename":"Dog"}"#;
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(format!(r#"{{"data":{{"pet":{pet}}}}}"#)),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: src/issues/supergraph.type-alias-before-its-field.graphql
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                "{ pet { ... on Dog { owner { name } } owner { id } } }",
+                None,
+                None,
+            )
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
+        {
+          "data": {
+            "pet": {
+              "owner": {
+                "name": "Ann",
+                "id": "1"
+              }
+            }
+          }
+        }
+        "#);
+    }
 }
