@@ -1092,3 +1092,48 @@ fn requires_fields_typed_apart_below_an_aliased_parent() -> Result<(), Box<dyn E
     ");
     Ok(())
 }
+
+/// `b` types `User.id` as `ID!` and `Admin.id` as `ID`: one needs an alias, also when they come
+/// from named fragments, or from two copies of the field they're in
+#[test]
+fn differently_typed_fields_of_named_fragments_get_an_alias() -> Result<(), Box<dyn Error>> {
+    let plan = |accounts: &str| {
+        build_query_plan_with_defaults(
+            "fixture/tests/child-type-mismatch.supergraph.graphql",
+            parse_operation(&format!(
+                "{{ {accounts} }} fragment U on User {{ id }} fragment A on Admin {{ id }}"
+            )),
+        )
+    };
+    let next_to_each_other = plan("accounts { ...U ...A }")?;
+    insta::assert_snapshot!(format!("{next_to_each_other}"), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { ... on User { id__User: id } ... on Admin { id } __typename } }
+    ");
+    let in_two_copies = plan("accounts { ...U } accounts { ...A }")?;
+    insta::assert_snapshot!(format!("{in_two_copies}"), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { ... on User { id__User: id } __typename ... on Admin { id } } }
+    ");
+    let alone = plan("accounts { ...U }")?;
+    insta::assert_snapshot!(format!("{alone}"), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { ... on User { id } __typename } }
+    ");
+    Ok(())
+}

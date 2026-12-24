@@ -4,6 +4,8 @@ use super::lex::{FxMap, Interner, Lex, Tk};
 
 pub type SubgraphId = u16;
 pub type TypeId = u32;
+/// A field's response shape: (named type, non-null levels, list depth)
+pub type Shape = (TypeId, u16, u8);
 pub const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +75,16 @@ pub const F_PROVIDES: u8 = 4;
 /// On an interface's field: every object type it can be has the field with the same type, list
 /// shape and nullability
 pub const F_SAME: u8 = 8;
+/// `FieldDef::marks`: typed unlike a sibling object's field of that name (`field_apart`), or by
+/// some subgraph unlike in the supergraph (`sg_typed`). No other field ever needs an alias
+const M_APART: u8 = 1;
+/// `FieldDef::marks`: some subgraph has it in `sg_typed`
+const M_SG_TYPED: u8 = 2;
+/// `FieldDef::marks`: some subgraph has it in `sg_typed`, and another field of the same name with
+/// another shape
+const M_SG_TYPED_APART: u8 = 4;
+/// `FieldDef::marks`: who owns it depends on progressive override labels, see `field_labels`
+const M_LABELLED: u8 = 8;
 /// The high bits of a field's flags: how many lists deep its type is.
 pub const LIST_SHIFT: u8 = 4;
 
@@ -90,8 +102,8 @@ pub struct FieldDef {
     pub own_start: u32,
     pub own_len: u32,
     pub flags: u8,
-    /// who owns it depends on progressive override labels, see `field_labels`
-    labelled: bool,
+    /// `M_*`
+    marks: u8,
     /// bit `i` set: level `i` of the type is non-null, 0 the outermost (the field
     /// itself), the list depth the innermost (the items)
     pub non_null: u16,
@@ -194,7 +206,7 @@ impl<'a> Schema<'a> {
     }
     pub fn owners(&self, f: u32) -> &[SubgraphId] {
         let fd = &self.fields[f as usize];
-        if fd.labelled {
+        if fd.marks & M_LABELLED != 0 {
             self.ask_labels(f);
         }
         &self.owners[fd.own_start as usize..(fd.own_start + fd.own_len) as usize]
@@ -249,8 +261,31 @@ impl<'a> Schema<'a> {
     pub fn has_req(&self, f: u32, sg: SubgraphId) -> bool {
         self.fields[f as usize].flags & F_REQUIRES != 0 && self.requires.contains_key(&(f, sg))
     }
+    /// Is field `f` typed unlike another it could end up next to, in the supergraph or a subgraph?
+    #[inline]
+    pub fn apart(&self, f: u32) -> bool {
+        self.fields[f as usize].marks & M_APART != 0
+    }
+    /// Can field `f` need an alias for the way a subgraph types it, next to a field of the same
+    /// name?
+    #[inline]
+    pub fn sg_typed_apart(&self, f: u32) -> bool {
+        self.fields[f as usize].marks & M_SG_TYPED_APART != 0
+    }
+    /// Is field `f` in `sg_typed` for some subgraph?
+    #[inline]
+    pub fn sg_typed_any(&self, f: u32) -> bool {
+        self.fields[f as usize].marks & M_SG_TYPED != 0
+    }
+    /// `shape_in`, the type only for a leaf: two of these can share a response key when they're
+    /// the same
+    pub fn leaf_shape_in(&self, f: u32, sg: SubgraphId) -> Shape {
+        let (ret, null, depth) = self.shape_in(f, sg);
+        let leaf = !self.is_object(ret) && !self.is_abstract(ret);
+        (if leaf { ret } else { NONE }, null, depth)
+    }
     /// `f`'s response shape in subgraph `sg`: (named type, non-null levels, list depth)
-    pub fn shape_in(&self, f: u32, sg: SubgraphId) -> (TypeId, u16, u8) {
+    pub fn shape_in(&self, f: u32, sg: SubgraphId) -> Shape {
         let x = &self.fields[f as usize];
         match self.sg_typed.get(&(f, sg)) {
             Some(&(nn, depth)) => (
@@ -797,10 +832,36 @@ fn mark_typed_apart(s: &mut Schema) {
         }
     }
     // a subgraph's own type can clash there too
+    let mut typed_names = Vec::new();
     for &(f, _) in s.sg_typed.keys() {
         set_bit(&mut bits, s.fields[f as usize].name);
+        set_bit(&mut typed_names, s.fields[f as usize].name);
+    }
+    // the shape a subgraph's fields of a name have, and whether they differ
+    let mut shapes: FxMap<(u32, SubgraphId), (Shape, bool)> = FxMap::default();
+    for &(n, f) in by_ty.iter().flatten().filter(|x| bit(&typed_names, x.0)) {
+        for &g in s.owners(f) {
+            let shape = s.leaf_shape_in(f, g);
+            let (first, apart) = shapes.entry((n, g)).or_insert((shape, false));
+            *apart |= *first != shape;
+        }
+    }
+    for &(f, g) in s.sg_typed.keys() {
+        let marks = &mut s.fields[f as usize].marks;
+        *marks |= M_APART | M_SG_TYPED;
+        if shapes
+            .get(&(s.fields[f as usize].name, g))
+            .is_some_and(|x| x.1)
+        {
+            s.fields[f as usize].marks |= M_SG_TYPED_APART;
+        }
     }
     s.typed_apart = bits;
+    for (i, f) in s.fields.iter_mut().enumerate() {
+        if bit(&fields, i as u32) {
+            f.marks |= M_APART;
+        }
+    }
     s.field_apart = fields;
 }
 
@@ -1061,7 +1122,7 @@ fn parse_fields<'a>(
         let own_start = s.owners.len() as u32;
         let mut flags = if list { F_LIST } else { 0 } | depth << LIST_SHIFT;
         let mut any_join = false;
-        let mut labelled = false;
+        let mut marks = 0;
         for d in dirs.iter().filter(|d| d.name == "join__field") {
             // a bare `@join__field`: no subgraph that has the type resolves
             // it, it comes from an interface object
@@ -1072,7 +1133,7 @@ fn parse_fields<'a>(
             // with a label: the overriding subgraph (the one with `override:`)
             // owns it when the label is on, the overridden one when it's off
             if let Some(l) = d.args.label {
-                labelled = true;
+                marks |= M_LABELLED;
                 p.field_labels.push((fid, l));
                 s.labelled_requires
                     .extend(d.args.requires.map(|set| (fid, set)));
@@ -1131,7 +1192,7 @@ fn parse_fields<'a>(
             own_start,
             own_len,
             flags,
-            labelled,
+            marks,
             non_null,
         });
         p.rets.push((fid, ret));

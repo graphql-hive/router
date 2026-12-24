@@ -1093,7 +1093,14 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     /// Does object field `fd` go under an alias here: can a same-named field typed otherwise
     /// end up next to it in the subgraph's selection set?
+    #[inline]
     pub(super) fn needs_alias(&mut self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+        self.s.apart(fd) && self.alias_for_type(c, fid, fd)
+    }
+
+    /// `needs_alias`, for a field that's typed unlike another somewhere
+    #[inline(never)]
+    fn alias_for_type(&mut self, c: SelectionContext, fid: u32, fd: u32) -> bool {
         let s = self.s;
         // the per-object copies of a split sit side by side
         if s.field_apart(fd) && self.split_copy(c) {
@@ -1103,14 +1110,52 @@ impl<'s, 'o> Planner<'s, 'o> {
         // unit's own field in `_entities`, next to other types' units
         let narrowed = c.outer != c.ty;
         if !narrowed && (self.unit_top != fid || c.path != 0 || c.fetch != NONE) {
-            return false;
+            // a named fragment is planned once, not knowing what it's spread next to
+            return self.typed_beside(c.sg, fid, fd);
         }
         let sg_typed = s.sg_typed.contains_key(&(fd, c.sg));
         if narrowed && sg_typed {
             return true;
         }
         // in a unit it only meets a same-named field when written more than once
-        (s.field_apart(fd) || sg_typed) && self.key_shared(fid)
+        (s.field_apart(fd) || sg_typed) && self.key_shared(fid) || self.typed_beside(c.sg, fid, fd)
+    }
+
+    /// Does `sg` type field `fd` its own way, so that `fid` can't be under its response key next
+    /// to another written field that's selected from `sg` too?
+    #[inline]
+    fn typed_beside(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
+        self.s.sg_typed_any(fd)
+            && (self.s.sg_typed_apart(fd) || self.op.fields[fid as usize].alias.is_some())
+            && self.s.sg_typed.contains_key(&(fd, sg))
+            && self.apart_beside(sg, fid, fd)
+    }
+
+    /// `typed_beside`, looked up in the operation
+    #[cold]
+    #[inline(never)]
+    fn apart_beside(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
+        let (s, op, root) = (self.s, self.op, self.plan.root_ty());
+        let links = self.set_links.get_or_insert_with(|| SetLinks::new(op));
+        let types = self.set_types.get_or_insert_with(|| set_types(s, op, root));
+        let shape = s.leaf_shape_in(fd, sg);
+        let apart = |f: u32| s.owns(f, sg) && s.leaf_shape_in(f, sg) != shape;
+        let found = links.same_place(op, fid);
+        found.iter().any(|&x| {
+            let ty = types[links.field_in[x as usize] as usize];
+            let name = op.fields[x as usize].name;
+            if ty == NONE {
+                return false;
+            }
+            match s.field(ty, name) {
+                // an interface's own field, or each object's when the subgraph doesn't have that
+                Some(f) if s.is_object(ty) || s.owns(f, sg) => apart(f),
+                _ => s
+                    .possible_all(ty)
+                    .iter()
+                    .any(|&o| s.field(o, name).is_some_and(apart)),
+            }
+        })
     }
 
     /// Is this one of the per-object copies of an abstract type condition the subgraph

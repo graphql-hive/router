@@ -6,6 +6,8 @@
 // local part becomes a fragment "variant" printed as a named fragment, and the
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
+use std::rc::Rc;
+
 use super::cond;
 use super::lex::{FxHasher, FxMap, Interner};
 use super::op::{Op, Sel, Span};
@@ -171,10 +173,14 @@ pub(crate) struct SetLinks {
     inline_in: Vec<u32>,
     /// set -> the fragment it's the selection of (NONE when not a fragment's)
     frag_of: Vec<u32>,
+    /// set -> the field it's the sub-selection of (NONE when not a field's), for `same_place` only
+    field_of: Vec<u32>,
     /// set -> a field's sub-selection (or the root)
     field_level: Vec<bool>,
     /// (fragment, set a spread of it is written in), sorted
     spread_in: Vec<(u32, u32)>,
+    /// see `same_place`
+    same_place: FxMap<u32, Rc<[u32]>>,
 }
 
 impl SetLinks {
@@ -184,8 +190,10 @@ impl SetLinks {
             field_in: vec![NONE; op.fields.len()],
             inline_in: vec![NONE; n],
             frag_of: vec![NONE; n],
+            field_of: Vec::new(),
             field_level: vec![false; n],
             spread_in: Vec::new(),
+            same_place: FxMap::default(),
         };
         for set in 0..n as u32 {
             for sel in op.set(set) {
@@ -240,6 +248,98 @@ impl SetLinks {
         }
         frags.pop();
     }
+
+    /// The written fields that share a response key and a place with field `fid`, itself too: next
+    /// to it, or in another copy of a field it's in (`pet { a } pet { a }`). Worked out once per
+    /// field: a field in a fragment is in every place the fragment is spread
+    fn same_place(&mut self, op: &Op, fid: u32) -> Rc<[u32]> {
+        if let Some(known) = self.same_place.get(&fid) {
+            return known.clone();
+        }
+        if self.field_of.is_empty() {
+            self.field_of = vec![NONE; op.sets.len()];
+            for (i, f) in op.fields.iter().enumerate().filter(|(_, f)| f.set != NONE) {
+                self.field_of[f.set as usize] = i as u32;
+            }
+        }
+        let mut parents = Vec::new();
+        let (mut frags, mut todo) = (FxSet::default(), vec![self.field_in[fid as usize]]);
+        while let Some(set) = todo.pop() {
+            let (field, frag) = (self.field_of[set as usize], self.frag_of[set as usize]);
+            if self.inline_in[set as usize] != NONE {
+                todo.push(self.inline_in[set as usize]);
+            } else if frag == NONE {
+                parents.push((set, field));
+            } else if frags.insert(frag) {
+                let at = self.spread_in.partition_point(|&(f, _)| f < frag);
+                let spreads = self.spread_in[at..].iter().take_while(|x| x.0 == frag);
+                todo.extend(spreads.map(|x| x.1));
+            }
+        }
+        let mut sets = Vec::new();
+        for (set, field) in parents {
+            if sets.contains(&set) {
+                continue;
+            }
+            sets.push(set);
+            if field != NONE {
+                let copies = self.same_place(op, field);
+                sets.extend(copies.iter().map(|&f| op.fields[f as usize].set));
+            }
+        }
+        sets.sort_unstable();
+        sets.dedup();
+        let (mut found, mut frags) = (Vec::new(), FxSet::default());
+        while let Some(set) = sets.pop() {
+            for sel in op.set(set) {
+                match *sel {
+                    Sel::Field(f) if op.fields[f as usize].key == op.fields[fid as usize].key => {
+                        found.push(f)
+                    }
+                    Sel::Field(_) => {}
+                    Sel::Inline(i) => sets.push(op.inlines[i as usize].set),
+                    Sel::Spread(sp) => {
+                        let frag = op.spreads[sp as usize].frag;
+                        if frags.insert(frag) {
+                            sets.push(op.frags[frag as usize].set);
+                        }
+                    }
+                }
+            }
+        }
+        let found: Rc<[u32]> = found.into();
+        self.same_place.insert(fid, found.clone());
+        found
+    }
+}
+
+/// The type each selection set is on, NONE when not known
+fn set_types(s: &Schema, op: &Op, root: TypeId) -> Vec<TypeId> {
+    let mut types = vec![NONE; op.sets.len()];
+    let mut todo = vec![(op.root, root)];
+    let on = |cond| s.type_by_name(op.text(cond)).unwrap_or(NONE);
+    todo.extend(op.frags.iter().map(|f| (f.set, on(f.cond))));
+    while let Some((set, ty)) = todo.pop() {
+        if set == NONE || ty == NONE {
+            continue;
+        }
+        types[set as usize] = ty;
+        for sel in op.set(set) {
+            match *sel {
+                Sel::Field(f) => {
+                    let f = &op.fields[f as usize];
+                    let ret = s.field(ty, f.name).map(|x| s.fields[x as usize].ret);
+                    todo.push((f.set, ret.unwrap_or(NONE)));
+                }
+                Sel::Inline(i) => {
+                    let i = &op.inlines[i as usize];
+                    todo.push((i.set, i.cond.map_or(ty, on)));
+                }
+                Sel::Spread(_) => {}
+            }
+        }
+    }
+    types
 }
 
 /// How many written fields of `set` (inline fragments and spreads flattened) have `key`
@@ -1515,6 +1615,8 @@ struct Planner<'s, 'o> {
     ensured: FxMap<(u32, u32, bool), Found>,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
+    /// `set_types`, once needed
+    set_types: Option<Vec<TypeId>>,
     /// `... @defer` escapes put off until the selection they're in is walked whole (`held`)
     held: Vec<Held>,
     /// put `... @defer` escapes off instead of replaying them (see `local`)
@@ -1696,6 +1798,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             given_aliases: FxMap::default(),
             ensured: FxMap::default(),
             set_links: None,
+            set_types: None,
             held: Vec::new(),
             hold: false,
             unit_root: NONE,
