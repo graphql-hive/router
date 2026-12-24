@@ -33,12 +33,16 @@ use crate::executor::{
         client_request_details::ClientRequestDetails, demand_control::DemandControlExecutionContext,
     },
     executors::{
+        aws_sigv4::{AwsCredentials, AwsSigV4Signer},
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
         },
-        http_callback::{CallbackSubscriptionsMap, HttpCallbackSubgraphExecutor},
+        http_callback::{
+            CallbackSubscriptionsMap, HttpCallbackSubgraphExecutor,
+            SignedHttpCallbackSubgraphExecutor,
+        },
         tls::{build_https_client_config, get_merged_tls_config},
         websocket::WsSubgraphExecutor,
         websocket_pool::{WebSocketConnectionId, WebSocketPool, WebSocketTarget},
@@ -110,9 +114,10 @@ struct SubgraphCircuitBreaker {
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
-/// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
-/// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
-/// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
+/// Runs `fut` through the circuit breaker, leaving out slot timeouts and AWS SigV4 failures: they
+/// never reached the subgraph. recloser records a skipped error as a success but a dropped future
+/// as nothing, so on such an error we park the inner future, drop the breaker's, and return the
+/// outer `Err`.
 async fn call_unless_slot_timeout<T>(
     recloser: &AsyncRecloser,
     fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
@@ -120,7 +125,10 @@ async fn call_unless_slot_timeout<T>(
     let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err @ SubgraphExecutorError::RequestSlotTimeout) => {
+            Err(
+                err @ (SubgraphExecutorError::RequestSlotTimeout
+                | SubgraphExecutorError::AwsSigV4(_)),
+            ) => {
                 let _ = slot_timeout_tx.send(err);
                 std::future::pending().await
             }
@@ -161,6 +169,7 @@ struct ResolvedSubgraphConfig<'a> {
     dedupe_enabled: bool,
     compression: TrafficShapingSubgraphCompressionConfig,
     apq_enabled: bool,
+    aws_sigv4: Option<AwsSigV4Signer>,
 }
 
 pub type InflightRequestsMap = InFlightMap<u128, (SubgraphHttpResponse, u64)>;
@@ -211,6 +220,8 @@ pub struct SubgraphExecutorMap {
     /// initialized-only lookups. Pool keys include the logical subgraph, resolved WebSocket
     /// endpoint, and inbound connection fingerprint.
     websocket_pool: Arc<WebSocketPool>,
+    /// `None` when the map is built without them, so no subgraph can sign.
+    aws_credentials: Option<Arc<AwsCredentials>>,
 }
 
 impl SubgraphExecutorMap {
@@ -246,9 +257,12 @@ impl SubgraphExecutorMap {
             telemetry_context,
             callback_subscriptions: Arc::new(DashMap::new()),
             websocket_pool: Arc::new(WebSocketPool::default()),
+            aws_credentials: None,
         })
     }
 
+    /// Subgraphs that sign with AWS SigV4 make this fail: they need the router's AWS
+    /// credentials.
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
         traffic_shaping: SupergraphTrafficShapingConfig,
@@ -257,6 +271,29 @@ impl SubgraphExecutorMap {
         callback: Option<HttpCallbackRuntimeConfig>,
         telemetry_context: Arc<TelemetryContext>,
         active_callback_subscriptions: CallbackSubscriptionsMap,
+    ) -> Result<Self, SubgraphExecutorError> {
+        Self::from_http_endpoint_map_with_aws_credentials(
+            subgraph_endpoint_map,
+            traffic_shaping,
+            override_subgraph_urls,
+            subscriptions,
+            callback,
+            telemetry_context,
+            active_callback_subscriptions,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_http_endpoint_map_with_aws_credentials(
+        subgraph_endpoint_map: &HashMap<SubgraphName, String>,
+        traffic_shaping: SupergraphTrafficShapingConfig,
+        override_subgraph_urls: OverrideSubgraphUrlsConfig,
+        subscriptions: SupergraphSubscriptionsConfig,
+        callback: Option<HttpCallbackRuntimeConfig>,
+        telemetry_context: Arc<TelemetryContext>,
+        active_callback_subscriptions: CallbackSubscriptionsMap,
+        aws_credentials: Option<Arc<AwsCredentials>>,
     ) -> Result<Self, SubgraphExecutorError> {
         let config = Arc::new(SubgraphExecutorConfig {
             traffic_shaping,
@@ -275,6 +312,7 @@ impl SubgraphExecutorMap {
         let mut subgraph_executor_map =
             SubgraphExecutorMap::new(config.clone(), global_timeout, telemetry_context)?;
         subgraph_executor_map.callback_subscriptions = active_callback_subscriptions;
+        subgraph_executor_map.aws_credentials = aws_credentials;
 
         // The `all` expression is configured once but evaluated against each subgraph.
         // It only applies as a fallback when there is no per-subgraph override.
@@ -282,6 +320,22 @@ impl SubgraphExecutorMap {
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
+            // the WebSocket client can't sign its requests, so they would go out unsigned
+            if config
+                .traffic_shaping
+                .subgraph_aws_sigv4(subgraph_name)
+                .is_some()
+                && config
+                    .subscriptions
+                    .get_protocol_for_subgraph(subgraph_name)
+                    == SubscriptionProtocol::WebSocket
+            {
+                return Err(SubgraphExecutorError::AwsSigV4InvalidConfig(
+                    subgraph_name.clone(),
+                    "WebSocket requests can't be signed, use HTTP subscriptions",
+                ));
+            }
+
             let endpoint_config = config
                 .override_subgraph_urls
                 .get_subgraph_url(subgraph_name);
@@ -637,23 +691,30 @@ impl SubgraphExecutorMap {
         let result = match circuit_breaker {
             Some(SubgraphCircuitBreaker { recloser, .. }) => {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
-                recloser
-                    .call(subscribe_fut)
-                    .map(|res| match res {
-                        Ok(stream) => {
-                            circuit_breaker_metrics.record_success(subgraph_name);
-                            Ok(stream)
-                        }
-                        Err(recloser::Error::Inner(e)) => {
-                            circuit_breaker_metrics.record_failure(subgraph_name);
-                            Err(e)
-                        }
-                        Err(recloser::Error::Rejected) => {
-                            circuit_breaker_metrics.record_short_circuit(subgraph_name);
-                            Err(SubgraphExecutorError::CircuitBreakerRejected)
-                        }
-                    })
-                    .await
+                // only a subgraph that signs can fail before the request is sent
+                let signs = (self.config.traffic_shaping)
+                    .subgraph_aws_sigv4(subgraph_name)
+                    .is_some();
+                let result = if signs {
+                    call_unless_slot_timeout(&recloser, subscribe_fut).await
+                } else {
+                    Ok(recloser.call(subscribe_fut).await)
+                };
+                match result {
+                    Ok(Ok(stream)) => {
+                        circuit_breaker_metrics.record_success(subgraph_name);
+                        Ok(stream)
+                    }
+                    Ok(Err(recloser::Error::Inner(e))) => {
+                        circuit_breaker_metrics.record_failure(subgraph_name);
+                        Err(e)
+                    }
+                    Ok(Err(recloser::Error::Rejected)) => {
+                        circuit_breaker_metrics.record_short_circuit(subgraph_name);
+                        Err(SubgraphExecutorError::CircuitBreakerRejected)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             None => subscribe_fut.await,
         };
@@ -894,6 +955,7 @@ impl SubgraphExecutorMap {
                     subgraph_config.compression.response.accept_encoding,
                     subgraph_config.apq_enabled,
                 )
+                .with_aws_sigv4(subgraph_config.aws_sigv4)
                 .to_boxed_arc();
 
                 self.http_executors_by_subgraph
@@ -981,8 +1043,15 @@ impl SubgraphExecutorMap {
                     heartbeat_interval_ms,
                     self.callback_subscriptions.clone(),
                     self.telemetry_context.clone(),
-                )
-                .to_boxed_arc();
+                );
+                let callback_executor = match subgraph_config.aws_sigv4 {
+                    Some(aws_sigv4) => SignedHttpCallbackSubgraphExecutor {
+                        executor: callback_executor,
+                        aws_sigv4,
+                    }
+                    .to_boxed_arc(),
+                    None => callback_executor.to_boxed_arc(),
+                };
 
                 self.subscription_executors_by_subgraph
                     .entry(subgraph_name.to_string())
@@ -1009,6 +1078,16 @@ impl SubgraphExecutorMap {
                 .traffic_shaping
                 .subgraph_compression(subgraph_name),
             apq_enabled: self.config.traffic_shaping.all.automatic_persisted_queries,
+            aws_sigv4: (self.config.traffic_shaping)
+                .subgraph_aws_sigv4(subgraph_name)
+                .map(|config| {
+                    AwsSigV4Signer::from_config(
+                        subgraph_name,
+                        config,
+                        self.aws_credentials.as_ref(),
+                    )
+                })
+                .transpose()?,
         };
 
         let Some(subgraph_config) = self.config.traffic_shaping.subgraphs.get(subgraph_name) else {
@@ -1214,19 +1293,50 @@ pub fn compile_duration_or_expression(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime};
 
+    use aws_credential_types::provider::error::CredentialsError;
+    use aws_credential_types::Credentials;
+    use bytes::Bytes;
     use hive_console_sdk::circuit_breaker::CircuitBreakerBuilder;
+    use http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
     use recloser::AsyncRecloser;
+    use serde_json::json;
+    use tokio::sync::{mpsc, Notify};
+    use tracing::instrument::WithSubscriber;
 
-    use super::call_unless_slot_timeout;
+    use std::{collections::HashMap, sync::Arc};
+
+    use dashmap::DashMap;
+
+    use super::{call_unless_slot_timeout, HttpCallbackRuntimeConfig, SubgraphExecutorMap};
+    use crate::background_tasks::{BackgroundTask, CancellationToken};
+    use crate::config::{
+        subscriptions::SubscriptionsConfig,
+        traffic_shaping::{AwsSigV4PayloadSigning, TrafficShapingConfig},
+    };
+    use crate::executor::execution::client_request_details::{
+        ClientRequestDetails, JwtRequestDetails, OperationDetails,
+    };
+    use crate::executor::executors::aws_sigv4::tests::{
+        hanging_provider, mock_provider, running, LogBuffer,
+    };
+    use crate::executor::executors::aws_sigv4::{
+        verifier::verify, AwsCredentials, AwsCredentialsTask, AwsSigV4Error,
+    };
+    use crate::executor::executors::common::SubgraphExecutionRequest;
     use crate::executor::executors::error::SubgraphExecutorError;
+    use crate::executor::executors::http_callback::CallbackSubscriptionsMap;
+    use crate::telemetry::TelemetryContext;
 
     #[derive(Debug, PartialEq)]
     enum Outcome {
         Ok,
         Failed,
-        SlotTimeout,
+        Skipped,
         Rejected,
     }
 
@@ -1245,7 +1355,7 @@ mod tests {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
-            Err(_) => Outcome::SlotTimeout,
+            Err(_) => Outcome::Skipped,
         }
     }
 
@@ -1260,40 +1370,708 @@ mod tests {
         Err(SubgraphExecutorError::RequestSlotTimeout)
     }
 
-    #[tokio::test]
-    async fn slot_timeouts_dont_affect_the_failure_rate() {
-        // Slot timeouts alone must not open the breaker. They must not count as successes
-        // either: alternating successes with real failures would keep the rate below 75%.
-        let b = breaker(0.75, 4, 1);
-        for _ in 0..6 {
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
-        }
-        for _ in 0..4 {
-            assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
-        }
-        assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
+    fn signing_failure() -> Result<(), SubgraphExecutorError> {
+        Err(SubgraphExecutorError::AwsSigV4(
+            AwsSigV4Error::CredentialsNotLoaded,
+        ))
     }
 
     #[tokio::test]
-    async fn slot_timeouts_dont_count_as_half_open_probes() {
-        // a closed sample of 5, a half-open sample of 1
-        let b = breaker(0.5, 5, 1);
-        for _ in 0..8 {
-            call(&b, upstream_error()).await;
+    async fn slot_timeouts_and_aws_sigv4_failures_dont_affect_the_failure_rate() {
+        for skipped in [slot_timeout, signing_failure] {
+            // Counting these as failures would open the breaker immediately. Counting
+            // them as successes would keep the alternating failure rate below 75%.
+            let b = breaker(0.75, 4, 1);
+            for _ in 0..6 {
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
+            for _ in 0..4 {
+                assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
+            assert_eq!(call(&b, upstream_error()).await, Outcome::Failed);
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
         }
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
+    }
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        // half-open now, so two failed probes open it again. If these slot timeouts counted
-        // as successful probes, the breaker would close instead, and two failures wouldn't
-        // fill its closed sample of 5.
-        for _ in 0..3 {
-            assert_eq!(call(&b, slot_timeout()).await, Outcome::SlotTimeout);
+    #[tokio::test]
+    async fn slot_timeouts_and_aws_sigv4_failures_dont_count_as_half_open_probes() {
+        for skipped in [slot_timeout, signing_failure] {
+            // a closed sample of 5, a half-open sample of 1
+            let b = breaker(0.5, 5, 1);
+            for _ in 0..8 {
+                call(&b, upstream_error()).await;
+            }
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
+
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Two failed probes reopen the breaker. Counting skipped calls as successes
+            // would close it instead, and two failures wouldn't fill its closed sample.
+            for _ in 0..3 {
+                assert_eq!(call(&b, skipped()).await, Outcome::Skipped);
+            }
+            call(&b, upstream_error()).await;
+            call(&b, upstream_error()).await;
+            assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
         }
-        call(&b, upstream_error()).await;
-        call(&b, upstream_error()).await;
-        assert_eq!(call(&b, Ok(())).await, Outcome::Rejected);
+    }
+
+    #[test]
+    fn rejects_websocket_subscriptions_to_signed_subgraphs() {
+        crate::init_rustls_crypto_provider();
+        let traffic_shaping: TrafficShapingConfig = serde_json::from_str(
+            r#"{
+                "all": { "aws_sigv4": { "region": "eu-west-1", "service": "vpc-lattice-svcs", "payload": "unsigned" } },
+                "subgraphs": { "public": { "aws_sigv4": { "enabled": false } } }
+            }"#,
+        )
+        .unwrap();
+        let build = |subgraph: &str, websocket_subgraph: &str| {
+            let subscriptions: SubscriptionsConfig = serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "websocket": { "subgraphs": { websocket_subgraph: {} } }
+            }))
+            .unwrap();
+            SubgraphExecutorMap::from_http_endpoint_map_with_aws_credentials(
+                &HashMap::from([(subgraph.to_owned(), "http://example.com/graphql".to_owned())]),
+                (&traffic_shaping).into(),
+                Default::default(),
+                (&subscriptions).into(),
+                None,
+                Arc::new(TelemetryContext::from_propagation_config(
+                    &Default::default(),
+                    &Default::default(),
+                )),
+                Arc::new(DashMap::new()),
+                Some(AwsCredentialsTask::new().0),
+            )
+        };
+
+        assert!(matches!(
+            build("accounts", "accounts"),
+            Err(SubgraphExecutorError::AwsSigV4InvalidConfig(subgraph, _)) if subgraph == "accounts"
+        ));
+        assert!(build("public", "public").is_ok());
+        assert!(build("accounts", "public").is_ok());
+    }
+
+    /// Local subgraph that counts the requests it gets and answers each after `delay`.
+    async fn start_subgraph(delay: Duration) -> (String, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let url = start_subgraph_with(delay, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+        (url, requests)
+    }
+
+    /// Local subgraph that passes every request to `on_request`, and answers it after `delay`
+    /// with a GraphQL response, or with the status and body `on_request` returns.
+    async fn start_subgraph_with(
+        delay: Duration,
+        on_request: impl Fn(hyper::Request<Bytes>) -> Option<(StatusCode, &'static str)>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let on_request = on_request.clone();
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        let on_request = on_request.clone();
+                        async move {
+                            let (parts, body) = request.into_parts();
+                            let request =
+                                hyper::Request::from_parts(parts, body.collect().await?.to_bytes());
+                            let (status, body) = on_request(request)
+                                .unwrap_or((StatusCode::OK, r#"{"data":{"__typename":"Query"}}"#));
+                            tokio::time::sleep(delay).await;
+                            let mut response = hyper::Response::new(Full::new(Bytes::from(body)));
+                            *response.status_mut() = status;
+                            response
+                                .headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            Ok::<_, hyper::Error>(response)
+                        }
+                    },
+                );
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        url
+    }
+
+    async fn recording_subgraph() -> (String, mpsc::UnboundedReceiver<http::Request<Bytes>>) {
+        let (sender, requests) = mpsc::unbounded_channel();
+        let url = start_subgraph_with(Duration::ZERO, move |request| {
+            sender.send(request).unwrap();
+            None
+        })
+        .await;
+        (url, requests)
+    }
+
+    fn executor_map(
+        traffic_shaping: serde_json::Value,
+        endpoints: &[(&str, &str)],
+        aws_credentials: Option<Arc<AwsCredentials>>,
+    ) -> SubgraphExecutorMap {
+        crate::init_rustls_crypto_provider();
+        let traffic_shaping: TrafficShapingConfig =
+            serde_json::from_value(traffic_shaping).unwrap();
+        SubgraphExecutorMap::from_http_endpoint_map_with_aws_credentials(
+            &endpoints
+                .iter()
+                .map(|(name, url)| (name.to_string(), url.to_string()))
+                .collect(),
+            (&traffic_shaping).into(),
+            Default::default(),
+            Default::default(),
+            None,
+            Arc::new(TelemetryContext::from_propagation_config(
+                &Default::default(),
+                &Default::default(),
+            )),
+            Arc::new(DashMap::new()),
+            aws_credentials,
+        )
+        .unwrap()
+    }
+
+    fn query(dedupe: bool) -> SubgraphExecutionRequest<'static> {
+        SubgraphExecutionRequest {
+            query: "{ __typename }",
+            document_name_write_pos: 0,
+            dedupe,
+            operation_name: None,
+            variables: None,
+            headers: Default::default(),
+            raw_variable_values: None,
+            extensions: None,
+            custom_scalar_paths: None,
+            response_shape: None,
+            connection_fingerprint: None,
+            query_hash: None,
+            is_query: true,
+        }
+    }
+
+    macro_rules! client_request {
+        ($url:expr) => {
+            ClientRequestDetails {
+                method: &http::Method::POST,
+                url: $url,
+                headers: ntex::http::HeaderMap::new().into(),
+                operation: OperationDetails {
+                    name: None,
+                    query: "{ __typename }",
+                    kind: "query",
+                },
+                jwt: JwtRequestDetails::Unauthenticated.into(),
+                path_params: Default::default(),
+            }
+        };
+    }
+
+    /// Credentials with this access key ID, valid for `ttl` from now if set.
+    fn test_credentials(access_key_id: &'static str, ttl: Option<Duration>) -> Credentials {
+        let expiry = ttl.map(|ttl| SystemTime::now() + ttl);
+        Credentials::new(
+            access_key_id,
+            format!("secret-{access_key_id}"),
+            Some(format!("token-{access_key_id}")),
+            expiry,
+            "test",
+        )
+    }
+
+    fn assert_signed_with(request: &http::Request<Bytes>, credentials: &Credentials) {
+        verify(
+            request,
+            credentials,
+            "eu-west-1",
+            "execute-api",
+            AwsSigV4PayloadSigning::Signed,
+        )
+        .unwrap();
+    }
+
+    // Let Tokio advance to the provider's response without advancing the wall clock
+    // used to check expiry. Run the HTTP requests with time resumed.
+    async fn wait_for_refresh(refreshed: &Notify) {
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(3600), refreshed.notified())
+            .await
+            .unwrap();
+        tokio::time::resume();
+    }
+
+    const SIGNED: &str = r#"{ "region": "eu-west-1", "service": "execute-api", "payload": "signed", "allow_http": true }"#;
+
+    fn signing(traffic_shaping: serde_json::Value) -> serde_json::Value {
+        let mut traffic_shaping = traffic_shaping;
+        traffic_shaping["all"]["aws_sigv4"] = serde_json::from_str(SIGNED).unwrap();
+        traffic_shaping
+    }
+
+    #[tokio::test]
+    async fn deduplicates_requests_per_subgraph() {
+        let (url, requests) = start_subgraph(Duration::from_millis(100)).await;
+        let map = executor_map(
+            json!({ "all": { "dedupe_enabled": true } }),
+            &[("accounts", &url), ("users", &url)],
+            None,
+        );
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+        let execute = |subgraph| map.execute(subgraph, query(true), &client_request, None, None);
+
+        let (first, second) = tokio::join!(execute("accounts"), execute("accounts"));
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // same URL, query and headers, but not the same subgraph
+        let (accounts, users) = tokio::join!(execute("accounts"), execute("users"));
+        assert!(accounts.is_ok() && users.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn waits_for_aws_credentials_without_holding_a_slot() {
+        let (url, requests) = start_subgraph(Duration::ZERO).await;
+        let (credentials, token, _task) = running(hanging_provider());
+        let map = executor_map(
+            json!({
+                "max_connections_per_host": 1,
+                "subgraphs": {
+                    "signed": {
+                        "request_timeout": "500ms",
+                        "aws_sigv4": {
+                            "region": "eu-west-1",
+                            "service": "execute-api",
+                            "payload": "signed",
+                            "allow_http": true
+                        }
+                    }
+                }
+            }),
+            &[("signed", &url), ("public", &url)],
+            Some(credentials),
+        );
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let signed = map.execute("signed", query(false), &client_request, None, None);
+        let public = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let started = Instant::now();
+            let result = map
+                .execute("public", query(false), &client_request, None, None)
+                .await;
+            (result, started.elapsed())
+        };
+        let (signed, (public, public_took)) = tokio::join!(signed, public);
+        token.cancel();
+
+        assert!(public.is_ok());
+        assert!(public_took < Duration::from_millis(300), "{public_took:?}");
+        // not a RequestTimeout, so the circuit breaker leaves it out
+        assert!(matches!(
+            signed,
+            Err(SubgraphExecutorError::AwsSigV4(
+                AwsSigV4Error::CredentialsTimedOut
+            ))
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn aws_sigv4_failures_dont_open_the_circuit_breaker_of_subscriptions() {
+        let map = executor_map(
+            json!({
+                "all": {
+                    "circuit_breaker": { "enabled": true, "error_threshold": "50%", "volume_threshold": 2 },
+                    "aws_sigv4": { "region": "eu-west-1", "service": "execute-api", "payload": "signed" }
+                }
+            }),
+            &[("accounts", "https://accounts.example.com/graphql")],
+            // its task never runs, so there are never credentials
+            Some(AwsCredentialsTask::new().0),
+        );
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        for _ in 0..6 {
+            let result = map
+                .subscribe("accounts", query(false), &client_request)
+                .await;
+            assert!(matches!(result, Err(SubgraphExecutorError::AwsSigV4(_))));
+        }
+    }
+
+    #[test]
+    fn needs_the_routers_aws_credentials_to_sign() {
+        crate::init_rustls_crypto_provider();
+        let build = |traffic_shaping: serde_json::Value| {
+            let traffic_shaping: TrafficShapingConfig =
+                serde_json::from_value(traffic_shaping).unwrap();
+            SubgraphExecutorMap::from_http_endpoint_map(
+                &HashMap::from([(
+                    "accounts".to_owned(),
+                    "https://accounts.example.com/graphql".to_owned(),
+                )]),
+                (&traffic_shaping).into(),
+                Default::default(),
+                Default::default(),
+                None,
+                Arc::new(TelemetryContext::from_propagation_config(
+                    &Default::default(),
+                    &Default::default(),
+                )),
+                Arc::new(DashMap::new()),
+            )
+        };
+
+        assert!(matches!(
+            build(json!({ "all": { "aws_sigv4": { "region": "eu-west-1", "service": "execute-api", "payload": "signed" } } })),
+            Err(SubgraphExecutorError::AwsSigV4InvalidConfig(subgraph, _)) if subgraph == "accounts"
+        ));
+        assert!(build(json!({})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn counts_the_wait_for_aws_credentials_toward_the_timeout() {
+        let (url, requests) = start_subgraph(Duration::from_secs(3600)).await;
+        let (provider, _) = mock_provider(Duration::from_millis(300), |_| {
+            Ok(test_credentials("A", None))
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = executor_map(
+            signing(json!({ "all": { "request_timeout": "500ms" } })),
+            &[("accounts", &url)],
+            Some(credentials),
+        );
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let started = Instant::now();
+        let result = map
+            .execute("accounts", query(false), &client_request, None, None)
+            .await;
+        let took = started.elapsed();
+
+        assert!(matches!(
+            result,
+            Err(SubgraphExecutorError::RequestTimeout(_))
+        ));
+        assert!(took < Duration::from_millis(700), "{took:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fails_a_request_whose_aws_credentials_expire_while_it_waits_for_a_slot() {
+        let (url, requests) = start_subgraph(Duration::from_millis(500)).await;
+        let (provider, _) = mock_provider(Duration::ZERO, |_| {
+            Ok(test_credentials("A", Some(Duration::from_millis(300))))
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = executor_map(
+            signing(json!({ "max_connections_per_host": 1 })),
+            &[("accounts", &url)],
+            Some(credentials),
+        );
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+        let execute = || map.execute("accounts", query(false), &client_request, None, None);
+
+        // the one sent holds the only slot past the expiry
+        let (first, second) = tokio::join!(execute(), execute());
+
+        let (sent, queued) = if first.is_ok() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(sent.is_ok());
+        assert!(matches!(
+            queued,
+            Err(SubgraphExecutorError::AwsSigV4(
+                AwsSigV4Error::CredentialsNotLoaded
+            ))
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn executor_maps_share_the_refreshed_aws_credentials() {
+        let (url, mut requests) = recording_subgraph().await;
+        let a = test_credentials("A", Some(Duration::from_secs(3600)));
+        let b = test_credentials("B", None);
+        assert_ne!(a.session_token(), b.session_token());
+        let refreshed = Arc::new(Notify::new());
+        let (provider, calls) = mock_provider(Duration::ZERO, {
+            let a = a.clone();
+            let b = b.clone();
+            let refreshed = refreshed.clone();
+            move |call| match call {
+                0 => Ok(a.clone()),
+                _ => {
+                    refreshed.notify_one();
+                    Ok(b.clone())
+                }
+            }
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = || {
+            executor_map(
+                signing(json!({})),
+                &[("accounts", &url)],
+                Some(credentials.clone()),
+            )
+        };
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let first = map();
+        first
+            .execute("accounts", query(false), &client_request, None, None)
+            .await
+            .unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+        let second = map();
+        second
+            .execute("accounts", query(false), &client_request, None, None)
+            .await
+            .unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        wait_for_refresh(&refreshed).await;
+        for map in [&first, &second] {
+            map.execute("accounts", query(false), &client_request, None, None)
+                .await
+                .unwrap();
+            let request = requests.try_recv().unwrap();
+            assert_signed_with(&request, &b);
+            // Keep the new identity and token so only the signing key differs.
+            let stale = Credentials::new(
+                b.access_key_id(),
+                a.secret_access_key(),
+                b.session_token().map(str::to_owned),
+                None,
+                "test",
+            );
+            assert!(verify(
+                &request,
+                &stale,
+                "eu-west-1",
+                "execute-api",
+                AwsSigV4PayloadSigning::Signed
+            )
+            .is_err());
+        }
+
+        assert!(requests.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_requests_after_aws_credentials_expire_until_refresh_succeeds() {
+        let (url, mut requests) = recording_subgraph().await;
+        let a = test_credentials("A", Some(Duration::from_secs(2)));
+        let b = test_credentials("B", None);
+        let available = Arc::new(AtomicBool::new(false));
+        let refreshed = Arc::new(Notify::new());
+        let (provider, _) = mock_provider(Duration::ZERO, {
+            let a = a.clone();
+            let b = b.clone();
+            let available = available.clone();
+            let refreshed = refreshed.clone();
+            move |call| match call {
+                0 => Ok(a.clone()),
+                _ if available.load(Ordering::SeqCst) => {
+                    refreshed.notify_one();
+                    Ok(b.clone())
+                }
+                _ => {
+                    if call == 1 {
+                        refreshed.notify_one();
+                    }
+                    Err(CredentialsError::provider_error(
+                        "credentials endpoint unavailable",
+                    ))
+                }
+            }
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = executor_map(signing(json!({})), &[("accounts", &url)], Some(credentials));
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+        let execute = || map.execute("accounts", query(false), &client_request, None, None);
+
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+
+        wait_for_refresh(&refreshed).await;
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+
+        let expiry = a.expiry().unwrap();
+        tokio::time::sleep(expiry.duration_since(SystemTime::now()).unwrap_or_default()).await;
+        assert!(SystemTime::now() >= expiry);
+        assert!(matches!(
+            execute().await,
+            Err(SubgraphExecutorError::AwsSigV4(
+                AwsSigV4Error::CredentialsLoadFailed
+            ))
+        ));
+        assert!(requests.is_empty());
+
+        available.store(true, Ordering::SeqCst);
+        wait_for_refresh(&refreshed).await;
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &b);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sends_no_signed_request_after_shutdown_without_aws_credentials() {
+        let (url, requests) = start_subgraph(Duration::ZERO).await;
+        let (provider, calls) = mock_provider(Duration::ZERO, |_| Ok(test_credentials("A", None)));
+        let (credentials, task) = AwsCredentialsTask::with_provider(provider);
+        let token = CancellationToken::new();
+        token.cancel();
+        task.run(token).await;
+        drop(task);
+        let map = executor_map(signing(json!({})), &[("accounts", &url)], Some(credentials));
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let result = map
+            .execute("accounts", query(false), &client_request, None, None)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(SubgraphExecutorError::AwsSigV4(
+                AwsSigV4Error::CredentialsNotLoaded
+            ))
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Subscribes to `reviews` with signed HTTP callbacks.
+    fn signing_callback_map(
+        url: String,
+        callback_subscriptions: CallbackSubscriptionsMap,
+        credentials: Arc<AwsCredentials>,
+    ) -> SubgraphExecutorMap {
+        crate::init_rustls_crypto_provider();
+        let traffic_shaping: TrafficShapingConfig =
+            serde_json::from_value(signing(json!({}))).unwrap();
+        let subscriptions: SubscriptionsConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "callback": { "public_url": "http://router.example.com/callback", "subgraphs": ["reviews"] }
+        }))
+        .unwrap();
+        SubgraphExecutorMap::from_http_endpoint_map_with_aws_credentials(
+            &HashMap::from([("reviews".to_owned(), url)]),
+            (&traffic_shaping).into(),
+            Default::default(),
+            (&subscriptions).into(),
+            Some(HttpCallbackRuntimeConfig {
+                public_url: "http://router.example.com/callback".parse().unwrap(),
+                heartbeat_interval: Duration::from_secs(5),
+            }),
+            Arc::new(TelemetryContext::from_propagation_config(
+                &Default::default(),
+                &Default::default(),
+            )),
+            callback_subscriptions,
+            Some(credentials),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn registers_a_callback_subscription_once_the_aws_credentials_are_loaded() {
+        let callback_subscriptions: CallbackSubscriptionsMap = Arc::new(DashMap::new());
+        let registered_for = Arc::new(std::sync::Mutex::new(None));
+        let url = start_subgraph_with(Duration::ZERO, {
+            let callback_subscriptions = callback_subscriptions.clone();
+            let registered_for = registered_for.clone();
+            move |_| {
+                let subscription = callback_subscriptions.iter().next();
+                *registered_for.lock().unwrap() =
+                    subscription.map(|subscription| subscription.created_at.elapsed());
+                None
+            }
+        })
+        .await;
+        let (provider, _) = mock_provider(Duration::from_millis(300), |_| {
+            Ok(test_credentials("A", None))
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = signing_callback_map(url, callback_subscriptions, credentials);
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let subscription = map
+            .subscribe("reviews", query(false), &client_request)
+            .await;
+
+        assert!(subscription.is_ok());
+        let registered_for = registered_for.lock().unwrap().expect("registered");
+        assert!(
+            registered_for < Duration::from_millis(150),
+            "{registered_for:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_log_the_rejection_of_a_signed_callback_subscription() {
+        let url = start_subgraph_with(Duration::ZERO, |_| {
+            // like API Gateway, which can quote the request it expected
+            Some((
+                StatusCode::FORBIDDEN,
+                "x-amz-security-token:token-not-to-be-logged",
+            ))
+        })
+        .await;
+        let (provider, _) = mock_provider(Duration::ZERO, |_| Ok(test_credentials("A", None)));
+        let (credentials, _token, _task) = running(provider);
+        let map = signing_callback_map(url, Arc::new(DashMap::new()), credentials);
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+
+        let logs = LogBuffer::default();
+        let result = async {
+            tracing::error!("test subscriber is active");
+            map.subscribe("reviews", query(false), &client_request)
+                .await
+        }
+        .with_subscriber(logs.subscriber())
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(SubgraphExecutorError::HttpCallbackStatusCodeNotOk(
+                StatusCode::FORBIDDEN
+            ))
+        ));
+        let logs = logs.output();
+        assert!(logs.contains("not logged for AWS SigV4 requests"));
+        assert!(!logs.contains("token-not-to-be-logged"));
     }
 }

@@ -6,7 +6,8 @@ use rustls::server::VerifierBuilderError;
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::websocket_client::WsClientError, response::subgraph_response::SubgraphResponse,
+    executors::{aws_sigv4::AwsSigV4Error, websocket_client::WsClientError},
+    response::subgraph_response::SubgraphResponse,
 };
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -76,6 +77,13 @@ pub enum SubgraphExecutorError {
     #[error(transparent)]
     #[strum(serialize = "SUBGRAPH_HTTPS_CERTS_FAILURE")]
     TlsCertificatesError(#[from] TlsCertificatesError),
+    // the same message for every cause, so clients learn nothing about the AWS credentials
+    #[error("Failed to sign the subgraph request with AWS SigV4")]
+    #[strum(serialize = "SUBGRAPH_AWS_SIGV4_FAILURE")]
+    AwsSigV4(#[from] AwsSigV4Error),
+    #[error("Invalid AWS SigV4 configuration for subgraph \"{0}\": {1}")]
+    #[strum(serialize = "SUBGRAPH_AWS_SIGV4_INVALID_CONFIG")]
+    AwsSigV4InvalidConfig(String, &'static str),
     #[error("Unable to create circuit breaker: {0} for subgraph \"{1}\"")]
     #[strum(serialize = "SUBGRAPH_CIRCUIT_BREAKER_CREATION_FAILURE")]
     CircuitBreakerCreationError(CircuitBreakerError, String),
