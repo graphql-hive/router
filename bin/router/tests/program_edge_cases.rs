@@ -1038,3 +1038,48 @@ type Right implements Thing @join__type(graph: A) @join__implements(graph: A, in
         );
     }
 }
+
+const SHELVES: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) { bin: Bin @join__field(graph: A) box: Box @join__field(graph: A) }
+interface Shelf @join__type(graph: A) { item: Media }
+type Bin implements Shelf @join__implements(graph: A, interface: "Shelf") @join__type(graph: A) { item: Film }
+type Box implements Shelf @join__implements(graph: A, interface: "Shelf") @join__type(graph: A) { item: Book }
+interface Media @join__type(graph: A) { id: ID! }
+type Film implements Media @join__implements(graph: A, interface: "Media") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! price: Int @join__field(graph: B) }
+type Book implements Media @join__implements(graph: A, interface: "Media") @join__type(graph: A) { id: ID! pages: Int }
+"#;
+
+/// `bin` is a `Bin` whatever happens, so its `__typename` isn't asked for. What's fetched below
+/// `... on Bin` goes to its item all the same
+#[test]
+fn a_type_condition_holds_for_an_object_that_can_be_nothing_else() {
+    for (query, vars, bin) in [
+        (
+            "{ bin { ...F } } fragment F on Shelf { ... on Bin { item { price } } }",
+            "{}",
+            r#""#,
+        ),
+        // asked for by the client, but not this time
+        (
+            "query($a: Boolean!) { bin { ...F __typename @include(if: $a) } } fragment F on Shelf { ... on Bin { item { price } } }",
+            r#"{"a":false}"#,
+            r#""#,
+        ),
+        (
+            "query($a: Boolean!) { bin { ...F __typename @include(if: $a) } } fragment F on Shelf { ... on Bin { item { price } } }",
+            r#"{"a":true}"#,
+            r#","__typename":"Bin""#,
+        ),
+    ] {
+        let root = format!(r#"{{"data":{{"bin":{{"item":{{"__typename":"Film","id":"1"}}{bin}}}}}}}"#);
+        let price = r#"{"data":{"_entities":[{"price":3}]}}"#;
+        let (_, out) = run_sent_with(SHELVES, query, vars.as_bytes(), &root, price);
+        let right = format!(r#"{{"data":{{"bin":{{"item":{{"price":3}}{bin}}}}}}}"#);
+        assert_eq!(out, right, "{query} {vars}");
+    }
+}

@@ -340,7 +340,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                     return;
                 }
                 let step = path[k];
-                if step.field == NO_FIELD || !self.is_in(class, first, step.on) {
+                if step.field == NO_FIELD || !self.on_path(class, first, step.on) {
                     return;
                 }
                 let next = self.arena.cells[(first + step.field as u32) as usize];
@@ -348,6 +348,13 @@ impl<'p, 's> OperationRun<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// Does a fetch's path go on from the object, to a field of the types in set `on`? One without
+    /// a `__typename` is of the only type there can be, the planner asks for it anywhere else
+    pub(super) fn on_path(&self, class: u32, first: u32, on: u32) -> bool {
+        let typename = self.program.classes[class as usize].typename;
+        on == NO_SET || self.typename(first, typename).is_none() || self.is_in(class, first, on)
     }
 
     /// Whether the object is of a type in set `on` (`NO_SET`: any)

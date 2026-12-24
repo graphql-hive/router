@@ -177,12 +177,8 @@ impl<'p, 's> OperationRun<'p, 's> {
                     return;
                 }
                 let program = self.program;
-                if step.on != NO_SET {
-                    let tn = self.typename(first, program.classes[class as usize].typename);
-                    let names = &program.type_sets[step.on as usize];
-                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
-                        return;
-                    }
+                if !self.on_path(class, first, step.on) {
+                    return;
                 }
                 path.push(PathSeg::Key(
                     program.classes[class as usize].keys[step.field as usize].name(),
@@ -261,12 +257,8 @@ impl<'p, 's> OperationRun<'p, 's> {
     pub(super) fn step(&self, cell: Cell, step: Step, out: &mut Vec<Cell>) {
         match cell {
             Cell::Object { class, first } => {
-                if step.on != NO_SET {
-                    let tn = self.typename(first, self.program.classes[class as usize].typename);
-                    let names = &self.program.type_sets[step.on as usize];
-                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
-                        return;
-                    }
+                if !self.on_path(class, first, step.on) {
+                    return;
                 }
                 let v = self.arena.cells[(first + step.field as u32) as usize];
                 flatten(&self.arena, v, out);
