@@ -1533,12 +1533,15 @@ pub struct TrafficShapingSubgraphCircuitBreakerConfig {
     ///
     /// The same applies to a subscription the subgraph refuses: an HTTP
     /// status, or a `graphql-transport-ws` close code standing for one
-    /// (`4403` is `403`, `4503` is `503`), counts only when listed. A setup
-    /// failure without a status, like an unreachable subgraph or a protocol
-    /// violation by the router (`4401` or `4429`), always counts as a failure.
+    /// (`4403` is `403`, `4503` is `503`), counts as a failure only when listed.
     /// Because an unlisted status counts as a success, many refused
     /// requests lower the failure rate the breaker sees, and can keep it
     /// closed while the other requests fail.
+    ///
+    /// A setup failure without a status, like an unreachable subgraph, counts
+    /// as a failure. The exceptions are close codes `4401` and `4429`. They
+    /// indicate protocol violations by the router, so the breaker counts
+    /// them as neither failures nor successes, regardless of this list.
     ///
     /// The breaker only sees whether a subscription starts. A connection
     /// that drops after it starts never counts. With `reuse_connections: false`,
