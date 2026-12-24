@@ -20,15 +20,10 @@ fn env() -> &'static Env {
             .enable_all()
             .build()
             .unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         runtime.block_on(async {
-            std::env::set_var("HOST", "127.0.0.1");
-            std::mem::forget(subgraphs::start_subgraphs_server(Some(port)));
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            std::mem::forget(subgraphs::start_subgraphs_server_on(listener));
         });
         let sdl = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),

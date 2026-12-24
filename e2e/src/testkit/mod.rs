@@ -54,17 +54,6 @@ use hive_router::{
 };
 use subgraphs::{subgraphs_app, HTTPStreamingSubscriptionProtocol};
 
-/// Binds a TCP listener to an OS-assigned port and returns that port number.
-/// The listener is immediately dropped, so the port is free for the caller to use.
-pub fn get_available_port() -> u16 {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind to get available port");
-    listener
-        .local_addr()
-        .expect("failed to get local address")
-        .port()
-}
-
 /// Creates a Some(http::HeaderMap) from a list of key-value pairs, for use in test requests.
 #[macro_export]
 macro_rules! some_header_map {
@@ -444,11 +433,10 @@ impl TestSubgraphs<Built> {
     }
 
     pub async fn start(self) -> TestSubgraphs<Started> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind tcp listener");
-        let addr = listener.local_addr().expect("failed to get local address");
-        drop(listener); // release the listener; the axum_server will bind to the same addr
+        // the server takes this listener over: a port that's released and bound again can be taken
+        // by another process in between
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind tcp listener");
 
         let (mut app, active_subscriptions) = subgraphs_app(self.subscriptions_protocol.clone());
 
@@ -498,20 +486,23 @@ impl TestSubgraphs<Built> {
         let server_handle_clone = server_handle.clone();
         tokio::spawn(async move {
             if let Some(rustls_config) = self.rustls_config {
-                axum_server::bind_rustls(addr, rustls_config)
+                axum_server::from_tcp_rustls(listener, rustls_config)
+                    .expect("failed to use the subgraphs listener")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs server");
             } else if self.http2_only {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to use the subgraphs listener")
                     .http2_only()
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs h2c server");
             } else {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to use the subgraphs listener")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
@@ -612,8 +603,8 @@ pub struct TestRouterBuilder {
     config: Option<HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     subgraphs_url: Option<String>,
-    port: u16,
     listener: Option<std::net::TcpListener>,
+    callback_listener: Option<std::net::TcpListener>,
     real_http_server: bool,
 }
 
@@ -625,8 +616,8 @@ impl TestRouterBuilder {
             config: None,
             plugins: vec![],
             subgraphs_url: None,
-            port: 0,
             listener: None,
+            callback_listener: None,
             real_http_server: false,
         }
     }
@@ -661,13 +652,16 @@ impl TestRouterBuilder {
         self
     }
 
-    pub fn with_port(mut self, port: u16) -> Self {
-        self.port = port;
+    /// Serves the router on `listener`, for a config that needs the port. Bind it to port 0.
+    pub fn with_listener(mut self, listener: std::net::TcpListener) -> Self {
+        self.listener = Some(listener);
         self
     }
 
-    pub fn with_listener(mut self, listener: std::net::TcpListener) -> Self {
-        self.listener = Some(listener);
+    /// The listener of the callback server, needed when the config has `callback.listen`. Bind it
+    /// to port 0 and put its address in the config.
+    pub fn with_callback_listener(mut self, listener: std::net::TcpListener) -> Self {
+        self.callback_listener = Some(listener);
         self
     }
 
@@ -702,7 +696,7 @@ impl TestRouterBuilder {
 
     pub fn build(self) -> TestRouter<Built> {
         let mut config = self.config.unwrap_or_default();
-        config.http.port = self.port; // sync with config // TODO: what if testing custom port?
+        config.http.port = 0; // the listener has the real one // TODO: what if testing custom port?
         let mut _hold_until_drop: Vec<Box<dyn Any>> = vec![];
 
         // change the supergraph to use the test subgraphs address
@@ -740,8 +734,8 @@ impl TestRouterBuilder {
             graphql_path: config.graphql_path().to_string(),
             websocket_path: config.websocket_path().map(|s| s.to_string()),
             callback_conf: config.callback_conf().cloned(),
-            port: self.port,
             listener: self.listener,
+            callback_listener: self.callback_listener,
             config: Some(config.into_static()),
             plugins: self.plugins,
             real_http_server: self.real_http_server,
@@ -859,8 +853,8 @@ pub struct TestRouter<State> {
     graphql_path: String,
     websocket_path: Option<String>,
     callback_conf: Option<CallbackConfig>,
-    port: u16,
     listener: Option<std::net::TcpListener>,
+    callback_listener: Option<std::net::TcpListener>,
     config: Option<&'static HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     real_http_server: bool,
@@ -923,7 +917,17 @@ impl TestRouter<Built> {
                 ..
             }) => {
                 let cb_path = path.to_string();
-                let cb_addr = listen.to_string();
+                let cb_listener = self
+                    .callback_listener
+                    .take()
+                    .expect("`callback.listen` needs `with_callback_listener`");
+                assert_eq!(
+                    cb_listener
+                        .local_addr()
+                        .expect("failed to get local address"),
+                    listen,
+                    "`callback.listen` isn't the address of the callback listener"
+                );
                 let cb_state = app_state.clone();
 
                 let cb_cfg = SharedCfg::new("HIVE_ROUTER_TEST_CALLBACK")
@@ -940,8 +944,8 @@ impl TestRouter<Built> {
                 // unpinned like the production callback server
                 .affinity(ntex::server::Affinity::Disabled)
                 .graceful_shutdown_timeout(config.shutdown_timeout())
-                .bind(&cb_addr, cb_cfg)
-                .expect("failed to bind callback server")
+                .listen(cb_listener, cb_cfg)
+                .expect("failed to start callback server")
                 .run();
 
                 bg_tasks_manager.register_handle(async move {
@@ -963,14 +967,13 @@ impl TestRouter<Built> {
             .detect_conflicts(&prometheus)
             .expect("failed to detect endpoint conflicts");
 
-        let serv_listener = self.listener.unwrap_or(
-            std::net::TcpListener::bind(format!("127.0.0.1:{}", self.port))
-                .expect("failed to bind tcp listener for test server"),
-        );
+        let serv_listener = self.listener.unwrap_or_else(|| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("failed to bind tcp listener for test server")
+        });
         let serv_local_addr = serv_listener
             .local_addr()
             .expect("failed to get local address of test server");
-        let serv_port = serv_local_addr.port();
         let serv_paths = paths.clone();
         let serv_prometheus = prometheus.clone();
         let long_lived_limit = LongLivedClientLimitService::new(shared_state.router_config);
@@ -1087,8 +1090,8 @@ impl TestRouter<Built> {
         let mut hold_until_drop = self._hold_until_drop;
         hold_until_drop.push(Box::new(subscription_guard));
         TestRouter {
-            port: serv_port,
             listener: None,
+            callback_listener: None,
             wait_for_healthy_on_start: self.wait_for_healthy_on_start,
             wait_for_ready_on_start: self.wait_for_ready_on_start,
             graphql_path: self.graphql_path,

@@ -12,15 +12,11 @@ mod http_callback_e2e_tests {
     async fn listen_on_different_port() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
 
-        // on slow systems when running tests concurrently, the available
-        // port might become unavailable by the time the router starts and binds
-        // the callback handler to it, causing the test to fail. in order to avoid
-        // we use a fixed high port that is unlikely to be used by other processes
-        // and cause conflicts, or get allocated (OS starts with 50000)
-        let callback_port = 61000;
+        let callback_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let callback_port = callback_listener.local_addr().unwrap().port();
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
-            // .with_port() router is on a different port than the callback listener anyways
+            .with_callback_listener(callback_listener)
             .inline_config(format!(
                 r#"
                 supergraph:

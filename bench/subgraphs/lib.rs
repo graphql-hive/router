@@ -12,7 +12,10 @@ pub mod ranking;
 pub mod reviews;
 pub mod search;
 
-use std::sync::{atomic::AtomicUsize, Arc};
+use std::{
+    future::Future,
+    sync::{atomic::AtomicUsize, Arc},
+};
 
 use async_graphql_axum::{GraphQL, GraphQLSubscription};
 use axum::{
@@ -62,30 +65,44 @@ async fn health_check_handler() -> impl IntoResponse {
 }
 
 pub fn start_subgraphs_server(port: Option<u16>) -> (JoinHandle<()>, Sender<()>) {
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let host = std::env::var("HOST").unwrap_or("0.0.0.0".to_owned());
     let port = port
         .map(|v| v.to_string())
         .unwrap_or(std::env::var("PORT").unwrap_or("4200".to_owned()));
 
+    println!("Starting server on http://{}:{}", host, port);
+
+    serve_subgraphs(async move {
+        TcpListener::bind(&format!("{}:{}", host, port))
+            .await
+            .unwrap()
+    })
+}
+
+/// Like [`start_subgraphs_server`], on a listener that's bound already: its port can't be taken by
+/// another process before the server starts.
+pub fn start_subgraphs_server_on(listener: std::net::TcpListener) -> (JoinHandle<()>, Sender<()>) {
+    serve_subgraphs(async move {
+        listener.set_nonblocking(true).unwrap();
+        TcpListener::from_std(listener).unwrap()
+    })
+}
+
+fn serve_subgraphs(
+    listener: impl Future<Output = TcpListener> + Send + 'static,
+) -> (JoinHandle<()>, Sender<()>) {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (mut app, _) = subgraphs_app(HTTPStreamingSubscriptionProtocol::default());
     app = app.route("/health", get(health_check_handler));
 
-    println!("Starting server on http://{}:{}", host, port);
-
     let server_handle = tokio::spawn(async move {
-        axum::serve(
-            TcpListener::bind(&format!("{}:{}", host, port))
-                .await
-                .unwrap(),
-            app,
-        )
-        .with_graceful_shutdown(async {
-            shutdown_rx.await.ok();
-            println!("Graceful shutdown signal received.");
-        })
-        .await
-        .expect("failed to start subgraphs server");
+        axum::serve(listener.await, app)
+            .with_graceful_shutdown(async {
+                shutdown_rx.await.ok();
+                println!("Graceful shutdown signal received.");
+            })
+            .await
+            .expect("failed to start subgraphs server");
     });
 
     (server_handle, shutdown_tx)

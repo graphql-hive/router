@@ -9,10 +9,13 @@ mod graceful_shutdown_tests {
     use ntex::ws;
 
     use sonic_rs::{json, JsonValueTrait};
-    use tokio::net::TcpStream;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpStream,
+    };
 
     use crate::testkit::{
-        get_available_port, supergraph_temp_file_with_subgraphs,
+        supergraph_temp_file_with_subgraphs,
         websocket::{RawClose, RawWebSocketClient},
         ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
@@ -531,6 +534,9 @@ mod graceful_shutdown_tests {
     /// Starts the prebuilt `hive_router` binary with `envs` on a free port, and waits until it's
     /// ready.
     ///
+    /// The binary binds port 0 itself, and its log tells which port it got: one picked here could
+    /// be taken by another process before the binary binds it.
+    ///
     /// This deliberately does NOT build the binary itself: invoking `cargo build` from inside a
     /// test spawned by `cargo nextest run` fights nextest's own build/process management (nested
     /// cargo invocations, and nextest's default 30s slow-test kill routinely fires before a cold
@@ -548,15 +554,32 @@ mod graceful_shutdown_tests {
              cargo build -p hive-router --bin hive_router --features testing"
         );
 
-        let port = get_available_port();
-        let child = tokio::process::Command::new(&binary_path)
+        let mut child = tokio::process::Command::new(&binary_path)
             .envs(envs.iter().copied())
-            .env("PORT", port.to_string())
-            .stdout(std::process::Stdio::null())
+            .env("PORT", "0")
+            // the HTTP server's own log has the address it's bound to
+            .env("LOG_LEVEL", "info")
+            .env("LOG_INTERNALS", "true")
+            .env_remove("LOG_FILTER")
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .expect("failed to spawn hive_router subprocess");
+
+        let mut log = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let port = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(line) = log.next_line().await.expect("failed to read the log") {
+                if let Some(port) = bound_port(&line) {
+                    return port;
+                }
+            }
+            panic!("hive_router exited before it was listening");
+        })
+        .await
+        .expect("hive_router subprocess did not listen in time");
+        // read on: with a full pipe, the router would block on its next log line
+        tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
 
         let client = reqwest::Client::new();
         // /health is ok as soon as the listener is up, but the supergraph loads in the
@@ -577,6 +600,16 @@ mod graceful_shutdown_tests {
         .expect("hive_router subprocess did not become ready in time");
 
         (child, port)
+    }
+
+    /// The port in `Starting "<name>" service on <ip>:<port>`, which the server logs once it's bound
+    fn bound_port(line: &str) -> Option<u16> {
+        let (_, addr) = line.split_once("\" service on ")?;
+        let (_, port) = addr.split_once(':')?;
+        let end = port
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(port.len());
+        port[..end].parse().ok()
     }
 
     fn send_sigterm(child: &tokio::process::Child) {
