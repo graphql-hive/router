@@ -127,19 +127,21 @@ impl EventDefinitions {
                         };
                         let template = StringTemplate::parse(template, GRAMMAR)
                             .map_err(|err| fail(&err.to_string()))?;
-                        if template
-                            .expressions()
-                            .filter(|expr| {
-                                matches!(expr.output_shape(), OutputShape::Array(_))
-                                    || expr
-                                        .direct_argument()
-                                        .and_then(|name| definition.argument_types.get(name))
-                                        .is_some_and(|ty| ty.is_list())
-                            })
-                            .nth(1)
-                            .is_some()
-                        {
-                            return Err(fail("multiple lists in channel template"));
+                        let mut has_list = false;
+                        for expr in template.expressions() {
+                            let shape =
+                                expr.output_shape().map_err(|err| fail(&err.to_string()))?;
+                            if matches!(shape, OutputShape::Array(_))
+                                || expr
+                                    .direct_argument()
+                                    .and_then(|name| definition.argument_types.get(name))
+                                    .is_some_and(|ty| ty.is_list())
+                            {
+                                if has_list {
+                                    return Err(fail("multiple lists in channel template"));
+                                }
+                                has_list = true;
+                            }
                         }
                         Ok(template)
                     })
@@ -152,14 +154,11 @@ impl EventDefinitions {
             };
             let selection =
                 Selection::parse(source, GRAMMAR).map_err(|err| fail(&err.to_string()))?;
-            validate_selection(
-                state,
-                *owner,
-                graph_id,
-                definition,
-                &[&selection.output_shape()],
-            )
-            .map_err(|reason| fail(&reason))?;
+            let shape = selection
+                .output_shape()
+                .map_err(|err| fail(&err.to_string()))?;
+            validate_selection(state, *owner, graph_id, definition, &[&shape])
+                .map_err(|reason| fail(&reason))?;
             let mut context_keys = HashSet::new();
             for read in channels
                 .iter()
