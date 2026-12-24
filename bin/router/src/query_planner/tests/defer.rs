@@ -749,3 +749,116 @@ fn deferred_field_goes_in_a_wider_copy_under_its_type() -> Result<(), Box<dyn Er
     ");
     Ok(())
 }
+
+/// `cost` needs the `height` of a `Bed`'s `box`, from another subgraph. The first part gets it for
+/// a `Cat`'s bed only, so the deferred `cost` of a `Dog`'s bed can't come from the first part's
+/// request, though both are at `any.@.bed`. `size` needs nothing from elsewhere: it can
+#[test]
+fn deferred_requires_next_to_another_types() -> Result<(), Box<dyn Error>> {
+    let plan = |q: &str| {
+        build_query_plan_with_defaults(
+            "fixture/tests/defer-requires-other-type.supergraph.graphql",
+            parse_operation(q),
+        )
+    };
+    let cost = plan(
+        "{ any { ... on Cat { bed { cost } } ... on Dog { bed { __typename ... @defer { cost } } } } }",
+    )?;
+    insta::assert_snapshot!(format!("{cost}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [1]
+      [3] c               [1]
+      [4] b               [1], [2]
+      [5] b               [1], [3]
+
+    [0] a
+      out
+        { any { ... on Cat { __typename id } ... on Dog { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        any.@
+      in
+        ... on Cat { __typename id } ... on Dog { __typename id }
+      out
+        ... on Cat { bed { __typename id box { width __typename code } } }
+        ... on Dog { bed { __typename id box { width __typename code } } }
+
+    [2] c   after [1]
+      defer
+        [0] at any.@.bed
+      merge
+        any.@.bed.box
+      in
+        ... on Box { __typename code }
+      out
+        ... on Box { height }
+
+    [3] c   after [1]
+      merge
+        any.@.bed.box
+      in
+        ... on Box { __typename code }
+      out
+        ... on Box { height }
+
+    [4] b   after [1], [2]
+      defer
+        [0] at any.@.bed
+      merge
+        any.@.bed
+      in
+        ... on Bed { __typename id box { width height } }
+      out
+        ... on Bed { cost }
+
+    [5] b   after [1], [3]
+      merge
+        any.@.bed
+      in
+        ... on Bed { __typename id box { width height } }
+      out
+        ... on Bed { cost }
+    ");
+    // the same with fields below it
+    let price = plan(
+        "{ any { ... on Cat { bed { price { amount } } } ... on Dog { bed { __typename ... @defer { price { amount } } } } } }",
+    )?;
+    let price = format!("{price}").replace("price { amount }", "cost");
+    assert_eq!(price, format!("{cost}"));
+    let size = plan(
+        "{ any { ... on Cat { bed { size } } ... on Dog { bed { __typename ... @defer { size } } } } }",
+    )?;
+    insta::assert_snapshot!(format!("{size}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] b               [1]
+
+    [0] a
+      out
+        { any { ... on Cat { __typename id } ... on Dog { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        any.@
+      in
+        ... on Cat { __typename id } ... on Dog { __typename id }
+      out
+        ... on Cat { bed { __typename id box { width } } }
+        ... on Dog { bed { __typename id box { width } } }
+
+    [2] b   after [1]
+      merge
+        any.@.bed
+      in
+        ... on Bed { __typename id box { width } }
+      out
+        ... on Bed { size }
+    ");
+    Ok(())
+}

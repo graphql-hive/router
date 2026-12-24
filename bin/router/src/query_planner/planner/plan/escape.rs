@@ -780,6 +780,9 @@ impl<'s, 'o> Planner<'s, 'o> {
         if self.cur_unit != NONE && ef != c.fetch {
             self.branches.from_unit.push((ef, c.fetch, self.cur_unit));
         }
+        if self.defer && ef != c.fetch {
+            self.note_inputs(ef, c, &e);
+        }
         if !e.req && !e.hop && !e.query {
             self.add_rep(ef, e.ty, e.key, NONE, e.at);
         }

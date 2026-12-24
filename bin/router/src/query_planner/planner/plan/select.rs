@@ -317,6 +317,17 @@ impl<'s, 'o> Planner<'s, 'o> {
             .find(|&c| want(self.plan.nodes[c as usize].kind))
     }
 
+    /// Are these the same condition, wherever it's written?
+    pub(super) fn same_guard(&self, a: Guard, b: Guard) -> bool {
+        match (a.kind(), b.kind()) {
+            (GuardKind::NoneOf(a), GuardKind::NoneOf(b)) => a == b,
+            (GuardKind::Dirs(a), GuardKind::Dirs(b)) => {
+                super::super::cond::same_dir(self.op.text(a), self.op.text(b))
+            }
+            _ => false,
+        }
+    }
+
     /// `node`, under the conditions of the field required fields are fetched for
     pub(super) fn under_req_conds(&mut self, mut node: u32) -> u32 {
         for guard in self.cond_list(self.req.conds) {

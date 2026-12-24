@@ -866,7 +866,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // a `@requires` or hop fetch there for other objects only: what they need isn't
         // added here, the field is planned the usual way
-        if pf != c.fetch && (e.req || e.hop) && !self.has_objects(pf, e) {
+        if pf != c.fetch
+            && (e.req || e.hop)
+            && !(self.has_objects(pf, e) && self.inputs_here(pf, c, e))
+        {
             return false;
         }
         // the block sits where the `... @defer` is, not at the items
@@ -1370,7 +1373,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         };
         // a `@requires` fetch: what the objects need isn't added here, so only one that has
         // them already (the same field right next to the `... @defer`)
-        if e.req && !self.has_objects(f, e) {
+        if e.req && !(self.has_objects(f, e) && self.inputs_here(f, c, e)) {
             return false;
         }
         let reader = self.defer_walk.reader;
@@ -1401,6 +1404,85 @@ impl<'s, 'o> Planner<'s, 'o> {
             self.unit_again(ec, unit, range, e, first, covered);
         }
         true
+    }
+
+    /// Fetch `f`, placed for `e`, may need fields from others (`@requires`, `@fromContext`):
+    /// they were asked for here, see `inputs_here`
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_inputs(&mut self, f: u32, c: SelectionContext, e: &Escape) {
+        if self.plan.fetches[f as usize].has_requires || !self.s.ctx_args.is_empty() {
+            self.branches.inputs.push(InputsAt {
+                fetch: f,
+                parent: c.fetch,
+                ty: c.ty,
+                path: e.rel,
+                conds: e.conds,
+            });
+        }
+    }
+
+    /// Is what `f` gets from other fetches there for `e`'s objects too? Next to another type's unit
+    /// (`... on Cat { bed { cost } }`, `... on Dog { bed { ... @defer { cost } } }`) the path is the
+    /// same, but it was asked for below the `Cat`s only
+    fn inputs_here(&self, f: u32, c: SelectionContext, e: &Escape) -> bool {
+        // below a field another part has: it was asked for there
+        if self.cur_unit == NONE || !self.defer_walk.within.is_empty() {
+            return true;
+        }
+        if self.plan.fetches[f as usize].extra_dependencies.is_empty() {
+            return true;
+        }
+        let conds = self.cond_list(e.conds);
+        let known = |a: &Guard| conds.iter().any(|&b| self.same_guard(*a, b));
+        let mut asked = self.branches.inputs.iter();
+        asked.any(|x| {
+            (x.fetch, x.parent) == (f, c.fetch)
+                && self.s.covers(x.ty, c.ty)
+                && self.plan.paths.covers(self.s, x.path, e.rel)
+                && self.cond_list(x.conds).iter().all(known)
+        }) || self.inputs_have_keys(f, c, e)
+    }
+
+    /// Are the keys `f`'s other fetches start with part of `e`'s own key? That one is written for
+    /// each of `e`'s objects
+    fn inputs_have_keys(&self, f: u32, c: SelectionContext, e: &Escape) -> bool {
+        let s = self.s;
+        let key = &s.ty(e.ty).keys[e.key as usize].sel;
+        let deps = &self.plan.fetches[f as usize].extra_dependencies;
+        deps.iter().all(|&d| {
+            let d = &self.plan.fetches[d as usize];
+            // below another one of them: that one's keys count
+            if d.parent != c.fetch {
+                return deps.contains(&d.parent);
+            }
+            let Some((ty, written)) = self.key_part(e, key, d.path) else {
+                return false;
+            };
+            // the type's name isn't written: it's known for an object type only
+            let has_key = |r: &RepresentationPlan| {
+                r.ty == ty && covers(written, &s.ty(ty).keys[r.key as usize].sel)
+            };
+            s.is_object(ty) && d.reps.iter().all(has_key)
+        })
+    }
+
+    /// The part of `key`, `e`'s, that's at `path`, and the type there
+    fn key_part<'a>(&self, e: &Escape, key: &'a KeySel, path: u32) -> Option<(TypeId, &'a KeySel)> {
+        let paths = &self.plan.paths;
+        if paths.plain[path as usize] == paths.plain[e.rel as usize] {
+            return Some((e.ty, key));
+        }
+        if path == 0 {
+            return None;
+        }
+        let (parent, segment, ..) = paths.nodes[path as usize];
+        let (ty, key) = self.key_part(e, key, parent)?;
+        let segment = self.plan.key_name(segment);
+        let mut fields = key.fields.iter();
+        let (name, key) = fields.find(|(n, _)| self.plan.added_key(*n, "") == segment)?;
+        let field = self.s.field(ty, *name)?;
+        Some((self.s.fields[field as usize].ret, key))
     }
 
     /// `path` with the types it's for. One from below a field another part has doesn't say them.

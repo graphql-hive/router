@@ -1013,13 +1013,7 @@ impl Paths {
     fn covers(&self, s: &Schema, mut a: u32, mut b: u32) -> bool {
         while a != b && a != 0 && b != 0 {
             let ((up_a, .., x), (up_b, .., y)) = (self.nodes[a as usize], self.nodes[b as usize]);
-            let within = x == NONE
-                || x == y
-                || y != NONE
-                    && s.possible_all(y)
-                        .iter()
-                        .all(|o| *o == x || s.possible_all(x).binary_search(o).is_ok());
-            if !within {
+            if !s.covers(x, y) {
                 return false;
             }
             (a, b) = (up_a, up_b);
@@ -1295,6 +1289,18 @@ struct Branches {
     /// (fetch, parent fetch, unit) for each fetch placed from a unit's escapes: a split moves
     /// the fetch under the branch holding the unit
     from_unit: Vec<(u32, u32, u32)>,
+    /// only with `@defer`: for which objects each fetch was placed
+    inputs: Vec<InputsAt>,
+}
+
+/// `fetch` was placed from `parent`, below `ty` at `path` and under `conds`: what it needs from
+/// others (`@requires`) was asked for there
+struct InputsAt {
+    fetch: u32,
+    parent: u32,
+    ty: TypeId,
+    path: u32,
+    conds: u32,
 }
 
 impl Branches {
@@ -1307,6 +1313,10 @@ impl Branches {
         self.from_unit.retain_mut(|(f, parent, _)| {
             (*f, *parent) = (ids[*f as usize], ids[*parent as usize]);
             *f != NONE && *parent != NONE
+        });
+        self.inputs.retain_mut(|x| {
+            (x.fetch, x.parent) = (ids[x.fetch as usize], ids[x.parent as usize]);
+            x.fetch != NONE && x.parent != NONE
         });
         let unsplit = std::mem::take(&mut self.unsplit);
         for (f, &id) in ids.iter().enumerate() {

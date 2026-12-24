@@ -351,6 +351,12 @@ impl<'a> Schema<'a> {
         &self.objects[t as usize]
     }
 
+    /// Is every object of type `b` an `a` too? NONE: any object
+    pub fn covers(&self, a: TypeId, b: TypeId) -> bool {
+        let is_a = |o: &TypeId| *o == a || self.possible_all(a).binary_search(o).is_ok();
+        a == NONE || a == b || b != NONE && self.possible_all(b).iter().all(is_a)
+    }
+
     /// The types an object at a `t` position is written as: `possible_all`, or the interface
     /// itself when nothing implements it but an interface object subgraph answers for it
     pub fn written_types(&self, t: TypeId) -> &[TypeId] {

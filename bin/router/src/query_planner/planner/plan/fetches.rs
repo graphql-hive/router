@@ -13,6 +13,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             units: at,
             unsplit,
             from_unit,
+            ..
         } = std::mem::take(&mut self.branches);
         if at.len() < 2 {
             return;
