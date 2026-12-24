@@ -12,6 +12,8 @@
 //!
 //! See also `docs/design/pipeline/README.md`.
 
+use rustc_hash::FxHashSet;
+
 use crate::executor::json_writer::{json_key, json_string, quoted};
 use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};
 use crate::query_planner::planner::cond::{self, RunWhen};
@@ -828,64 +830,96 @@ fn deferred_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> B
             .iter()
             .flat_map(|a| a.fetches.iter().copied())
             .collect();
-        push_matching_blocks(&mut out, p, blocks, i as u32, r.defer, &fetches);
+        let mut matcher = Matcher {
+            p,
+            blocks,
+            fetches: &fetches,
+            known: FxMap::default(),
+        };
+        for block in 0..blocks.len() as u32 {
+            if matcher.matches(block, r.defer) {
+                let request = i as u32;
+                out.push(RequestBlock { request, block });
+            }
+        }
+    }
+    if p.defer_reads.is_empty() {
+        return out.into();
     }
     // A block that reads a sibling's list waits for its request too. It comes after the
     // sibling's own entries, so the request's errors stay with the sibling.
+    let mut request_of = vec![NONE; p.fetches.len()];
+    for (i, r) in requests.iter().enumerate() {
+        for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+            request_of[f as usize] = i as u32;
+        }
+    }
+    let mut listed: FxHashSet<(u32, u32)> = out.iter().map(|e| (e.request, e.block)).collect();
+    // the same read can be noted at every place its fragment is at
+    let mut done = FxHashSet::default();
     for &(planned_defer, f) in &p.defer_reads {
-        let Some(i) = requests
-            .iter()
-            .position(|r| r.aliases.iter().any(|a| a.fetches.contains(&f)))
-        else {
+        let request = request_of[f as usize];
+        if request == NONE || !done.insert((planned_defer, f)) {
             continue;
+        }
+        let mut matcher = Matcher {
+            p,
+            blocks,
+            fetches: &[f],
+            known: FxMap::default(),
         };
-        push_matching_blocks(&mut out, p, blocks, i as u32, planned_defer, &[f]);
+        for block in 0..blocks.len() as u32 {
+            if matcher.matches(block, planned_defer) && listed.insert((request, block)) {
+                out.push(RequestBlock { request, block });
+            }
+        }
     }
     out.into()
 }
 
-/// Adds `request` for every block that planned defer `planned_defer` is for.
-fn push_matching_blocks(
-    out: &mut Vec<RequestBlock>,
-    p: &Plan,
-    blocks: &[DeferBlock],
-    request: u32,
-    planned_defer: u32,
-    fetches: &[u32],
-) {
-    for block in 0..blocks.len() as u32 {
-        let entry = RequestBlock { request, block };
-        if block_matches(p, blocks, block, planned_defer, fetches) && !out.contains(&entry) {
-            out.push(entry);
-        }
-    }
+/// Matches one request's planned defers with blocks
+struct Matcher<'a> {
+    p: &'a Plan<'a, 'a>,
+    blocks: &'a [DeferBlock],
+    fetches: &'a [u32],
+    /// (block, planned defer) -> `matches`' answer, for the blocks others are nested in: many
+    /// ways lead up to one
+    known: FxMap<(u32, u32), bool>,
 }
 
-/// Whether `block` is one that planned defer `planned_defer` is for, see `deferred_requests`.
-fn block_matches(
-    p: &Plan,
-    blocks: &[DeferBlock],
-    block: u32,
-    planned_defer: u32,
-    fetches: &[u32],
-) -> bool {
-    let planned = &p.defers[planned_defer as usize];
-    let frag = blocks[block as usize].frag;
-    let planned_frag = FragRef::unpack(planned.inline);
-    if frag != planned_frag && !(same_written(p, frag, planned_frag) && on_path(p, frag, fetches)) {
-        return false;
-    }
-    if planned.parent == NONE {
-        return true;
-    }
-    let mut ancestor = blocks[block as usize].parent;
-    while let Part::Deferred(a) = ancestor {
-        if block_matches(p, blocks, a as u32, planned.parent, fetches) {
+impl Matcher<'_> {
+    /// Whether `block` is one that planned defer `planned_defer` is for, see `deferred_requests`.
+    fn matches(&mut self, block: u32, planned_defer: u32) -> bool {
+        let (p, blocks, fetches) = (self.p, self.blocks, self.fetches);
+        let planned = &p.defers[planned_defer as usize];
+        let frag = blocks[block as usize].frag;
+        let planned_frag = FragRef::unpack(planned.inline);
+        if frag != planned_frag
+            && !(same_written(p, frag, planned_frag) && on_path(p, frag, fetches))
+        {
+            return false;
+        }
+        if planned.parent == NONE {
             return true;
         }
-        ancestor = blocks[a as usize].parent;
+        let mut above = blocks[block as usize].parent;
+        while let Part::Deferred(a) = above {
+            let key = (a as u32, planned.parent);
+            let matches = match self.known.get(&key) {
+                Some(&known) => known,
+                None => {
+                    let matches = self.matches(key.0, key.1);
+                    self.known.insert(key, matches);
+                    matches
+                }
+            };
+            if matches {
+                return true;
+            }
+            above = blocks[a as usize].parent;
+        }
+        false
     }
-    false
 }
 
 /// A written fragment with no block of its own that's written like `planned`'s
