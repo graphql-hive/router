@@ -11,9 +11,11 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
-/// The request for a subgraph fetch, including subscription setup. The hook runs for every
-/// query and mutation fetch, and once when the router subscribes to the subgraph a subscription
+/// The request for a GraphQL subgraph fetch, including subscription setup. The hook runs for
+/// query and mutation fetches and once when the router subscribes to the subgraph a subscription
 /// starts with, never for each event. [`Self::is_subscription`] tells the two apart.
+/// Apollo Connectors call REST APIs directly, so their fetches run neither `on_subgraph_execute`
+/// nor `on_subgraph_http_request`.
 ///
 /// For a subscription:
 /// - request changes apply, and the router calls `subscribe` on the executor the plugins leave,
