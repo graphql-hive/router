@@ -709,7 +709,7 @@ mod subscription_plugin_hooks_e2e_tests {
 
         assert_snapshot!(response, @r#"
         event: next
-        data: {"data":null,"errors":[{"message":"Not allowed","extensions":{"code":"SUBSCRIBE_REJECTED"}}]}
+        data: {"data":null,"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"reviews"}}]}
 
         event: complete
         "#);
@@ -820,9 +820,23 @@ mod subscription_plugin_hooks_e2e_tests {
     }
 
     #[ntex::test]
-    async fn plugin_response_is_the_only_event_over_multipart() {
+    async fn plugin_response_is_the_only_event_over_multipart_with_masking_disabled() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router_with::<RespondPlugin>(&subgraphs).await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph: { source: file, path: supergraph.graphql }
+                subscriptions: { enabled: true }
+                error_masking: { enabled: false }
+                plugins:
+                    test_respond_to_subscription: { enabled: true }
+                "#,
+            )
+            .register_plugin::<RespondPlugin>()
+            .build()
+            .start()
+            .await;
 
         let body = body(
             &router,
@@ -836,10 +850,19 @@ mod subscription_plugin_hooks_e2e_tests {
         --graphql
         Content-Type: application/json
 
-        {"payload":{"data":null,"errors":[{"message":"Not allowed","extensions":{"code":"SUBSCRIBE_REJECTED"}}]}}
+        {"payload":{"data":null,"errors":[{"message":"Not allowed","extensions":{"code":"SUBSCRIBE_REJECTED","service":"reviews"}}]}}
         --graphql--
         "#);
         assert!(subgraphs.get_requests_log("reviews").is_none());
+    }
+
+    #[ntex::test]
+    async fn plugin_response_to_a_query_is_masked() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router_with::<RespondPlugin>(&subgraphs).await;
+
+        let response = body(&router, "{ topProducts { upc } }", None).await;
+        assert_snapshot!(response, @r#"{"data":{"topProducts":null},"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"products"}}]}"#);
     }
 
     #[ntex::test]
@@ -855,7 +878,7 @@ mod subscription_plugin_hooks_e2e_tests {
             serde_json::from_slice::<serde_json::Value>(payload).unwrap(),
             serde_json::json!({
                 "data": null,
-                "errors": [{"message": "Not allowed", "extensions": {"code": "SUBSCRIBE_REJECTED"}}]
+                "errors": [{"message": "Unexpected error", "extensions": {"code": "SUBSCRIBE_REJECTED", "service": "reviews"}}]
             })
         );
         assert!(subgraphs.get_requests_log("reviews").is_none());

@@ -405,7 +405,11 @@ pub async fn execute_query_plan<'exec>(
             SubgraphSubscription::Response(response) => {
                 // a plugin response can borrow the request, so finish this event before returning
                 if let Some(errors) = response.errors {
-                    opts.initial_errors.extend(errors);
+                    opts.initial_errors.extend(
+                        errors
+                            .into_iter()
+                            .map(|error| error.add_subgraph_name(&fetch_node.service_name)),
+                    );
                 }
                 let opts = QueryPlanExecutionOpts {
                     query_plan: &query_plan,
