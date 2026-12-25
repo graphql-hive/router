@@ -21,6 +21,7 @@ impl CanWriteAuthentication for hooks::OnGraphqlParams {}
 impl CanWriteAuthentication for hooks::OnGraphqlParse {}
 impl CanWriteAuthentication for hooks::OnGraphqlValidation {}
 impl CanWriteAuthentication for hooks::OnGraphqlAnalysis {}
+impl CanWriteAuthentication for hooks::OnWebSocketConnectionInit {}
 
 pub(crate) const JWT_SCOPES_KEY: &str = "hive::authentication::jwt_scopes";
 pub(crate) const JWT_STATUS_KEY: &str = "hive::authentication::jwt_status";
@@ -106,6 +107,11 @@ pub struct RequestContextAuthenticationWrite<'a> {
 impl RequestContextAuthenticationWrite<'_> {
     /// Marks the request as authenticated, with these scopes for `@requiresScopes`. It replaces
     /// what the JWT module found, if it's on.
+    ///
+    /// Inbound deduplication compares the operation and selected headers, not plugin authentication,
+    /// so clients with different scopes can share a response. Call `add_inbound_dedupe_partition`
+    /// in `on_graphql_params` with a hash of what makes responses differ, such as the user's ID
+    /// or scopes.
     pub fn set_authenticated<S: Into<String>>(
         &mut self,
         scopes: impl IntoIterator<Item = S>,

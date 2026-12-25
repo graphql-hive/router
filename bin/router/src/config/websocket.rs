@@ -45,10 +45,12 @@ pub struct WebSocketConfig {
     #[serde(default)]
     pub permessage_deflate: bool,
 
-    /// How long a client has to send `connection_init` after the WebSocket connection opens.
+    /// How long the client has to send `connection_init` and the router's
+    /// `on_websocket_connection_init` hooks have to finish, counted from when the connection opens.
     ///
-    /// A client that doesn't send it in time is disconnected with the `4408` close code, as the
-    /// GraphQL over WebSocket protocol requires.
+    /// If the client doesn't send `connection_init` in time, the router closes the connection
+    /// with `4408`, as the GraphQL over WebSocket protocol requires. If the message arrived
+    /// but the hooks haven't finished by the deadline, the router closes with `4504`.
     ///
     /// Defaults to 10 seconds.
     #[serde(

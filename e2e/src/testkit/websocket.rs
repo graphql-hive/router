@@ -46,9 +46,9 @@ impl RawWebSocketClient {
 
     /// Sends a frame.
     pub async fn send(&mut self, message: ws::Message) {
-        self.io
-            .send(message, &self.codec)
+        timeout(self.wait, self.io.send(message, &self.codec))
             .await
+            .expect("the websocket did not send a frame in time")
             .expect("failed to send a frame");
     }
 
@@ -64,12 +64,27 @@ impl RawWebSocketClient {
         self.io.flush(true).await.unwrap();
     }
 
+    /// Sends `connection_init`, optionally with a JSON object as its payload, without waiting
+    /// for the router's answer. This lets tests send other frames while a hook is pending.
+    pub async fn send_init(&mut self, payload: Option<&str>) {
+        let text = match payload {
+            Some(payload) => format!(r#"{{"type":"connection_init","payload":{payload}}}"#).into(),
+            None => r#"{"type":"connection_init"}"#.into(),
+        };
+        self.send(ws::Message::Text(text)).await;
+    }
+
     /// Sends `connection_init` and reads frames up to the router's `connection_ack`.
     pub async fn init(&mut self) {
-        self.send(ws::Message::Text(r#"{"type":"connection_init"}"#.into()))
-            .await;
+        self.init_with(None).await;
+    }
+
+    /// Sends `connection_init` with the optional JSON payload and returns the acknowledgement.
+    pub async fn init_with(&mut self, payload: Option<&str>) -> String {
+        self.send_init(payload).await;
         let ack = self.next_text().await;
         assert!(ack.contains(r#""connection_ack""#), "{ack}");
+        ack
     }
 
     /// Sends `subscribe` for `query` with the operation id `id`.

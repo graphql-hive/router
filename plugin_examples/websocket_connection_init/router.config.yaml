@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../../router-config.schema.json
+supergraph:
+  source: file
+  path: ../../e2e/supergraph-authz.graphql
+websocket:
+  enabled: true
+  # the plugin reads the token directly, so keep it out of operation headers
+  headers:
+    source: none
+subscriptions:
+  enabled: true
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+plugins:
+  websocket_token_auth:
+    enabled: true
+    config:
+      # the user and scopes for each token a client can send in its `connection_init` payload
+      tokens:
+        reader-token:
+          id: 1
+          scopes: [read:price]

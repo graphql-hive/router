@@ -127,6 +127,8 @@ mod variables_coercion;
 #[cfg(test)]
 mod websocket;
 #[cfg(test)]
+mod websocket_connection_init;
+#[cfg(test)]
 mod websocket_pool;
 #[cfg(test)]
 mod websocket_timers;

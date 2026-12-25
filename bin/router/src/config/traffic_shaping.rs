@@ -477,8 +477,8 @@ pub struct TrafficShapingWebSocketConfig {
     /// A subgraph that doesn't answer in time is disconnected with the `4504` close code, and the
     /// operations waiting for the connection fail.
     ///
-    /// This is separate from `websocket.connection_init_timeout`, which limits how long clients
-    /// of the router have to send their own `connection_init`.
+    /// This is separate from `websocket.connection_init_timeout`, the shared deadline for the
+    /// client to send `connection_init` and the router's connection init hooks to finish.
     ///
     /// ```yaml
     /// traffic_shaping:
@@ -964,6 +964,11 @@ pub struct TrafficShapingRouterDedupeConfig {
     /// fingerprint key (method, path, selected headers, schema checksum, normalized operation
     /// hash, variables, and extensions). The `headers` configuration below controls which
     /// headers participate in that key for all operation types.
+    ///
+    /// The key does not include who the client is or what it may read. If responses depend on that,
+    /// keep the header carrying the credentials in the key. A plugin that authenticates clients can
+    /// call `add_inbound_dedupe_partition` instead, and a coprocessor can set a header that
+    /// identifies the client at the `graphql.request` stage.
     ///
     /// For queries, concurrent HTTP requests that produce the same fingerprint share a single
     /// in-flight execution - only the first one runs, and the rest wait for and receive the
