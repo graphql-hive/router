@@ -5,7 +5,7 @@ use crate::config::traffic_shaping::{
 };
 use crate::config::HiveRouterConfig;
 use crate::executor::coprocessor::{CoprocessorError, CoprocessorRuntime};
-use crate::executor::execution::plan::{FailedExecutionResult, SingleResponseKind};
+use crate::executor::execution::plan::FailedExecutionResult;
 use crate::executor::executors::common::InboundRequestFingerprint;
 use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
@@ -103,6 +103,9 @@ pub type SharedRouterResponseGuard =
 
 #[derive(Clone)]
 pub enum SharedRouterResponse {
+    /// A plugin or coprocessor answered before the plan ran. Only this response's status may
+    /// close a WebSocket client for a retry. Retrying an executed mutation would run it twice.
+    EarlyResponse(SharedRouterSingleResponse),
     Single(SharedRouterSingleResponse),
     Stream(SharedRouterStreamResponse),
     Parts(SharedRouterPartsResponse),
@@ -131,11 +134,9 @@ impl SharedRouterResponse {
 
     pub fn error_count(&self) -> usize {
         match self {
-            SharedRouterResponse::Single(resp) => resp.error_count,
-            SharedRouterResponse::Stream(resp) => resp.error_count,
-            SharedRouterResponse::Parts(resp) => {
-                resp.error_count.load(std::sync::atomic::Ordering::Relaxed)
-            }
+            Self::EarlyResponse(resp) | Self::Single(resp) => resp.error_count,
+            Self::Stream(resp) => resp.error_count,
+            Self::Parts(resp) => resp.error_count.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
     pub fn into_response(
@@ -147,7 +148,7 @@ impl SharedRouterResponse {
         match self {
             // dropping the guard here would be a leak for streams, but singles
             // are not long-lived clients so releasing the slot right away is correct
-            SharedRouterResponse::Single(single) => match response_mode {
+            Self::EarlyResponse(single) | Self::Single(single) => match response_mode {
                 // a client that only takes streams, like `@defer(if: false)` from a client
                 // that only accepts `multipart/mixed`, gets the response as the only part
                 ResponseMode::StreamOnly(stream_content_type) => Ok(parts_response(
@@ -159,13 +160,13 @@ impl SharedRouterResponse {
                 )),
                 _ => Ok(single.into()),
             },
-            SharedRouterResponse::Stream(stream) => {
+            Self::Stream(stream) => {
                 let stream_content_type = response_mode
                     .stream_content_type()
                     .ok_or(ClientPipelineError::SubscriptionsTransportNotSupported)?;
                 Ok(stream.into_response(stream_content_type, metrics, long_lived_client_guard))
             }
-            SharedRouterResponse::Parts(parts) => {
+            Self::Parts(parts) => {
                 let stream_content_type = response_mode
                     .stream_content_type()
                     .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
@@ -297,8 +298,6 @@ fn parts_response(
 
 #[derive(Clone)]
 pub struct SharedRouterSingleResponse {
-    /// Whether the operation was short-circuited, shared with every deduplicated client.
-    pub kind: SingleResponseKind,
     pub body: Bytes,
     pub headers: Arc<HeaderMap>,
     pub status: StatusCode,

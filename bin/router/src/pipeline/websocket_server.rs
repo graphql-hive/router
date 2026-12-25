@@ -20,7 +20,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
-use crate::executor::execution::plan::{SingleResponseKind, SubscriptionFailure};
+use crate::executor::execution::plan::SubscriptionFailure;
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, RetryableClose, ServerMessage, WS_SUBPROTOCOL,
 };
@@ -704,15 +704,14 @@ async fn handle_text_frame(
                   };
 
                   match shared_response {
-                      SharedRouterResponse::Single(response) => match response.kind {
-                          SingleResponseKind::ShortCircuit => {
-                              forward_early_response(&sink, &id, response.into(), close_on_retryable_error).await
-                          }
-                          SingleResponseKind::Result => {
-                              let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
-                              Some(ServerMessage::complete(&id))
-                          }
-                      },
+                      SharedRouterResponse::EarlyResponse(response) => {
+                          forward_early_response(&sink, &id, response.into(), close_on_retryable_error).await
+                      }
+                      SharedRouterResponse::Single(response) => {
+                          // retrying by status here could run a mutation twice
+                          let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
+                          Some(ServerMessage::complete(&id))
+                      }
                       SharedRouterResponse::Parts(response) => {
                           let _ = sink.send(ServerMessage::next(&id, &response.primary)).await;
                           // spawn deferred parts like a subscription so shutdown can

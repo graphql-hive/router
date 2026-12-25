@@ -608,13 +608,17 @@ fn single_response(
         .unwrap_or_default();
     let headers =
         materialize_shared_response_headers(single_content_type.as_ref(), response_header_sink);
-    SharedRouterResponse::Single(SharedRouterSingleResponse {
-        kind,
+    let response = SharedRouterSingleResponse {
         body: crate::utils::vec_into_ntex_bytes(result.body),
         headers,
         status: result.status_code,
         error_count: result.error_count,
-    })
+    };
+    // every deduplicated client needs to know whether the plan ran before it retries
+    match kind {
+        SingleResponseKind::ShortCircuit => SharedRouterResponse::EarlyResponse(response),
+        SingleResponseKind::Result => SharedRouterResponse::Single(response),
+    }
 }
 
 fn materialize_shared_response_headers(
