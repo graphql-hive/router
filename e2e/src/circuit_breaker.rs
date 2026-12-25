@@ -2715,7 +2715,7 @@ mod circuit_breaker_e2e_tests {
     }
 
     /// A router whose subgraphs are the WebSocket subgraph at `subgraph_url`, with a breaker that
-    /// opens once three subscription setups in a row fail.
+    /// opens once three requests in a row fail.
     async fn router_with_websocket_subgraphs(
         subgraph_url: String,
         error_status_codes: &str,
@@ -2733,6 +2733,8 @@ mod circuit_breaker_e2e_tests {
                         all: {{}}
                 traffic_shaping:
                     all:
+                        websocket:
+                            execute_mode: websocket
                         circuit_breaker:
                             enabled: true
                             error_threshold: 50%
@@ -2786,6 +2788,31 @@ mod circuit_breaker_e2e_tests {
             6,
             "every attempt should reach the subgraph"
         );
+    }
+
+    #[ntex::test]
+    async fn should_not_count_websocket_query_credential_refusals_by_default() {
+        let subgraph = MockWebSocketSubgraph::builder()
+            .init_reply(InitReply::Close(4403))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..4 {
+                let body = router
+                    .send_graphql_request("{ topProducts { upc } }", None, None)
+                    .await
+                    .json_body_string_pretty()
+                    .await;
+                assert!(
+                    body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                    "{body}"
+                );
+            }
+        })
+        .await
+        .expect("the queries did not finish in time");
     }
 
     #[ntex::test]

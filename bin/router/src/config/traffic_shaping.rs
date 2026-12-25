@@ -1531,8 +1531,9 @@ pub struct TrafficShapingSubgraphCircuitBreakerConfig {
     /// any other status code are treated as successes from the breaker's
     /// point of view.
     ///
-    /// The same applies to a subscription the subgraph refuses: an HTTP
-    /// status, or a `graphql-transport-ws` close code standing for one
+    /// The same applies when the subgraph refuses a subscription or a query
+    /// or mutation over WebSocket: an HTTP status, or a `graphql-transport-ws`
+    /// close code standing for one
     /// (`4403` is `403`, `4503` is `503`), counts as a failure only when listed.
     /// Because an unlisted status counts as a success, many refused
     /// requests lower the failure rate the breaker sees, and can keep it

@@ -141,8 +141,8 @@ fn status_counts_as_failure(status: StatusCode, error_status_codes: &[StatusCode
     error_status_codes.iter().any(|m| m.matches(status))
 }
 
-/// Passes an unlisted subscription status through the breaker as a success, as
-/// `Ok(Err(..))`, like a response with an unlisted status on the execute path. A
+/// Passes an unlisted refusal through the breaker as a success, as
+/// `Ok(Err(..))`, like a response with an unlisted status. A subscription or WebSocket
 /// setup failure that carries the subgraph's status, an HTTP status or a `graphql-transport-ws`
 /// close code that encodes one, counts only when `error_status_codes` lists that status, so by
 /// default a subgraph refusing credentials (`401`, `403`, `4403`) doesn't open the
@@ -536,18 +536,16 @@ impl SubgraphExecutorMap {
                         // Treat configured status codes as errors so the
                         // circuit breaker can track them. Default: 500, 502,
                         // 503 and 504.
-                        let exec_fut = exec_fut.map(move |exec_res| match exec_res {
-                            Ok(succ_res) => {
-                                if succ_res.status.is_some_and(|status| {
+                        let exec_fut = exec_fut.map(|exec_res| match exec_res {
+                            Ok(response)
+                                if response.status.is_some_and(|status| {
                                     status_counts_as_failure(status, &error_status_codes)
-                                }) {
-                                    // Save the original response in case the circuit breaker treats it as an error and returns it through the error variant
-                                    Err(SubgraphExecutorError::InternalServerError(succ_res.into()))
-                                } else {
-                                    Ok(succ_res)
-                                }
+                                }) =>
+                            {
+                                // Save the original response in case the circuit breaker treats it as an error and returns it through the error variant
+                                Err(SubgraphExecutorError::InternalServerError(response.into()))
                             }
-                            Err(err) => Err(err),
+                            result => pass_uncounted_setup_failure(result, &error_status_codes),
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
@@ -580,7 +578,7 @@ impl SubgraphExecutorMap {
                             }
                             Ok(Ok(res)) => {
                                 circuit_breaker_metrics.record_success(subgraph_name);
-                                Ok(res)
+                                res
                             }
                         }
                     }
