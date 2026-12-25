@@ -1,10 +1,11 @@
 //! The plugins' `on_websocket_connection_init` hooks of a GraphQL over WebSocket connection.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ntex::web::{ws, HttpRequest};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -56,16 +57,9 @@ pub(crate) struct ConnectionInitHooks {
     deadline: Instant,
     /// Registered by the hooks, run in reverse order once the connection is closed.
     end_callbacks: RefCell<Vec<EndCallback>>,
-    close_seen: Cell<bool>,
+    closed: Notify,
     /// The first close frame sent or received with a code, for the end callbacks.
     close: RefCell<Option<CloseFrame>>,
-}
-
-/// How the hooks of a `connection_init` ended.
-enum HooksOutcome<'exec> {
-    Done(Result<OnWebSocketConnectionInitStartHookPayload<'exec>, CloseCode>),
-    TimedOut,
-    Disconnected,
 }
 
 impl ConnectionInitHooks {
@@ -79,13 +73,13 @@ impl ConnectionInitHooks {
             context,
             deadline,
             end_callbacks: RefCell::default(),
-            close_seen: Cell::new(false),
+            closed: Notify::new(),
             close: RefCell::default(),
         }
     }
 
     /// Runs the hooks for the client's `connection_init`, until they are done, the deadline
-    /// passes or the client disconnects, whichever comes first. The hooks' future is dropped in
+    /// passes or the connection starts closing, whichever comes first. The hooks' future is dropped in
     /// the last two cases. Returns what to acknowledge the connection with, or `None` when the
     /// connection is closed without an acknowledgement.
     pub(crate) async fn run(
@@ -105,40 +99,38 @@ impl ConnectionInitHooks {
         };
 
         // also when the hooks were cancelled: the plugins that returned get their end callbacks
-        let mut outcome = tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            result = run_hooks(&self.plugins, payload, &self.end_callbacks) => HooksOutcome::Done(result),
-            _ = tokio::time::sleep_until(self.deadline) => HooksOutcome::TimedOut,
-            _ = client_gone(sink) => HooksOutcome::Disconnected,
+            // another frame may have closed the connection while a hook was running
+            _ = self.closed.notified() => return None,
+            result = run_hooks(&self.plugins, payload, &self.end_callbacks) => {
+                (Instant::now() < self.deadline).then_some(result)
+            }
+            _ = tokio::time::sleep_until(self.deadline) => None,
+            _ = client_gone(sink) => {
+                debug!(target: targets::WEBSOCKET_SERVER, "websocket client disconnected while the connection_init hooks ran");
+                return None;
+            }
         };
-        if matches!(outcome, HooksOutcome::Done(_)) && Instant::now() >= self.deadline {
-            outcome = HooksOutcome::TimedOut;
-        }
-
-        // another frame may have closed the connection while a hook was running
         let io = sink.io();
-        if self.close_seen.get() || !io.is_active() || io.is_read_eof() {
+        if !io.is_active() || io.is_read_eof() {
             return None;
         }
 
         match outcome {
-            HooksOutcome::Done(Ok(payload)) => Some(AcceptedConnectionInit {
+            Some(Ok(payload)) => Some(AcceptedConnectionInit {
                 init_payload: payload.connection_init_payload,
                 ack_payload: payload.connection_ack_payload,
             }),
-            HooksOutcome::Done(Err(close)) => {
+            Some(Err(close)) => {
                 debug!(target: targets::WEBSOCKET_SERVER, code = close.code(), "websocket connection closed by a plugin before acknowledgement");
                 self.send_close(sink, close.into()).await;
                 None
             }
-            HooksOutcome::TimedOut => {
+            None => {
                 warn!(target: targets::WEBSOCKET_SERVER, "websocket connection_init hooks did not finish before the connection init timeout, closing connection");
                 self.send_close(sink, CloseCode::ConnectionAcknowledgementTimeout.into())
                     .await;
-                None
-            }
-            HooksOutcome::Disconnected => {
-                debug!(target: targets::WEBSOCKET_SERVER, "websocket client disconnected while the connection_init hooks ran");
                 None
             }
         }
@@ -170,7 +162,7 @@ impl ConnectionInitHooks {
     }
 
     fn record(&self, frame: Option<CloseFrame>) {
-        self.close_seen.set(true);
+        self.closed.notify_one();
         let mut close = self.close.borrow_mut();
         if close.is_none() {
             *close = frame;
@@ -242,6 +234,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use futures::FutureExt;
     use ntex::web::test::TestRequest;
     use sonic_rs::Value;
 
@@ -268,6 +261,7 @@ mod tests {
         /// Sets the `connection_ack` payload.
         Ack,
         Close(CloseCode),
+        Yield,
         Pending,
     }
 
@@ -353,6 +347,10 @@ mod tests {
                     payload.proceed()
                 }
                 Step::Close(close) => payload.end_with_response(close.clone()),
+                Step::Yield => {
+                    tokio::task::yield_now().await;
+                    payload.proceed()
+                }
                 Step::Pending => std::future::pending().await,
             }
         }
@@ -556,9 +554,38 @@ mod tests {
     }
 
     #[ntex::test]
-    async fn dropping_a_pending_hook_keeps_earlier_end_callbacks() {
-        use futures::FutureExt;
+    async fn a_close_cancels_the_pending_hook_before_the_next_plugin_runs() {
+        let (_server, connection) = connection().await;
+        let (hooks, log) = Fixture::new(vec![
+            ("first", Step::OnEnd(None)),
+            ("second", Step::Yield),
+            ("third", Step::Proceed),
+        ])
+        .hooks();
+        let req = TestRequest::with_uri("/graphql").to_http_request();
+        let sink = connection.sink();
+        let context = SharedRequestContext::default();
+        let mut run = std::pin::pin!(hooks.run(&req, &sink, &context, init_payload()));
+        assert!(futures::poll!(&mut run).is_pending());
+        hooks.record_sent(Some(&CloseCode::Unauthorized.into()));
+        assert!(matches!(
+            futures::poll!(&mut run),
+            std::task::Poll::Ready(None)
+        ));
 
+        hooks.run_end_callbacks(&context, false);
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            [
+                "hook first",
+                "hook second",
+                r#"end first acknowledged=false close=Some((4401, "Unauthorized"))"#,
+            ]
+        );
+    }
+
+    #[ntex::test]
+    async fn dropping_a_pending_hook_keeps_earlier_end_callbacks() {
         let (hooks, log) = Fixture::new(vec![
             ("first", Step::OnEnd(None)),
             ("second", Step::Pending),
@@ -626,10 +653,10 @@ mod tests {
         hooks.record_received(&ws::Frame::Text("{}".into()));
         hooks.record_sent(Some(&ws::Message::Text("{}".into())));
         hooks.record_sent(None);
-        assert!(!hooks.close_seen.get());
+        assert!(hooks.closed.notified().now_or_never().is_none());
 
         hooks.record_received(&ws::Frame::Close(None));
-        assert!(hooks.close_seen.get());
+        assert!(hooks.closed.notified().now_or_never().is_some());
         assert_eq!(*hooks.close.borrow(), None);
 
         hooks.record_sent(Some(&CloseCode::Forbidden("no".into()).into()));
