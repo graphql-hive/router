@@ -21,7 +21,7 @@ use crate::{
             },
             plan::{
                 CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
-                SingleResponseKind,
+                SingleResponseKind, SubscriptionItem,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -485,8 +485,9 @@ pub async fn execute_planned_request<'exec>(
                         chunk = body_stream.next() => {
                             match chunk {
                                 Some(chunk) => {
-                                    if !producer_handle.send(SubscriptionEvent::from(chunk)) {
-                                        // all receivers gone, stop draining
+                                    let terminal = matches!(chunk, SubscriptionItem::Failure(_));
+                                    if !producer_handle.send(chunk.into()) || terminal {
+                                        // terminal item or all receivers gone, stop draining
                                         break;
                                     }
                                 }
