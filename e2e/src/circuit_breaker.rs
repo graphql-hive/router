@@ -2816,29 +2816,6 @@ mod circuit_breaker_e2e_tests {
     }
 
     #[ntex::test]
-    async fn websocket_protocol_violations_do_not_affect_the_circuit_breaker() {
-        // failures would open the breaker before the first 4503. successes would fill
-        // its sample, so the first 4503 would hit 50% instead of needing three failures.
-        let codes = [4401, 4429, 4401, 4429, 4503, 4503, 4503];
-        let subgraph = MockWebSocketSubgraph::builder()
-            .init_replies(codes.map(InitReply::Close))
-            .start()
-            .await;
-        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
-
-        for (i, code) in codes.into_iter().enumerate() {
-            let body = subscribe_over_sse(&router).await;
-            assert!(
-                body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
-                "attempt {} ({code}): {body}",
-                i + 1
-            );
-        }
-        let body = subscribe_over_sse(&router).await;
-        assert!(body.contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"), "{body}");
-    }
-
-    #[ntex::test]
     async fn should_open_circuit_breaker_on_listed_websocket_subscription_statuses() {
         for (code, error_status_codes) in [(4503, ""), (4403, "error_status_codes: [403]")] {
             let subgraph = MockWebSocketSubgraph::builder()
@@ -2962,24 +2939,13 @@ mod circuit_breaker_e2e_tests {
             .await;
 
         // the refusals first, so any failure they recorded is exported with the 4503
-        let body = subscribe_over_sse(&router).await;
-        assert!(
-            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
-            "{body}"
-        );
-
-        // the next call is allowed but excluded from the breaker's sample
-        router
-            .shared_state()
-            .telemetry_context
-            .metrics
-            .circuit_breaker
-            .record_short_circuit("reviews");
-        let body = subscribe_over_sse(&router).await;
-        assert!(
-            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
-            "{body}"
-        );
+        for _ in 0..2 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "{body}"
+            );
+        }
 
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2988,27 +2954,18 @@ mod circuit_breaker_e2e_tests {
         .await
         .expect("the accounts query did not finish in time");
 
-        let transition = [
-            (labels::SUBGRAPH_NAME, "reviews"),
-            (labels::CIRCUIT_BREAKER_FROM_STATE, "open"),
-            (labels::CIRCUIT_BREAKER_TO_STATE, "closed"),
-        ];
         let accounts = [(labels::SUBGRAPH_NAME, "accounts")];
         let metrics = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let metrics = otlp_collector.metrics_view().await;
-                if metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &accounts) >= 1.0
-                    && metrics
-                        .latest_counter(names::CIRCUIT_BREAKER_STATE_TRANSITIONS_TOTAL, &transition)
-                        >= 1.0
-                {
+                if metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &accounts) >= 1.0 {
                     return metrics;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .expect("expected a failure for accounts and an open to closed transition for reviews");
+        .expect("expected the 4503 from accounts to be recorded as a failure");
 
         let reviews = [(labels::SUBGRAPH_NAME, "reviews")];
         let failures = metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &reviews);
@@ -3018,9 +2975,6 @@ mod circuit_breaker_e2e_tests {
         );
         assert!(metrics.has_gauge(names::CIRCUIT_BREAKER_STATE, &reviews));
         let state = metrics.latest_gauge(names::CIRCUIT_BREAKER_STATE, &reviews);
-        assert_eq!(
-            state, 0.0,
-            "state gauge must return to 0 (closed), got {state}"
-        );
+        assert_eq!(state, 0.0, "state gauge must stay 0 (closed), got {state}");
     }
 }

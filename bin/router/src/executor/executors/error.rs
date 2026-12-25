@@ -7,7 +7,7 @@ use strum::IntoStaticStr;
 
 use crate::executor::{
     executors::{
-        graphql_transport_ws::{is_protocol_violation, status_from_close_code, RetryableClose},
+        graphql_transport_ws::{status_from_close_code, RetryableClose},
         http_callback::CallbackFailure,
         multipart_subscribe, sse,
         websocket_client::WsClientError,
@@ -227,20 +227,9 @@ impl SubgraphExecutorError {
         }
     }
 
-    pub(super) fn excluded_from_circuit_breaker(&self) -> bool {
-        match self {
-            Self::RequestSlotTimeout => true,
-            Self::WebSocketHandshakeFailure(_, _, code)
-            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
-                code.is_some_and(is_protocol_violation)
-            }
-            _ => false,
-        }
-    }
-
     /// The HTTP status the subgraph refused or failed the request with, when it gave one. A
     /// `graphql-transport-ws` close code from `4400` to `4599` stands for the HTTP status it
-    /// encodes (`4403` is `403`), except for protocol violations `4401` and `4429`.
+    /// encodes (`4403` is `403`).
     pub fn subgraph_status(&self) -> Option<StatusCode> {
         match self {
             Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {

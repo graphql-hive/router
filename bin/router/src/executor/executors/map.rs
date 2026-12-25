@@ -110,19 +110,18 @@ struct SubgraphCircuitBreaker {
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
-/// Runs `fut` through the circuit breaker, excluding slot timeouts and WebSocket protocol
-/// violations by the router. Neither tells us about the subgraph's health. Recloser records
-/// a skipped error as a success but a dropped future as nothing, so for excluded errors we
-/// park the inner future, drop the breaker's, and return the outer `Err`.
-async fn call_with_exclusions<T>(
+/// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
+/// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
+/// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
+async fn call_unless_slot_timeout<T>(
     recloser: &AsyncRecloser,
     fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
 ) -> Result<Result<T, recloser::Error<SubgraphExecutorError>>, SubgraphExecutorError> {
-    let (excluded_tx, excluded_rx) = tokio::sync::oneshot::channel();
+    let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err) if err.excluded_from_circuit_breaker() => {
-                let _ = excluded_tx.send(err);
+            Err(err @ SubgraphExecutorError::RequestSlotTimeout) => {
+                let _ = slot_timeout_tx.send(err);
                 std::future::pending().await
             }
             other => other,
@@ -131,7 +130,7 @@ async fn call_with_exclusions<T>(
     tokio::select! {
         biased;
         res = recloser.call(fut) => Ok(res),
-        Ok(excluded) = excluded_rx => Err(excluded),
+        Ok(slot_timeout) = slot_timeout_rx => Err(slot_timeout),
     }
 }
 
@@ -147,7 +146,7 @@ fn status_counts_as_failure(status: StatusCode, error_status_codes: &[StatusCode
 /// close code that encodes one, counts only when `error_status_codes` lists that status, so by
 /// default a subgraph refusing credentials (`401`, `403`, `4403`) doesn't open the
 /// breaker for every other client. A failure without a status, like an unreachable subgraph,
-/// counts unless excluded by [`call_with_exclusions`].
+/// counts unless it's a request slot timeout.
 fn pass_uncounted_setup_failure<T>(
     setup: Result<T, SubgraphExecutorError>,
     error_status_codes: &[StatusCodeMatcher],
@@ -549,11 +548,11 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_with_exclusions(&recloser, exec_fut).await {
-                            Err(excluded) => {
+                        match call_unless_slot_timeout(&recloser, exec_fut).await {
+                            Err(slot_timeout) => {
                                 // the breaker let it through, so the gauge can't stay open
                                 circuit_breaker_metrics.record_success(subgraph_name);
-                                Err(excluded)
+                                Err(slot_timeout)
                             }
                             Ok(Err(recloser::Error::Inner(e))) => {
                                 // The call was permitted by the breaker but the
@@ -674,22 +673,17 @@ impl SubgraphExecutorMap {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
-                match call_with_exclusions(&recloser, subscribe_fut).await {
-                    Err(excluded) => {
-                        // the breaker let it through, so the gauge can't stay open
-                        circuit_breaker_metrics.record_success(subgraph_name);
-                        Err(excluded)
-                    }
+                match recloser.call(subscribe_fut).await {
                     // a stream, or a refusal with an unlisted status
-                    Ok(Ok(setup)) => {
+                    Ok(setup) => {
                         circuit_breaker_metrics.record_success(subgraph_name);
                         setup
                     }
-                    Ok(Err(recloser::Error::Inner(e))) => {
+                    Err(recloser::Error::Inner(e)) => {
                         circuit_breaker_metrics.record_failure(subgraph_name);
                         Err(e)
                     }
-                    Ok(Err(recloser::Error::Rejected)) => {
+                    Err(recloser::Error::Rejected) => {
                         circuit_breaker_metrics.record_short_circuit(subgraph_name);
                         Err(SubgraphExecutorError::CircuitBreakerRejected)
                     }
@@ -1262,7 +1256,7 @@ mod tests {
     use http::StatusCode;
 
     use super::{
-        call_with_exclusions, pass_uncounted_setup_failure,
+        call_unless_slot_timeout, pass_uncounted_setup_failure,
         DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES,
     };
     use crate::config::traffic_shaping::StatusCodeMatcher;
@@ -1289,7 +1283,7 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_with_exclusions(breaker, async { result }).await {
+        match call_unless_slot_timeout(breaker, async { result }).await {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
@@ -1353,15 +1347,17 @@ mod tests {
         )
     }
 
-    /// Whether a setup error passes the status filter as a failure, before breaker exclusions.
+    /// Whether the breaker counts a setup error as a failure.
     fn counts(error: SubgraphExecutorError, error_status_codes: &[StatusCodeMatcher]) -> bool {
         pass_uncounted_setup_failure::<()>(Err(error), error_status_codes).is_err()
     }
 
     #[test]
-    fn subscribe_breaker_ignores_refused_credentials_by_default() {
+    fn subscribe_breaker_ignores_credential_refusals_and_rate_limits_by_default() {
         for error in [
+            handshake_refused(4401),
             handshake_refused(4403),
+            handshake_refused(4429),
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::UNAUTHORIZED),
             SubgraphExecutorError::StreamStatusCodeNotOk(StatusCode::FORBIDDEN),
             SubgraphExecutorError::HttpCallbackStatusCodeNotOk(StatusCode::FORBIDDEN),
@@ -1442,7 +1438,9 @@ mod tests {
     #[test]
     fn wildcard_matchers_apply_to_close_codes() {
         let four_hundreds = [StatusCodeMatcher::Hundreds(4)];
-        assert!(counts(handshake_refused(4403), &four_hundreds));
+        for code in [4401, 4403, 4429] {
+            assert!(counts(handshake_refused(code), &four_hundreds), "{code}");
+        }
         assert!(!counts(handshake_refused(4503), &four_hundreds));
 
         let fifties = [StatusCodeMatcher::Tens(50)];

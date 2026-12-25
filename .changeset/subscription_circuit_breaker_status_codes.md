@@ -10,8 +10,6 @@ For queries and mutations, the subgraph circuit breaker checks the status of a v
 
 Now the breaker also checks the status when a subgraph refuses a subscription or a query or mutation over WebSocket. It uses the HTTP status (including a refused upgrade) or subtracts `4000` from a `graphql-transport-ws` close code in `4400` to `4599`, so `4403` is `403` and `4503` is `503`. A setup failure without a status, like an unreachable subgraph, still counts as a failure.
 
-Two close codes are exceptions: `4401` means the router subscribed before acknowledgement and `4429` means it sent `connection_init` twice. These are protocol violations by the router, not HTTP statuses. The breaker counts them as neither failures nor successes, regardless of `error_status_codes`.
-
 The breaker only sees whether a subscription starts. A connection that drops after the subscription started never counts. Without connection reuse (`reuse_connections: false` under `traffic_shaping.all.websocket` or a subgraph), a WebSocket subscription connects after it is handed to the client, so its setup failures don't count either.
 
 An unlisted status counts as a success. Many refusals can lower the failure rate enough to keep the breaker closed while other requests fail.

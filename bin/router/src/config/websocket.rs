@@ -69,9 +69,8 @@ pub struct WebSocketConfig {
     /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
     ///
     /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
-    /// (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the
-    /// protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`. The router
-    /// sends `1001` on graceful shutdown regardless of this setting.
+    /// (`4403` is `403`). A subgraph going away (`1001`) gives `4503`. The router sends
+    /// `1001` on graceful shutdown regardless of this setting.
     ///
     /// Failures a new connection runs into again, like a `400` or an `error` message from the
     /// subgraph, are still sent as the result. The close reason names the error code or status.

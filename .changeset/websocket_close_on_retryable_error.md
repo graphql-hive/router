@@ -22,7 +22,7 @@ If the router's own HTTP call to the coprocessor fails, connection failures, tim
 
 A coprocessor that ended an operation at `graphql.analysis` without a body used to close the connection with `4500`. Now, unless the status triggers a retryable close, the router sends the status in the operation's `error` message and keeps the connection open. This also fixes bodyless responses with the option off.
 
-A subgraph's close code from `4400` to `4599` is read as the HTTP status it stands for (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the protocol and give `4503`. A subgraph going away (`1001`) also gives `4503`.
+A subgraph's close code from `4400` to `4599` is read as the HTTP status it stands for (`4403` is `403`). A subgraph going away (`1001`) gives `4503`.
 
 Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the error code after masking or the operation's status, and a debug log records each close.
 

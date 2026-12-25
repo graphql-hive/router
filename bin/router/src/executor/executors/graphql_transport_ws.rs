@@ -95,15 +95,10 @@ impl From<CloseCode> for ws::Message {
     }
 }
 
-pub(super) fn is_protocol_violation(code: u16) -> bool {
-    matches!(code, 4401 | 4429)
-}
-
 /// Returns the HTTP status encoded by a subgraph close code in `4400` to `4599`, or `None`
-/// for other codes and two protocol violations: the router subscribed before `connection_ack`
-/// (`4401`) or sent `connection_init` twice (`4429`).
+/// for other codes.
 pub fn status_from_close_code(code: u16) -> Option<http::StatusCode> {
-    if !(4400..=4599).contains(&code) || is_protocol_violation(code) {
+    if !(4400..=4599).contains(&code) {
         return None;
     }
     http::StatusCode::from_u16(code - 4000).ok()
@@ -140,9 +135,9 @@ impl RetryableClose {
     /// The close for an operation whose subgraph WebSocket closed, during the handshake or
     /// mid-stream, with this close code (`None` when it closed without one).
     ///
-    /// Uses the HTTP status returned by [`status_from_close_code`]. Other codes, including
-    /// `1001`, `4401` and `4429`, concern the router's own connection to the subgraph, which
-    /// a new client connection gets afresh.
+    /// Uses the HTTP status returned by [`status_from_close_code`]. Other codes, like
+    /// `1001`, concern the router's own connection to the subgraph, which a new client
+    /// connection gets afresh.
     pub fn from_subgraph_close(code: Option<u16>) -> Option<Self> {
         let Some(status) = code.and_then(status_from_close_code) else {
             return Some(Self::ServiceUnavailable);
@@ -643,15 +638,13 @@ mod tests {
 
     #[test]
     fn from_subgraph_close_reads_protocol_status() {
-        assert_eq!(
-            RetryableClose::from_subgraph_close(Some(4403)),
-            Some(RetryableClose::Forbidden)
-        );
-        // the router subscribed before the ack, not the client's credentials
-        assert_eq!(
-            RetryableClose::from_subgraph_close(Some(4401)),
-            Some(RetryableClose::ServiceUnavailable)
-        );
+        for code in [4401, 4403] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(Some(code)),
+                Some(RetryableClose::Forbidden),
+                "{code}"
+            );
+        }
         for code in [4408, 4429, 4500, 4503, 4504] {
             assert_eq!(
                 RetryableClose::from_subgraph_close(Some(code)),
@@ -687,9 +680,14 @@ mod tests {
 
     #[test]
     fn status_from_close_code_reads_4400_to_4599() {
-        assert_eq!(status_from_close_code(4403), Some(status(403)));
-        assert_eq!(status_from_close_code(4503), Some(status(503)));
-        for code in [1001, 4000, 4399, 4401, 4429, 4600] {
+        for code in 4400..=4599 {
+            assert_eq!(
+                status_from_close_code(code),
+                Some(status(code - 4000)),
+                "{code}"
+            );
+        }
+        for code in [1001, 4000, 4399, 4600] {
             assert_eq!(status_from_close_code(code), None, "{code}");
         }
     }
