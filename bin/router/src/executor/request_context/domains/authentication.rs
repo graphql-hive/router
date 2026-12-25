@@ -107,6 +107,11 @@ pub struct RequestContextAuthenticationWrite<'a> {
 impl RequestContextAuthenticationWrite<'_> {
     /// Marks the request as authenticated, with these scopes for `@requiresScopes`. It replaces
     /// what the JWT module found, if it's on.
+    ///
+    /// Inbound deduplication compares the operation and selected headers, not plugin authentication,
+    /// so clients with different scopes can share a response. Call `add_inbound_dedupe_partition`
+    /// in `on_graphql_params` with a hash of what makes responses differ, such as the user's ID
+    /// or scopes.
     pub fn set_authenticated<S: Into<String>>(
         &mut self,
         scopes: impl IntoIterator<Item = S>,

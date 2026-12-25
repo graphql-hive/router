@@ -20,7 +20,7 @@ use crate::{
         request_context::SharedRequestContext,
     },
     pipeline::{
-        authentication_partition, connection_fingerprint,
+        connection_fingerprint,
         error::{ClientPipelineError, PipelineError},
         execute_planned_request, hash_graphql_extensions, hash_graphql_variables,
         header::ResponseMode,
@@ -355,7 +355,6 @@ pub(crate) async fn execute_operation<'exec>(
             .as_ref()
             .and_then(|state| state.context.inbound_dedupe_partition());
 
-        let context = request_context.read_lock()?;
         Some(inbound_request_fingerprint(
             // let chains are only allowed in Rust 2024 or later... so we assert
             // connection_fingerprint because it will be present when request_dedupe_enabled
@@ -363,7 +362,7 @@ pub(crate) async fn execute_operation<'exec>(
             normalize_payload.normalized_operation_hash,
             variables_hash,
             extensions_hash,
-            authentication_partition(partition, &context),
+            partition,
         ))
     } else {
         None

@@ -31,7 +31,7 @@ use crate::{
         },
         plugin_context::{PluginContext, PluginRequestState},
         plugins::hooks,
-        request_context::{RequestContext, RequestContextExt, SharedRequestContext},
+        request_context::{RequestContextExt, SharedRequestContext},
         response::graphql_error::GraphQLError,
     },
     http_utils::body::drain_body_stream,
@@ -876,37 +876,6 @@ pub fn connection_fingerprint(
     ConnectionFingerprint::from_hash(hasher.finish())
 }
 
-/// Extends the inbound deduplication partition with the authentication a plugin or coprocessor
-/// set, so clients with different permissions don't share a response. Only authentication set
-/// before deduplication counts, `on_graphql_analysis` runs too late for it.
-///
-/// Identical requests that are in flight at the same time run once and share the response.
-/// Authentication set by a plugin or coprocessor isn't part of the request, so without this two
-/// requests can look identical while only one of the clients may read a field. Requests with
-/// the same status and scopes still share.
-///
-/// `partition` is what plugins added with `add_inbound_dedupe_partition`, and it's returned
-/// unchanged when no plugin or coprocessor set the authentication. Only the status and scopes
-/// count, not who the client is, so a plugin that serves per-user responses has to add the
-/// user to the partition itself.
-fn authentication_partition(partition: Option<u64>, context: &RequestContext) -> Option<u64> {
-    let auth = &context.authentication;
-    // jwt runs after the dedupe claim, so its state can belong to a previous websocket operation
-    if !auth.set_by_extension {
-        return partition;
-    }
-
-    let mut hasher = Xxh3::new();
-    partition.hash(&mut hasher);
-    auth.jwt_status.hash(&mut hasher);
-    if let Some(scopes) = &auth.jwt_scopes {
-        let mut scopes: Vec<_> = scopes.iter().collect();
-        scopes.sort_unstable();
-        scopes.hash(&mut hasher);
-    }
-    Some(hasher.finish())
-}
-
 pub fn inbound_request_fingerprint(
     connection: ConnectionFingerprint,
     normalized_operation_hash: u64,
@@ -990,43 +959,6 @@ mod fingerprint_tests {
         assert_eq!(
             inbound_request_fingerprint(connection, 1, 2, 3, Some(42)),
             inbound_request_fingerprint(connection, 1, 2, 3, Some(42))
-        );
-    }
-
-    #[test]
-    fn jwt_from_a_previous_operation_does_not_change_the_partition() {
-        let mut context = RequestContext::default();
-        context.authentication.jwt_status = Some(true);
-        context.authentication.jwt_scopes = Some(HashSet::from(["price".to_string()]));
-
-        assert_eq!(authentication_partition(None, &context), None);
-        assert_eq!(authentication_partition(Some(42), &context), Some(42));
-    }
-
-    #[test]
-    fn plugin_authentication_changes_the_partition_but_scope_order_does_not() {
-        let partition = |base, status, scopes: &[&str]| {
-            let mut context = RequestContext::default();
-            context.authentication.set_by_extension = true;
-            context.authentication.jwt_status = Some(status);
-            context.authentication.jwt_scopes =
-                Some(scopes.iter().map(|scope| scope.to_string()).collect());
-            authentication_partition(base, &context)
-        };
-
-        assert_ne!(partition(None, true, &[]), None);
-        assert_ne!(partition(None, true, &[]), partition(None, false, &[]));
-        assert_ne!(
-            partition(Some(42), true, &[]),
-            partition(Some(43), true, &[])
-        );
-        assert_ne!(
-            partition(None, true, &["price"]),
-            partition(None, true, &["shipping"])
-        );
-        assert_eq!(
-            partition(None, true, &["price", "shipping"]),
-            partition(None, true, &["shipping", "price"])
         );
     }
 }

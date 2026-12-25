@@ -151,11 +151,9 @@ mod websocket_connection_init_e2e_tests {
     struct ConnectionUser(&'static str);
 
     /// Authenticates connections from the `token` of their `connection_init` payload.
-    /// `reader` is a user with the `read:price` scope,
-    /// `shipping` has `read:shipping`, `anonymous` is let through unauthenticated,
-    /// no token closes with `4401`, `custom` with
-    /// `4499` and any other token with `4403`. Sends the user to subgraphs in
-    /// `x-connection-user`.
+    /// `reader` has the `read:price` scope and `anonymous` is let through unauthenticated.
+    /// No token closes with `4401`, `custom` with `4499` and any other token with `4403`.
+    /// Sends the user to subgraphs in `x-connection-user`.
     #[derive(Default)]
     struct TokenAuthPlugin;
 
@@ -178,9 +176,8 @@ mod websocket_connection_init_e2e_tests {
             let token = payload
                 .connection_init_payload
                 .and_then(|init| init.fields.get("token"));
-            let (user, scope) = match token.and_then(|token| token.as_str()) {
-                Some("reader") => ("reader", "read:price"),
-                Some("shipping") => ("shipping", "read:shipping"),
+            let user = match token.and_then(|token| token.as_str()) {
+                Some("reader") => "reader",
                 Some("anonymous") => return payload.proceed(),
                 Some("custom") => {
                     let close = CloseFrame::new(4499, "Custom close").expect("a sendable code");
@@ -205,7 +202,7 @@ mod websocket_connection_init_e2e_tests {
                 .write()
                 .expect("request context lock")
                 .authentication()
-                .set_authenticated([scope]);
+                .set_authenticated(["read:price"]);
             payload.context.insert(ConnectionUser(user));
             payload.connection_ack_payload = json!({ "user": user }).into_object();
             payload.proceed()
@@ -594,103 +591,6 @@ headers:
         anonymous.init_with(Some(r#"{"token":"anonymous"}"#)).await;
         let event = first_result(&mut anonymous, "1", SUBSCRIPTION).await;
         assert_eq!(denied(&event), ["reviewAdded.body"], "{event}");
-    }
-
-    const DEDUPE_CONFIG: &str = r#"
-subscriptions:
-    enabled: true
-traffic_shaping:
-    router:
-        dedupe:
-            enabled: true
-"#;
-    const SUBSCRIPTION: &str =
-        "subscription { reviewAddedLooping(intervalInMs: 300) { id product { upc price } } }";
-
-    #[ntex::test]
-    async fn dedupe_does_not_share_subscription_events_across_scopes() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router(
-            Some(&subgraphs),
-            "supergraph-authz.graphql",
-            &["test_token_auth"],
-            DEDUPE_CONFIG,
-        )
-        .await;
-
-        // the explicit headers object keeps both operations' headers identical
-        let mut reader = connect(&router).await;
-        reader
-            .init_with(Some(r#"{"token":"reader","headers":{}}"#))
-            .await;
-        let event = first_result(&mut reader, "1", SUBSCRIPTION).await;
-        assert!(
-            event["data"]["reviewAddedLooping"]["product"]["price"].is_number(),
-            "{event}"
-        );
-
-        let mut shipping = connect(&router).await;
-        shipping
-            .init_with(Some(r#"{"token":"shipping","headers":{}}"#))
-            .await;
-        let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(
-            denied(&event),
-            ["reviewAddedLooping.product.price"],
-            "{event}"
-        );
-        assert!(
-            event["data"]["reviewAddedLooping"]["product"]["price"].is_null(),
-            "{event}"
-        );
-        assert_eq!(subgraphs.active_subscriptions(), 2);
-    }
-
-    #[ntex::test]
-    async fn a_previous_jwt_operation_does_not_partition_subscription_dedupe() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router(
-            Some(&subgraphs),
-            "supergraph-authz.graphql",
-            &["test_token_auth"],
-            &format!("{DEDUPE_CONFIG}{}", jwt_config(true)),
-        )
-        .await;
-
-        let authorization = format!("Bearer {}", jwt_with_scopes("read:price"));
-        let init = |token: &str| {
-            json!({ "token": token, "headers": { "authorization": authorization } }).to_string()
-        };
-        let mut returning = connect(&router).await;
-        returning.init_with(Some(&init("anonymous"))).await;
-        let me = result(&mut returning, "1", "{ me { id } }").await;
-        assert_eq!(me["data"]["me"]["id"].as_str(), Some("1"), "{me}");
-
-        let mut fresh = connect(&router).await;
-        fresh.init_with(Some(&init("anonymous"))).await;
-        for client in [&mut returning, &mut fresh] {
-            let event = first_result(client, "2", SUBSCRIPTION).await;
-            assert!(
-                event["data"]["reviewAddedLooping"]["product"]["price"].is_number(),
-                "{event}"
-            );
-        }
-
-        assert_eq!(subgraphs.active_subscriptions(), 1);
-
-        let mut shipping = connect(&router).await;
-        shipping.init_with(Some(&init("shipping"))).await;
-        let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(
-            denied(&event),
-            ["reviewAddedLooping.product.price"],
-            "{event}"
-        );
-        assert_eq!(
-            subgraphs.active_subscriptions(),
-            2,
-            "only the two JWT subscribers should share a stream"
-        );
     }
 
     fn jwt_config(require_authentication: bool) -> String {

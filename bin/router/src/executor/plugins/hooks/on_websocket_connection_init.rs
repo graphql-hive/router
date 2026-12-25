@@ -31,6 +31,11 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 ///   `5xx` status with `4000` plus the status and the error message, and anything else with
 ///   `4500` and the error message.
 ///
+/// Inbound deduplication compares the operation and selected headers, not plugin authentication,
+/// so clients with different scopes can share a response. If you set authentication, call
+/// `add_inbound_dedupe_partition` in `on_graphql_params` with a hash of what makes responses
+/// differ, such as the user's ID or scopes.
+///
 /// By default, `graphql-ws` retries `4403`, `4408`, `4504` and `1013` with randomized exponential
 /// backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving
 /// `connection_ack` resets its retry count.

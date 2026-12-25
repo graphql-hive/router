@@ -965,11 +965,6 @@ pub struct TrafficShapingRouterDedupeConfig {
     /// hash, variables, and extensions). The `headers` configuration below controls which
     /// headers participate in that key for all operation types.
     ///
-    /// The key also includes any partition set by `add_inbound_dedupe_partition` and the
-    /// authentication status and scopes a plugin or coprocessor sets before deduplication.
-    /// Clients with the same status and scopes can share results, including a plugin's answer
-    /// during subscription setup. Partition by identity when responses depend on the user.
-    ///
     /// For queries, concurrent HTTP requests that produce the same fingerprint share a single
     /// in-flight execution - only the first one runs, and the rest wait for and receive the
     /// same result.
