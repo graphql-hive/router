@@ -460,9 +460,6 @@ pub async fn execute_query_plan<'exec>(
         let error_masking_runtime = opts.error_masking_runtime.clone();
 
         let operation_name_factory = opts.operation_name_factory.clone();
-        let operation_span = GraphQLOperationSpan {
-            span: opts.span.clone(),
-        };
 
         let body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
@@ -504,11 +501,11 @@ pub async fn execute_query_plan<'exec>(
                                     affected_path: || None,
                                 });
                                 log_plan_execution_error(&err);
-                                yield SubscriptionItem::Failure(SubscriptionFailure::new(&err, error_masking_runtime.as_ref(), &operation_span));
+                                yield SubscriptionItem::Failure(SubscriptionFailure::new(&err, error_masking_runtime.as_ref(), &opts.span));
                                 return;
                             }
                         }
-                        record_errors(&operation_span, None, &initial_errors, initial_errors.len());
+                        record_errors(&opts.span, None, &initial_errors, initial_errors.len());
                         let (mut errors, _) = errors_for_client(
                             None, error_masking_runtime.as_ref().as_ref(), initial_errors,
                         );
@@ -520,7 +517,7 @@ pub async fn execute_query_plan<'exec>(
                 if let Some(new_errors) = response.errors {
                     initial_errors.extend(new_errors);
                 }
-                let opts = QueryPlanExecutionOpts {
+                let event_opts = QueryPlanExecutionOpts {
                     query_plan: &query_plan,
                     operation_for_plan: opts.operation_for_plan.clone(),
                     projection_plan: opts.projection_plan.clone(),
@@ -557,12 +554,12 @@ pub async fn execute_query_plan<'exec>(
                     connection_fingerprint: opts.connection_fingerprint,
                     defer: None,
                 };
-                match execute_query_plan_with_data(response.data, opts).await {
+                match execute_query_plan_with_data(response.data, event_opts).await {
                     Ok((result, _)) => yield SubscriptionItem::Event(result.body),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
-                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref(), &operation_span));
+                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref(), &opts.span));
                         return;
                     }
                 }
