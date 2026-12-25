@@ -20,9 +20,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
+use crate::executor::execution::plan::{SubscriptionEvent, SubscriptionFailure};
 use crate::executor::executors::graphql_transport_ws::{
-    headers_from_fields, ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage,
-    WS_SUBPROTOCOL,
+    headers_from_fields, ClientMessage, CloseCode, ConnectionInitPayload, RetryableClose,
+    ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
     handshake_timeout, parse_frame_to_text, ping_until_unresponsive, unresponsive_peer_close,
@@ -39,7 +40,6 @@ use crate::telemetry::metrics::subscription_metrics::{
 use crate::telemetry::traces::spans::graphql::GraphQLOperationSpan;
 
 use crate::jwt::errors::JwtError;
-use crate::pipeline::active_subscriptions::SubscriptionEvent;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::execution_request::{OperationPreparation, OperationPreparationResult};
 use crate::pipeline::header::{ResponseMode, SingleContentType, StreamContentType};
@@ -48,7 +48,7 @@ use crate::pipeline::operation::{
 };
 use crate::pipeline::websocket_connection_init::ConnectionInitHooks;
 use crate::schema_state::SchemaState;
-use crate::shared_state::{RouterSharedState, SharedRouterResponse};
+use crate::shared_state::{RouterSharedState, SharedRouterResponse, SharedRouterStreamBody};
 use crate::telemetry::logging::request_id::WithRequestIdentifiers;
 use crate::telemetry::logging::summary::{self, WithRequestSummary};
 use crate::telemetry::logging::targets;
@@ -105,10 +105,9 @@ pub async fn ws_index(state: &RouterAppState, _: (), req: HttpRequest) -> HttpRe
 
 /// Serves the frames of a single GraphQL over WebSocket connection.
 ///
-/// ntex hands the connection's sink to the service as its state on every call. The tasks
-/// that need the sink from the start of the connection (the heartbeat and the handshake
-/// timeout) are therefore started on the first readiness check, which the websocket
-/// dispatcher performs before reading the first frame.
+/// ntex hands the connection's sink to the service as its state on every call. The task
+/// watching the heartbeat, handshake timeout and shutdown needs the sink from the start,
+/// so the first readiness check starts it before the dispatcher reads the first frame.
 struct WsConnectionService {
     has_accepted_subprotocol: bool,
     state: WsStateRef,
@@ -121,7 +120,7 @@ struct WsConnectionService {
     ws_path: Path<Url>,
     /// Headers listed in `websocket.headers.upgrade`, taken from the upgrade request.
     upgrade_headers: HeaderMap,
-    /// Stop receivers for the heartbeat and handshake timeout tasks, taken when the tasks start.
+    /// Stop receivers for the heartbeat and handshake timeout, taken when the watcher starts.
     pending_tasks: RefCell<Option<(oneshot::Receiver<()>, oneshot::Receiver<()>)>>,
     heartbeat_tx: RefCell<Option<oneshot::Sender<()>>>,
     conn_guard: RefCell<Option<ActiveClientConnectionGuard>>,
@@ -194,33 +193,32 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
     type Error = io::Error;
 
     async fn ready(&self, ctx: Ctx<'_, Self, ws::WsSink>) -> Result<(), Self::Error> {
-        // only the first check starts the tasks, later checks find nothing pending
+        // only the first check starts the watcher, later checks find nothing pending
         let pending_tasks = self.pending_tasks.borrow_mut().take();
         if let Some((heartbeat_rx, acknowledged_rx)) = pending_tasks {
             let sink = ctx.st().clone();
 
             if !self.has_accepted_subprotocol {
                 warn!(target: targets::WEBSOCKET_SERVER, "websocket connection rejecting due to unacceptable subprotocol");
+                self.state.borrow_mut().closing = true;
                 let _ = sink.send(CloseCode::SubprotocolNotAcceptable.into()).await;
                 // we dont return an Err here because we want to gracefully close the
                 // connection for the client side with a close frame. returning an Err
                 // would result in an abrupt termination of the connection
-            } else {
-                debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
+                return Ok(());
             }
+            debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
 
-            // start one timer here so the hooks and the handshake task share the same deadline
+            // start one timer here so the hooks and the watcher share the same deadline
             let timeout = tokio::time::sleep(
                 self.shared_state
                     .router_config
                     .websocket
                     .connection_init_timeout,
             );
-            if let (true, Some(plugins), Some(context)) = (
-                self.has_accepted_subprotocol,
-                &self.shared_state.plugins,
-                &self.plugin_context,
-            ) {
+            if let (Some(plugins), Some(context)) =
+                (&self.shared_state.plugins, &self.plugin_context)
+            {
                 self.init_hooks.get_or_init(|| {
                     Rc::new(ConnectionInitHooks::new(
                         plugins.clone(),
@@ -232,17 +230,12 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
 
             rt::spawn(watch_connection(
                 self.state.clone(),
-                sink.clone(),
-                heartbeat_rx,
-                self.shared_state.clone(),
-                self.init_hooks.get().cloned(),
-            ));
-            rt::spawn(handshake_timeout(
-                self.state.clone(),
                 sink,
+                heartbeat_rx,
                 acknowledged_rx,
                 timeout,
-                CloseCode::ConnectionInitTimeout,
+                self.shared_state.clone(),
+                self.init_hooks.get().cloned(),
             ));
         }
         Ok(())
@@ -253,44 +246,54 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         frame: ws::Frame,
         ctx: Ctx<'_, Self, ws::WsSink>,
     ) -> Result<Self::Res, Self::Error> {
-        if !self.has_accepted_subprotocol {
+        if !self.has_accepted_subprotocol || self.state.borrow().closing {
             return Ok(None);
         }
         if let Some(init_hooks) = self.init_hooks.get() {
             init_hooks.record_received(&frame);
         }
-        let response = match parse_frame_to_text(frame, &self.state) {
-            Ok(text) => Ok(handle_text_frame(
-                text,
-                ctx.st().clone(),
-                self.state.clone(),
-                &self.schema_state,
-                &self.shared_state,
-                &self.req,
-                self.plugin_context.clone(),
-                &self.request_context,
-                &self.ws_uri,
-                &self.ws_path,
-                &self.upgrade_headers,
-                self.init_hooks.get().map(Rc::as_ref),
-            )
-            .await),
-            Err(FrameNotParsedToText::Message(msg)) => Ok(Some(msg)),
-            Err(FrameNotParsedToText::Closed) => {
-                // we dont need to emit anything here because the conneciton is already closed
-                Ok(None)
+        let reply = match parse_frame_to_text(frame, &self.state) {
+            Ok(text) => {
+                handle_text_frame(
+                    text,
+                    ctx.st().clone(),
+                    self.state.clone(),
+                    &self.schema_state,
+                    &self.shared_state,
+                    &self.req,
+                    self.plugin_context.clone(),
+                    &self.request_context,
+                    &self.ws_uri,
+                    &self.ws_path,
+                    &self.upgrade_headers,
+                    self.init_hooks.get(),
+                )
+                .await
             }
-            Err(FrameNotParsedToText::None) => Ok(None),
+            Err(FrameNotParsedToText::Message(msg)) => Some(msg),
+            Err(FrameNotParsedToText::Closed(_)) => {
+                // we dont need to emit anything here because the connection is already closed
+                self.state.borrow_mut().closing = true;
+                None
+            }
+            Err(FrameNotParsedToText::None) => None,
         };
-        if let (Some(init_hooks), Ok(message)) = (self.init_hooks.get(), &response) {
-            init_hooks.record_sent(message.as_ref());
+        // another frame or the watcher can close the connection while the handler awaits
+        if self.state.borrow().closing {
+            return Ok(None);
         }
-        response
+        if matches!(reply, Some(ws::Message::Close(_))) {
+            self.state.borrow_mut().closing = true;
+        }
+        if let Some(init_hooks) = self.init_hooks.get() {
+            init_hooks.record_sent(reply.as_ref());
+        }
+        Ok(reply)
     }
 
     async fn shutdown(&self, _: Ctx<'_, Self, ws::WsSink>) {
         let acknowledged = self.state.borrow().is_acknowledged();
-        // stop heartbeat and handshake timeout tasks on shutdown
+        // stop the heartbeat and handshake timeout on shutdown
         if let Some(tx) = self.heartbeat_tx.borrow_mut().take() {
             let _ = tx.send(());
         }
@@ -323,9 +326,9 @@ impl Drop for WsConnectionService {
     }
 }
 
-/// Pings the client unless `websocket.heartbeat` is off, and closes the connection with `1001`
-/// (going away) once the router starts to stop. One task per connection does both, so shutdown
-/// adds no task per connection.
+/// Watches the `connection_init` deadline, pings the client unless `websocket.heartbeat`
+/// is off, and closes with `1001` (going away) once the router starts to stop. One task
+/// handles all three so only the first close goes out.
 ///
 /// The router sends `1001` without waiting for operations in flight. The sink drops later
 /// results, so active subscriptions end without `complete`. The HTTP middleware keeps the
@@ -338,6 +341,8 @@ async fn watch_connection(
     state: WsStateRef,
     sink: ws::WsSink,
     mut stop_rx: oneshot::Receiver<()>,
+    acknowledged_rx: oneshot::Receiver<()>,
+    timeout: tokio::time::Sleep,
     shared_state: Arc<RouterSharedState>,
     init_hooks: Option<Rc<ConnectionInitHooks>>,
 ) {
@@ -352,6 +357,7 @@ async fn watch_connection(
 
     // whichever ends first closes the connection, so it's closed once
     let close = tokio::select! {
+        Some(close) = handshake_timeout(&state, acknowledged_rx, timeout, CloseCode::ConnectionInitTimeout) => Some(close),
         (end, on_timeout) = heartbeat => {
             if let HeartbeatEnd::PingFailed = end {
                 warn!(target: targets::WEBSOCKET_SERVER, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
@@ -360,23 +366,43 @@ async fn watch_connection(
             match on_timeout {
                 WebSocketHeartbeatTimeoutAction::Close => {
                     debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, closing connection");
-                    unresponsive_peer_close()
+                    Some(unresponsive_peer_close())
                 }
                 WebSocketHeartbeatTimeoutAction::Terminate => {
                     debug!(target: targets::WEBSOCKET_SERVER, "WebSocket heartbeat timeout, terminating connection");
-                    sink.io().terminate();
-                    return;
+                    None
                 }
             }
         }
         _ = shared_state.server_shutdown.cancelled() => {
             debug!(target: targets::WEBSOCKET_SERVER, "router is stopping, closing websocket connection");
-            CloseCode::GoingAway.into()
+            Some(CloseCode::GoingAway.into())
         }
         _ = &mut stop_rx => return,
     };
-    if let Some(hooks) = &init_hooks {
-        hooks.send_close(&sink, close).await;
+    if state.borrow().closing {
+        return;
+    }
+    state.borrow_mut().closing = true;
+    let Some(close) = close else {
+        if let Some(hooks) = &init_hooks {
+            // cancel a pending hook even though there's no close frame to report
+            hooks.record(None);
+        }
+        sink.io().terminate();
+        return;
+    };
+    send_close(&sink, close, init_hooks.as_deref()).await;
+}
+
+// closes sent outside the frame handler also need to reach the connection's end callbacks
+async fn send_close(
+    sink: &ws::WsSink,
+    close: ws::Message,
+    init_hooks: Option<&ConnectionInitHooks>,
+) {
+    if let Some(hooks) = init_hooks {
+        hooks.send_close(sink, close).await;
     } else {
         let _ = sink.send(close).await;
     }
@@ -417,7 +443,7 @@ async fn handle_text_frame(
     ws_uri: &Url,
     ws_path: &Path<Url>,
     upgrade_headers: &HeaderMap,
-    init_hooks: Option<&ConnectionInitHooks>,
+    init_hooks: Option<&Rc<ConnectionInitHooks>>,
 ) -> Option<ws::Message> {
     // IMPORTANT: we intentionally check if a supergraph is selected this "late" because
     // browsers cannot interpret a rejected HTTP Upgrade request and will show a cryptic
@@ -432,6 +458,10 @@ async fn handle_text_frame(
             );
         }
     };
+    // selecting a supergraph can yield while another frame or the init timeout closes us
+    if state.borrow().closing {
+        return None;
+    }
     let supergraph = supergraph.as_ref();
 
     // TODO: cover response header aggregation for WS
@@ -456,15 +486,20 @@ async fn handle_text_frame(
             state.borrow_mut().handshake_received = true;
 
             let ack_payload = match init_hooks {
-                // `None` from run: a plugin closed the connection, the hooks timed out or the client is gone
-                Some(hooks) => {
-                    hooks
-                        .run(req, &sink, request_context, payload.as_ref())
-                        .await?
-                }
+                // return hook refusals and timeouts through the same close path as other frames
+                Some(hooks) => match hooks
+                    .run(req, &sink, request_context, payload.as_ref())
+                    .await?
+                {
+                    Ok(payload) => payload,
+                    Err(close) => return Some(close.into()),
+                },
                 None => None,
             };
 
+            if state.borrow().closing {
+                return None;
+            }
             // keep the client's payload for the header policy on each operation
             state.borrow_mut().init_payload = payload;
             // before sending the ack: the send can yield on backpressure, and a subscribe the
@@ -521,6 +556,7 @@ async fn handle_text_frame(
             let result = hive_trace_scope.scope(async {
                 async {
                 let config = &shared_state.router_config.websocket;
+                let close_on_retryable_error = config.close_on_retryable_error;
 
                 let connection_init_headers = if config.headers.accepts_connection_headers() {
                     let state_borrow = state.borrow();
@@ -578,11 +614,14 @@ async fn handle_text_frame(
                       // supergraph as we speak, so we simply reject the operation request instead
                       error!(target: targets::WEBSOCKET_SERVER, "No supergraph available yet, unable to process client subscribe message");
 
+                      if let Some(close) = retryable_close_frame(close_on_retryable_error, Some(RetryableClose::ServiceUnavailable), &id, Some(SERVICE_UNAVAILABLE)) {
+                          return Some(close);
+                      }
                       return Some(ServerMessage::error(
                           &id,
                           &[GraphQLError::from_message_and_extensions(
                               "No supergraph available yet".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
+                              GraphQLErrorExtensions::new_from_code(SERVICE_UNAVAILABLE),
                           )],
                       ));
                   };
@@ -591,11 +630,15 @@ async fn handle_text_frame(
                       // the supergraph selected at upgrade time has since been retired (configured
                       // reload, or the owning plugin dropped/replaced its variant) - reject new
                       // operations on this connection rather than create work from a stale schema.
+                      // a new connection selects the current supergraph.
+                      if let Some(close) = retryable_close_frame(close_on_retryable_error, Some(RetryableClose::ServiceUnavailable), &id, Some(SERVICE_UNAVAILABLE)) {
+                          return Some(close);
+                      }
                       return Some(ServerMessage::error(
                           &id,
                           &[GraphQLError::from_message_and_extensions(
                               "Supergraph used by this connection has been retired".to_string(),
-                              GraphQLErrorExtensions::new_from_code("SERVICE_UNAVAILABLE"),
+                              GraphQLErrorExtensions::new_from_code(SERVICE_UNAVAILABLE),
                           )],
                       ));
                   }
@@ -674,9 +717,9 @@ async fn handle_text_frame(
                           operation.graphql_params
                       }
                       Ok(OperationPreparationResult::EarlyResponse(response)) => {
-                          return forward_early_response(&sink, &id, response).await;
+                          return forward_early_response(&sink, &id, response, close_on_retryable_error).await;
                       }
-                      Err(err) => return Some(err.into_server_message(&id, shared_state, &supergraph.snapshot.name)),
+                      Err(err) => return Some(err.into_server_message(&id, shared_state, &supergraph.snapshot.name, close_on_retryable_error)),
                   };
 
                   // synthetic request details for plan executor
@@ -747,7 +790,7 @@ async fn handle_text_frame(
                   let shared_response = match outcome {
                       Ok(OperationOutcome::Executed { response, .. }) => response,
                       Ok(OperationOutcome::EarlyResponse(response)) => {
-                          return forward_early_response(&sink, &id, response).await;
+                          return forward_early_response(&sink, &id, response, close_on_retryable_error).await;
                       }
                       Err(PipelineError::Client(ClientPipelineError::JwtError(err))) => {
                           let _ = sink.send(err.clone().into_server_message(&id, shared_state, &supergraph.snapshot.name)).await;
@@ -755,11 +798,15 @@ async fn handle_text_frame(
                           // connection since we're dealing with auth so let's be safe
                           return Some(err.into_close_message());
                       },
-                      Err(err) => return Some(err.into_server_message(&id, shared_state, &supergraph.snapshot.name)),
+                      Err(err) => return Some(err.into_server_message(&id, shared_state, &supergraph.snapshot.name, close_on_retryable_error)),
                   };
 
                   match shared_response {
+                      SharedRouterResponse::EarlyResponse(response) => {
+                          forward_early_response(&sink, &id, response.into(), close_on_retryable_error).await
+                      }
                       SharedRouterResponse::Single(response) => {
+                          // retrying by status here could run a mutation twice
                           let next = ServerMessage::next(&id, &response.body);
                           if matches!(next, ws::Message::Close(_)) {
                               return Some(next);
@@ -795,19 +842,25 @@ async fn handle_text_frame(
                           None
                       }
                       SharedRouterResponse::Stream(response) => {
-                          let mut receiver = response.body.into_receiver();
-
-                          let client_op_guard = shared_state.telemetry_context.metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
                           let metrics = shared_state.telemetry_context.metrics.clone();
+                          let mut client_op_guard = metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
+                          // a deduplicated http client still gets the event even when this websocket closes
+                          if let SharedRouterStreamBody::Resolved { status: Some(status), .. } = &response.body {
+                              if let Some(close) = retryable_close_frame(close_on_retryable_error, RetryableClose::from_status(*status), &id, Some(status.as_str())) {
+                                  client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                                  return Some(close);
+                              }
+                          }
+                          let mut receiver = response.body.into_receiver();
 
                           trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
 
                           let id_for_loop = id;
+                          let init_hooks = init_hooks.cloned();
                           // must be spawned - keeping the frame handler alive would prevent
                           // shutdown from cancelling the stream on disconnect
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
-                              let mut client_op_guard = client_op_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id
@@ -818,10 +871,23 @@ async fn handle_text_frame(
                                               let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
                                               metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
                                           }
-                                          Ok(SubscriptionEvent::Error(errors)) => {
+                                          Ok(SubscriptionEvent::Error(SubscriptionFailure { errors, retryable_close })) => {
                                               client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
-                                              break;
+                                              // the error that ended it comes last, after the operation's own ones
+                                              let cause = errors.last().and_then(|error| error.extensions.code.as_deref());
+                                              let close = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause);
+                                              // the protocol sends no `complete` after an `error`
+                                              if let Some(close) = close {
+                                                  // several subscriptions can lose the same upstream connection at once
+                                                  if guard.state.borrow().closing {
+                                                      return;
+                                                  }
+                                                  guard.state.borrow_mut().closing = true;
+                                                  send_close(&sink, close, init_hooks.as_deref()).await;
+                                              } else {
+                                                  let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
+                                              }
+                                              return;
                                           }
                                           Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                               // NOTE: not warn to avoid log spam when receiver starts
@@ -887,13 +953,54 @@ async fn handle_text_frame(
     }
 }
 
+/// The code of the error a WebSocket operation gets when no usable supergraph is there for it.
+const SERVICE_UNAVAILABLE: &str = "SERVICE_UNAVAILABLE";
+
+/// With `close_on_retryable_error` on, the close frame that ends the connection instead of an
+/// operation's failure, when a new connection can fix the failure. The client sees nothing else
+/// of the failure, so `cause`, its error code or the status a plugin or coprocessor ended the
+/// operation with, goes into the close reason and a debug log.
+fn retryable_close_frame(
+    close_on_retryable_error: bool,
+    retryable_close: Option<RetryableClose>,
+    id: &str,
+    cause: Option<&str>,
+) -> Option<ws::Message> {
+    if !close_on_retryable_error {
+        return None;
+    }
+    let close = retryable_close?.close_code(cause);
+    debug!(
+        target: targets::WEBSOCKET_SERVER,
+        id,
+        close_code = close.code(),
+        cause,
+        "Closing the connection for the client to reconnect, instead of sending the operation's failure"
+    );
+    Some(close.into())
+}
+
 /// Sends a response that a plugin or coprocessor ended the operation with as the
 /// operation's only result.
+///
+/// A retryable status closes the connection instead, just like a retryable subgraph
+/// failure, unless `close_on_retryable_error` is disabled.
 async fn forward_early_response(
     sink: &ws::WsSink,
     id: &str,
     mut response: HttpResponse,
+    close_on_retryable_error: bool,
 ) -> Option<ws::Message> {
+    let status = response.status();
+    if let Some(close) = retryable_close_frame(
+        close_on_retryable_error,
+        RetryableClose::from_status(status),
+        id,
+        Some(status.as_str()),
+    ) {
+        return Some(close);
+    }
+
     let mut response_body = response.take_body();
     let mut body = Vec::new();
     while let Some(chunk) = response_body.next().await {
@@ -913,7 +1020,6 @@ async fn forward_early_response(
     let payload = match sonic_rs::from_slice::<sonic_rs::Value>(&body) {
         Ok(payload) => payload,
         Err(_) => {
-            let status = response.status();
             let reason = status.canonical_reason().unwrap_or("Unknown status");
             return Some(ServerMessage::error(
                 id,
@@ -966,20 +1072,33 @@ fn parse_headers_from_extensions(extensions: Option<&HashMap<String, Value>>) ->
 
 // NOTE: no `From` trait because it can into ws message and ws closecode but both are ws::Message
 impl PipelineError {
+    /// Returns the operation's `error` message or, for retryable failures, a close frame
+    /// unless `close_on_retryable_error` is disabled.
     fn into_server_message(
         self,
         id: &str,
         shared_state: &RouterSharedState,
         supergraph_name: &Arc<str>,
+        close_on_retryable_error: bool,
     ) -> ws::Message {
         let code = self.graphql_error_code();
-        let message = self.graphql_error_message();
 
         shared_state
             .telemetry_context
             .metrics
             .graphql
             .record_error(code, Some(supergraph_name.clone()));
+
+        if let Some(close) = retryable_close_frame(
+            close_on_retryable_error,
+            self.retryable_close(),
+            id,
+            Some(code),
+        ) {
+            return close;
+        }
+
+        let message = self.graphql_error_message();
 
         let graphql_error = GraphQLError::from_message_and_extensions(
             message,

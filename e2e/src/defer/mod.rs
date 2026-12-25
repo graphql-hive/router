@@ -25,7 +25,7 @@ mod conditions;
 mod errors;
 mod fetching;
 mod paths;
-mod plugins;
+pub(crate) mod plugins;
 mod shapes;
 mod transport;
 

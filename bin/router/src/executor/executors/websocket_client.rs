@@ -45,8 +45,9 @@ pub enum WsInitError {
     ConnectionAckReceiverError,
     #[error("Connection acknowledgement receiver closed")]
     ConnectionAckReceiverClosed,
+    /// Holds the server's close code, when it sent one.
     #[error("Connection closed before acknowledgement")]
-    ConnectionClosedBeforeAck,
+    ConnectionClosedBeforeAck(Option<u16>),
     #[error("Connection acknowledgement timeout")]
     ConnectionAckTimeout,
     #[error("Invalid message received during acknowledgement")]
@@ -59,10 +60,14 @@ pub enum WsInitError {
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum WsClientError {
+    /// Holds the server's close code, when the server closed the connection with one.
     #[error("Connection closed")]
-    ConnectionClosed,
+    ConnectionClosed(Option<u16>),
     #[error("Message dispatcher closed")]
     MessageDispatcherClosed,
+    /// The server ended this operation with a GraphQL `error` message.
+    #[error("WebSocket operation failed")]
+    Operation(Vec<GraphQLError>),
     #[error("Failed to deserialize payload")]
     FailedToDeserializePayload,
     #[error("Failed to send WebSocket message: {0}")]
@@ -71,11 +76,34 @@ pub enum WsClientError {
     SubscriptionIdExhausted,
 }
 
+impl WsConnectError {
+    pub(super) fn response_status(&self) -> Option<http::StatusCode> {
+        let Self::Client(error) = self else {
+            return None;
+        };
+        match **error {
+            ws::error::WsClientError::InvalidResponseStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl WsInitError {
+    /// The server's close code, when it closed the connection with one.
+    pub fn close_code(&self) -> Option<u16> {
+        match self {
+            WsInitError::ConnectionClosedBeforeAck(code) => *code,
+            _ => None,
+        }
+    }
+}
+
 impl WsClientError {
     pub fn error_code(&self) -> &'static str {
         match self {
-            WsClientError::ConnectionClosed => "WS_CONNECTION_CLOSED",
+            WsClientError::ConnectionClosed(_) => "WS_CONNECTION_CLOSED",
             WsClientError::MessageDispatcherClosed => "WS_MESSAGE_DISPATCHER_CLOSED",
+            WsClientError::Operation(_) => "WS_OPERATION_ERROR",
             WsClientError::FailedToDeserializePayload => "WS_FAILED_TO_DESERIALIZE_PAYLOAD",
             WsClientError::SendFailed(_) => "WS_SEND_FAILED",
             WsClientError::SubscriptionIdExhausted => "WS_SUBSCRIPTION_ID_EXHAUSTED",
@@ -86,10 +114,13 @@ impl WsClientError {
 impl From<WsClientError> for SubgraphResponse<'static> {
     fn from(err: WsClientError) -> Self {
         SubgraphResponse {
-            errors: Some(vec![GraphQLError::from_message_and_code(
-                err.to_string(),
-                err.error_code(),
-            )]),
+            errors: Some(match err {
+                WsClientError::Operation(errors) => errors,
+                err => vec![GraphQLError::from_message_and_code(
+                    err.to_string(),
+                    err.error_code(),
+                )],
+            }),
             ..Default::default()
         }
     }
@@ -282,7 +313,8 @@ impl WsClient<Initialized> {
     /// Execute a GraphQL operation (query, mutation, or subscription) over WebSocket.
     ///
     /// Returns a stream of responses. The stream completes when the server sends
-    /// a Complete message, or can be cancelled by dropping the stream.
+    /// `complete`, yields a final [`WsClientError::Operation`] on `error`, and can be
+    /// cancelled by dropping the stream.
     ///
     /// Multiple subscriptions can be active simultaneously on the same connection.
     pub async fn subscribe(
@@ -422,9 +454,9 @@ async fn wait_for_ack(
                         // or a close frame due to parsing issues
                         let _ = sink.send(msg).await;
                     }
-                    Err(FrameNotParsedToText::Closed) => {
+                    Err(FrameNotParsedToText::Closed(code)) => {
                         debug!(target: targets::WEBSOCKET_CLIENT, "Connection closed before acknowledgement");
-                        return Err(WsInitError::ConnectionClosedBeforeAck);
+                        return Err(WsInitError::ConnectionClosedBeforeAck(code));
                     }
                     Err(FrameNotParsedToText::None) => {}
                 }
@@ -454,18 +486,18 @@ async fn dispatch_loop(
                     Ok(text) => {
                         if let Some(msg) = handle_text_frame(text, &state) {
                             if send_and_is_closed(sink.clone(), msg).await {
-                                return WsClientError::ConnectionClosed;
+                                return WsClientError::ConnectionClosed(None);
                             }
                         }
                     }
                     Err(FrameNotParsedToText::Message(msg)) => {
                         if send_and_is_closed(sink.clone(), msg).await {
-                            return WsClientError::ConnectionClosed;
+                            return WsClientError::ConnectionClosed(None);
                         }
                     }
-                    Err(FrameNotParsedToText::Closed) => {
+                    Err(FrameNotParsedToText::Closed(code)) => {
                         // notify all subscriptions that the connection was closed
-                        return WsClientError::ConnectionClosed;
+                        return WsClientError::ConnectionClosed(code);
                     }
                     Err(FrameNotParsedToText::None) => {}
                 }
@@ -492,7 +524,7 @@ impl Drop for DispatcherGuard {
         for (_, subscription) in self.state.borrow_mut().subscriptions.drain() {
             let _ = subscription
                 .sender
-                .send(Err(WsClientError::ConnectionClosed));
+                .send(Err(WsClientError::ConnectionClosed(None)));
             subscription.sender.close();
         }
     }
@@ -541,10 +573,9 @@ fn handle_text_frame(text: String, state: &WsStateRef) -> Option<ws::Message> {
         }
         ServerMessage::Error { id, payload } => {
             if let Some(subscription) = state.borrow_mut().subscriptions.remove(&id) {
-                let _ = subscription.sender.send(Ok(SubgraphResponse {
-                    errors: Some(payload),
-                    ..Default::default()
-                }));
+                let _ = subscription
+                    .sender
+                    .send(Err(WsClientError::Operation(payload)));
                 subscription.sender.close();
             }
             None

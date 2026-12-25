@@ -1,6 +1,6 @@
 use crate::executor::executors::http_callback::{
-    CallbackMessage, CallbackSubscription, CallbackSubscriptionsMap, CALLBACK_PROTOCOL_VERSION,
-    SUBSCRIPTION_PROTOCOL_HEADER,
+    CallbackFailure, CallbackMessage, CallbackSubscription, CallbackSubscriptionsMap,
+    CALLBACK_PROTOCOL_VERSION, SUBSCRIPTION_PROTOCOL_HEADER,
 };
 use crate::executor::executors::subscription_buffer::{try_send_or_drop, SendOutcome};
 use crate::executor::response::graphql_error::GraphQLError;
@@ -200,18 +200,24 @@ fn handle_next(
 
 fn handle_complete(
     subscription_id: &str,
-    payload: &CallbackPayload<'_>,
+    errors: Option<Vec<GraphQLError>>,
     subscription: Ref<'_, String, CallbackSubscription>,
     callback_subscriptions: &CallbackSubscriptionsMap,
-) {
+) -> Result<(), CallbackError> {
     trace!(target: targets::SUBSCRIPTIONS, subscription_id = %subscription_id, "Received complete message");
-    // if the buffer is full or closed we ignore and remove the subscription, we dont send
-    // the final error message because the client is already unable to consume
-    let _ = subscription.sender.try_send(CallbackMessage::Complete {
-        errors: payload.errors.clone(),
-    });
     drop(subscription);
-    callback_subscriptions.remove(subscription_id);
+    // a missed heartbeat can end it right before us, then this completion went nowhere
+    let (_, subscription) = callback_subscriptions
+        .remove(subscription_id)
+        .ok_or_else(|| CallbackError::SubscriptionNotFound {
+            subscription_id: subscription_id.to_string(),
+        })?;
+    subscription.complete(
+        errors
+            .filter(|errors| !errors.is_empty())
+            .map(CallbackFailure::Operation),
+    );
+    Ok(())
 }
 
 pub async fn handler(
@@ -258,12 +264,80 @@ pub async fn handler(
                 telemetry_context,
             )?;
         }
-        CallbackAction::Complete => {
-            handle_complete(&payload.id, &payload, subscription, callback_subscriptions)
-        }
+        CallbackAction::Complete => handle_complete(
+            &payload.id,
+            payload.errors,
+            subscription,
+            callback_subscriptions,
+        )?,
     };
 
     Ok(HttpResponse::NoContent()
         .header(SUBSCRIPTION_PROTOCOL_HEADER, CALLBACK_PROTOCOL_VERSION)
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+
+    fn subscription(sender: mpsc::Sender<CallbackMessage>) -> CallbackSubscription {
+        CallbackSubscription {
+            subgraph_name: "reviews".into(),
+            verifier: "secret".into(),
+            sender,
+            created_at: Instant::now(),
+            last_heartbeat: Default::default(),
+        }
+    }
+
+    #[test]
+    fn completion_after_a_heartbeat_timeout_returns_not_found() {
+        // model the lookup before the timeout and the registry after it removed the subscription
+        let before_timeout = CallbackSubscriptionsMap::default();
+        let (sender, _receiver) = mpsc::channel(1);
+        before_timeout.insert("1".into(), subscription(sender));
+        let after_timeout = CallbackSubscriptionsMap::default();
+
+        assert!(matches!(
+            handle_complete("1", None, before_timeout.get("1").unwrap(), &after_timeout),
+            Err(CallbackError::SubscriptionNotFound { subscription_id }) if subscription_id == "1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn full_callback_buffer_keeps_the_terminal_error_after_the_last_event() {
+        let subscriptions = CallbackSubscriptionsMap::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(CallbackMessage::Next {
+                payload: BytesLib::new(),
+            })
+            .unwrap();
+        subscriptions.insert("1".into(), subscription(sender));
+
+        handle_complete(
+            "1",
+            Some(vec![GraphQLError::from_message_and_code(
+                "failed", "FAILED",
+            )]),
+            subscriptions.get("1").unwrap(),
+            &subscriptions,
+        )
+        .unwrap();
+        assert!(subscriptions.is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(CallbackMessage::Next { .. })
+        ));
+        let terminal = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            Some(CallbackMessage::Complete(Some(CallbackFailure::Operation(errors)))) if errors[0].message == "failed"
+        ));
+    }
 }

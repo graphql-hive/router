@@ -66,9 +66,10 @@ pub fn try_send_or_drop<T>(
     }
 }
 
-/// Forward every item from `source` into `tx`, dropping messages when the channel is full so
+/// Forwards events from `source` into `tx`, dropping events when the channel is full so
 /// the emitting subgraph is never throttled by a slow consumer (entity resolution, slow client,
-/// broadcaster lag). Returns when the source ends or the consumer drops the receiver.
+/// broadcaster lag). A terminal error waits for space after the buffered events. Returns when
+/// the source ends, an error is forwarded or the consumer drops the receiver.
 ///
 /// Use this directly when the source is non-Send (e.g. a websocket client holding Rc/RefCell)
 /// and must be driven on the caller's local runtime task. For Send sources prefer `buffered`,
@@ -91,6 +92,11 @@ pub async fn drain_into<S>(
                 let Some(item) = item else {
                     break;
                 };
+                if item.is_err() {
+                    drop(source);
+                    let _ = tx.send(item).await;
+                    break;
+                }
                 if matches!(
                     try_send_or_drop(
                         &tx,
@@ -150,4 +156,38 @@ where
             yield item;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[ntex::test]
+    async fn full_buffer_drops_events_but_not_the_terminal_error() {
+        let (tx, source) = futures::channel::mpsc::unbounded();
+        for item in [
+            Ok(SubgraphResponse::default()),
+            Ok(SubgraphResponse::default()),
+            Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
+            Err(SubgraphExecutorError::WebSocketArbiterChannelClosed),
+        ] {
+            tx.unbounded_send(item).unwrap();
+        }
+        let mut stream = buffered(
+            source,
+            1,
+            TelemetryContext::from_propagation_config(&Default::default(), &Default::default())
+                .into(),
+            SubscriptionTransport::WebSocket,
+            "reviews".into(),
+            "ws://subgraph".into(),
+        );
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+        assert!(tx.is_closed());
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(SubgraphExecutorError::WebSocketArbiterChannelClosed))
+        ));
+        assert!(stream.next().await.is_none());
+    }
 }

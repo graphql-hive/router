@@ -1,4 +1,5 @@
 use crate::executor::execution::plan::DeferExecution;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
@@ -20,7 +21,8 @@ use crate::{
             },
             plan::{
                 CoerceVariablesPayload, PlanExecutionOutput, PlanSubscriptionBody,
-                QueryPlanExecutionResult,
+                QueryPlanExecutionResult, SingleResponseKind, SubscriptionEvent,
+                SubscriptionFailure,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -63,7 +65,6 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
     pipeline::{
-        active_subscriptions::SubscriptionEvent,
         authorization::{collect_required_policies, enforce_operation_authorization},
         client_identification::identify_client,
         coerce_variables::coerce_request_variables,
@@ -472,10 +473,13 @@ pub async fn execute_planned_request<'exec>(
                 &response_header_sink,
             );
             let mut body_stream = match result.body {
-                PlanSubscriptionBody::Resolved(body) => {
+                PlanSubscriptionBody::Resolved { body, status } => {
                     // a broadcast would miss clients that join after the only event went out
                     return Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
-                        body: SharedRouterStreamBody::Resolved(body.into()),
+                        body: SharedRouterStreamBody::Resolved {
+                            body: body.into(),
+                            status,
+                        },
                         headers,
                         error_count: result.error_count,
                     }));
@@ -500,8 +504,9 @@ pub async fn execute_planned_request<'exec>(
                         chunk = body_stream.next() => {
                             match chunk {
                                 Some(chunk) => {
-                                    if !producer_handle.send(SubscriptionEvent::Raw(bytes::Bytes::from(chunk))) {
-                                        // all receivers gone, stop draining
+                                    let terminal = matches!(chunk, SubscriptionEvent::Error(_));
+                                    if !producer_handle.send(chunk) || terminal {
+                                        // stop draining after the final error or when all receivers are gone
                                         break;
                                     }
                                 }
@@ -517,12 +522,15 @@ pub async fn execute_planned_request<'exec>(
                             // retired (configured reload, or the owning plugin dropped/replaced
                             // its variant) - terminate with the same error a full reload used to
                             // broadcast, then stop draining.
-                            producer_handle.send(SubscriptionEvent::Error(vec![
-                                GraphQLError::from_message_and_code(
+                            // a new connection selects the current supergraph, so a WebSocket
+                            // client may get a close it reconnects after instead
+                            producer_handle.send(SubscriptionEvent::Error(SubscriptionFailure {
+                                errors: vec![GraphQLError::from_message_and_code(
                                     "subscription has been closed due to a schema reload",
                                     "SUBSCRIPTION_SCHEMA_RELOAD",
-                                )
-                            ]));
+                                )],
+                                retryable_close: Some(RetryableClose::ServiceUnavailable),
+                            }));
                             break;
                         }
                     }
@@ -541,9 +549,9 @@ pub async fn execute_planned_request<'exec>(
             }))
         }
         QueryPlanExecutionResult::Parts(result) => {
-            // the primary part already ran, response headers come from its fetches
+            // unless a plugin answered first, response headers come from the primary part's fetches
             let head = result.head;
-            if head.plugin_response {
+            if let Some(kind) = head.plugin_response {
                 return Ok(single_response(
                     PlanExecutionOutput {
                         body: head.body,
@@ -552,6 +560,7 @@ pub async fn execute_planned_request<'exec>(
                             .load(std::sync::atomic::Ordering::Relaxed),
                         status_code: head.status,
                     },
+                    kind,
                     response_mode,
                     &response_header_sink,
                 ));
@@ -571,7 +580,7 @@ pub async fn execute_planned_request<'exec>(
             }))
         }
         // drop the `guard` as soon as the response is ready
-        QueryPlanExecutionResult::Single(result) => {
+        QueryPlanExecutionResult::Single(result, kind) => {
             // that protocol is for subscriptions, fail here so the request isn't reported as a success
             if matches!(
                 response_mode,
@@ -581,6 +590,7 @@ pub async fn execute_planned_request<'exec>(
             }
             Ok(single_response(
                 result,
+                kind,
                 response_mode,
                 &response_header_sink,
             ))
@@ -592,6 +602,7 @@ pub async fn execute_planned_request<'exec>(
 /// `into_response`.
 fn single_response(
     result: PlanExecutionOutput,
+    kind: SingleResponseKind,
     response_mode: &ResponseMode,
     response_header_sink: &ResponseHeaderSink,
 ) -> SharedRouterResponse {
@@ -601,12 +612,17 @@ fn single_response(
         .unwrap_or_default();
     let headers =
         materialize_shared_response_headers(single_content_type.as_ref(), response_header_sink);
-    SharedRouterResponse::Single(SharedRouterSingleResponse {
+    let response = SharedRouterSingleResponse {
         body: crate::utils::vec_into_ntex_bytes(result.body),
         headers,
         status: result.status_code,
         error_count: result.error_count,
-    })
+    };
+    // every deduplicated client needs to know whether the plan ran before it retries
+    match kind {
+        SingleResponseKind::ShortCircuit => SharedRouterResponse::EarlyResponse(response),
+        SingleResponseKind::Result => SharedRouterResponse::Single(response),
+    }
 }
 
 fn materialize_shared_response_headers(
@@ -714,11 +730,14 @@ pub async fn execute_pipeline<'exec>(
                     ));
                 }
 
-                return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
-                    body,
-                    error_count: 0,
-                    status_code: response.status(),
-                }));
+                return Ok(QueryPlanExecutionResult::Single(
+                    PlanExecutionOutput {
+                        body,
+                        error_count: 0,
+                        status_code: response.status(),
+                    },
+                    SingleResponseKind::ShortCircuit,
+                ));
             }
         }
     }
@@ -744,7 +763,10 @@ pub async fn execute_pipeline<'exec>(
             match plugin.on_graphql_analysis(&mut analysis_payload).await {
                 OnGraphqlAnalysisHookResult::Proceed => {}
                 OnGraphqlAnalysisHookResult::EndWithResponse(response) => {
-                    return Ok(QueryPlanExecutionResult::Single(response));
+                    return Ok(QueryPlanExecutionResult::Single(
+                        response,
+                        SingleResponseKind::ShortCircuit,
+                    ));
                 }
             }
         }
@@ -783,7 +805,10 @@ pub async fn execute_pipeline<'exec>(
     let prepared_query_plan = match query_plan_result {
         QueryPlanResult::QueryPlan(prepared) => prepared,
         QueryPlanResult::EarlyResponse(response) => {
-            return Ok(QueryPlanExecutionResult::Single(response));
+            return Ok(QueryPlanExecutionResult::Single(
+                response,
+                SingleResponseKind::ShortCircuit,
+            ));
         }
     };
     let defer_layout = prepared_query_plan.defer.clone();

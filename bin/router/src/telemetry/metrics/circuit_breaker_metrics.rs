@@ -138,8 +138,8 @@ impl CircuitBreakerMetrics {
         self.set_state(subgraph_name, CircuitBreakerState::Closed);
     }
 
-    /// Records that the breaker permitted a successful call. Marks the state
-    /// as `closed`.
+    /// Marks the state as `closed` when the breaker permits a call it doesn't count
+    /// as a failure, including a call that times out waiting for a request slot.
     pub fn record_success(&self, subgraph_name: &str) {
         self.set_state(subgraph_name, CircuitBreakerState::Closed);
     }

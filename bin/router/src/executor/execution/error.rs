@@ -1,8 +1,10 @@
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::error::SubgraphExecutorError, headers::errors::HeaderRuleRuntimeError,
-    projection::error::ProjectionError, response::graphql_error::GraphQLError,
+    executors::{error::SubgraphExecutorError, graphql_transport_ws::RetryableClose},
+    headers::errors::HeaderRuleRuntimeError,
+    projection::error::ProjectionError,
+    response::graphql_error::GraphQLError,
 };
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -75,6 +77,16 @@ impl PlanExecutionError {
 
     pub fn affected_path(&self) -> &Option<String> {
         &self.context.affected_path
+    }
+
+    /// How to close a WebSocket client when reconnecting can fix this error.
+    /// Only subgraph failures qualify, a projection or header rule failure
+    /// fails the same way on every attempt.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        let PlanExecutionErrorKind::SubgraphExecutor(subgraph_error) = &self.kind else {
+            return None;
+        };
+        subgraph_error.retryable_close()
     }
 
     pub fn subgraph_response_headers(&self) -> Option<&http::HeaderMap> {

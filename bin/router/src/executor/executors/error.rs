@@ -6,7 +6,13 @@ use rustls::server::VerifierBuilderError;
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::websocket_client::WsClientError, response::subgraph_response::SubgraphResponse,
+    executors::{
+        graphql_transport_ws::{status_from_close_code, RetryableClose},
+        http_callback::CallbackFailure,
+        multipart_subscribe, sse,
+        websocket_client::WsClientError,
+    },
+    response::subgraph_response::SubgraphResponse,
 };
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -85,12 +91,14 @@ pub enum SubgraphExecutorError {
     #[error("Unsupported content-type '{0}': expected 'multipart/mixed' or 'text/event-stream' for HTTP subscriptions")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_UNSUPPORTED_CONTENT_TYPE")]
     UnsupportedContentTypeError(String),
+    /// Holds the HTTP status, when the subgraph rejected the WebSocket upgrade.
     #[error("Failed to connect WebSocket to '{0}': {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_CONNECT_FAILURE")]
-    WebSocketConnectFailure(String, String),
+    WebSocketConnectFailure(String, String, Option<StatusCode>),
+    /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket protocol handshake with '{0}' failed: {1}")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE")]
-    WebSocketHandshakeFailure(String, String),
+    WebSocketHandshakeFailure(String, String, Option<u16>),
     #[error("WebSocket subscription stream at '{0}' closed before sending any response")]
     #[strum(serialize = "SUBGRAPH_WEBSOCKET_STREAM_CLOSED_EMPTY")]
     WebSocketStreamClosedEmpty(String),
@@ -105,13 +113,17 @@ pub enum SubgraphExecutorError {
     MultipartBoundaryParseFailure(String),
     #[error("Error reading multipart subscription stream: {0}")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_MULTIPART_STREAM_ERROR")]
-    MultipartStreamError(String),
+    MultipartStreamError(Box<multipart_subscribe::ParseError>),
     #[error("Error reading SSE subscription stream: {0}")]
     #[strum(serialize = "SUBGRAPH_SUBSCRIPTION_SSE_STREAM_ERROR")]
-    SseStreamError(String),
+    SseStreamError(Box<sse::ParseError>),
     #[error("Subgraph stream responded with a not-OK status code '{0}'")]
     #[strum(serialize = "SUBGRAPH_STREAM_STATUS_CODE_NOT_OK")]
     StreamStatusCodeNotOk(StatusCode),
+    /// A failed completion or a lost heartbeat after the callback subscription started.
+    #[error(transparent)]
+    #[strum(serialize = "SUBGRAPH_HTTP_CALLBACK_FAILURE")]
+    HttpCallbackFailure(#[from] CallbackFailure),
     #[error("Subgraph HTTP callback responded with a not-OK status code '{0}'")]
     #[strum(serialize = "SUBGRAPH_HTTP_CALLBACK_STATUS_CODE_NOT_OK")]
     HttpCallbackStatusCodeNotOk(StatusCode),
@@ -134,6 +146,103 @@ pub enum SubgraphExecutorError {
 impl SubgraphExecutorError {
     pub fn error_code(&self) -> &'static str {
         self.into()
+    }
+
+    /// How to close a client WebSocket instead of sending this error as its operation's result,
+    /// when a new connection can fix it: the subgraph's connection was refused, lost or timed
+    /// out, or the subgraph answered with an authentication or availability status. `None` for
+    /// an error a new connection runs into again, like a misconfigured endpoint or a malformed
+    /// response.
+    pub fn retryable_close(&self) -> Option<RetryableClose> {
+        match self {
+            Self::WebSocketHandshakeFailure(_, _, code)
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
+                RetryableClose::from_subgraph_close(*code)
+            }
+            Self::WebSocketConnectFailure(_, _, Some(status))
+            | Self::StreamStatusCodeNotOk(status)
+            | Self::HttpCallbackStatusCodeNotOk(status) => RetryableClose::from_status(*status),
+            Self::InternalServerError(response) => {
+                response.status.and_then(RetryableClose::from_status)
+            }
+            // the subgraph, or the connection to it, failed or went away
+            Self::RequestFailure(_)
+            | Self::HttpCallbackFailure(CallbackFailure::HeartbeatTimeout)
+            | Self::ResponseFailure(_)
+            | Self::RequestTimeout(_)
+            | Self::RequestSlotTimeout
+            | Self::ResponseBodyReadFailure(..)
+            | Self::CircuitBreakerRejected
+            | Self::WebSocketConnectFailure(_, _, None)
+            | Self::WebSocketStreamClosedEmpty(_)
+            | Self::WebSocketArbiterChannelClosed
+            | Self::WebSocketClientFailure(
+                WsClientError::MessageDispatcherClosed | WsClientError::SendFailed(_),
+            ) => Some(RetryableClose::ServiceUnavailable),
+            Self::MultipartStreamError(error) => match error.as_ref() {
+                multipart_subscribe::ParseError::StreamReadError(_) => {
+                    Some(RetryableClose::ServiceUnavailable)
+                }
+                multipart_subscribe::ParseError::InvalidUtf8(_)
+                | multipart_subscribe::ParseError::InvalidSubgraphResponse(_)
+                | multipart_subscribe::ParseError::MissingBoundary
+                | multipart_subscribe::ParseError::InvalidBoundary(_)
+                | multipart_subscribe::ParseError::BufferSizeLimitExceeded => None,
+            },
+            Self::SseStreamError(error) => match error.as_ref() {
+                sse::ParseError::StreamReadError(_) => Some(RetryableClose::ServiceUnavailable),
+                sse::ParseError::InvalidUtf8(_)
+                | sse::ParseError::InvalidSubgraphResponse(_)
+                | sse::ParseError::BufferSizeLimitExceeded => None,
+            },
+            // configuration, or what the subgraph sent: the same on a new connection
+            Self::EndpointParseFailure(..)
+            | Self::WebSocketEndpointBuildFailure(..)
+            | Self::EndpointExpressionBuild(..)
+            | Self::EndpointExpressionResolutionFailure(_)
+            | Self::EndpointExpressionWrongType
+            | Self::StaticEndpointNotFound
+            | Self::RequestBuildFailure(_)
+            | Self::VariablesSerializationFailure(..)
+            | Self::RequestTimeoutExpressionBuild(..)
+            | Self::TimeoutExpressionResolution(_)
+            | Self::EmptyResponseBody(..)
+            | Self::ResponseDeserializationFailure(..)
+            | Self::MalformedResponse(_)
+            | Self::InvalidContentType(..)
+            | Self::ResponseDecompressionFailure(..)
+            | Self::TlsCertificatesError(_)
+            | Self::CircuitBreakerCreationError(..)
+            | Self::UnsupportedContentTypeError(_)
+            | Self::WebSocketClientFailure(
+                WsClientError::Operation(_)
+                | WsClientError::FailedToDeserializePayload
+                | WsClientError::SubscriptionIdExhausted,
+            )
+            | Self::MultipartBoundaryParseFailure(_)
+            | Self::HttpCallbackFailure(CallbackFailure::Operation(_))
+            | Self::HttpCallbackNoSingle
+            | Self::HttpCallbackNotConfigured
+            | Self::CostEstimatedTooExpensive => None,
+        }
+    }
+
+    /// The HTTP status the subgraph refused or failed the request with, when it gave one. A
+    /// `graphql-transport-ws` close code from `4400` to `4599` stands for the HTTP status it
+    /// encodes (`4403` is `403`).
+    pub fn subgraph_status(&self) -> Option<StatusCode> {
+        match self {
+            Self::StreamStatusCodeNotOk(status) | Self::HttpCallbackStatusCodeNotOk(status) => {
+                Some(*status)
+            }
+            Self::WebSocketHandshakeFailure(_, _, code)
+            | Self::WebSocketClientFailure(WsClientError::ConnectionClosed(code)) => {
+                code.and_then(status_from_close_code)
+            }
+            Self::WebSocketConnectFailure(_, _, status) => *status,
+            Self::InternalServerError(response) => response.status,
+            _ => None,
+        }
     }
 
     pub fn response_headers(&self) -> Option<&http::HeaderMap> {

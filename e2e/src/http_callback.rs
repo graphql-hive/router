@@ -1,11 +1,14 @@
 #[cfg(test)]
 mod http_callback_e2e_tests {
+    use std::time::Duration;
+
     use futures::StreamExt;
     use ntex::http;
     use sonic_rs::{json, JsonValueTrait};
 
     use crate::testkit::{
-        some_header_map, ClientResponseExt, EnvVarsGuard, TestRouter, TestSubgraphs,
+        some_header_map, websocket::RawWebSocketClient, ClientResponseExt, EnvVarsGuard,
+        ResponseLike, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY,
     };
 
     #[ntex::test]
@@ -143,10 +146,80 @@ mod http_callback_e2e_tests {
         );
 
         // kicked off client, eventually
-        assert!(body.contains(r#"{"data":null,"errors":[{"message":"Subgraph gone due to heartbeat timeout","extensions":{"code":"SUBGRAPH_GONE"}}]}"#));
+        assert!(body.contains(r#"{"errors":[{"message":"Subgraph gone due to heartbeat timeout","extensions":{"code":"SUBGRAPH_GONE"}}]}"#));
 
         // completed stream
         assert!(body.contains("event: complete"));
+    }
+
+    #[ntex::test]
+    async fn websocket_callback_errors_end_the_operation_but_missing_heartbeats_close_the_connection(
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(move |req| {
+                tx.send(req.body.unwrap()).unwrap();
+                Some(ResponseLike::new(
+                    hive_router::http::StatusCode::OK,
+                    Some(String::new()),
+                    None,
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .with_listener(listener)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph-authz.graphql
+                websocket:
+                    enabled: true
+                    close_on_retryable_error: true
+                subscriptions:
+                    enabled: true
+                    callback:
+                        heartbeat_interval: 500ms
+                        public_url: http://{addr}/callback
+                        subgraphs: [reviews]
+            "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut client = RawWebSocketClient::connect(&router).await;
+            client.subscribe("1", REVIEW_ADDED_QUERY).await;
+            let request: sonic_rs::Value = sonic_rs::from_slice(&rx.recv().await.unwrap()).unwrap();
+            let subscription = &request["extensions"]["subscription"];
+            let id = subscription["subscriptionId"].as_str().unwrap();
+            let response = router.serv().post(format!("/callback/{id}"))
+                .set_header("subscription-protocol", "callback/1.0")
+                .send_json(&json!({
+                    "kind": "subscription",
+                    "action": "complete",
+                    "id": id,
+                    "verifier": subscription["verifier"],
+                    "errors": [{"message":"failed","extensions":{"code":"SUBGRAPH_GONE"}}],
+                }))
+                .await.unwrap();
+            assert_eq!(response.status(), 204);
+            assert_eq!(client.next_text().await, r#"{"type":"error","id":"1","payload":[{"message":"failed","extensions":{"code":"SUBGRAPH_GONE"}}]}"#);
+
+            // the second subscription gets no callbacks, not even a heartbeat
+            // the authorization error for body precedes the heartbeat failure
+            client.subscribe("2", "subscription { reviewAdded { id body } }").await;
+            let close = client.until_close().await;
+            assert!(close.texts.is_empty(), "{close:?}");
+            assert_eq!(close.code, Some(4503));
+            assert_eq!(close.reason.as_deref(), Some("Service unavailable: SUBGRAPH_GONE"));
+        }).await.expect("callback subscriptions did not end in time");
     }
 
     #[ntex::test]

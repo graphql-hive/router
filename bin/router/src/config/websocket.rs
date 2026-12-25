@@ -45,6 +45,65 @@ pub struct WebSocketConfig {
     #[serde(default)]
     pub permessage_deflate: bool,
 
+    /// By default, when reconnecting can fix an operation's failure, the router closes the
+    /// WebSocket connection. A retryable failure of one operation disconnects every operation
+    /// on that connection, including queries and mutations.
+    ///
+    /// Set this to `false` to receive the failure as the operation's result and keep the
+    /// connection open for other operations. Consider this when:
+    ///
+    /// - The client does not reconnect automatically. Apollo iOS and Apollo Kotlin do not
+    ///   reconnect by default. Enable reconnection in the client or set this to `false` so
+    ///   one retryable failure does not end every operation on the app's connection.
+    /// - The client shares the connection with mutations. `graphql-ws` resends running
+    ///   mutations after reconnecting, which can run them twice.
+    /// - A subscription is always refused with a retryable status or its subgraph stays
+    ///   down. Each retry can interrupt the other operations on the connection.
+    ///
+    /// `graphql-ws` treats an `error` message or a `next` followed by `complete` as final.
+    /// It reconnects and resubscribes after these close codes:
+    ///
+    /// - `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat
+    ///   times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no
+    ///   usable supergraph is loaded.
+    /// - `4503` for `408`, `429` or a `5xx` status, and `4403` for `401` or `403` so the client
+    ///   can reconnect with new credentials. `graphql-ws` gives up after `4401`, but retries
+    ///   `4403`.
+    ///
+    /// This setting applies after `connection_ack`. Before acknowledgement, a plugin can
+    /// refuse the connection in `on_websocket_connection_init` regardless of this setting.
+    /// There, `end_with_graphql_error` maps `401` to `4401` and `403` to `4403`.
+    ///
+    /// The status rules apply when a subgraph refuses a subscription (including the WebSocket
+    /// upgrade) or a plugin or coprocessor ends an operation before the plan runs. Once a
+    /// query or mutation has run, a plugin changing the status or replacing the result does
+    /// not trigger a retryable close. A non-JSON result closes the connection with `4500`.
+    /// Subgraph failures in queries and mutations stay in the GraphQL result.
+    ///
+    /// The same rules apply when `on_subgraph_execute` answers subscription setup, even if
+    /// the answer includes data, or when the hook replaces the subscription executor and
+    /// that executor fails. A plugin's answer to a query, mutation or entity fetch does not
+    /// trigger a close.
+    ///
+    /// If the router's own HTTP call to the coprocessor fails, connection failures, timeouts,
+    /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
+    ///
+    /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
+    /// (`4403` is `403`). A subgraph going away (`1001`) gives `4503`. The router sends
+    /// `1001` on graceful shutdown regardless of this setting.
+    ///
+    /// Failures a new connection runs into again, like a `400` or an `error` message from the
+    /// subgraph, are still sent as the result. The close reason names the error code or status.
+    ///
+    /// The router ignores new operations after sending the close, but running queries and
+    /// mutations can finish even though the client is disconnected.
+    ///
+    /// `graphql-ws` resets its retry count on every acknowledged connection, so a failure that
+    /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
+    /// returned, makes `graphql-ws` reconnect every few seconds for as long as it lasts.
+    #[serde(default = "default_close_on_retryable_error")]
+    pub close_on_retryable_error: bool,
+
     /// How long the client has to send `connection_init` and the router's
     /// `on_websocket_connection_init` hooks have to finish, counted from when the connection opens.
     ///
@@ -98,6 +157,7 @@ impl Default for WebSocketConfig {
             path: None,
             headers: WebSocketHeadersConfig::default(),
             permessage_deflate: false,
+            close_on_retryable_error: default_close_on_retryable_error(),
             connection_init_timeout: default_connection_init_timeout(),
             heartbeat: default_heartbeat(),
         }
@@ -167,6 +227,11 @@ pub const DEFAULT_CONNECTION_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a client can stay silent, unless `heartbeat.timeout` sets another.
 pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
+// use the same retry policy whether the field or the whole websocket block is omitted
+fn default_close_on_retryable_error() -> bool {
+    true
+}
 
 fn default_connection_init_timeout() -> Duration {
     DEFAULT_CONNECTION_INIT_TIMEOUT

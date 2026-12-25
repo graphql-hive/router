@@ -5,6 +5,7 @@ pub mod otel;
 pub mod s3_mock;
 pub mod stdout;
 pub mod websocket;
+pub mod websocket_subgraph;
 
 use axum_server::{tls_rustls::RustlsConfig, Handle};
 use bytes::Bytes;
@@ -28,7 +29,7 @@ use std::{
     future::Future,
     io::Write,
     marker::PhantomData,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -90,6 +91,17 @@ pub fn get_available_port() -> u16 {
         .local_addr()
         .expect("failed to get local address")
         .port()
+}
+
+/// Reserves the client port of a loopback connection. New connections to the client's local
+/// address are refused. Keep both sockets alive while testing that address.
+pub fn non_listening_socket() -> (TcpStream, TcpListener) {
+    // on macos a bound but unconnected socket times out instead of refusing connections
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket =
+        TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(5))
+            .unwrap();
+    (socket, listener)
 }
 
 /// Creates a Some(http::HeaderMap) from a list of key-value pairs, for use in test requests.
@@ -1281,6 +1293,25 @@ impl TestRouter<Started> {
         .expect("the router did not accept the websocket connection in time")
         .expect("Failed to connect to websocket")
     }
+}
+
+pub const REVIEW_ADDED_QUERY: &str = "subscription { reviewAdded { id } }";
+
+/// Subscribes to `reviewAdded` over SSE and returns the whole body once the stream ends.
+pub async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let res = router
+            .send_graphql_request(
+                REVIEW_ADDED_QUERY,
+                None,
+                some_header_map! { ntex::http::header::ACCEPT => "text/event-stream" },
+            )
+            .await;
+        assert_eq!(res.status(), ntex::http::StatusCode::OK);
+        res.string_body().await
+    })
+    .await
+    .expect("the SSE subscription did not end in time")
 }
 
 /// Scrapes the router's Prometheus endpoint.

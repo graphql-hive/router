@@ -31,6 +31,10 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 ///   `5xx` status with `4000` plus the status and the error message, and anything else with
 ///   `4500` and the error message.
 ///
+/// These closes happen before acknowledgement, regardless of `websocket.close_on_retryable_error`.
+/// After acknowledgement, that option makes a `401` or `403` refusal during subscription
+/// setup close the connection with `4403` so the client can retry with new credentials.
+///
 /// Inbound deduplication compares the operation and selected headers, not plugin authentication,
 /// so clients with different scopes can share a response. If you set authentication, call
 /// `add_inbound_dedupe_partition` in `on_graphql_params` with a hash of what makes responses
@@ -144,7 +148,8 @@ pub struct OnWebSocketConnectionInitEndHookPayload {
     /// Whether the router acknowledged the connection with `connection_ack`.
     pub acknowledged: bool,
     /// The first close frame with a code the router recorded, sent or received. This includes
-    /// `1001` on shutdown and `1002` when `websocket.heartbeat.on_timeout` is `close`.
+    /// `1001` on shutdown, `1002` when `websocket.heartbeat.on_timeout` is `close`, and
+    /// `4403` or `4503` when a retryable failure ends a running subscription.
     /// Terminating the connection without a close frame leaves this `None`.
     pub close: Option<CloseFrame>,
 }

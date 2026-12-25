@@ -10,7 +10,12 @@ mod subscription_metrics_e2e_tests {
     use hive_router::telemetry::metrics::catalog::labels;
     use ntex::http;
 
-    use crate::testkit::{otel::OtlpCollector, some_header_map, TestRouter, TestSubgraphs};
+    use crate::testkit::{
+        otel::OtlpCollector,
+        some_header_map,
+        websocket_subgraph::{MockWebSocketSubgraph, StreamEnd},
+        ClientResponseExt, TestRouter, TestSubgraphs,
+    };
 
     async fn wait_for_metrics_export() {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -176,6 +181,75 @@ mod subscription_metrics_e2e_tests {
             metrics.latest_counter(CLIENTS_SENT_MESSAGES_TOTAL, &transport_attrs) >= 1.0,
             "expected at least one message sent to the client"
         );
+    }
+
+    #[ntex::test]
+    async fn http_subscription_failure_ends_with_error_without_counting_an_extra_event() {
+        let collector = OtlpCollector::start().await.unwrap();
+        let subgraph = MockWebSocketSubgraph::builder()
+            .events(1, StreamEnd::Close(1011))
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs_url(subgraph.url())
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {{}}
+                {}
+                "#,
+                otlp_metrics_config(&collector.http_metrics_endpoint())
+            ))
+            .build()
+            .start()
+            .await;
+
+        let transports = ["http_sse", "http_multipart"]
+            .map(|transport| (labels::SUBSCRIPTION_TRANSPORT, transport));
+        let metrics = tokio::time::timeout(Duration::from_secs(10), async {
+            for accept in ["text/event-stream", "multipart/mixed;subscriptionSpec=1.0"] {
+                let response = router
+                    .send_graphql_request(
+                        "subscription { reviewAdded { id } }",
+                        None,
+                        some_header_map! { http::header::ACCEPT => accept },
+                    )
+                    .await;
+                let body = response.string_body().await;
+                assert!(body.contains(r#"{"errors":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}"#), "{body}");
+            }
+
+            loop {
+                let metrics = collector.metrics_view().await;
+                if transports.iter().all(|&attr| metrics.latest_counter(
+                    CLIENTS_ENDED_TOTAL,
+                    &[attr, (labels::SUBSCRIPTION_END_REASON, "error")],
+                ) >= 1.0) {
+                    return metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("both HTTP subscriptions should end and export their error counters");
+        for attr in transports {
+            assert_eq!(
+                metrics.latest_counter(CLIENTS_SENT_MESSAGES_TOTAL, &[attr]),
+                1.0
+            );
+            assert_eq!(
+                metrics.latest_counter(
+                    CLIENTS_ENDED_TOTAL,
+                    &[attr, (labels::SUBSCRIPTION_END_REASON, "error")]
+                ),
+                1.0
+            );
+        }
     }
 
     #[ntex::test]

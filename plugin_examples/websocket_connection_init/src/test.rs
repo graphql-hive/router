@@ -19,7 +19,8 @@ mod tests {
     }
 
     async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        RawWebSocketClient::new(router.ws().await, std::time::Duration::from_secs(5))
+        // leave init to the test so it can send its own token
+        RawWebSocketClient::open(router, std::time::Duration::from_secs(5)).await
     }
 
     #[ntex::test]
@@ -72,7 +73,7 @@ mod tests {
             client.send_init(payload).await;
             let close = client.until_close().await;
             assert!(close.texts.is_empty(), "no ack for {payload:?}: {close:?}");
-            assert_eq!(close.code, code, "{payload:?}");
+            assert_eq!(close.code, Some(code), "{payload:?}");
             assert_eq!(close.reason.as_deref(), Some(reason), "{payload:?}");
         }
     }

@@ -121,7 +121,7 @@ mod max_connections_per_host_e2e_tests {
     }
 
     #[ntex::test]
-    async fn should_stop_counting_requests_that_time_out_waiting_for_a_slot() {
+    async fn slot_timeouts_clear_pending_requests_and_the_open_circuit_breaker_gauge() {
         let otlp_collector = OtlpCollector::start()
             .await
             .expect("Failed to start OTLP collector");
@@ -140,6 +140,9 @@ mod max_connections_per_host_e2e_tests {
                     dedupe_enabled: false
                     request_timeout: 500ms
                 subgraphs:
+                    accounts:
+                        circuit_breaker:
+                            enabled: true
                     products:
                         request_timeout: 5s
                 "#,
@@ -148,13 +151,23 @@ mod max_connections_per_host_e2e_tests {
             .start()
             .await;
 
+        // the breaker lets the next call through, so even a slot timeout must clear the open state
+        router
+            .shared_state()
+            .telemetry_context
+            .metrics
+            .circuit_breaker
+            .record_short_circuit("accounts");
+
         // every test subgraph is on the same host, so they share the one slot. `products` takes
         // it and keeps it for the 2s the subgraph takes, well past the 500ms `accounts` requests
         // can wait, so both of them have to time out waiting.
         let holder = router.send_graphql_request("{ topProducts { upc } }", None, None);
         let waiters = async {
             // give `products` a head start, so it takes the slot first
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            while subgraphs.get_requests_log("products").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let requests = join_all((0..2).map(|_| router.send_graphql_request(QUERY, None, None)));
             let while_waiting = async {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -162,7 +175,11 @@ mod max_connections_per_host_e2e_tests {
             };
             tokio::join!(requests, while_waiting)
         };
-        let (holder, (responses, metrics)) = tokio::join!(holder, waiters);
+        let (holder, (responses, metrics)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(holder, waiters)
+        })
+        .await
+        .expect("the slot holder and waiters did not finish in time");
 
         let attrs = [(labels::SUBGRAPH_NAME, "accounts")];
         assert_eq!(
@@ -181,6 +198,15 @@ mod max_connections_per_host_e2e_tests {
         let metrics = otlp_collector.metrics_view().await;
         assert_eq!(
             metrics.latest_counter(names::SUBGRAPH_REQUESTS_PENDING, &attrs),
+            0.0
+        );
+        assert!(metrics.has_gauge(names::CIRCUIT_BREAKER_STATE, &attrs));
+        assert_eq!(
+            metrics.latest_gauge(names::CIRCUIT_BREAKER_STATE, &attrs),
+            0.0
+        );
+        assert_eq!(
+            metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &attrs),
             0.0
         );
         let (timed_out, seconds) = waits(&metrics, SlotWaitResult::Timeout);

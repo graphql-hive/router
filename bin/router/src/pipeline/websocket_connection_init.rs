@@ -62,15 +62,15 @@ impl ConnectionInitHooks {
 
     /// Runs the hooks for the client's `connection_init`, until they are done, the deadline
     /// passes or the connection starts closing, whichever comes first. The hooks' future is dropped in
-    /// the last two cases. `Some` carries the optional `connection_ack` payload. `None` means
-    /// the connection closed without an acknowledgement.
+    /// the last two cases. The caller sends the optional acknowledgement payload or the close
+    /// code. `None` means the connection is already closing.
     pub(crate) async fn run(
         &self,
         req: &HttpRequest,
         sink: &ws::WsSink,
         request_context: &SharedRequestContext,
         init_payload: Option<&ConnectionInitPayload>,
-    ) -> Option<Option<sonic_rs::Object>> {
+    ) -> Option<Result<Option<sonic_rs::Object>, CloseCode>> {
         let router_http_request = req.into();
         let payload = OnWebSocketConnectionInitStartHookPayload {
             router_http_request: &router_http_request,
@@ -100,17 +100,14 @@ impl ConnectionInitHooks {
         }
 
         match outcome {
-            Some(Ok(ack_payload)) => Some(ack_payload),
+            Some(Ok(ack_payload)) => Some(Ok(ack_payload)),
             Some(Err(close)) => {
                 debug!(target: targets::WEBSOCKET_SERVER, code = close.code(), "websocket connection closed by a plugin before acknowledgement");
-                self.send_close(sink, close.into()).await;
-                None
+                Some(Err(close))
             }
             None => {
                 warn!(target: targets::WEBSOCKET_SERVER, "websocket connection_init hooks did not finish before the connection init timeout, closing connection");
-                self.send_close(sink, CloseCode::ConnectionAcknowledgementTimeout.into())
-                    .await;
-                None
+                Some(Err(CloseCode::ConnectionAcknowledgementTimeout))
             }
         }
     }
@@ -140,7 +137,7 @@ impl ConnectionInitHooks {
         }
     }
 
-    fn record(&self, frame: Option<CloseFrame>) {
+    pub(super) fn record(&self, frame: Option<CloseFrame>) {
         self.closed.notify_one();
         let mut close = self.close.borrow_mut();
         if close.is_none() {
@@ -496,11 +493,10 @@ mod tests {
             )
             .await;
 
-        assert!(accepted.is_none());
-        assert_eq!(
-            hooks.close.borrow().as_ref().map(CloseFrame::code),
-            Some(4504)
-        );
+        assert!(matches!(
+            accepted,
+            Some(Err(CloseCode::ConnectionAcknowledgementTimeout))
+        ));
     }
 
     #[ntex::test]

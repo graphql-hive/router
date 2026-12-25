@@ -18,11 +18,15 @@ type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 /// For a subscription:
 /// - request changes apply, and the router calls `subscribe` on the executor the plugins leave,
 ///   so replacing `executor` replaces where the events come from.
-/// - a response from `end_with_response` is the subscription's only event, then it completes,
-///   without contacting the subgraph. Earlier end callbacks run over it. Its errors bypass
-///   `on_graphql_error`, but configured error masking still applies.
-/// - otherwise end callbacks don't run: not when the stream is created, not for its events and
-///   not when it completes.
+/// - `end_with_response`, `end_with_graphql_error` and `end_with_graphql_errors` answer
+///   without contacting the subgraph. Earlier end callbacks run over the answer. Its errors
+///   bypass `on_graphql_error`, but configured error masking still applies.
+/// - the router sends the answer as the only event and completes. For WebSocket clients,
+///   a final status of `401` or `403` closes the connection with `4403` instead, and `408`,
+///   `429` or `5xx` closes it with `4503`, even if the answer includes data. Set
+///   `websocket.close_on_retryable_error` to `false` to receive the event instead.
+/// - when the executor handles the subscription, end callbacks don't run: not when the
+///   stream is created, not for its events and not when it completes.
 /// - the fetches to other subgraphs that resolve each event (or a plugin's response) don't run
 ///   this hook.
 /// - with `reuse_connections` on (the default), operations to the same subgraph WebSocket target
@@ -32,9 +36,9 @@ type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 ///   but looks up the connection afterwards. Use
 ///   [`ConnectionFingerprint::from_hash`](crate::executor::executors::common::ConnectionFingerprint::from_hash)
 ///   in the hook to combine the initial fingerprint with an identity and keep connections separate.
-/// - with inbound deduplication on, only the leader runs the hook. If it answers, the leader
-///   and every client that joined while setup was in flight receive the answer once. Later
-///   requests run the hook again.
+/// - with inbound deduplication on, only the leader runs the hook. Clients that join during
+///   setup share the answer, but each receives its own event or close. Later requests run
+///   the hook again.
 /// - when the router can't resolve the subgraph's endpoint or build its subscription executor,
 ///   the subscription fails before the hook runs, so a plugin can't stand in for that executor.
 ///
@@ -78,6 +82,29 @@ pub struct OnSubgraphExecuteStartHookPayload<'exec> {
 impl<'exec> StartHookPayload<OnSubgraphExecuteEndHookPayload<'exec>, SubgraphResponse<'exec>>
     for OnSubgraphExecuteStartHookPayload<'exec>
 {
+    fn end_with_graphql_error<'hook>(
+        self,
+        error: GraphQLError,
+        status_code: http::StatusCode,
+    ) -> StartHookResult<'hook, Self, OnSubgraphExecuteEndHookPayload<'exec>, SubgraphResponse<'exec>>
+    {
+        self.end_with_graphql_errors([error], status_code)
+    }
+
+    fn end_with_graphql_errors<'hook, TErrors: IntoIterator<Item = GraphQLError>>(
+        self,
+        errors: TErrors,
+        status_code: http::StatusCode,
+    ) -> StartHookResult<'hook, Self, OnSubgraphExecuteEndHookPayload<'exec>, SubgraphResponse<'exec>>
+    {
+        // only setup needs the status for retries. regular fetches turn it into another graphql error
+        let status = self.is_subscription.then_some(status_code);
+        self.end_with_response(SubgraphResponse {
+            status,
+            errors: Some(errors.into_iter().collect()),
+            ..Default::default()
+        })
+    }
 }
 
 pub type OnSubgraphExecuteStartHookResult<'exec> = StartHookResult<

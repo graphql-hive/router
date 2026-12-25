@@ -15,7 +15,7 @@ use crate::telemetry::{
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap};
 use futures::{stream::BoxStream, StreamExt};
-use http::{HeaderMap, Uri};
+use http::{HeaderMap, StatusCode, Uri};
 use ntex::rt;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -29,6 +29,7 @@ use crate::executor::{
         error::SubgraphExecutorError,
         graphql_transport_ws::SubscribePayload,
         subscription_buffer::drain_into,
+        websocket::single_response,
         websocket_client::{self, WsClient, WsClientError},
     },
     plugin_context::PluginRequestState,
@@ -72,20 +73,23 @@ impl WebSocketConnectionId {
 #[derive(Clone, Debug, thiserror::Error)]
 enum PoolInitError {
     #[error("WebSocket connection failed: {0}")]
-    Connect(String),
+    Connect(String, Option<StatusCode>),
+    /// Holds the subgraph's close code, when it closed the connection with one.
     #[error("WebSocket handshake failed: {0}")]
-    Handshake(String),
+    Handshake(String, Option<u16>),
 }
 
 impl PoolInitError {
     fn into_executor_error(self, endpoint: &Uri) -> SubgraphExecutorError {
         match self {
-            Self::Connect(error) => {
-                SubgraphExecutorError::WebSocketConnectFailure(endpoint.to_string(), error)
+            Self::Connect(error, status) => {
+                SubgraphExecutorError::WebSocketConnectFailure(endpoint.to_string(), error, status)
             }
-            Self::Handshake(error) => {
-                SubgraphExecutorError::WebSocketHandshakeFailure(endpoint.to_string(), error)
-            }
+            Self::Handshake(error, close_code) => SubgraphExecutorError::WebSocketHandshakeFailure(
+                endpoint.to_string(),
+                error,
+                close_code,
+            ),
         }
     }
 }
@@ -374,12 +378,12 @@ async fn initialize_connection(
         id.target.permessage_deflate,
     )
     .await
-    .map_err(|error| PoolInitError::Connect(error.to_string()))?;
+    .map_err(|error| PoolInitError::Connect(error.to_string(), error.response_status()))?;
     let init_payload = (!init.headers.is_empty()).then(|| init.headers.into());
     let mut client = WsClient::new(wsconn)
         .init(init_payload, id.target.connection_ack_timeout)
         .await
-        .map_err(|error| PoolInitError::Handshake(error.to_string()))?;
+        .map_err(|error| PoolInitError::Handshake(error.to_string(), error.close_code()))?;
     let dispatcher_done = client.take_dispatcher_done();
     let (commands, task_commands) = mpsc::channel(init.buffer_capacity);
     let endpoint = Arc::<str>::from(id.target.endpoint.to_string());
@@ -525,9 +529,7 @@ impl SubgraphExecutor for PooledWebSocketExecutor {
             );
         let operation = async {
             let mut responses = self.submit(execution_request, 1).await?;
-            responses.recv().await.ok_or_else(|| {
-                SubgraphExecutorError::WebSocketStreamClosedEmpty(self.endpoint.to_string())
-            })?
+            single_response(responses.recv().await, self.endpoint())
         };
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, operation).await?,
@@ -612,7 +614,7 @@ enum ConnectionShutdown {
 impl ConnectionShutdown {
     fn command_error(&self) -> WsClientError {
         match self {
-            Self::Idle => WsClientError::ConnectionClosed,
+            Self::Idle => WsClientError::ConnectionClosed(None),
             Self::Dispatcher(error) => error.clone(),
             Self::CommandsClosed => WsClientError::MessageDispatcherClosed,
         }

@@ -197,7 +197,7 @@ mod graceful_shutdown_tests {
     fn assert_going_away(close: &RawClose) {
         assert_eq!(
             (close.code, close.reason.as_deref()),
-            (1001, Some("Going away")),
+            (Some(1001), Some("Going away")),
             "clients should be told the router is going away, got {close:?}"
         );
     }
@@ -222,7 +222,7 @@ mod graceful_shutdown_tests {
             .start_without_healthcheck()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+        let mut client = RawWebSocketClient::connect_addr(router.real_serv().addr()).await;
         client.init().await;
 
         let close = stop_within(
@@ -258,7 +258,7 @@ mod graceful_shutdown_tests {
 
         let mut clients = Vec::new();
         for initialized in [true, false, true, false, true] {
-            let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+            let mut client = RawWebSocketClient::connect_addr(router.real_serv().addr()).await;
             if initialized {
                 client.init().await;
             }
@@ -303,7 +303,7 @@ mod graceful_shutdown_tests {
             .start_without_healthcheck()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+        let mut client = RawWebSocketClient::connect_addr(router.real_serv().addr()).await;
         client.init().await;
         client
             .subscribe(
@@ -365,7 +365,7 @@ mod graceful_shutdown_tests {
             .start_without_healthcheck()
             .await;
 
-        let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+        let mut client = RawWebSocketClient::connect_addr(router.real_serv().addr()).await;
         client.init().await;
         client.subscribe("1", "{ topProducts { upc } }").await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -508,7 +508,7 @@ mod graceful_shutdown_tests {
         let addr = format!("127.0.0.1:{port}")
             .parse()
             .expect("valid socket address");
-        let mut websocket = RawWebSocketClient::connect(addr).await;
+        let mut websocket = RawWebSocketClient::connect_addr(addr).await;
         websocket.init().await;
 
         send_sigterm(&child);

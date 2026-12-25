@@ -3,23 +3,21 @@ mod websocket_timers_e2e_tests {
     use std::future::Future;
     use std::time::{Duration, Instant};
 
-    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::extract::ws::{Message, WebSocket};
     use futures::StreamExt;
     use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
     use hive_router::executor::executors::{
-        graphql_transport_ws::{SubscribePayload, WS_SUBPROTOCOL},
-        websocket_client::WsClient,
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
     };
-    use ntex::{
-        util::Bytes,
-        ws::{self, Frame},
-    };
+    use ntex::{util::Bytes, ws};
     use sonic_rs::{json, JsonValueTrait, Value};
     use tokio::sync::mpsc;
 
     use crate::testkit::{
-        some_header_map, websocket::RawWebSocketClient, ClientResponseExt, Started, TestRouter,
-        TestSubgraphs,
+        subscribe_over_sse,
+        websocket::{RawFrame, RawWebSocketClient},
+        websocket_subgraph::start_subgraph,
+        ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
     /// Long enough for a 100ms router timer on a busy runner, short enough to tell it from the
@@ -44,9 +42,9 @@ mod websocket_timers_e2e_tests {
             .await;
 
         // with the 10s default, the read would give up first
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
 
-        assert_eq!(client.until_close().await.code, 4408);
+        assert_eq!(client.until_close().await.code, Some(4408));
     }
 
     #[ntex::test]
@@ -69,7 +67,7 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
         client.init().await;
 
         // well past the init timeout, the connection only gets pings
@@ -77,7 +75,7 @@ mod websocket_timers_e2e_tests {
         let started = Instant::now();
         let mut pings = 0;
         while pings < 3 || started.elapsed() < Duration::from_millis(600) {
-            assert!(matches!(client.next_frame().await, Some(Frame::Ping(_))));
+            assert!(matches!(client.next_frame().await, Some(RawFrame::Ping)));
             pings += 1;
         }
     }
@@ -102,11 +100,11 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
         client.init().await;
 
         // the raw client never answers the router's pings
-        assert_eq!(client.until_close().await.code, 1002);
+        assert_eq!(client.until_close().await.code, Some(1002));
     }
 
     #[ntex::test]
@@ -129,11 +127,11 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
 
         assert_eq!(
             client.until_close().await.code,
-            1002,
+            Some(1002),
             "the heartbeat runs before connection_init, so it closes first"
         );
     }
@@ -158,13 +156,13 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
         client.init().await;
 
         tokio::time::timeout(WAIT, async {
             while let Some(frame) = client.next_frame().await {
                 assert!(
-                    matches!(frame, Frame::Ping(_)),
+                    matches!(frame, RawFrame::Ping),
                     "expected no close frame, got {frame:?}"
                 );
             }
@@ -190,14 +188,14 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
         client.init().await;
 
         // the default heartbeat would ping after 5s and close a silent client after 10s
         client.assert_silent_for(Duration::from_secs(6)).await;
         client.send(ws::Message::Ping(Bytes::new())).await;
         assert!(
-            matches!(client.next_frame().await, Some(Frame::Pong(_))),
+            matches!(client.next_frame().await, Some(RawFrame::Pong)),
             "the connection should still be open"
         );
     }
@@ -274,7 +272,7 @@ mod websocket_timers_e2e_tests {
             .start()
             .await;
 
-        let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+        let mut client = RawWebSocketClient::open(&router, WAIT).await;
         client.init().await;
 
         // the client never answers a ping, but its own pings count as signs of life
@@ -284,32 +282,11 @@ mod websocket_timers_e2e_tests {
             tokio::select! {
                 _ = pings.tick() => client.send(ws::Message::Ping(Bytes::new())).await,
                 frame = client.next_frame() => assert!(
-                    matches!(frame, Some(Frame::Ping(_) | Frame::Pong(_))),
+                    matches!(frame, Some(RawFrame::Ping | RawFrame::Pong)),
                     "the connection should stay open, got {frame:?}"
                 ),
             }
         }
-    }
-
-    async fn start_subgraph() -> (String, mpsc::Receiver<WebSocket>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = mpsc::channel(1);
-        let shutdown = tx.clone();
-        let app = axum::Router::new().fallback(move |upgrade: WebSocketUpgrade| async move {
-            upgrade
-                .protocols([WS_SUBPROTOCOL])
-                .on_upgrade(move |socket| async move {
-                    let _ = tx.send(socket).await;
-                })
-        });
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { shutdown.closed().await })
-                .await
-                .unwrap();
-        });
-        (format!("http://{addr}"), rx)
     }
 
     async fn read_message(socket: &mut WebSocket) -> Value {
@@ -326,20 +303,6 @@ mod websocket_timers_e2e_tests {
         let mut socket = sockets.recv().await.unwrap();
         assert_eq!(read_message(&mut socket).await["type"], "connection_init");
         socket
-    }
-
-    async fn subscribe_over_sse(router: &TestRouter<Started>) -> String {
-        router
-            .send_graphql_request(
-                "subscription { reviewAdded { id } }",
-                None,
-                some_header_map! {
-                    http::header::ACCEPT => "text/event-stream"
-                },
-            )
-            .await
-            .string_body()
-            .await
     }
 
     async fn request_without_ack(

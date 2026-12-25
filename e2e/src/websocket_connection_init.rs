@@ -9,7 +9,7 @@ mod websocket_connection_init_e2e_tests {
         ntex::ws,
         plugins::{
             hooks::{
-                on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
+                on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_http_request::{OnHttpRequestHookFuture, OnHttpRequestHookPayload},
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
                 on_subgraph_execute::{
@@ -22,12 +22,15 @@ mod websocket_connection_init_e2e_tests {
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
-        GraphQLError,
+        GraphQLError, PlanExecutionOutput,
     };
     use sonic_rs::{json, JsonContainerTrait, JsonValueTrait, Value};
 
     use crate::testkit::{
-        jwt_with_scopes, websocket::RawWebSocketClient, Started, TestRouter, TestSubgraphs,
+        jwt_with_scopes,
+        websocket::{RawFrame, RawWebSocketClient},
+        websocket_subgraph::{MockWebSocketSubgraph, StreamEnd},
+        Started, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY,
     };
 
     /// What the test plugins did, tagged with the `id` of the connection's `connection_init`
@@ -292,11 +295,12 @@ mod websocket_connection_init_e2e_tests {
             payload.initialize_plugin_with_defaults()
         }
 
-        async fn on_graphql_analysis<'exec>(
+        async fn on_execute<'exec>(
             &'exec self,
-            _payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
-        ) -> OnGraphqlAnalysisHookResult {
-            OnGraphqlAnalysisHookResult::EndWithResponse(Default::default())
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            // only a completed result has to be json, an empty early response is an operation error
+            payload.on_end(|end| end.end_with_response(PlanExecutionOutput::default()))
         }
     }
 
@@ -333,7 +337,7 @@ mod websocket_connection_init_e2e_tests {
     }
 
     async fn connect(router: &TestRouter<Started>) -> RawWebSocketClient {
-        RawWebSocketClient::new(router.ws().await, Duration::from_secs(5))
+        RawWebSocketClient::open(router, Duration::from_secs(5)).await
     }
 
     /// The `payload` of the operation's first `next`.
@@ -421,7 +425,7 @@ mod websocket_connection_init_e2e_tests {
             client.send_init(Some(payload)).await;
             let close = client.until_close().await;
             assert!(close.texts.is_empty(), "no ack for {payload}: {close:?}");
-            assert_eq!(close.code, code, "{payload}");
+            assert_eq!(close.code, Some(code), "{payload}");
             assert_eq!(close.reason.as_deref(), Some(reason), "{payload}");
         }
     }
@@ -456,9 +460,56 @@ mod websocket_connection_init_e2e_tests {
         client
             .send_init(Some(r#"{"id":"refused","token":"wrong"}"#))
             .await;
-        assert_eq!(client.until_close().await.code, 4403);
+        assert_eq!(client.until_close().await.code, Some(4403));
         drop(client);
         wait_for(r#"end refused acknowledged=false close=Some((4403, "Forbidden token"))"#).await;
+    }
+
+    #[ntex::test]
+    async fn on_end_reports_a_retryable_close_from_a_running_subscription() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // the first event puts the close in the subscription task, not the setup handler
+            let subgraph = MockWebSocketSubgraph::builder()
+                .events(1, StreamEnd::Close(1011))
+                .start()
+                .await;
+            let router = TestRouter::builder()
+                .with_subgraphs_url(subgraph.url())
+                .inline_config(
+                    r#"
+                    supergraph:
+                        source: file
+                        path: supergraph.graphql
+                    websocket:
+                        enabled: true
+                        close_on_retryable_error: true
+                    subscriptions:
+                        enabled: true
+                        websocket:
+                            all: {}
+                    plugins:
+                        test_end_recorder:
+                            enabled: true
+                    "#,
+                )
+                .register_plugin::<EndRecorderPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let mut client = connect(&router).await;
+            client.init_with(Some(r#"{"id":"stream-close"}"#)).await;
+            let event = first_result(&mut client, "1", REVIEW_ADDED_QUERY).await;
+            assert_eq!(event, json!({"data":{"reviewAdded":{"id":"1"}}}));
+            let close = client.until_close().await;
+            assert!(close.texts.is_empty(), "{close:?}");
+            assert_eq!(close.code, Some(4503));
+            assert_eq!(close.reason.as_deref(), Some("Service unavailable: SUBGRAPH_WEBSOCKET_CLIENT_FAILURE"));
+            drop(client);
+            wait_for(r#"end stream-close acknowledged=true close=Some((4503, "Service unavailable: SUBGRAPH_WEBSOCKET_CLIENT_FAILURE"))"#).await;
+        })
+        .await
+        .expect("the subscription and its connection did not end in time");
     }
 
     #[ntex::test]
@@ -654,7 +705,7 @@ headers:
         let close = client.until_close().await;
         assert_eq!(close.texts.len(), 1, "{close:?}");
         assert!(close.texts[0].contains(r#""type":"error""#), "{close:?}");
-        assert_eq!(close.code, 4403, "{close:?}");
+        assert_eq!(close.code, Some(4403), "{close:?}");
     }
 
     #[ntex::test]
@@ -672,7 +723,7 @@ headers:
         client.subscribe("1", "{ topProducts { name } }").await;
         let close = client.until_close().await;
         assert!(close.texts.is_empty(), "{close:?}");
-        assert_eq!(close.code, 4500);
+        assert_eq!(close.code, Some(4500));
         drop(client);
         wait_for(
             r#"end invalid-response acknowledged=true close=Some((4500, "Internal Server Error"))"#,
@@ -702,7 +753,7 @@ headers:
 
             let close = client.until_close().await;
             assert!(close.texts.is_empty(), "{close:?}");
-            assert_eq!(close.code, 4401);
+            assert_eq!(close.code, Some(4401));
 
             // keep the socket open until the delayed hook returns
             record("unauthorized close".into());
@@ -732,7 +783,13 @@ headers:
             .await;
         wait_for("pending empty-close").await;
         client.send(ws::Message::Close(None)).await;
-        assert_eq!(client.next_frame().await, Some(ws::Frame::Close(None)));
+        assert_eq!(
+            client.next_frame().await,
+            Some(RawFrame::Close {
+                code: None,
+                reason: None
+            })
+        );
         record("empty close echoed".into());
 
         wait_for("dropped empty-close").await;
@@ -766,14 +823,14 @@ headers:
             .await;
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            let mut client = RawWebSocketClient::connect(router.real_serv().addr()).await;
+            let mut client = RawWebSocketClient::connect_addr(router.real_serv().addr()).await;
             client
                 .send_init(Some(r#"{"id":"shutdown","waitFor":"going away"}"#))
                 .await;
             wait_for("pending shutdown").await;
             tokio::join!(router.real_serv().stop(), async {
                 let close = client.until_close().await;
-                assert_eq!(close.code, 1001);
+                assert_eq!(close.code, Some(1001));
                 assert!(close.texts.is_empty(), "{close:?}");
                 record("going away".into());
                 wait_for("dropped shutdown").await;
@@ -806,7 +863,7 @@ headers:
                 .await;
             wait_for("pending heartbeat").await;
             let close = client.until_close().await;
-            assert_eq!(close.code, 1002);
+            assert_eq!(close.code, Some(1002));
             assert!(close.texts.is_empty(), "{close:?}");
             record("heartbeat close".into());
             wait_for("dropped heartbeat").await;
@@ -834,7 +891,7 @@ headers:
 
         let close = client.until_close().await;
         assert!(close.texts.is_empty(), "never acknowledged: {close:?}");
-        assert_eq!(close.code, 4429);
+        assert_eq!(close.code, Some(4429));
         assert!(!recorded("hook twice-again"), "the hooks run once");
 
         drop(client);
@@ -899,9 +956,9 @@ headers:
         .await
         .expect("the router did not close both connections after the init timeout");
         assert!(silent.texts.is_empty(), "{silent:?}");
-        assert_eq!(silent.code, 4408, "{silent:?}");
+        assert_eq!(silent.code, Some(4408), "{silent:?}");
         assert!(late.texts.is_empty(), "never acknowledged: {late:?}");
-        assert_eq!(late.code, 4504, "{late:?}");
+        assert_eq!(late.code, Some(4504), "{late:?}");
         assert_eq!(
             late.reason.as_deref(),
             Some("Connection acknowledgement timeout")

@@ -15,7 +15,9 @@ mod circuit_breaker_e2e_tests {
 
     use crate::testkit::{
         otel::{CollectedSpan, OtlpCollector},
-        some_header_map, ClientResponseExt, ResponseLike, TestRouter, TestSubgraphs,
+        some_header_map, subscribe_over_sse,
+        websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
+        ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
     };
 
     /// Asserts that the given span carries a `SUBGRAPH_CIRCUIT_BREAKER_REJECTED`
@@ -2710,5 +2712,269 @@ mod circuit_breaker_e2e_tests {
         );
 
         success_mock.assert_async().await;
+    }
+
+    /// A router whose subgraphs are the WebSocket subgraph at `subgraph_url`, with a breaker that
+    /// opens once three requests in a row fail.
+    async fn router_with_websocket_subgraphs(
+        subgraph_url: String,
+        error_status_codes: &str,
+    ) -> TestRouter<Started> {
+        TestRouter::builder()
+            .with_subgraphs_url(subgraph_url)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {{}}
+                traffic_shaping:
+                    all:
+                        websocket:
+                            execute_mode: websocket
+                        circuit_breaker:
+                            enabled: true
+                            error_threshold: 50%
+                            volume_threshold: 2
+                            reset_timeout: 30s
+                            {error_status_codes}
+                "#
+            ))
+            .build()
+            .start()
+            .await
+    }
+
+    #[ntex::test]
+    async fn websocket_subscription_operation_errors_do_not_open_the_breaker() {
+        let subgraph = MockWebSocketSubgraph::builder()
+            .events(0, StreamEnd::Error(r#"[{"message":"invalid operation"}]"#))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        for _ in 0..6 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains(r#"{"errors":[{"message":"invalid operation"}]}"#),
+                "{body}"
+            );
+        }
+    }
+
+    /// A subgraph refusing the router's credentials with `4403` says nothing about its health,
+    /// so with the default `error_status_codes` the breaker keeps letting setups through, like
+    /// a `403` response on the execute path.
+    #[ntex::test]
+    async fn should_not_count_subscription_credential_refusals_by_default() {
+        let subgraph = MockWebSocketSubgraph::builder()
+            .init_reply(InitReply::Close(4403))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        for attempt in 1..=6 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "attempt {attempt}: expected the refusal, got: {body}"
+            );
+        }
+        assert_eq!(
+            subgraph.inits(),
+            6,
+            "every attempt should reach the subgraph"
+        );
+    }
+
+    #[ntex::test]
+    async fn should_not_count_websocket_query_credential_refusals_by_default() {
+        let subgraph = MockWebSocketSubgraph::builder()
+            .init_reply(InitReply::Close(4403))
+            .start()
+            .await;
+        let router = router_with_websocket_subgraphs(subgraph.url(), "").await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..4 {
+                let body = router
+                    .send_graphql_request("{ topProducts { upc } }", None, None)
+                    .await
+                    .json_body_string_pretty()
+                    .await;
+                assert!(
+                    body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                    "{body}"
+                );
+            }
+        })
+        .await
+        .expect("the queries did not finish in time");
+    }
+
+    #[ntex::test]
+    async fn should_open_circuit_breaker_on_listed_websocket_subscription_statuses() {
+        for (code, error_status_codes) in [(4503, ""), (4403, "error_status_codes: [403]")] {
+            let subgraph = MockWebSocketSubgraph::builder()
+                .init_reply(InitReply::Close(code))
+                .start()
+                .await;
+            let router = router_with_websocket_subgraphs(subgraph.url(), error_status_codes).await;
+
+            let mut bodies = Vec::new();
+            for _ in 1..=6 {
+                bodies.push(subscribe_over_sse(&router).await);
+            }
+
+            assert!(
+                bodies[0].contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "{code}: {bodies:?}"
+            );
+            assert!(
+                bodies[5].contains("SUBGRAPH_CIRCUIT_BREAKER_REJECTED"),
+                "{code}: {bodies:?}"
+            );
+            assert!(
+                subgraph.inits() < 6,
+                "{code}: the open breaker should stop attempts, the subgraph got {}",
+                subgraph.inits()
+            );
+        }
+    }
+
+    #[ntex::test]
+    async fn should_not_count_http_subscription_401_by_default() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                (req.path == "/reviews")
+                    .then(|| ResponseLike::new(reqwest::StatusCode::UNAUTHORIZED, None, None))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    all:
+                        circuit_breaker:
+                            enabled: true
+                            error_threshold: 50%
+                            volume_threshold: 2
+                            reset_timeout: 30s
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        for attempt in 1..=6 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains("SUBGRAPH_STREAM_STATUS_CODE_NOT_OK"),
+                "attempt {attempt}: expected the 401, got: {body}"
+            );
+        }
+        let requests = subgraphs
+            .get_requests_log("reviews")
+            .expect("the router sent requests to reviews");
+        assert_eq!(requests.len(), 6, "every attempt should reach the subgraph");
+    }
+
+    /// An ignored refusal goes through the breaker as a success, so it never shows up under
+    /// failures, while a listed status on another subgraph does.
+    #[ntex::test]
+    async fn should_not_record_failure_metrics_for_ignored_refusals() {
+        let subgraphs = MockWebSocketSubgraph::builder()
+            .init_replies([4403, 4401, 4503].map(InitReply::Close))
+            .start()
+            .await;
+
+        let otlp_collector = OtlpCollector::start()
+            .await
+            .expect("Failed to start OTLP collector");
+        let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+
+        let router = TestRouter::builder()
+            .with_subgraphs_url(subgraphs.url())
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                    websocket:
+                        all: {{}}
+                telemetry:
+                    metrics:
+                        exporters:
+                            - kind: otlp
+                              endpoint: {otlp_endpoint}
+                              protocol: http
+                              interval: 30ms
+                              max_export_timeout: 50ms
+                traffic_shaping:
+                    all:
+                        websocket:
+                            execute_mode: websocket
+                        circuit_breaker:
+                            enabled: true
+                            error_threshold: 99%
+                            volume_threshold: 100
+                            reset_timeout: 30s
+                "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        // the refusals first, so any failure they recorded is exported with the 4503
+        for _ in 0..2 {
+            let body = subscribe_over_sse(&router).await;
+            assert!(
+                body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+                "{body}"
+            );
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            router.send_graphql_request("{ users { id } }", None, None),
+        )
+        .await
+        .expect("the accounts query did not finish in time");
+
+        let accounts = [(labels::SUBGRAPH_NAME, "accounts")];
+        let metrics = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let metrics = otlp_collector.metrics_view().await;
+                if metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &accounts) >= 1.0 {
+                    return metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("expected the 4503 from accounts to be recorded as a failure");
+
+        let reviews = [(labels::SUBGRAPH_NAME, "reviews")];
+        let failures = metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &reviews);
+        assert_eq!(
+            failures, 0.0,
+            "ignored refusals must not be recorded as failures, got {failures}"
+        );
+        assert!(metrics.has_gauge(names::CIRCUIT_BREAKER_STATE, &reviews));
+        let state = metrics.latest_gauge(names::CIRCUIT_BREAKER_STATE, &reviews);
+        assert_eq!(state, 0.0, "state gauge must stay 0 (closed), got {state}");
     }
 }

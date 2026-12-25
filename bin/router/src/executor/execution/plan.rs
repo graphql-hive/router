@@ -31,6 +31,7 @@ use crate::telemetry::traces::spans::graphql::{
 };
 use crate::telemetry::traces::spans::observed_error::ObservedError;
 use ahash::{HashMap as AHashMap, HashMapExt};
+use bytes::Bytes;
 use futures::TryFutureExt;
 use futures::{
     future::{join, ready, BoxFuture, Join, Ready},
@@ -50,6 +51,7 @@ use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::executors::common::ConnectionFingerprint;
+use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::headers::cache_control;
 use crate::executor::{
     execution::{
@@ -63,7 +65,10 @@ use crate::executor::{
     execution_context::ExecutionContext,
     executors::{
         common::SubgraphExecutionRequest,
+        error::SubgraphExecutorError,
+        http_callback::CallbackFailure,
         map::{SubgraphExecutorMap, SubgraphSubscription},
+        websocket_client::WsClientError,
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
@@ -89,7 +94,7 @@ use crate::executor::{
         defer::{is_part_path, DeferGroup, DeferPlans, IncrementalFormat, IncrementalWriter},
         error::ProjectionError,
         plan::ProjectionPlan,
-        response::{done_root_fields_null_data, project_by_operation},
+        response::{done_root_fields_null_data, project_by_operation, trim_error_paths},
     },
     response::{
         graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
@@ -191,18 +196,70 @@ impl DeferExecution {
 /// The serialized events of a subscription.
 pub enum PlanSubscriptionBody {
     /// Events from a running subgraph subscription.
-    Live(BoxStream<'static, Vec<u8>>),
-    /// A plugin answered during setup. Every client gets this single event and then completion.
-    Resolved(Vec<u8>),
+    Live(BoxStream<'static, SubscriptionEvent>),
+    /// A plugin answered during setup. Clients receive one event and then completion unless
+    /// the status calls for a retryable WebSocket close.
+    Resolved {
+        body: Vec<u8>,
+        status: Option<StatusCode>,
+    },
 }
 
 pub struct PlanSubscriptionOutput {
+    /// The serialized events, and the failure that ended the subscription, if one did.
     pub body: PlanSubscriptionBody,
     pub error_count: usize,
 }
 
+/// An event in a subscription's response stream.
+#[derive(Clone, Debug)]
+pub enum SubscriptionEvent {
+    /// A serialized subscription result. `Bytes` lets broadcast receivers share the payload
+    /// without copying it.
+    Raw(Bytes),
+    /// An upstream failure or a router error, such as a supergraph reload. This is always
+    /// the last event. Consumers must stop after delivering it.
+    Error(SubscriptionFailure),
+}
+
+/// The masked failure that ends a subscription. The transport chooses how to send it.
+#[derive(Clone, Debug)]
+pub struct SubscriptionFailure {
+    /// The errors as the client sees them, after error masking.
+    pub errors: Vec<GraphQLError>,
+    /// How to close a WebSocket client instead, when a new connection can fix the failure,
+    /// like after a supergraph reload. `None` sends the error to the operation instead.
+    pub retryable_close: Option<RetryableClose>,
+}
+
+impl SubscriptionFailure {
+    fn new(
+        err: &PlanExecutionError,
+        error_masking_runtime: &Option<ErrorMaskingRuntime>,
+        span: &GraphQLOperationSpan,
+    ) -> Self {
+        let error = GraphQLError::from(err);
+        record_errors(span, None, std::slice::from_ref(&error), 1);
+        Self {
+            errors: vec![masked_error(error, error_masking_runtime)],
+            retryable_close: err.retryable_close(),
+        }
+    }
+}
+
+/// Whether a single response ended the operation before execution. Only a short-circuit's
+/// status can ask a WebSocket client to retry. Replaying a result could repeat a mutation.
+#[derive(Clone, Copy)]
+pub enum SingleResponseKind {
+    /// A plugin or coprocessor answered before the plan ran.
+    ShortCircuit,
+    /// The operation's result, including a dry run or a replacement from an execution end hook.
+    Result,
+}
+
 pub enum QueryPlanExecutionResult {
-    Single(PlanExecutionOutput),
+    /// A whole response and whether it short-circuited execution.
+    Single(PlanExecutionOutput, SingleResponseKind),
     Stream(PlanSubscriptionOutput),
     /// An incremental (`@defer`) response, the primary part first.
     Parts(PlanPartsOutput),
@@ -224,9 +281,10 @@ pub struct PartsHead {
     /// The status of the response head. `on_graphql_error` can change it for the primary part,
     /// like for a regular response. Later parts can't, the head is out by then.
     pub status: StatusCode,
-    /// The body is a plugin's answer from `on_execute`, not a part. It goes out as a regular
-    /// response, the way it would without `@defer`.
-    pub plugin_response: bool,
+    /// When present, the body is a plugin's answer from `on_execute`, not a part. It goes out
+    /// as a regular response, the way it would without `@defer`. Only a start hook can
+    /// short-circuit execution. An end hook replaces the result after the primary part ran.
+    pub plugin_response: Option<SingleResponseKind>,
 }
 
 /// What the stream of [`execute_deferred`] gives: the head first, then the parts after it.
@@ -265,15 +323,23 @@ impl FailedExecutionResult {
 }
 
 #[inline]
-fn serialize_masked_failure(
+fn masked_error(
     mut error: GraphQLError,
     error_masking_runtime: &Option<ErrorMaskingRuntime>,
-) -> Vec<u8> {
+) -> GraphQLError {
     if let Some(runtime) = error_masking_runtime {
         runtime.apply(&mut error);
     }
+    error
+}
+
+#[inline]
+fn serialize_masked_failure(
+    error: GraphQLError,
+    error_masking_runtime: &Option<ErrorMaskingRuntime>,
+) -> Vec<u8> {
     FailedExecutionResult {
-        errors: vec![error],
+        errors: vec![masked_error(error, error_masking_runtime)],
     }
     .serialize()
 }
@@ -418,9 +484,13 @@ pub async fn execute_query_plan<'exec>(
                     extensions: ExecutionResultExtensions::default(),
                     ..opts
                 };
-                let result = execute_query_plan_with_data(response.data, opts).await?;
+                // the plugin answered a subgraph fetch, so this is still a subscription event
+                let (result, _) = execute_query_plan_with_data(response.data, opts).await?;
                 return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
-                    body: PlanSubscriptionBody::Resolved(result.body),
+                    body: PlanSubscriptionBody::Resolved {
+                        body: result.body,
+                        status: response.status,
+                    },
                     error_count: result.error_count,
                 }));
             }
@@ -443,34 +513,61 @@ pub async fn execute_query_plan<'exec>(
 
         let body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
-                let response = match stream_result.with_plan_context(LazyPlanContext {
-                                subgraph_name: || Some(subgraph_name.to_string()),
-                                affected_path: || None,
-                            }) {
+                let mut initial_errors = opts.initial_errors.clone();
+                let response = match stream_result {
                     Ok(response) => response,
                     // NOTE: I thought about going one way up and having the
                     // PlanSubscriptionOutput.body be a `Result<Vec<u8>, SubgraphExecutorError>`
                     // but that would put the burden on the caller to handle errors that are
                     // internal to the execution of the query plan (subgraph executor errors).
                     // furthermore, we want to always act on those errors the same way (stream and stop,
-                    // read below) and not allow the caller to decide and potentially decide wrong
-                    Err(ref err) => {
-                        // not a fatal error, but stream it and stop.
-                        // it's not fatal because the subgraph might recover and send more
-                        // events if the subgraph error is a network error. but we fail and stop
-                        // just to be on the safe side and avoid infinite error streaming because
-                        // we cannot guarantee that the subgraph will recover and clients might
-                        // simply ignore errors wasting the router's resources
-                        log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                    // read below) and not allow the caller to decide and potentially decide wrong.
+                    // that still holds: the body never hands out the error itself. the failure
+                    // is masked here and is always the last item, so the caller
+                    // can't keep the stream going or act on the error. `SubscriptionEvent::Error`
+                    // only lets it pick the framing of that last item: a WebSocket client gets
+                    // an `error` message, or with `close_on_retryable_error` a close it
+                    // reconnects after, instead of the payload.
+                    Err(err) => {
+                        let retryable_close = err.retryable_close();
+                        match err {
+                            // like errors in a next payload, these already carry their own extensions
+                            SubgraphExecutorError::WebSocketClientFailure(WsClientError::Operation(errors))
+                            | SubgraphExecutorError::HttpCallbackFailure(CallbackFailure::Operation(errors)) => {
+                                initial_errors.extend(errors);
+                            }
+                            SubgraphExecutorError::HttpCallbackFailure(CallbackFailure::HeartbeatTimeout) => {
+                                initial_errors.push(GraphQLError::from_message_and_code(err.to_string(), "SUBGRAPH_GONE"));
+                            }
+                            err => {
+                                // not a fatal error, but stream it and stop.
+                                // it's not fatal because the subgraph might recover and send more
+                                // events if the subgraph error is a network error. but we fail and stop
+                                // just to be on the safe side and avoid infinite error streaming because
+                                // we cannot guarantee that the subgraph will recover and clients might
+                                // simply ignore errors wasting the router's resources
+                                let err = PlanExecutionError::new(err.into(), LazyPlanContext {
+                                    subgraph_name: || Some(subgraph_name.to_string()),
+                                    affected_path: || None,
+                                });
+                                log_plan_execution_error(&err);
+                                yield SubscriptionEvent::Error(SubscriptionFailure::new(&err, error_masking_runtime.as_ref(), &opts.span));
+                                return;
+                            }
+                        }
+                        record_errors(&opts.span, None, &initial_errors, initial_errors.len());
+                        let (mut errors, _) = errors_for_client(
+                            None, error_masking_runtime.as_ref().as_ref(), initial_errors,
+                        );
+                        trim_error_paths(&mut errors, &opts.projection_plan);
+                        yield SubscriptionEvent::Error(SubscriptionFailure { errors, retryable_close });
                         return;
                     }
                 };
-                let mut initial_errors = opts.initial_errors.clone();
                 if let Some(new_errors) = response.errors {
                     initial_errors.extend(new_errors);
                 }
-                let opts = QueryPlanExecutionOpts {
+                let event_opts = QueryPlanExecutionOpts {
                     query_plan: &query_plan,
                     operation_for_plan: opts.operation_for_plan.clone(),
                     projection_plan: opts.projection_plan.clone(),
@@ -507,12 +604,12 @@ pub async fn execute_query_plan<'exec>(
                     connection_fingerprint: opts.connection_fingerprint,
                     defer: None,
                 };
-                match execute_query_plan_with_data(response.data, opts).await {
-                    Ok(result) => yield result.body,
+                match execute_query_plan_with_data(response.data, event_opts).await {
+                    Ok((result, _)) => yield SubscriptionEvent::Raw(result.body.into()),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
-                        yield serialize_masked_failure(err.into(), error_masking_runtime.as_ref());
+                        yield SubscriptionEvent::Error(SubscriptionFailure::new(err, error_masking_runtime.as_ref(), &opts.span));
                         return;
                     }
                 }
@@ -565,7 +662,7 @@ pub async fn execute_query_plan<'exec>(
 
     execute_query_plan_with_data(data, opts)
         .await
-        .map(QueryPlanExecutionResult::Single)
+        .map(|(output, kind)| QueryPlanExecutionResult::Single(output, kind))
 }
 
 /// The error the deferred parts end with when the request timed out, the same one a request
@@ -797,12 +894,12 @@ fn execute_deferred(
         };
         let plugin_state = owned_plugin_state.as_ref().map(OwnedPluginRequestState::borrow);
         // when a plugin answers for us, its answer is the only part
-        let answered_by_plugin = |output: PlanExecutionOutput| {
+        let answered_by_plugin = |output: PlanExecutionOutput, kind| {
             error_count.fetch_add(output.error_count, Ordering::Relaxed);
             DeferredItem::Head(PartsHead {
                 body: output.body,
                 status: output.status_code,
-                plugin_response: true,
+                plugin_response: Some(kind),
             })
         };
         let aliased_requests = AliasedRequests::default();
@@ -860,7 +957,7 @@ fn execute_deferred(
                 }
                 Err(response) => {
                     let output = on_execute_output(*response, &response_header_sink);
-                    yield answered_by_plugin(output);
+                    yield answered_by_plugin(output, SingleResponseKind::ShortCircuit);
                     return;
                 }
             };
@@ -980,7 +1077,7 @@ fn execute_deferred(
                     let (response, headers) = *early;
                     response_header_sink.store(headers);
                     let output = on_execute_output(response, &response_header_sink);
-                    yield answered_by_plugin(output);
+                    yield answered_by_plugin(output, SingleResponseKind::Result);
                     return;
                 }
             };
@@ -1022,7 +1119,7 @@ fn execute_deferred(
                 yield DeferredItem::Head(PartsHead {
                     body: part,
                     status: status_code,
-                    plugin_response: false,
+                    plugin_response: None,
                 });
             }
             Err(failure) => {
@@ -1031,7 +1128,7 @@ fn execute_deferred(
                 yield DeferredItem::Head(PartsHead {
                     body: failure,
                     status: StatusCode::INTERNAL_SERVER_ERROR,
-                    plugin_response: false,
+                    plugin_response: None,
                 });
                 return;
             }
@@ -1166,7 +1263,7 @@ fn execute_deferred(
 async fn execute_query_plan_with_data<'exec>(
     mut data: Value<'exec>,
     mut opts: QueryPlanExecutionOpts<'exec>,
-) -> Result<PlanExecutionOutput, PlanExecutionError> {
+) -> Result<(PlanExecutionOutput, SingleResponseKind), PlanExecutionError> {
     // declared first so it outlives everything that borrows from it
     let aliased_requests = AliasedRequests::default();
     let mut errors = opts.initial_errors;
@@ -1203,7 +1300,12 @@ async fn execute_query_plan_with_data<'exec>(
                 on_end_callbacks = callbacks;
                 start_payload
             }
-            Err(response) => return Ok(on_execute_output(*response, &opts.response_header_sink)),
+            Err(response) => {
+                return Ok((
+                    on_execute_output(*response, &opts.response_header_sink),
+                    SingleResponseKind::ShortCircuit,
+                ))
+            }
         };
 
         // Give the ownership back to variables
@@ -1319,7 +1421,10 @@ async fn execute_query_plan_with_data<'exec>(
                 let (response, headers) = *early;
                 // an early response's own headers replace these when it has any
                 opts.response_header_sink.store(headers);
-                return Ok(on_execute_output(response, &opts.response_header_sink));
+                return Ok((
+                    on_execute_output(response, &opts.response_header_sink),
+                    SingleResponseKind::Result,
+                ));
             }
         };
 
@@ -1361,11 +1466,14 @@ async fn execute_query_plan_with_data<'exec>(
         affected_path: || None,
     })?;
 
-    Ok(PlanExecutionOutput {
-        body,
-        error_count,
-        status_code,
-    })
+    Ok((
+        PlanExecutionOutput {
+            body,
+            error_count,
+            status_code,
+        },
+        SingleResponseKind::Result,
+    ))
 }
 
 pub struct Executor<'exec> {

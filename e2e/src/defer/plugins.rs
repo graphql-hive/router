@@ -92,7 +92,7 @@ async fn hooks_run_for_deferred_operations() {
 
 /// Answers any GraphQL error with a 500
 #[derive(Default)]
-struct ErrorStatusPlugin;
+pub(crate) struct ErrorStatusPlugin;
 
 #[hive_router::async_trait]
 impl RouterPlugin for ErrorStatusPlugin {

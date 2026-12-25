@@ -53,13 +53,15 @@ mod subscription_plugin_hooks_e2e_tests {
         GraphQLError,
     };
     use insta::assert_snapshot;
-    use ntex::{client::ClientResponse, http, ws};
+    use ntex::{client::ClientResponse, http};
     use tokio::sync::Notify;
 
     use crate::testkit::{
-        connection_init_log::ConnectionInitLog, metric_sum, scrape_metrics, some_header_map,
-        stdout::CaptureStdoutExt, websocket::RawWebSocketClient, ClientResponseExt, Started,
-        TestRouter, TestSubgraphs,
+        connection_init_log::ConnectionInitLog,
+        metric_sum, scrape_metrics, some_header_map,
+        stdout::CaptureStdoutExt,
+        websocket::{RawFrame, RawWebSocketClient},
+        ClientResponseExt, Started, TestRouter, TestSubgraphs,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -738,8 +740,7 @@ mod subscription_plugin_hooks_e2e_tests {
             .await;
 
         tokio::time::timeout(WAIT, async {
-            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
-            client.init().await;
+            let mut client = RawWebSocketClient::connect(&router).await;
             client.subscribe("1", SUBSCRIPTION).await;
             SETUP_STARTED.notified().await;
             let (events, ()) = tokio::join!(body(&router, SUBSCRIPTION, sse()), async {
@@ -773,8 +774,7 @@ mod subscription_plugin_hooks_e2e_tests {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with::<HoldFetchPlugin>(&subgraphs).await;
         tokio::time::timeout(WAIT, async {
-            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
-            client.init().await;
+            let mut client = RawWebSocketClient::connect(&router).await;
             client
                 .subscribe("1", "mutation { reentryTest { ok query { me { id } } } }")
                 .await;
@@ -799,8 +799,7 @@ mod subscription_plugin_hooks_e2e_tests {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with::<HoldFetchPlugin>(&subgraphs).await;
         tokio::time::timeout(WAIT, async {
-            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
-            client.init().await;
+            let mut client = RawWebSocketClient::connect(&router).await;
             let query = || {
                 ClientMessage::subscribe(
                     "1".into(),
@@ -820,10 +819,13 @@ mod subscription_plugin_hooks_e2e_tests {
             QUERY_DROPPED.cancelled().await;
             client.subscribe("1", "{ __typename }").await;
             let frame = client.next_frame().await;
-            let Some(ws::Frame::Close(Some(reason))) = frame else {
+            // the first query's guard must leave the reused id taken by the second query
+            let Some(RawFrame::Close {
+                code: Some(4409), ..
+            }) = frame
+            else {
                 panic!("expected a duplicate id close, got {frame:?}");
             };
-            assert_eq!(u16::from(reason.code), 4409);
             RELEASE_QUERY.notify_one();
         })
         .await
@@ -831,10 +833,10 @@ mod subscription_plugin_hooks_e2e_tests {
     }
 
     #[derive(Default)]
-    struct RespondPlugin;
+    struct RespondPlugin<const STATUS: u16 = 403>;
 
     #[async_trait]
-    impl RouterPlugin for RespondPlugin {
+    impl<const STATUS: u16> RouterPlugin for RespondPlugin<STATUS> {
         type Config = ();
 
         fn plugin_name() -> &'static str {
@@ -849,10 +851,18 @@ mod subscription_plugin_hooks_e2e_tests {
             &'exec self,
             payload: OnSubgraphExecuteStartHookPayload<'exec>,
         ) -> OnSubgraphExecuteStartHookResult<'exec> {
-            payload.end_with_graphql_error(
-                GraphQLError::from_message_and_code("Not allowed", "SUBSCRIBE_REJECTED"),
-                StatusCode::FORBIDDEN,
-            )
+            let status = StatusCode::from_u16(STATUS).unwrap();
+            let error = GraphQLError::from_message_and_code("Not allowed", "SUBSCRIBE_REJECTED");
+            match status {
+                // even a response with data can refuse subscription setup
+                StatusCode::SERVICE_UNAVAILABLE if payload.is_subscription => payload
+                    .end_with_response(SubgraphResponse {
+                        status: Some(status),
+                        ..review_event(1).unwrap()
+                    }),
+                StatusCode::FORBIDDEN => payload.end_with_graphql_errors([error], status),
+                _ => payload.end_with_graphql_error(error, status),
+            }
         }
     }
 
@@ -881,12 +891,12 @@ mod subscription_plugin_hooks_e2e_tests {
             REFUSAL_CALLS.fetch_add(1, Ordering::SeqCst);
             // give the other clients time to join before the leader gets its answer
             RELEASE_REFUSAL.notified().await;
-            RespondPlugin.on_subgraph_execute(payload).await
+            RespondPlugin::<403>.on_subgraph_execute(payload).await
         }
     }
 
     #[ntex::test]
-    async fn inbound_dedupe_delivers_the_plugin_response_to_every_client() {
+    async fn inbound_dedupe_closes_the_websocket_and_delivers_the_plugin_response_over_sse() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
@@ -894,10 +904,11 @@ mod subscription_plugin_hooks_e2e_tests {
                 r#"
                 supergraph: { source: file, path: supergraph.graphql }
                 subscriptions: { enabled: true }
+                websocket: { enabled: true }
                 traffic_shaping:
                     router:
                         max_long_lived_clients: 3
-                        dedupe: { enabled: true }
+                        dedupe: { enabled: true, headers: none }
                 plugins:
                     test_delayed_response: { enabled: true }
                 log: { level: info, format: json }
@@ -917,8 +928,14 @@ mod subscription_plugin_hooks_e2e_tests {
             assert_eq!(res.status(), 200, "Expected 200 OK");
             res.string_body().await
         };
+        let mut client = RawWebSocketClient::connect(&router).await;
         let (logs, results) = tokio::time::timeout(WAIT, async {
-            tokio::join!(subscribe(), subscribe(), subscribe(), async {
+            client.subscribe("1", SUBSCRIPTION).await;
+            // the websocket reserves its slot on upgrade, so wait for its hook before joining
+            while REFUSAL_CALLS.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            tokio::join!(subscribe(), subscribe(), client.until_close(), async {
                 // the single worker claims the in-flight entry before yielding after reserving a slot
                 while router
                     .shared_state()
@@ -933,11 +950,13 @@ mod subscription_plugin_hooks_e2e_tests {
         })
         .capture_stdout_json_and_result()
         .await;
-        let (first, second, third, ()) =
-            results.expect("all three subscriptions should complete within 5s");
+        let (first, second, closed, ()) =
+            results.expect("all three subscriptions should end within 5s");
 
+        assert!(closed.texts.is_empty(), "{closed:?}");
+        assert_eq!(closed.code, Some(4403));
+        assert_eq!(closed.reason.as_deref(), Some("Forbidden: 403"));
         assert_eq!(first, second);
-        assert_eq!(first, third);
         assert_snapshot!(first, @r#"
         event: next
         data: {"data":null,"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"reviews"}}]}
@@ -960,6 +979,18 @@ mod subscription_plugin_hooks_e2e_tests {
         assert_eq!(error_counts, [1, 1, 1]);
 
         let metrics = scrape_metrics(&router).await;
+        assert_eq!(
+            metric_sum(
+                &metrics,
+                "hive_router_subscriptions_clients_ended_total",
+                &[
+                    r#"subscription_transport="websocket""#,
+                    r#"subscription_end_reason="error""#
+                ],
+            ),
+            1.0,
+            "{metrics}"
+        );
         assert_eq!(
             metric_sum(
                 &metrics,
@@ -1009,20 +1040,85 @@ mod subscription_plugin_hooks_e2e_tests {
     }
 
     #[ntex::test]
-    async fn plugin_response_to_a_query_is_masked() {
+    async fn plugin_503_to_a_query_is_masked_once_and_keeps_the_websocket_open() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router_with::<RespondPlugin>(&subgraphs).await;
-
-        let response = body(&router, "{ topProducts { upc } }", None).await;
+        let router = router_with::<RespondPlugin<503>>(&subgraphs).await;
+        let query = "{ topProducts { upc } }";
+        let response = body(&router, query, None).await;
         assert_snapshot!(response, @r#"{"data":{"topProducts":null},"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"products"}}]}"#);
+
+        let mut client = RawWebSocketClient::connect(&router).await;
+        client.subscribe("1", query).await;
+        assert_eq!(
+            client.next_text().await,
+            format!(r#"{{"type":"next","id":"1","payload":{response}}}"#)
+        );
+        assert_eq!(client.next_text().await, r#"{"type":"complete","id":"1"}"#);
+        client.send_text(r#"{"type":"ping"}"#).await;
+        assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
     }
 
     #[ntex::test]
-    async fn plugin_response_is_the_only_event_over_websocket() {
+    async fn plugin_401_on_subscription_setup_closes_with_4403() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = router_with::<RespondPlugin>(&subgraphs).await;
+        let router = router_with::<RespondPlugin<401>>(&subgraphs).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
+        client.subscribe("1", SUBSCRIPTION).await;
+        assert_eq!(
+            client.next_frame().await,
+            Some(RawFrame::Close {
+                code: Some(4403),
+                reason: Some("Forbidden: 401".into()),
+            })
+        );
+    }
 
-        let events = ws_events(&router, None).await;
+    #[ntex::test]
+    async fn plugin_503_with_data_on_subscription_setup_closes_with_4503() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router_with::<RespondPlugin<503>>(&subgraphs).await;
+        let mut client = RawWebSocketClient::connect(&router).await;
+        client.subscribe("1", SUBSCRIPTION).await;
+        assert_eq!(
+            client.next_frame().await,
+            Some(RawFrame::Close {
+                code: Some(4503),
+                reason: Some("Service unavailable: 503".into()),
+            })
+        );
+    }
+
+    #[ntex::test]
+    async fn plugin_400_is_the_only_event_over_websocket() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router_with::<RespondPlugin<400>>(&subgraphs).await;
+        assert_only_plugin_event(&router).await;
+        assert!(subgraphs.get_requests_log("reviews").is_none());
+    }
+
+    #[ntex::test]
+    async fn plugin_403_is_the_only_event_when_retryable_close_is_off() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph: { source: file, path: supergraph.graphql }
+                subscriptions: { enabled: true }
+                websocket: { enabled: true, close_on_retryable_error: false }
+                plugins:
+                    test_respond_to_subscription: { enabled: true }
+            "#,
+            )
+            .register_plugin::<RespondPlugin>()
+            .build()
+            .start()
+            .await;
+        assert_only_plugin_event(&router).await;
+    }
+
+    async fn assert_only_plugin_event(router: &TestRouter<Started>) {
+        let events = ws_events(router, None).await;
 
         assert_eq!(events.len(), 1);
         let payload = events[0].bytes.as_deref().expect("expected a next frame");
@@ -1033,7 +1129,6 @@ mod subscription_plugin_hooks_e2e_tests {
                 "errors": [{"message": "Unexpected error", "extensions": {"code": "SUBSCRIBE_REJECTED", "service": "reviews"}}]
             })
         );
-        assert!(subgraphs.get_requests_log("reviews").is_none());
     }
 
     /// What `on_http_request` stored, on the WebSocket connection for a subscription over

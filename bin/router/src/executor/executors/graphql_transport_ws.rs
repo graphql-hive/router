@@ -32,6 +32,8 @@ pub enum CloseCode {
     TooManyInitialisationRequests,
     Unauthorized,
     Forbidden(String),
+    /// `4503`, with the default reason when `None`.
+    ServiceUnavailable(Option<String>),
     BadRequest(&'static str),
     BadResponse(&'static str),
     SubscriberAlreadyExists(String),
@@ -51,6 +53,7 @@ impl CloseCode {
             Self::TooManyInitialisationRequests => 4429,
             Self::Unauthorized => 4401,
             Self::Forbidden(_) => 4403,
+            Self::ServiceUnavailable(_) => 4503,
             Self::BadRequest(_) => 4400,
             Self::BadResponse(_) => 4004,
             Self::SubscriberAlreadyExists(_) => 4409,
@@ -69,6 +72,9 @@ impl CloseCode {
             Self::TooManyInitialisationRequests => "Too many initialisation requests".into(),
             Self::Unauthorized => "Unauthorized".into(),
             Self::Forbidden(reason) => reason,
+            Self::ServiceUnavailable(reason) => {
+                reason.unwrap_or_else(|| "Service unavailable".into())
+            }
             Self::BadRequest(reason) => reason.into(),
             Self::BadResponse(reason) => reason.into(),
             Self::SubscriberAlreadyExists(id) => format!("Subscriber for {id} already exists"),
@@ -96,6 +102,70 @@ impl From<CloseCode> for ws::Message {
             code: ws::CloseCode::from(code),
             description: Some(reason),
         }))
+    }
+}
+
+/// Returns the HTTP status encoded by a subgraph close code in `4400` to `4599`, or `None`
+/// for other codes.
+pub fn status_from_close_code(code: u16) -> Option<http::StatusCode> {
+    if !(4400..=4599).contains(&code) {
+        return None;
+    }
+    http::StatusCode::from_u16(code - 4000).ok()
+}
+
+/// The close that ends a client connection instead of an operation's failure, when
+/// `websocket.close_on_retryable_error` is on and a new connection can fix the failure.
+///
+/// `graphql-ws` and most other GraphQL over WebSocket clients reconnect after both codes and
+/// resubscribe their operations once the new connection is acknowledged. The frame itself is
+/// built by [`CloseCode`], see [`RetryableClose::close_code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryableClose {
+    /// `4403`: the credentials were refused, the client can reconnect with new ones.
+    Forbidden,
+    /// `4503`: a subgraph, or the router, can't serve the operation right now.
+    ServiceUnavailable,
+}
+
+impl RetryableClose {
+    /// The close for an operation that a subgraph, plugin or coprocessor answered with this
+    /// HTTP status. `None` when a new connection gets the same answer, like for a `400`.
+    pub fn from_status(status: http::StatusCode) -> Option<Self> {
+        match status.as_u16() {
+            // not 4401: graphql-ws treats 4401 as fatal and retries 4403
+            401 | 403 => Some(Self::Forbidden),
+            // graphql-ws resets retries on every connection_ack, so a persistent 429
+            // can keep clients reconnecting every few seconds without increasing the delay
+            408 | 429 | 500..=599 => Some(Self::ServiceUnavailable),
+            _ => None,
+        }
+    }
+
+    /// The close for an operation whose subgraph WebSocket closed, during the handshake or
+    /// mid-stream, with this close code (`None` when it closed without one).
+    ///
+    /// Uses the HTTP status returned by [`status_from_close_code`]. Other codes, like
+    /// `1001`, concern the router's own connection to the subgraph, which a new client
+    /// connection gets afresh.
+    pub fn from_subgraph_close(code: Option<u16>) -> Option<Self> {
+        let Some(status) = code.and_then(status_from_close_code) else {
+            return Some(Self::ServiceUnavailable);
+        };
+        Self::from_status(status)
+    }
+
+    /// The close frame, its reason naming `cause` when given: the failure's error code, or the
+    /// status a plugin or coprocessor ended the operation with. The client sees nothing else of
+    /// the failure.
+    pub fn close_code(self, cause: Option<&str>) -> CloseCode {
+        match (self, cause) {
+            (Self::Forbidden, None) => CloseCode::Forbidden("Forbidden".into()),
+            (Self::Forbidden, Some(cause)) => CloseCode::Forbidden(format!("Forbidden: {cause}")),
+            (Self::ServiceUnavailable, cause) => CloseCode::ServiceUnavailable(
+                cause.map(|cause| format!("Service unavailable: {cause}")),
+            ),
+        }
     }
 }
 
@@ -789,5 +859,65 @@ mod tests {
         // "é" is two bytes, so 123 bytes would split the 62nd one
         let (_, reason) = close_frame(CloseCode::Forbidden("é".repeat(100)));
         assert_eq!(reason, "é".repeat(61));
+    }
+
+    fn status(code: u16) -> http::StatusCode {
+        http::StatusCode::from_u16(code).expect("a valid status")
+    }
+
+    #[test]
+    fn from_subgraph_close_reads_protocol_status() {
+        for code in [4401, 4403] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(Some(code)),
+                Some(RetryableClose::Forbidden),
+                "{code}"
+            );
+        }
+        for code in [4408, 4429, 4500, 4503, 4504] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(Some(code)),
+                Some(RetryableClose::ServiceUnavailable),
+                "{code}"
+            );
+        }
+        // a new connection gets the same answer, so it goes out as the operation's result
+        for code in [4400, 4404, 4406, 4409] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(Some(code)),
+                None,
+                "{code}"
+            );
+        }
+        // about the router's own connection to the subgraph
+        for code in [
+            None,
+            Some(1000),
+            Some(1001),
+            Some(1002),
+            Some(1011),
+            Some(4004),
+            Some(4600),
+        ] {
+            assert_eq!(
+                RetryableClose::from_subgraph_close(code),
+                Some(RetryableClose::ServiceUnavailable),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_from_close_code_reads_4400_to_4599() {
+        for code in 4400..=4599 {
+            assert_eq!(
+                status_from_close_code(code),
+                Some(status(code - 4000)),
+                "{code}"
+            );
+        }
+        for code in [1001, 4000, 4399, 4600] {
+            assert_eq!(status_from_close_code(code), None, "{code}");
+        }
     }
 }

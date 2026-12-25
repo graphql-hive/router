@@ -5,7 +5,7 @@ use crate::config::traffic_shaping::{
 };
 use crate::config::HiveRouterConfig;
 use crate::executor::coprocessor::{CoprocessorError, CoprocessorRuntime};
-use crate::executor::execution::plan::FailedExecutionResult;
+use crate::executor::execution::plan::{FailedExecutionResult, SubscriptionEvent};
 use crate::executor::executors::common::InboundRequestFingerprint;
 use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
@@ -39,7 +39,7 @@ use crate::http_utils::laboratory::{
 };
 use crate::jwt::context::JwtTokenPayload;
 use crate::jwt::JwtAuthRuntime;
-use crate::pipeline::active_subscriptions::{ActiveSubscriptions, SubscriptionEvent};
+use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::cors::{CORSConfigError, Cors};
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::header::{ResponseMode, StreamContentType};
@@ -103,6 +103,9 @@ pub type SharedRouterResponseGuard =
 
 #[derive(Clone)]
 pub enum SharedRouterResponse {
+    /// A plugin or coprocessor answered before the plan ran. Only this response's status may
+    /// close a WebSocket client for a retry. Retrying an executed mutation would run it twice.
+    EarlyResponse(SharedRouterSingleResponse),
     Single(SharedRouterSingleResponse),
     Stream(SharedRouterStreamResponse),
     Parts(SharedRouterPartsResponse),
@@ -131,11 +134,9 @@ impl SharedRouterResponse {
 
     pub fn error_count(&self) -> usize {
         match self {
-            SharedRouterResponse::Single(resp) => resp.error_count,
-            SharedRouterResponse::Stream(resp) => resp.error_count,
-            SharedRouterResponse::Parts(resp) => {
-                resp.error_count.load(std::sync::atomic::Ordering::Relaxed)
-            }
+            Self::EarlyResponse(resp) | Self::Single(resp) => resp.error_count,
+            Self::Stream(resp) => resp.error_count,
+            Self::Parts(resp) => resp.error_count.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
     pub fn into_response(
@@ -147,7 +148,7 @@ impl SharedRouterResponse {
         match self {
             // dropping the guard here would be a leak for streams, but singles
             // are not long-lived clients so releasing the slot right away is correct
-            SharedRouterResponse::Single(single) => match response_mode {
+            Self::EarlyResponse(single) | Self::Single(single) => match response_mode {
                 // a client that only takes streams, like `@defer(if: false)` from a client
                 // that only accepts `multipart/mixed`, gets the response as the only part
                 ResponseMode::StreamOnly(stream_content_type) => Ok(parts_response(
@@ -159,13 +160,13 @@ impl SharedRouterResponse {
                 )),
                 _ => Ok(single.into()),
             },
-            SharedRouterResponse::Stream(stream) => {
+            Self::Stream(stream) => {
                 let stream_content_type = response_mode
                     .stream_content_type()
                     .ok_or(ClientPipelineError::SubscriptionsTransportNotSupported)?;
                 Ok(stream.into_response(stream_content_type, metrics, long_lived_client_guard))
             }
-            SharedRouterResponse::Parts(parts) => {
+            Self::Parts(parts) => {
                 let stream_content_type = response_mode
                     .stream_content_type()
                     .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
@@ -340,8 +341,12 @@ pub enum SharedRouterStreamBody {
         sender: broadcast::Sender<SubscriptionEvent>,
         receiver: Option<broadcast::Receiver<SubscriptionEvent>>,
     },
-    /// The leader and each client that joined during setup receive the plugin's answer once.
-    Resolved(bytes::Bytes),
+    /// The leader and clients that joined during setup share the plugin's answer. Each
+    /// transport decides whether to send the event or close based on the status.
+    Resolved {
+        body: bytes::Bytes,
+        status: Option<StatusCode>,
+    },
 }
 
 impl Clone for SharedRouterStreamBody {
@@ -351,7 +356,10 @@ impl Clone for SharedRouterStreamBody {
                 sender: sender.clone(),
                 receiver: None,
             },
-            Self::Resolved(body) => Self::Resolved(body.clone()),
+            Self::Resolved { body, status } => Self::Resolved {
+                body: body.clone(),
+                status: *status,
+            },
         }
     }
 }
@@ -364,7 +372,7 @@ impl SharedRouterStreamBody {
             Self::Live { sender, receiver } => {
                 SubscriptionReceiver::Live(receiver.unwrap_or_else(|| sender.subscribe()))
             }
-            Self::Resolved(body) => SubscriptionReceiver::Resolved(Some(body)),
+            Self::Resolved { body, .. } => SubscriptionReceiver::Resolved(Some(body)),
         }
     }
 }
@@ -417,9 +425,10 @@ impl SharedRouterStreamResponse {
                         yield data.to_vec();
                         metrics.subscriptions.record_client_sent(transport);
                     }
-                    Ok(SubscriptionEvent::Error(errors)) => {
+                    // the failure payload is the last event, and the stream ends after it
+                    Ok(SubscriptionEvent::Error(failure)) => {
                         client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                        yield FailedExecutionResult { errors }.serialize();
+                        yield FailedExecutionResult { errors: failure.errors }.serialize();
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

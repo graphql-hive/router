@@ -28,6 +28,8 @@ pub struct WsState<T> {
     ///
     /// Do not confuse it with acknowledged_tx.
     pub handshake_received: bool,
+    /// Either peer has initiated a close, so the server must not start new operations.
+    pub closing: bool,
     /// Sender to indicate that the handshake has been completed and that
     /// the timeout task should cancel.
     ///
@@ -48,6 +50,7 @@ impl<T> WsState<T> {
         Self {
             last_heartbeat: Instant::now(),
             handshake_received: false,
+            closing: false,
             acknowledged_tx: Some(acknowledged_tx),
             init_payload: None,
             subscriptions: HashMap::new(),
@@ -156,16 +159,14 @@ pub(crate) fn unresponsive_peer_close() -> ws::Message {
     ))
 }
 
-/// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided
-/// close code to close the connection on timeout. The caller passes in the timer so the
-/// `connection_init` hooks share its deadline.
+/// Returns the close frame for a missing handshake. The caller sends and records the close
+/// and passes in the timer so the `connection_init` hooks share its deadline.
 pub async fn handshake_timeout<T>(
-    state: Rc<RefCell<WsState<T>>>,
-    sink: WsSink,
+    state: &Rc<RefCell<WsState<T>>>,
     mut stop_rx: oneshot::Receiver<()>,
     timeout: tokio::time::Sleep,
     timeout_close_code: CloseCode,
-) {
+) -> Option<ws::Message> {
     tokio::select! {
         _ = timeout => {
             // handshake_received should always be here false, but double check
@@ -175,13 +176,14 @@ pub async fn handshake_timeout<T>(
 
                 // don't acknowledge a late `connection_init` while the connection is closing
                 state.borrow_mut().handshake_received = true;
-                let _ = sink.send(timeout_close_code.into()).await;
+                return Some(timeout_close_code.into());
             }
         }
         _ = &mut stop_rx => {
             // cancelled, handshake was completed
         }
     }
+    None
 }
 
 /// The frame was handled but not parsed to text. In this case the
@@ -191,8 +193,9 @@ pub enum FrameNotParsedToText {
     /// Not parsed to text and nothing to send back to the peer. This happens
     /// when receiving a pong or other non-text frames that don't require a response.
     None,
-    /// Connection was closed (Close frame received), nothing to send back to the peer.
-    Closed,
+    /// Connection was closed (Close frame received), nothing to send back to the peer. Holds the
+    /// peer's close code, when it sent one.
+    Closed(Option<u16>),
 }
 
 /// Parse WebSocket frame to text, returning messages to send back on non-parsed-text frames.
@@ -236,11 +239,13 @@ pub fn parse_frame_to_text<T>(
             },
         )))),
         ws::Frame::Close(reason) => {
-            if let Some(close_reason) = reason {
+            if let Some(close_reason) = &reason {
                 debug!(target: targets::WEBSOCKET_CLIENT, code = ?close_reason.code, description = ?close_reason.description, "WebSocket connection closed");
             }
 
-            Err(FrameNotParsedToText::Closed)
+            Err(FrameNotParsedToText::Closed(
+                reason.map(|reason| u16::from(reason.code)),
+            ))
         }
         _ => Err(FrameNotParsedToText::None),
     }

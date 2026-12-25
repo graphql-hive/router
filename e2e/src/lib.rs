@@ -131,6 +131,8 @@ mod websocket_connection_init;
 #[cfg(test)]
 mod websocket_pool;
 #[cfg(test)]
+mod websocket_retryable_close;
+#[cfg(test)]
 mod websocket_timers;
 
 pub use insta;

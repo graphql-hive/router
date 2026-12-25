@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use crate::executor::execution::plan::{SubscriptionEvent, SubscriptionFailure};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::telemetry::logging::targets;
-use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 use tracing::trace;
@@ -11,16 +11,6 @@ use ulid::Ulid;
 use crate::shared_state::SharedRouterResponseGuard;
 
 pub type SubscriptionId = String;
-
-#[derive(Clone, Debug)]
-pub enum SubscriptionEvent {
-    /// A normal subscription event from the upstream, already serialized.
-    /// Uses Bytes for zero-copy cloning across broadcast receivers.
-    Raw(Bytes),
-    /// An error pushed externally (e.g. supergraph reload, shutdown).
-    /// Consumers should yield this as the final event and then stop.
-    Error(Vec<GraphQLError>),
-}
 
 #[derive(Clone)]
 pub struct ActiveSubscriptions {
@@ -60,9 +50,13 @@ impl ActiveSubscriptions {
         (handle, receiver)
     }
 
-    /// Close all active subscriptions with an error and clear the registry.
+    /// Close all active subscriptions with an error and clear the registry. WebSocket clients
+    /// receive the error as the operation's result. This does not close their connections.
     pub fn close_all_with_error(&self, errors: Vec<GraphQLError>) {
-        let item = SubscriptionEvent::Error(errors);
+        let item = SubscriptionEvent::Error(SubscriptionFailure {
+            errors,
+            retryable_close: None,
+        });
         for entry in self.map.iter() {
             let _ = entry.send(item.clone());
         }

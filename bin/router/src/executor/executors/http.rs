@@ -1298,7 +1298,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
                             yield Ok(response);
                         }
                         Err(e) => {
-                            yield Err(SubgraphExecutorError::MultipartStreamError(e.to_string()));
+                            yield Err(SubgraphExecutorError::MultipartStreamError(Box::new(e)));
                             return;
                         }
                     }
@@ -1348,7 +1348,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
                             yield Ok(response);
                         }
                         Err(e) => {
-                            yield Err(SubgraphExecutorError::SseStreamError(e.to_string()));
+                            yield Err(SubgraphExecutorError::SseStreamError(Box::new(e)));
                             return;
                         }
                     }
