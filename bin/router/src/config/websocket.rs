@@ -61,9 +61,9 @@ pub struct WebSocketConfig {
     ///
     /// These status rules apply when a subgraph refuses a subscription (including the WebSocket
     /// upgrade) or a plugin or coprocessor ends an operation with that status at any stage
-    /// before the plan runs. Once a query or mutation has run, the router always sends its
-    /// result, even if a plugin changes the status or replaces the result. Subgraph failures
-    /// in queries and mutations stay in the GraphQL result.
+    /// before the plan runs. Once a query or mutation has run, a plugin changing the status
+    /// or replacing the result does not trigger a close. Subgraph failures in queries and
+    /// mutations stay in the GraphQL result.
     ///
     /// If the router's own HTTP call to the coprocessor fails, connection failures, timeouts,
     /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
@@ -77,8 +77,9 @@ pub struct WebSocketConfig {
     /// subgraph, are still sent as the result. The close reason names the error code or status.
     ///
     /// Closing ends every operation on the connection, queries and mutations included, and
-    /// clients resubscribe all of them. A mutation still running when the connection closes may
-    /// run again if the client retries it.
+    /// clients resubscribe all of them. The router ignores new operations received after it
+    /// sends the close. A mutation still running when the connection closes may run again if
+    /// the client retries it.
     ///
     /// `graphql-ws` resets its retry count on every acknowledged connection, so a failure that
     /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
