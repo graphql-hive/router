@@ -110,6 +110,10 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
 | `REQUEST_CIRCUIT_BREAKER_OPEN`           | The circuit breaker of the connector's source (or of the connector, when it has no source) is open. |
 | `GATEWAY_TIMEOUT`                        | The request timed out.                                                                              |
 | `CONNECTOR_SUBSCRIPTION_UNSUPPORTED`     | A subscription field is backed by a connector.                                                      |
+| `CONNECTOR_INVALID_OPERATION` | The connector fetch or its execution state is invalid. |
+| `CONNECTOR_REQUEST_CONTEXT_UNAVAILABLE` | The router could not read the request context. |
+| `SUBGRAPH_TIMEOUT_EXPRESSION_RESOLUTION_FAILURE` | The `request_timeout` expression failed. |
+| `SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE` | Demand control rejected the request. |
 
 ## Telemetry
 
