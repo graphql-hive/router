@@ -473,13 +473,12 @@ mod websocket_retryable_close_e2e_tests {
             path: supergraph.graphql
         websocket:
             enabled: true
-            close_on_retryable_error: true
         subscriptions:
             enabled: true
         "#;
 
     #[ntex::test]
-    async fn broken_http_subscription_body_closes_with_4503() {
+    async fn broken_http_subscription_body_closes_with_4503_by_default() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let config = format!(
             r#"{HTTP_CONFIG}
@@ -712,7 +711,7 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
-    async fn sends_the_retired_supergraph_as_an_error_by_default() {
+    async fn sends_the_retired_supergraph_as_an_error_when_retryable_close_is_off() {
         assert_eq!(
             subscribe_on_a_retired_supergraph(false).await,
             [text(
@@ -1026,10 +1025,10 @@ mod websocket_retryable_close_e2e_tests {
         );
     }
 
-    // with the option off, operation failures go out as the operation's result
+    // with the option off, only the failed operation ends, so the client can still use the connection
 
     #[ntex::test]
-    async fn sends_the_failure_as_the_result_by_default() {
+    async fn keeps_the_connection_open_after_a_refusal_when_retryable_close_is_off() {
         let subgraph = MockWebSocketSubgraph::builder()
             .init_reply(InitReply::Close(4403))
             .start()
@@ -1045,7 +1044,7 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
-    async fn sends_the_dropped_connection_as_the_result_by_default() {
+    async fn sends_the_dropped_connection_as_an_error_when_retryable_close_is_off() {
         let subgraph = MockWebSocketSubgraph::builder()
             .events(1, StreamEnd::Close(1011))
             .start()
@@ -1064,7 +1063,7 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
-    async fn sends_the_reload_as_an_error_by_default() {
+    async fn sends_the_reload_as_an_error_when_retryable_close_is_off() {
         assert_eq!(
             subscribe_through_a_reload(false).await,
             [text(
@@ -1074,7 +1073,7 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
-    async fn sends_the_plugin_result_by_default() {
+    async fn sends_the_plugin_result_when_retryable_close_is_off() {
         let frames = subscribe_with_plugin_status(401, false).await;
 
         assert_eq!(frames.len(), 2, "{frames:?}");

@@ -2,16 +2,18 @@
 hive-router: major
 ---
 
-# Close WebSocket clients with a retryable code when reconnecting can help
+# Close WebSocket Connections by Default When Reconnecting Can Help
 
 When a WebSocket subscription failed because a subgraph connection dropped, a subgraph refused the client's credentials, or a supergraph reload ended a subscription, the router sent an `error` message, or a `next` followed by `complete`. `graphql-ws` and most other clients take either sequence as final, so the subscription stayed down until the application subscribed again.
 
-With the new `close_on_retryable_error` option, the router closes the connection instead, with a code clients reconnect and resubscribe after. The option is off by default, so the router still sends these retryable failures as the operation's result.
+The router now closes the WebSocket connection by default with a code that tells clients to reconnect and resubscribe. A retryable failure of one operation disconnects every operation on that connection, including queries and mutations. The router ignores new operations after sending the close, but queries and mutations already running can finish. A client that retries a mutation may run it twice.
+
+Set `websocket.close_on_retryable_error` to `false` to receive retryable failures as the failed operation's result and keep the connection open for other operations:
 
 ```yaml
 websocket:
   enabled: true
-  close_on_retryable_error: true
+  close_on_retryable_error: false
 ```
 
 The router closes with `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no usable supergraph is loaded.
@@ -27,7 +29,5 @@ A coprocessor that ended an operation at `graphql.analysis` without a body used 
 A subgraph's close code from `4400` to `4599` is read as the HTTP status it stands for (`4403` is `403`). A subgraph going away (`1001`) gives `4503`.
 
 Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the error code after masking or the operation's status, and a debug log records each close.
-
-Closing disconnects every operation on the connection, queries and mutations included, and clients resubscribe all of them. The router ignores new operations received after it sends the close. Queries and mutations that are already running still finish, so a mutation may run twice if the client retries it.
 
 `graphql-ws` resets its retry count every time the router acknowledges a new connection. A failure that keeps happening after the connection is acknowledged, like a subgraph that stays down or a `429` that keeps being returned, therefore makes clients reconnect every few seconds for as long as it lasts, without the backoff growing and without ever giving up.

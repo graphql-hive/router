@@ -752,7 +752,8 @@ mod websocket {
     }
 
     #[ntex::test]
-    /// A graphql.request break ends a WebSocket operation with the coprocessor's body.
+    /// With retryable closes disabled, a `graphql.request` break ends the WebSocket
+    /// operation with the coprocessor's body.
     async fn break_ends_websocket_operation_with_coprocessor_body() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let mut coprocessor = TestCoprocessor::new().await;
@@ -789,6 +790,7 @@ mod websocket {
                   path: supergraph.graphql
                 websocket:
                   enabled: true
+                  close_on_retryable_error: false
                 coprocessor:
                   url: http://{host}/coprocessor
                   protocol: http1
@@ -829,8 +831,8 @@ mod websocket {
     }
 
     #[ntex::test]
-    /// A graphql.request break without a body ends the WebSocket operation with an error
-    /// carrying the status, and keeps the connection open for the next operation.
+    /// With retryable closes disabled, a `graphql.request` break without a body ends the
+    /// operation with an error carrying the status and leaves the connection open.
     async fn bodyless_break_ends_websocket_operation_and_keeps_connection() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let mut coprocessor = TestCoprocessor::new().await;
@@ -853,6 +855,7 @@ mod websocket {
                   path: supergraph.graphql
                 websocket:
                   enabled: true
+                  close_on_retryable_error: false
                 coprocessor:
                   url: http://{host}/coprocessor
                   protocol: http1

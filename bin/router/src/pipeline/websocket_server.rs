@@ -868,8 +868,8 @@ fn retryable_close_frame(
 /// Sends a response that a plugin or coprocessor ended the operation with as the
 /// operation's only result.
 ///
-/// A status that reconnecting can fix closes the connection instead when
-/// `close_on_retryable_error` is set, like an error from a subgraph would.
+/// A retryable status closes the connection instead, just like a retryable subgraph
+/// failure, unless `close_on_retryable_error` is disabled.
 async fn forward_early_response(
     sink: &ws::WsSink,
     id: &str,
@@ -998,8 +998,8 @@ fn parse_headers_from_extensions(extensions: Option<&HashMap<String, Value>>) ->
 
 // NOTE: no `From` trait because it can into ws message and ws closecode but both are ws::Message
 impl PipelineError {
-    /// The operation's `error` message, or the close for a client that should reconnect
-    /// when `close_on_retryable_error` is set.
+    /// Returns the operation's `error` message or, for retryable failures, a close frame
+    /// unless `close_on_retryable_error` is disabled.
     fn into_server_message(
         self,
         id: &str,

@@ -32,4 +32,6 @@ By default the router closes a silent connection with `1002`, which clients like
 
 `connection_ack_timeout` is how long the router waits for a subgraph to answer its `connection_init`, for all subgraphs or per subgraph. The router starts the subgraph heartbeat only after `connection_ack`, so the 10s silence timeout does not cut a longer handshake short.
 
-If the subgraph misses the deadline, the router sends `4504` to the subgraph and the operation fails with `SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE`. For a subscription over WebSocket with `websocket.close_on_retryable_error` enabled, the router closes the client connection with `4503`. The next operation opens a new subgraph connection.
+If the subgraph misses the deadline, the router sends `4504` to the subgraph. The next operation opens a new subgraph connection.
+
+For a WebSocket subscription, the router used to send `SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE` to the client. It now closes the client connection with `4503` by default, so one subscription's timeout disconnects every operation on that connection. Set `websocket.close_on_retryable_error` to `false` to receive the operation error and keep the connection open.
