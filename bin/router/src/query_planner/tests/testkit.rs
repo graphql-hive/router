@@ -114,7 +114,7 @@ pub fn plan_with_defer(
         .map_or(document.executable_operation(), |d| &d.operation);
     let plan = planner.plan_from_normalized_operation(
         operation,
-        override_context,
+        &override_context,
         &CancellationToken::new(),
     )?;
     // the router schedules the fetches with the parts they're for, see `with_defer_parts`

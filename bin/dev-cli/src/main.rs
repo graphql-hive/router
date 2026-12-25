@@ -197,7 +197,7 @@ fn process_plan(supergraph_path: &str, operation_path: &str) -> QueryPlan {
     planner
         .plan_from_normalized_operation(
             &operation,
-            PlannerOverrideContext::default(),
+            &PlannerOverrideContext::default(),
             &CancellationToken::new(),
         )
         .expect("failed to build query plan")

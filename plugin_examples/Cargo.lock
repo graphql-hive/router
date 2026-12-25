@@ -1995,6 +1995,8 @@ name = "e2e"
 version = "0.0.1"
 dependencies = [
  "arc-swap",
+ "async-graphql",
+ "async-graphql-axum",
  "async-trait",
  "axum",
  "axum-server",
@@ -2894,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "hive-console-sdk"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2931,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "hive-router"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2971,7 +2973,6 @@ dependencies = [
  "hyper-util",
  "hyperlocal",
  "indexmap 2.14.0",
- "insta",
  "ipnet",
  "itoa",
  "jsonwebtoken",
@@ -8167,6 +8168,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "subscription-event-limit-plugin-example"
+version = "0.0.1"
+dependencies = [
+ "e2e",
+ "futures",
+ "hive-router",
+ "serde",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9216,9 +9227,6 @@ dependencies = [
  "rand 0.9.4",
  "regex",
  "relative-path",
- "reqwest 0.12.28",
- "reqwest-middleware",
- "reqwest-retry",
  "roxmltree",
  "rust_decimal",
  "rustyline",

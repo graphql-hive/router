@@ -4,6 +4,7 @@ use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
 use hive_router::executor::executors::websocket_client;
 use ntex::{
+    codec::Encoder,
     io::{Io, Sealed},
     util::Either,
     ws,
@@ -51,8 +52,20 @@ impl RawWebSocketClient {
             .expect("failed to send a frame");
     }
 
+    /// Writes several frames together without flushing between them.
+    pub async fn send_batch(&mut self, messages: impl IntoIterator<Item = ws::Message>) {
+        self.io
+            .with_write_src(|buf| {
+                for message in messages {
+                    self.codec.encode(message, buf).unwrap();
+                }
+            })
+            .unwrap();
+        self.io.flush(true).await.unwrap();
+    }
+
     /// Sends `connection_init`, optionally with a JSON object as its payload, without waiting
-    /// for the router's answer.
+    /// for the router's answer. This lets tests send other frames while a hook is pending.
     pub async fn send_init(&mut self, payload: Option<&str>) {
         let text = match payload {
             Some(payload) => format!(r#"{{"type":"connection_init","payload":{payload}}}"#).into(),

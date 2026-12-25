@@ -3,8 +3,8 @@ pub(crate) mod error;
 pub(crate) mod node;
 mod provided;
 
-pub use self::edge::PlannerOverrideContext;
 pub use self::edge::PERCENTAGE_SCALE_FACTOR;
+pub use self::edge::{OverrideLabel, PlannerOverrideContext};
 
 mod tests;
 

@@ -109,6 +109,8 @@ mod subgraph_compression;
 #[cfg(test)]
 mod subscription_dedupe_teardown;
 #[cfg(test)]
+mod subscription_plugin_hooks;
+#[cfg(test)]
 mod subscriptions;
 #[cfg(test)]
 mod supergraph;
