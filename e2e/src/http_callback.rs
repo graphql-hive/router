@@ -177,7 +177,7 @@ mod http_callback_e2e_tests {
                 r#"
                 supergraph:
                     source: file
-                    path: supergraph.graphql
+                    path: supergraph-authz.graphql
                 websocket:
                     enabled: true
                     close_on_retryable_error: true
@@ -213,10 +213,12 @@ mod http_callback_e2e_tests {
             assert_eq!(client.next_text().await, r#"{"type":"error","id":"1","payload":[{"message":"failed","extensions":{"code":"SUBGRAPH_GONE"}}]}"#);
 
             // the second subscription gets no callbacks, not even a heartbeat
-            client.subscribe("2", REVIEW_ADDED_QUERY).await;
+            // the authorization error for body precedes the heartbeat failure
+            client.subscribe("2", "subscription { reviewAdded { id body } }").await;
             let close = client.until_close().await;
             assert!(close.texts.is_empty(), "{close:?}");
             assert_eq!(close.code, Some(4503));
+            assert_eq!(close.reason.as_deref(), Some("Service unavailable: SUBGRAPH_GONE"));
         }).await.expect("callback subscriptions did not end in time");
     }
 

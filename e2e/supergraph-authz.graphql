@@ -4,6 +4,7 @@ schema
   @link(url: "https://specs.apollo.dev/requiresScopes/v0.1", for: SECURITY)
   @link(url: "https://specs.apollo.dev/authenticated/v0.1", for: SECURITY) {
   query: Query
+  subscription: Subscription
 }
 
 directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
@@ -111,6 +112,10 @@ type Query
   user(id: ID!): User @join__field(graph: ACCOUNTS)
   users: [User] @join__field(graph: ACCOUNTS)
   topProducts(first: Int = 5): [Product] @join__field(graph: PRODUCTS)
+}
+
+type Subscription @join__type(graph: REVIEWS) {
+  reviewAdded: Review @join__field(graph: REVIEWS)
 }
 
 type Review @join__type(graph: REVIEWS, key: "id") {
