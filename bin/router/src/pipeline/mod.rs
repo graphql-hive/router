@@ -472,10 +472,13 @@ pub async fn execute_planned_request<'exec>(
                 &response_header_sink,
             );
             let mut body_stream = match result.body {
-                PlanSubscriptionBody::Resolved(body) => {
+                PlanSubscriptionBody::Resolved { body, status } => {
                     // a broadcast would miss clients that join after the only event went out
                     return Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
-                        body: SharedRouterStreamBody::Resolved(body.into()),
+                        body: SharedRouterStreamBody::Resolved {
+                            body: body.into(),
+                            status,
+                        },
                         headers,
                         error_count: result.error_count,
                     }));

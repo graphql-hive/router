@@ -341,8 +341,12 @@ pub enum SharedRouterStreamBody {
         sender: broadcast::Sender<SubscriptionEvent>,
         receiver: Option<broadcast::Receiver<SubscriptionEvent>>,
     },
-    /// The leader and each client that joined during setup receive the plugin's answer once.
-    Resolved(bytes::Bytes),
+    /// The leader and clients that joined during setup share the plugin's answer. Each
+    /// transport decides whether to send the event or close based on the status.
+    Resolved {
+        body: bytes::Bytes,
+        status: Option<StatusCode>,
+    },
 }
 
 impl Clone for SharedRouterStreamBody {
@@ -352,7 +356,10 @@ impl Clone for SharedRouterStreamBody {
                 sender: sender.clone(),
                 receiver: None,
             },
-            Self::Resolved(body) => Self::Resolved(body.clone()),
+            Self::Resolved { body, status } => Self::Resolved {
+                body: body.clone(),
+                status: *status,
+            },
         }
     }
 }
@@ -365,7 +372,7 @@ impl SharedRouterStreamBody {
             Self::Live { sender, receiver } => {
                 SubscriptionReceiver::Live(receiver.unwrap_or_else(|| sender.subscribe()))
             }
-            Self::Resolved(body) => SubscriptionReceiver::Resolved(Some(body)),
+            Self::Resolved { body, .. } => SubscriptionReceiver::Resolved(Some(body)),
         }
     }
 }

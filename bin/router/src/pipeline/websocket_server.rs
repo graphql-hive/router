@@ -46,7 +46,7 @@ use crate::pipeline::operation::{
     execute_operation, OperationOutcome, OperationRequest, Transport,
 };
 use crate::schema_state::SchemaState;
-use crate::shared_state::{RouterSharedState, SharedRouterResponse};
+use crate::shared_state::{RouterSharedState, SharedRouterResponse, SharedRouterStreamBody};
 use crate::telemetry::logging::request_id::WithRequestIdentifiers;
 use crate::telemetry::logging::summary::{self, WithRequestSummary};
 use crate::telemetry::logging::targets;
@@ -739,10 +739,16 @@ async fn handle_text_frame(
                           None
                       }
                       SharedRouterResponse::Stream(response) => {
-                          let mut receiver = response.body.into_receiver();
-
-                          let client_op_guard = shared_state.telemetry_context.metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
                           let metrics = shared_state.telemetry_context.metrics.clone();
+                          let mut client_op_guard = metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
+                          // a deduplicated http client still gets the event even when this websocket closes
+                          if let SharedRouterStreamBody::Resolved { status: Some(status), .. } = &response.body {
+                              if let Some(close) = retryable_close_frame(close_on_retryable_error, RetryableClose::from_status(*status), &id, Some(status.as_str())) {
+                                  client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                                  return Some(close);
+                              }
+                          }
+                          let mut receiver = response.body.into_receiver();
 
                           trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
 
@@ -751,7 +757,6 @@ async fn handle_text_frame(
                           // shutdown from cancelling the stream on disconnect
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
-                              let mut client_op_guard = client_op_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id

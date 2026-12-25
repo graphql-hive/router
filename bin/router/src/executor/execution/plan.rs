@@ -197,8 +197,12 @@ impl DeferExecution {
 pub enum PlanSubscriptionBody {
     /// Events from a running subgraph subscription.
     Live(BoxStream<'static, SubscriptionEvent>),
-    /// A plugin answered during setup. Every client gets this single event and then completion.
-    Resolved(Vec<u8>),
+    /// A plugin answered during setup. Clients receive one event and then completion unless
+    /// the status calls for a retryable WebSocket close.
+    Resolved {
+        body: Vec<u8>,
+        status: Option<StatusCode>,
+    },
 }
 
 pub struct PlanSubscriptionOutput {
@@ -483,7 +487,10 @@ pub async fn execute_query_plan<'exec>(
                 // the plugin answered a subgraph fetch, so this is still a subscription event
                 let (result, _) = execute_query_plan_with_data(response.data, opts).await?;
                 return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
-                    body: PlanSubscriptionBody::Resolved(result.body),
+                    body: PlanSubscriptionBody::Resolved {
+                        body: result.body,
+                        status: response.status,
+                    },
                     error_count: result.error_count,
                 }));
             }

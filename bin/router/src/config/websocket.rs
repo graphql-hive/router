@@ -50,11 +50,18 @@ pub struct WebSocketConfig {
     /// on that connection, including queries and mutations.
     ///
     /// Set this to `false` to receive the failure as the operation's result and keep the
-    /// connection open for other operations. This is useful when the application handles
-    /// retries itself or when retrying a mutation could run it twice.
+    /// connection open for other operations. Consider this when:
     ///
-    /// `graphql-ws` and most other clients treat an `error` message or a `next` followed by
-    /// `complete` as final. They reconnect and resubscribe after these close codes:
+    /// - The client does not reconnect automatically. Apollo iOS and Apollo Kotlin do not
+    ///   reconnect by default. Enable reconnection in the client or set this to `false` so
+    ///   one retryable failure does not end every operation on the app's connection.
+    /// - The client shares the connection with mutations. `graphql-ws` resends running
+    ///   mutations after reconnecting, which can run them twice.
+    /// - A subscription is always refused with a retryable status or its subgraph stays
+    ///   down. Each retry can interrupt the other operations on the connection.
+    ///
+    /// `graphql-ws` treats an `error` message or a `next` followed by `complete` as final.
+    /// It reconnects and resubscribes after these close codes:
     ///
     /// - `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat
     ///   times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no
@@ -69,9 +76,10 @@ pub struct WebSocketConfig {
     /// or replacing the result does not trigger a close. Subgraph failures in queries and
     /// mutations stay in the GraphQL result.
     ///
-    /// A response from `on_subgraph_execute` answers a subgraph fetch, not the operation.
-    /// Its status does not trigger a close. If the hook replaces the subscription executor,
-    /// the same retry rules apply to failures from that executor.
+    /// The same rules apply when `on_subgraph_execute` answers subscription setup, even if
+    /// the answer includes data, or when the hook replaces the subscription executor and
+    /// that executor fails. A plugin's answer to a query, mutation or entity fetch does not
+    /// trigger a close.
     ///
     /// If the router's own HTTP call to the coprocessor fails, connection failures, timeouts,
     /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
@@ -88,7 +96,7 @@ pub struct WebSocketConfig {
     ///
     /// `graphql-ws` resets its retry count on every acknowledged connection, so a failure that
     /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
-    /// returned, makes clients reconnect every few seconds for as long as it lasts.
+    /// returned, makes `graphql-ws` reconnect every few seconds for as long as it lasts.
     #[serde(default = "default_close_on_retryable_error")]
     pub close_on_retryable_error: bool,
 
