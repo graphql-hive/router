@@ -116,6 +116,263 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.7.0 (2026-12-25)
+
+### Breaking Changes
+
+#### `on_subgraph_execute` runs when the router sets up a subscription
+
+`on_subgraph_execute` used to run only for query and mutation fetches, so a plugin couldn't add a header to a subscription request, refuse a subscription, or serve its events from somewhere else. Now it also runs once when the router subscribes to the subgraph a subscription starts with, never for each event. It sees the same request state as a query does, over WebSocket, SSE and multipart alike.
+
+The new `is_subscription` field on the payload is `true` for this call, when the router is about to call the executor's `subscribe`, and `false` when it calls `execute` for a query, mutation or entity fetch.
+
+A plugin can change the request, like its headers. It can replace `executor`, and the router then calls that executor's `subscribe` and resolves the rest of the plan for each of its events:
+
+```rust
+async fn on_subgraph_execute<'exec>(
+    &'exec self,
+    mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+) -> OnSubgraphExecuteStartHookResult<'exec> {
+    if payload.is_subscription {
+        payload.executor = self.subscription_executor.clone();
+    }
+    payload.proceed()
+}
+```
+
+Or it can answer with `end_with_response`, `end_with_graphql_error` or `end_with_graphql_errors`. The router resolves the answer with the rest of the plan without contacting the subscription's subgraph. It sends the answer as the subscription's only event and completes.
+
+For WebSocket clients, a final status of `401` or `403` closes the connection with `4403` instead, and `408`, `429` or `5xx` closes it with `4503`, even if the answer includes data. This is on by default and disconnects every operation on the connection. Set `websocket.close_on_retryable_error` to `false` to receive the event instead.
+
+The router masks the answer's errors like subgraph errors. They count towards each client's usage report and request summary. The router also records them in `hive.router.graphql.errors_total`, once per execution. End callbacks run over such an answer; when the subscription goes on to the executor they don't run, since a callback takes one response and a subscription has many.
+
+Over a client WebSocket, every operation on the connection shares the request context and plugin context. Don't infer the operation from either context. Use `payload.is_subscription` for this particular executor call. If you partition requests or authorize clients based on context, use one identity per client WebSocket.
+
+What the hook doesn't cover:
+
+- The fetches to other subgraphs that resolve each event, or a plugin's answer, don't run `on_subgraph_execute`. A plugin that authenticates subgraph requests authenticates the subscription, not those fetches.
+- `on_subgraph_http_request` still doesn't run when the router subscribes.
+- When the router can't resolve the subgraph's endpoint or build its subscription executor, the subscription fails before the hook runs, so a plugin can't stand in for that executor.
+
+With `reuse_connections` on (the default), operations with matching WebSocket targets and connection fingerprints can share a connection. The router computes the fingerprint before the hook, using the headers selected by `traffic_shaping.router.dedupe.headers`. For client WebSockets, `websocket.headers` determines where those headers come from. Only the operation opening a connection sends its headers in `connection_init`. The pool lookup happens after the hook, so a plugin that sets per-identity headers can keep identities on separate connections by setting `execution_request.connection_fingerprint` to `ConnectionFingerprint::from_hash` of the current fingerprint and the identity. Otherwise, turn reuse off for that subgraph:
+
+```yaml
+traffic_shaping:
+  subgraphs:
+    reviews:
+      websocket:
+        reuse_connections: false
+```
+
+With inbound deduplication on (`traffic_shaping.router.dedupe.enabled: true`), identical subscriptions share one leader. Only the leader runs the hook, so clients share the headers and executor it chooses. If the hook answers instead, the leader and every client that joined during setup share that answer. A WebSocket client can receive a close while an SSE client receives the event. Later requests run the hook again. Partition deduplication per identity with `add_inbound_dedupe_partition` in `on_http_request`, `on_graphql_params` or `on_graphql_validation` when that matters.
+
+#### The circuit breaker now checks `error_status_codes` for subscription and WebSocket refusals
+
+This is a bug fix that changes default behaviour.
+
+For queries and mutations, the subgraph circuit breaker checks the status of a valid GraphQL response against `error_status_codes`. Refused subscriptions used to count as failures regardless of status, so a few clients with bad credentials could open the breaker for everyone.
+
+Now the breaker also checks the status when a subgraph refuses a subscription or a query or mutation over WebSocket. It uses the HTTP status (including a refused upgrade) or subtracts `4000` from a `graphql-transport-ws` close code in `4400` to `4599`, so `4403` is `403` and `4503` is `503`. A setup failure without a status, like an unreachable subgraph, still counts as a failure, but a timeout waiting for a local request slot doesn't, because the request never reached the subgraph.
+
+The same rules apply to an executor a plugin sets in `on_subgraph_execute`. A plugin that answers the request itself bypasses the breaker.
+
+The breaker only sees whether a subscription starts. A connection that drops after the subscription started never counts. Without connection reuse (`reuse_connections: false` under `traffic_shaping.all.websocket` or a subgraph), a WebSocket subscription connects after it is handed to the client, so its setup failures don't count either.
+
+An unlisted status counts as a success. Many refusals can lower the failure rate enough to keep the breaker closed while other requests fail.
+
+### What changes by default
+
+The default list (`500`, `502`, `503`, `504`) no longer counts refusals such as `401`, `403`, `429` or `4403` as failures. To count credential refusals again, include their HTTP statuses:
+
+```yaml
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      error_status_codes: [401, 403, 500, 502, 503, 504]
+```
+
+#### Close WebSocket Connections by Default When Reconnecting Can Help
+
+When a WebSocket subscription failed because a subgraph connection dropped, a subgraph refused the client's credentials, or a supergraph reload ended a subscription, the router sent an `error` message, or a `next` followed by `complete`. `graphql-ws` treats either sequence as final, so the subscription stayed down until the application subscribed again.
+
+The router now closes the WebSocket connection by default with a code that makes `graphql-ws` reconnect and resubscribe. A retryable failure of one operation disconnects every operation on that connection, including queries and mutations.
+
+Set `websocket.close_on_retryable_error` to `false` to receive the failure as the operation's result and keep the connection open. Consider this when:
+
+- Your client does not reconnect automatically. Apollo iOS and Apollo Kotlin do not reconnect by default. Enable reconnection in the client or set this option to `false` so one retryable failure does not end every operation on the app's connection.
+- You send mutations over the same connection. The router ignores new operations after sending the close, but queries and mutations already running can finish. `graphql-ws` resends running mutations after reconnecting, which can run them twice.
+- A subscription is always refused with a retryable status or its subgraph stays down. Each retry can interrupt the other operations on the connection.
+
+```yaml
+websocket:
+  enabled: true
+  close_on_retryable_error: false
+```
+
+The router closes with `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no usable supergraph is loaded.
+
+When a subgraph refuses a subscription (including the WebSocket upgrade) or a plugin or coprocessor ends an operation with a status at any stage before the plan runs, the router closes with `4503` for `408`, `429` or a `5xx` status. It closes with `4403` for `401` or `403` so the client can reconnect with new credentials (`graphql-ws` retries `4403` but gives up after `4401`). Once a query or mutation has run, a plugin changing the status or replacing the result does not trigger a retryable close. A non-JSON result closes the connection with `4500`. Subgraph failures in queries and mutations stay in the GraphQL result.
+
+This option applies after `connection_ack`. It does not affect a plugin's decision to refuse the connection in `on_websocket_connection_init`. The hook's `on_end` callback reports the retryable close code and reason, including when a running subscription fails.
+
+When a plugin answers subscription setup in `on_subgraph_execute`, its status follows the same rules as a subgraph refusal, even if the answer includes data. SSE and multipart clients still receive the answer as the only event, followed by completion. A plugin's answer to a query, mutation or entity fetch does not trigger a close. When the hook replaces the executor of a subscription, failures from that executor follow the same rules as a subgraph's.
+
+If the router's own HTTP call to the coprocessor fails, connection failures, timeouts, body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
+
+A coprocessor that ended an operation at `graphql.analysis` without a body used to close the connection with `4500`. Now, unless the status triggers a retryable close, the router sends the status in the operation's `error` message and keeps the connection open. This also fixes bodyless responses with the option off.
+
+A subgraph's close code from `4400` to `4599` is read as the HTTP status it stands for (`4403` is `403`). A subgraph going away (`1001`) gives `4503`.
+
+Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the error code after masking or the operation's status, and a debug log records each close.
+
+A persistent failure after acknowledgement, like a subgraph that stays down or a `429` that keeps being returned, makes `graphql-ws` reconnect every few seconds for as long as it lasts. Each acknowledgement resets the retry count, so the delay never grows.
+
+#### WebSocket `complete` cancels operations at any stage
+
+The router used to ignore a client's `complete` until a subscription or deferred response started streaming. Now, as soon as the router processes `complete` over `graphql-transport-ws`, it cancels the operation, even during hooks, coprocessor calls, preparation, planning or execution. It sends no further results for that operation. Other clients sharing the work through deduplication still get their results.
+
+**A mutation can stop partway through.** Subgraphs may finish work they already received, and changes they made aren't rolled back. Disconnecting without sending `complete` still doesn't cancel running queries or mutations.
+
+The router drops pending plugin hook futures, so code after an `await` and `on_end` callbacks may not run.
+
+Reusing a running operation's id closes the connection with `4409`, even during setup. You can reuse the id as soon as you send or receive `complete`.
+
+#### Plugins can accept or close WebSocket connections at `connection_init`
+
+A new `on_websocket_connection_init` hook runs once per WebSocket connection, when the client sends `connection_init` and before the router sends `connection_ack`. A plugin can read the client's `connection_init` payload, set a `connection_ack` payload, set state for every operation on the connection, close the connection instead of acknowledging it, and register an `on_end` callback that runs once the connection is closed.
+
+The client's payload is read-only. Its fields become operation headers according to `websocket.headers`. To send a different header to subgraphs, store the user in the plugin context and read it in `on_subgraph_execute`:
+
+```rust
+async fn on_websocket_connection_init<'exec>(
+    &'exec self,
+    payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+) -> OnWebSocketConnectionInitStartHookResult<'exec> {
+    let token = payload
+        .connection_init_payload
+        .and_then(|init| init.fields.get("token"))
+        .and_then(|token| token.as_str());
+    let Some(user) = self.user_for(token) else {
+        return payload.end_with_graphql_error(
+            GraphQLError::from_message_and_code("Forbidden", "FORBIDDEN"),
+            StatusCode::FORBIDDEN, // closes with 4403 "Forbidden", without an acknowledgement
+        );
+    };
+    let written = payload.request_context.write().map(|mut write| {
+        write.authentication().set_authenticated(user.scopes.iter().cloned());
+    });
+    if written.is_err() {
+        return payload.end_with_response(CloseCode::InternalServerError(None));
+    }
+    payload.context.insert(user);
+    payload.on_end(|end| {
+        tracing::info!(acknowledged = end.acknowledged, code = ?end.close.as_ref().map(CloseFrame::code));
+        end.proceed()
+    })
+}
+
+async fn on_subgraph_execute<'exec>(
+    &'exec self,
+    mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+) -> OnSubgraphExecuteStartHookResult<'exec> {
+    if let Some(user) = payload.context.get_ref::<User>() {
+        payload.execution_request.headers.insert("x-user-id", user.id.into());
+    }
+    payload.proceed()
+}
+```
+
+The router reuses WebSocket connections to subgraphs by default, and only the operation that opens one sends its headers. If a subgraph uses WebSockets, also add the user to `execution_request.connection_fingerprint`, as the `websocket_connection_init` plugin example does, or turn `reuse_connections` off for it.
+
+Closing before the acknowledgement lets clients back off between rejected connection attempts. By default, `graphql-ws` retries `4403`, `4408`, `4504` and `1013` with randomized exponential backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving `connection_ack` resets its retry count.
+
+A plugin can close the connection with a `CloseCode`. `end_with_graphql_error` maps HTTP status `401` to `4401` "Unauthorized", `403` to `4403`, any other `4xx` or `5xx` to `4000` plus the status, and anything else to `4500`. Except for `401`, the reason is the error message. For other codes, use `CloseCode::Custom(CloseFrame)`. `CloseFrame::new(code, reason)` rejects codes a server cannot send. If a plugin reuses a client-only close code from a received frame in `CloseCode::Custom`, the router sends `4500` instead.
+
+Every operation on the connection sees the authentication state the hook set for `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still applies to each operation.
+
+Inbound deduplication compares the operation and selected headers, not plugin authentication, so clients with different scopes can share a response. If your plugin sets authentication, call `add_inbound_dedupe_partition` in `on_graphql_params` with a hash of what makes responses differ, such as the user's ID or scopes.
+
+The hook can read plugin context entries from `on_http_request` for the upgrade request. Operations can use `get_ref` to read entries inserted by either hook. Treat these entries as read-only connection state. When a plugin sets `connection_ack_payload`, the acknowledgement carries it as its `payload`.
+
+The hooks have until `websocket.connection_init_timeout`, counted from when the connection opened, to finish. When they don't, the router drops their future and closes the connection with `4504` "Connection acknowledgement timeout", which `graphql-ws` retries. If the connection starts closing while a hook runs, even with a close frame without a code, the router cancels the pending hook, skips the remaining hooks and sends no acknowledgement. A client disconnect also cancels the hooks, so a slow hook doesn't hold the connection's `max_long_lived_clients` slot after the client is gone. The `on_end` callbacks of plugins that already returned run in reverse plugin order and report whether the router acknowledged the connection. `close` is the first close frame with a code the router recorded, sent or received. This includes `1001` on shutdown and `1002` when `websocket.heartbeat.on_timeout` is `close`. Heartbeat termination and disconnects without a recorded close report `None`.
+
+The router ignores all messages on a connection whose subprotocol it refused, so a client can't bypass the hooks by ignoring the `4406` close. A `connection_init` that arrives after the timeout close is never acknowledged either. Without a plugin that sets an acknowledgement payload, the router sends `{"type":"connection_ack"}` when it accepts a connection.
+
+#### Report WebSocket Subscription Failures With an `error` Message or a Retryable Close
+
+When a subscription failed after it started, the router sent the failure to WebSocket clients as a `next` message carrying the errors, followed by `complete`. That happened when the subgraph connection dropped, when executing the plan for an event failed, and when the subgraph ended the subscription with a WebSocket `error` message or an HTTP callback `complete` with errors. Clients took it as an event and a normal end, and couldn't tell a failed subscription from a finished one without checking the error codes.
+
+When reconnecting can help, as with a dropped subgraph connection, the router now closes the WebSocket by default so clients can reconnect and resubscribe. A retryable failure of one operation disconnects every operation on that connection. Set `websocket.close_on_retryable_error` to `false` to keep the connection open and receive the failure as the operation's `error` message instead.
+
+For other failures, the router now sends the operation's `error` message, as the [GraphQL over WebSocket protocol](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md#error) describes for errors during execution. `graphql-ws` and most other clients pass it to the subscription's error handler. The router preserves error masking and all the errors from a subgraph's `error` message or HTTP callback `complete`. These subgraph errors only end the operation because reconnecting would send the same request.
+
+For example, with `websocket.close_on_retryable_error: false`, a dropped subgraph connection produces this message:
+
+```json
+{"type":"error","id":"1","payload":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}
+```
+
+The router used to send `error` followed by `complete` when a supergraph reload ended a subscription. It now closes the connection with `4503` by default. With retryable closes disabled, it sends only `error`, which ends the operation under the protocol.
+
+GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. For SSE and multipart clients, a subgraph's WebSocket `error`, an HTTP callback `complete` with errors and a callback heartbeat timeout now arrive as `{"errors":[...]}` instead of `{"data":null,"errors":[...]}`. Other payloads keep their previous format.
+
+A full subscription buffer no longer drops the error that ends a subscription, including when an HTTP callback completes with errors.
+
+When a subscription fails after it started, including when a callback completes with errors or its heartbeat times out, the router now records the client subscription as ended with reason `error` on every transport, and no longer counts the failure as a message sent to the client. Before, it recorded such a failure as `completed` and counted it as a sent message.
+
+### Features
+
+#### Configurable WebSocket timers
+
+The router supports configurable WebSocket timers. These are the defaults, with an example override for the `reviews` subgraph:
+
+```yaml
+websocket:
+  enabled: true
+  connection_init_timeout: 10s
+  heartbeat:
+    interval: 5s
+    timeout: 10s
+    on_timeout: close
+traffic_shaping:
+  all:
+    websocket:
+      connection_ack_timeout: 10s
+  subgraphs:
+    reviews:
+      websocket:
+        connection_ack_timeout: 30s
+```
+
+`connection_init_timeout` starts when the connection opens. It covers both the wait for the client's `connection_init` (close code `4408`) and the router's `on_websocket_connection_init` hooks (`4504`).
+
+`heartbeat.interval` sets how often the router pings each client, starting when the connection opens. At each interval, the router disconnects clients that have sent neither a WebSocket ping nor a pong for longer than `heartbeat.timeout`. The timeout must be longer than the interval. `heartbeat: null` disables both the pings and the silence check, but not the `connection_init` timeout.
+
+By default the router closes a silent connection with `1002`, which clients like `graphql-ws` treat as fatal. Set `on_timeout: terminate` to drop the connection without a close frame instead. Those clients can then retry after an abnormal closure.
+
+`connection_ack_timeout` is how long the router waits for a subgraph to answer its `connection_init`, for all subgraphs or per subgraph. The router starts the subgraph heartbeat only after `connection_ack`, so the 10s silence timeout does not cut a longer handshake short.
+
+If the subgraph misses the deadline, the router sends `4504` to the subgraph. The next operation opens a new subgraph connection.
+
+For a WebSocket subscription, the router used to send `SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE` to the client. It now closes the client connection with `4503` by default, so one subscription's timeout disconnects every operation on that connection. Set `websocket.close_on_retryable_error` to `false` to receive the operation error and keep the connection open.
+
+### Fixes
+
+#### Report the input type of an empty input object in usage reports
+
+An empty input object, passed as a literal (`filter: {}`) or, with `process_variables`, as a variable value, reported no input type. Hive Console could then show "No usage" for a schema change that breaks these operations, such as the input type becoming an enum or a required input field being added. Usage reports now include the input type, matching `@graphql-hive/core`. An operation whose only use of a type is an empty object gets a new hash in Hive Console Insights.
+
+#### WebSocket clients get `1001` when the router shuts down
+
+During graceful shutdown, the router sends `1001` (going away) to open WebSocket connections, even before `connection_init` or with `websocket.heartbeat` turned off. It sends the close frame without waiting for in-flight operations and allows up to 5s for the client's reply. In-flight handlers can still delay worker shutdown, which is bounded by `http.shutdown_timeout`. A forced shutdown or an expired deadline can still cut the connection before the close frame arrives.
+
+This behavior is always on. Clients can reconnect as soon as they receive `1001`. Active subscriptions end without `complete`, so clients like `graphql-ws` can resubscribe after reconnecting.
+
+Once shutdown starts, the router ignores new `subscribe` messages, including queries and mutations. No results are sent after the close frame. A client still can't tell whether an in-flight mutation was applied.
+
+The router truncates GraphQL over WebSocket close reasons to at most 123 bytes without splitting a UTF-8 character.
+
 ## 0.6.2 (2026-12-19)
 
 ### Features
