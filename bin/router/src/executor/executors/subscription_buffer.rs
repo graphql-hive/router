@@ -106,7 +106,7 @@ pub enum SendOutcome {
 }
 
 /// Central place to handle a full or closed bounded channel when forwarding a single
-/// subscription message. On `Full`, one message is dropped according to the overflow policy and recorded
+/// subscription message. On `Dropped`, the overflow policy discarded one message. It's recorded
 /// via `record_message_dropped_for`, but the channel/subscription stays alive, mirroring
 /// broadcast::Lagged semantics. On `Closed`, the caller is told so it can tear down its side.
 pub fn try_send_or_drop<T>(

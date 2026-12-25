@@ -124,3 +124,7 @@ The subgraph timeout and circuit breaker guard setup only. A provider that fails
 | `EVENT_PROVIDER_ERROR` | The provider could not subscribe or its stream failed. The subscription ends. |
 | `EVENT_INVALID_OPERATION` | The event subgraph received something other than a single subscription field. |
 | `EVENT_CONTEXT_UNAVAILABLE` | The router could not read the request context. |
+| `SUBGRAPH_REQUEST_TIMEOUT` | The provider did not finish setup before the subgraph timeout. |
+| `SUBGRAPH_CIRCUIT_BREAKER_REJECTED` | The circuit breaker of the event subgraph is open. |
+| `SUBGRAPH_TIMEOUT_EXPRESSION_RESOLUTION_FAILURE` | The timeout expression of the event subgraph failed. |
+| `SUBSCRIPTION_SCHEMA_RELOAD` | A reload retired the subscription's schema. |

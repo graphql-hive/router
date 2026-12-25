@@ -87,7 +87,9 @@ plugins:
 - When adapting this to a broker, never treat client-derived names as patterns.
   Connect lazily or in a background task. Roll back partial subscriptions if a
   WebSocket client sends `complete` or the subgraph timeout cancels setup.
-  Reconnect inside the provider. A stream error ends the subscription.
+  Reconnect inside the provider. A stream error ends the subscription. Over
+  WebSocket the client gets `error` without `complete` and the connection stays
+  open, so clients don't reconnect on their own.
   Each router replica needs its own delivery. Use `on_shutdown`
   for asynchronous cleanup.
 

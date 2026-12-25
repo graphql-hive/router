@@ -82,7 +82,8 @@ impl PluginRegistry {
     ///
     /// Event providers the plugins register are checked against `event_providers` and then
     /// dropped, because only the router's own startup keeps them. Run the router through
-    /// [`crate::router_entrypoint`] or the embedded router to serve event subscriptions.
+    /// [`crate::router_entrypoint`] to serve event subscriptions. The embedded router doesn't
+    /// support subscriptions.
     pub fn initialize_plugins(
         &self,
         router_config: &HiveRouterConfig,
