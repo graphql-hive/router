@@ -35,9 +35,10 @@ pub struct WsState<T> {
     pub acknowledged_tx: Option<oneshot::Sender<()>>,
     /// Payload from the connection init message.
     pub init_payload: Option<ConnectionInitPayload>,
-    /// Active subscriptions in the WebSocket connection.
+    /// Active operations on the WebSocket connection.
     ///
-    /// - Server subscriptions map subscription IDs to their cancellation sender.
+    /// - The server maps operation IDs to guards so `complete` can cancel an operation even
+    ///   while its setup is pending.
     /// - Client subscriptions map subscription IDs to their response senders.
     pub subscriptions: HashMap<String, T>,
 }
