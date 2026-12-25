@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use hive_router::{
     async_trait,
+    executor::executors::common::ConnectionFingerprint,
     http::StatusCode,
     plugins::{
         hooks::{
@@ -37,6 +38,12 @@ pub struct WebSocketTokenAuthConfig {
 struct User {
     id: u64,
     scopes: Vec<String>,
+}
+
+fn hash_of(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Authenticates WebSocket connections from the token in their `connection_init` payload,
@@ -118,11 +125,10 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
         payload: OnGraphQLParamsStartHookPayload<'exec>,
     ) -> OnGraphQLParamsStartHookResult<'exec> {
         // hash both id and scopes, then release the context read before writing the partition
-        let partition = payload.context.get_ref::<User>().map(|user| {
-            let mut hasher = DefaultHasher::new();
-            user.hash(&mut hasher);
-            hasher.finish()
-        });
+        let partition = payload
+            .context
+            .get_ref::<User>()
+            .map(|user| hash_of(&*user));
         if let Some(partition) = partition {
             payload.add_inbound_dedupe_partition(partition);
         }
@@ -135,10 +141,13 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
     ) -> OnSubgraphExecuteStartHookResult<'exec> {
         // the same header applies to query fetches and subscription setup
         if let Some(user) = payload.context.get_ref::<User>() {
-            payload
-                .execution_request
-                .headers
-                .insert("x-user-id", user.id.into());
+            let request = &mut payload.execution_request;
+            request.headers.insert("x-user-id", user.id.into());
+            // a reused websocket to the subgraph keeps the headers it was opened with, so
+            // each user needs their own
+            request.connection_fingerprint = request.connection_fingerprint.map(|fingerprint| {
+                ConnectionFingerprint::from_hash(hash_of((fingerprint, user.id)))
+            });
         }
         payload.proceed()
     }

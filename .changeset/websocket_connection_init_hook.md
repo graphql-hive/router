@@ -47,6 +47,8 @@ async fn on_subgraph_execute<'exec>(
 }
 ```
 
+The router reuses WebSocket connections to subgraphs by default, and only the operation that opens one sends its headers. If a subgraph uses WebSockets, also add the user to `execution_request.connection_fingerprint`, as the `websocket_connection_init` plugin example does, or turn `reuse_connections` off for it.
+
 Closing before the acknowledgement lets clients back off between rejected connection attempts. By default, `graphql-ws` retries `4403`, `4408`, `4504` and `1013` with randomized exponential backoff, up to five retries. It treats `4400`, `4401`, `4429` and `4500` as fatal. Receiving `connection_ack` resets its retry count.
 
 A plugin can close the connection with a `CloseCode`. `end_with_graphql_error` maps HTTP status `401` to `4401` "Unauthorized", `403` to `4403`, any other `4xx` or `5xx` to `4000` plus the status, and anything else to `4500`. Except for `401`, the reason is the error message. For other codes, use `CloseCode::Custom(CloseFrame)`. `CloseFrame::new(code, reason)` rejects codes a server cannot send. If a plugin reuses a client-only close code from a received frame in `CloseCode::Custom`, the router sends `4500` instead.
