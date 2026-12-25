@@ -75,9 +75,9 @@ impl EventMessage {
 ///
 /// - Channel names can contain client arguments. Treat them literally, never as NATS
 ///   wildcards, Redis `PSUBSCRIBE` globs or Kafka `^` regular expressions.
-/// - Setup must be cancellation-safe. The subgraph timeout can drop the future, so roll
-///   back partial registrations. Dropping the returned stream must unsubscribe the
-///   subscriber even if the stream was never polled.
+/// - The router can drop the setup future when the subgraph timeout expires or a WebSocket
+///   client sends `complete`. Roll back partial registrations in either case. Dropping the
+///   returned stream must unsubscribe the subscriber even if the stream was never polled.
 /// - Delivery is best effort. Handle reconnects and recoverable failures internally.
 ///   Skip messages lost to lag and reserve errors for failures that terminate the subscription.
 ///   The router also drops messages when its downstream subscription buffer is full.

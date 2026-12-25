@@ -85,9 +85,10 @@ plugins:
   `subscribe.duration` adds a `result` label (`success` or `error`).
   `unsubscribe.duration` measures the synchronous stream drop.
 - When adapting this to a broker, never treat client-derived names as patterns.
-  Connect lazily or in a background task, roll back partial subscriptions on
-  cancellation, and reconnect inside the provider. A stream error ends the
-  subscription. Each router replica needs its own delivery. Use `on_shutdown`
+  Connect lazily or in a background task. Roll back partial subscriptions if a
+  WebSocket client sends `complete` or the subgraph timeout cancels setup.
+  Reconnect inside the provider. A stream error ends the subscription.
+  Each router replica needs its own delivery. Use `on_shutdown`
   for asynchronous cleanup.
 
 Run `cargo test` in this directory for channel cleanup, lag recovery, the body

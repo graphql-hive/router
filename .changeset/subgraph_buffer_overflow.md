@@ -2,7 +2,7 @@
 hive-router: minor
 ---
 
-# Choose which subscription events to drop when the subgraph buffer fills
+# Choose Which Subscription Events to Drop When the Subgraph Buffer Fills
 
 By default, the router drops incoming events when it cannot keep up with a subgraph. Set `subscriptions.subgraph_buffer_overflow` to `drop_oldest` to discard the oldest queued event instead.
 
