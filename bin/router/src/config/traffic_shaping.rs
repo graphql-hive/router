@@ -969,13 +969,16 @@ pub struct TrafficShapingRouterDedupeConfig {
     /// in-flight execution - only the first one runs, and the rest wait for and receive the
     /// same result.
     ///
-    /// For subscriptions, the mechanism is broadcast-based rather than request-sharing. The
+    /// For live subscriptions, the mechanism is broadcast-based rather than request-sharing. The
     /// first client with a given fingerprint becomes the leader: it runs the upstream subscription
     /// and its events are fanned out through a broadcast channel backed by an active subscriptions
     /// registry. Any subsequent client that arrives with an identical fingerprint while that subscription
     /// is still active joins as a listener on the same broadcast channel instead of starting a new upstream
     /// connection. When all listeners have dropped and the leader finishes, the entry is removed from the
     /// registry.
+    ///
+    /// If a plugin answers during subscription setup, the leader and every client that joined
+    /// during setup each receive that answer once.
     ///
     /// WebSocket connections participate in the same deduplication space as HTTP. Each
     /// subscribe message is processed with a synthetic request assembled from the WebSocket
