@@ -159,12 +159,6 @@ impl MockWebSocketSubgraph {
     pub fn subscribes(&self) -> usize {
         self.record.subscribes.load(Ordering::SeqCst)
     }
-
-    /// How many subscriptions are open: subscribed, not completed by either side, and on a
-    /// connection that is still open.
-    pub fn open_subscriptions(&self) -> usize {
-        self.record.open_subscriptions.load(Ordering::SeqCst)
-    }
 }
 
 impl Drop for MockWebSocketSubgraph {
@@ -178,7 +172,6 @@ struct Record {
     connections: AtomicUsize,
     inits: AtomicUsize,
     subscribes: AtomicUsize,
-    open_subscriptions: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -191,7 +184,6 @@ async fn serve(mut socket: WebSocket, state: MockState) {
     let connection = state.record.connections.fetch_add(1, Ordering::SeqCst);
     let replies = &state.behavior.init_replies;
     let init_reply = replies[connection.min(replies.len() - 1)];
-    let mut open = OpenSubscriptions::new(&state.record);
     while let Some(Ok(message)) = socket.recv().await {
         let text = match message {
             Message::Text(text) => text,
@@ -213,13 +205,11 @@ async fn serve(mut socket: WebSocket, state: MockState) {
                 }
             }
             Some("ping") => send(&mut socket, r#"{"type":"pong"}"#.to_string()).await,
-            Some("complete") => open.remove(),
             Some("subscribe") => {
                 let id = message["id"]
                     .as_str()
                     .expect("subscribe has an id")
                     .to_string();
-                open.add();
                 state.record.subscribes.fetch_add(1, Ordering::SeqCst);
                 if let Some(signal) = &state.behavior.before_events {
                     tokio::time::timeout(Duration::from_secs(10), signal.notified())
@@ -237,11 +227,9 @@ async fn serve(mut socket: WebSocket, state: MockState) {
                 }
                 match state.behavior.end {
                     StreamEnd::Complete => {
-                        open.remove();
                         send(&mut socket, format!(r#"{{"type":"complete","id":"{id}"}}"#)).await
                     }
                     StreamEnd::Error(payload) => {
-                        open.remove();
                         send(
                             &mut socket,
                             format!(r#"{{"type":"error","id":"{id}","payload":{payload}}}"#),
@@ -257,43 +245,6 @@ async fn serve(mut socket: WebSocket, state: MockState) {
             }
             _ => {}
         }
-    }
-}
-
-/// The subscriptions open on one connection, all counted closed once the connection ends.
-struct OpenSubscriptions<'a> {
-    record: &'a Record,
-    open: usize,
-}
-
-impl<'a> OpenSubscriptions<'a> {
-    fn new(record: &'a Record) -> Self {
-        Self { record, open: 0 }
-    }
-
-    fn add(&mut self) {
-        self.open += 1;
-        self.record
-            .open_subscriptions
-            .fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn remove(&mut self) {
-        if self.open == 0 {
-            return;
-        }
-        self.open -= 1;
-        self.record
-            .open_subscriptions
-            .fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl Drop for OpenSubscriptions<'_> {
-    fn drop(&mut self) {
-        self.record
-            .open_subscriptions
-            .fetch_sub(self.open, Ordering::SeqCst);
     }
 }
 

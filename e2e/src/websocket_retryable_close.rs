@@ -441,21 +441,23 @@ mod websocket_retryable_close_e2e_tests {
 
     #[ntex::test]
     async fn closes_every_operation_on_the_connection() {
-        let subgraph = MockWebSocketSubgraph::builder()
-            .events(1, StreamEnd::Hold)
-            .start()
-            .await;
+        let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router_with_plugin(
-            &subgraph.url(),
+            &subgraphs.url(),
             true,
             r#"{ status: 503, only_operations_containing: "__typename" }"#,
         )
         .await;
         let mut client = RawWebSocketClient::connect(&router).await;
 
-        client.subscribe("1", QUERY).await;
+        client
+            .subscribe(
+                "1",
+                "subscription { reviewAdded: reviewAddedLooping(intervalInMs: 60000) { id } }",
+            )
+            .await;
         assert_eq!(client.next_text().await, text_of(&next_with_id(1)));
-        assert_eq!(subgraph.open_subscriptions(), 1);
+        assert_eq!(subgraphs.active_subscriptions(), 1);
 
         // the option covers queries and mutations too, every operation on the connection ends
         // a query a plugin ends with 503 closes the connection, and the subscription with it
@@ -466,7 +468,7 @@ mod websocket_retryable_close_e2e_tests {
         // answer the close, as every client does, so the router lets the connection go
         client.send(ntex::ws::Message::Close(None)).await;
         wait_until("the subscription is gone from the subgraph", || {
-            subgraph.open_subscriptions() == 0
+            subgraphs.active_subscriptions() == 0
         })
         .await;
     }
@@ -801,6 +803,9 @@ mod websocket_retryable_close_e2e_tests {
             .with_subgraphs_url(subgraph_url.to_string())
             .inline_config(format!(
                 r#"{}
+                    subgraphs:
+                        reviews:
+                            path: /reviews/ws
             plugins:
                 test_end_with_status:
                     enabled: true
