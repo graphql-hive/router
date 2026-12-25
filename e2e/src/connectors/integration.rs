@@ -1,11 +1,8 @@
-use futures::StreamExt;
-use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
-use hive_router::executor::executors::{
-    graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
-};
 use serde_json::json;
 
-use crate::testkit::{some_header_map, ClientResponseExt, TestRouter};
+use crate::testkit::{
+    some_header_map, websocket::RawWebSocketClient, ClientResponseExt, TestRouter,
+};
 
 #[ntex::test]
 async fn should_run_persisted_documents_by_id_without_a_query() {
@@ -92,27 +89,16 @@ async fn should_send_query_results_over_websocket() {
         .with_body(r#""in bloom""#)
         .create_async()
         .await;
-    let mut client = WsClient::new(router.ws().await)
-        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
-        .await
-        .unwrap();
-    let mut stream = client
-        .subscribe(
-            SubscribePayload {
-                query: r#"{ bloom: plain(id: "irises") }"#.into(),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let result = stream.next().await.unwrap().unwrap();
-    assert!(result.errors.is_none());
+    let mut client = RawWebSocketClient::connect(&router).await;
+    client
+        .subscribe("1", r#"{ bloom: plain(id: "irises") }"#)
+        .await;
+    // a query ends with complete, so a closed socket isn't a successful result
     assert_eq!(
-        sonic_rs::to_string(&result.data).unwrap(),
-        r#"{"bloom":"in bloom"}"#
+        serde_json::from_str::<serde_json::Value>(&client.next_text().await).unwrap(),
+        json!({"type":"next", "id":"1", "payload":{"data":{"bloom":"in bloom"}}})
     );
-    assert!(stream.next().await.is_none());
+    assert_eq!(client.next_text().await, r#"{"type":"complete","id":"1"}"#);
     plain.assert_async().await;
 }
 

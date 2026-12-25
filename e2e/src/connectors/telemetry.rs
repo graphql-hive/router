@@ -1,6 +1,6 @@
 use crate::testkit::{
     otel::{spans_by_hive_kind, OtlpCollector},
-    ClientResponseExt, TestRouter,
+    scrape_metrics, ClientResponseExt, TestRouter,
 };
 
 #[ntex::test]
@@ -145,14 +145,8 @@ async fn should_emit_redacted_http_spans_and_metrics() {
                 && !value.contains("known-token-secret")));
     }
 
-    let scrape = router
-        .serv()
-        .get("/metrics")
-        .send()
-        .await
-        .unwrap()
-        .string_body()
-        .await;
+    // check the labels themselves since the source should identify a dynamic origin
+    let scrape = scrape_metrics(&router).await;
     let duration = scrape
         .lines()
         .find(|line| {

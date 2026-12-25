@@ -9,8 +9,8 @@ use rustls::{
 use serde_json::{json, Value};
 
 use crate::testkit::{
-    generate_keypair, some_header_map, ClientResponseExt, Gate, ResponseLike, TestRouter,
-    TestSubgraphs,
+    generate_keypair, metric_sum, scrape_metrics, some_header_map, ClientResponseExt, Gate,
+    ResponseLike, TestRouter, TestSubgraphs,
 };
 
 #[ntex::test]
@@ -343,19 +343,13 @@ async fn should_dedupe_connector_queries_until_each_joiners_deadline() {
         }
         upstream.assert_async().await;
     }
-    let scrape = router
-        .serv()
-        .get("/metrics")
-        .send()
-        .await
-        .unwrap()
-        .string_body()
-        .await;
-    let failures = scrape
-        .lines()
-        .find(|line| line.starts_with("hive_router_circuit_breaker_failures_total{"))
-        .expect("breaker failures");
-    assert!(failures.ends_with(" 1"), "{failures}");
+    // only the leader reaches the breaker, even when the joiner times out
+    let scrape = scrape_metrics(&router).await;
+    assert_eq!(
+        metric_sum(&scrape, "hive_router_circuit_breaker_failures_total", &[]),
+        1.0,
+        "{scrape}"
+    );
 }
 
 #[ntex::test]
@@ -1102,14 +1096,7 @@ async fn should_allow_empty_bodies_with_a_zero_byte_cap_without_tripping_the_bre
     "#);
     oversized.assert_async().await;
     empty.assert_async().await;
-    let scrape = router
-        .serv()
-        .get("/metrics")
-        .send()
-        .await
-        .unwrap()
-        .string_body()
-        .await;
+    let scrape = scrape_metrics(&router).await;
     let rejected = scrape
         .lines()
         .find(|line| {
@@ -1181,24 +1168,16 @@ async fn should_count_oversized_responses_with_configured_failure_status() {
         );
     }
     oversized.assert_async().await;
-    let scrape = router
-        .serv()
-        .get("/metrics")
-        .send()
-        .await
-        .unwrap()
-        .string_body()
-        .await;
+    let scrape = scrape_metrics(&router).await;
     for (metric, value) in [
-        ("hive_router_circuit_breaker_failures_total", "4"),
-        ("hive_router_circuit_breaker_short_circuits_total", "1"),
+        ("hive_router_circuit_breaker_failures_total", 4.0),
+        ("hive_router_circuit_breaker_short_circuits_total", 1.0),
     ] {
-        let line = scrape
-            .lines()
-            .find(|line| line.starts_with(&format!("{metric}{{")))
-            .unwrap_or_else(|| panic!("missing {metric} in {scrape}"));
-        assert!(line.contains("subgraph_name=\"warehouse\""), "{line}");
-        assert!(line.ends_with(&format!(" {value}")), "{line}");
+        assert_eq!(
+            metric_sum(&scrape, metric, &["subgraph_name=\"warehouse\""]),
+            value,
+            "{scrape}"
+        );
     }
     // independent connector breakers share the original name, so they don't report its state
     assert!(

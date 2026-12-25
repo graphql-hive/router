@@ -6,7 +6,6 @@ use crate::{
         ClientResponseExt, Started, TestRouter, TestRouterBuilder, TestSubgraphs,
     },
 };
-use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use hive_router::telemetry::logging::targets;
 use hive_router::{
     async_trait, get_current_summary,
@@ -1199,10 +1198,7 @@ async fn deferred_fetch_logs_are_correlated_with_the_request() {
 
 #[ntex::test]
 async fn ws_req_summary_counts_the_calls_of_deferred_parts() {
-    use futures::StreamExt;
-    use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
-    };
+    use crate::testkit::websocket::RawWebSocketClient;
 
     let (_subgraphs, router) = setup_router(router_with_telemetry(
         "defer:\n  enabled: true\nwebsocket:\n  enabled: true\nlog:\n  level: info\n  format: json\n",
@@ -1210,21 +1206,15 @@ async fn ws_req_summary_counts_the_calls_of_deferred_parts() {
         .capture_logs(),
     )
     .await;
-    let mut client = WsClient::new(router.ws().await)
-        .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
-        .await
-        .expect("Failed to init WsClient");
-    let mut stream = client
-        .subscribe(
-            SubscribePayload {
-                query: "{ me { id ... @defer { reviews { id } } } }".into(),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .expect("Failed to subscribe");
-    while stream.next().await.is_some() {}
+    let mut client = RawWebSocketClient::connect(&router).await;
+    client
+        .subscribe("1", "{ me { id ... @defer { reviews { id } } } }")
+        .await;
+    // wait for the primary and deferred parts before looking for the summary
+    for _ in 0..2 {
+        assert!(client.next_text().await.contains(r#""type":"next""#));
+    }
+    assert_eq!(client.next_text().await, r#"{"type":"complete","id":"1"}"#);
 
     // the summary goes out once the spawned parts are done, right after `complete`
     let summary = tokio::time::timeout(std::time::Duration::from_secs(5), async {
