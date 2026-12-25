@@ -21,7 +21,8 @@ use crate::{
             },
             plan::{
                 CoerceVariablesPayload, PlanExecutionOutput, PlanSubscriptionBody,
-                QueryPlanExecutionResult, SingleResponseKind, SubscriptionFailure, SubscriptionItem,
+                QueryPlanExecutionResult, SingleResponseKind, SubscriptionFailure,
+                SubscriptionItem,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},

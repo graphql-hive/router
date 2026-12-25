@@ -57,7 +57,8 @@ mod subscription_plugin_hooks_e2e_tests {
     use tokio::sync::Notify;
 
     use crate::testkit::{
-        connection_init_log::ConnectionInitLog, metric_sum, scrape_metrics, some_header_map,
+        connection_init_log::ConnectionInitLog,
+        metric_sum, scrape_metrics, some_header_map,
         stdout::CaptureStdoutExt,
         websocket::{RawFrame, RawWebSocketClient},
         ClientResponseExt, Started, TestRouter, TestSubgraphs,
@@ -819,7 +820,10 @@ mod subscription_plugin_hooks_e2e_tests {
             client.subscribe("1", "{ __typename }").await;
             let frame = client.next_frame().await;
             // the first query's guard must leave the reused id taken by the second query
-            let Some(RawFrame::Close { code: Some(4409), .. }) = frame else {
+            let Some(RawFrame::Close {
+                code: Some(4409), ..
+            }) = frame
+            else {
                 panic!("expected a duplicate id close, got {frame:?}");
             };
             RELEASE_QUERY.notify_one();
