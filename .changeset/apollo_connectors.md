@@ -96,6 +96,10 @@ Coming from Apollo Router: its `router.yaml` does not load as is. Write `{ from_
 - A connector that sends one request for many entities (`$batch`) reports a failed request as one error per affected entity. Entities the REST API leaves out of a successful response are `null` without an error.
 - A mapping that reads `$request.headers` or `$response.headers` with a computed key (not a string literal) gets nothing. The router warns about it when the supergraph loads.
 
+## Anonymization
+
+`hive_router anonymize supergraph` turns connectors into the GraphQL subgraphs the query planner sees. You can use the result to reproduce query plans, but not to run the connectors, because it contains no REST endpoints or mappings.
+
 ## Errors
 
 Errors carry the name of the connector subgraph in `extensions.service`, so `error_masking.subgraphs` applies to connectors.
