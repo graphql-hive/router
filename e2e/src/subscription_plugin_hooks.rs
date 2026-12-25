@@ -680,63 +680,6 @@ mod subscription_plugin_hooks_e2e_tests {
         }
     }
 
-    #[ntex::test]
-    async fn plugin_response_is_the_only_event() {
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-        let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
-            .inline_config(
-                r#"
-                supergraph: { source: file, path: supergraph.graphql }
-                subscriptions: { enabled: true }
-                plugins:
-                    test_respond_to_subscription: { enabled: true }
-                log: { level: info, format: json }
-                telemetry:
-                    metrics:
-                        exporters:
-                            - kind: prometheus
-                "#,
-            )
-            .register_plugin::<RespondPlugin>()
-            .build()
-            .start()
-            .await;
-
-        let (logs, response) = body(&router, SUBSCRIPTION, sse())
-            .capture_stdout_json_and_result()
-            .await;
-
-        assert_snapshot!(response, @r#"
-        event: next
-        data: {"data":null,"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"reviews"}}]}
-
-        event: complete
-        "#);
-        assert!(subgraphs.get_requests_log("reviews").is_none());
-
-        let summary = logs
-            .lines_json
-            .iter()
-            .find(|line| {
-                line.get("target")
-                    .is_some_and(|target| target == targets::SUMMARY)
-            })
-            .expect("missing request summary");
-        assert_eq!(summary["error_count"], 1);
-
-        let metrics = scrape_metrics(&router).await;
-        assert_eq!(
-            metric_sum(
-                &metrics,
-                "hive_router_graphql_errors_total",
-                &[r#"code="SUBSCRIBE_REJECTED""#],
-            ),
-            1.0,
-            "expected one SUBSCRIBE_REJECTED error, got:\n{metrics}"
-        );
-    }
-
     static REFUSAL_CALLS: AtomicUsize = AtomicUsize::new(0);
     static RELEASE_REFUSAL: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -781,6 +724,11 @@ mod subscription_plugin_hooks_e2e_tests {
                         dedupe: { enabled: true }
                 plugins:
                     test_delayed_response: { enabled: true }
+                log: { level: info, format: json }
+                telemetry:
+                    metrics:
+                        exporters:
+                            - kind: prometheus
                 "#,
             )
             .register_plugin::<DelayedRespondPlugin>()
@@ -793,7 +741,7 @@ mod subscription_plugin_hooks_e2e_tests {
             assert_eq!(res.status(), 200, "Expected 200 OK");
             res.string_body().await
         };
-        let (first, second, third, ()) = tokio::time::timeout(WAIT, async {
+        let (logs, results) = tokio::time::timeout(WAIT, async {
             tokio::join!(subscribe(), subscribe(), subscribe(), async {
                 // the single worker claims the in-flight entry before yielding after reserving a slot
                 while router
@@ -807,16 +755,44 @@ mod subscription_plugin_hooks_e2e_tests {
                 RELEASE_REFUSAL.notify_one();
             })
         })
-        .await
-        .expect("all three subscriptions should complete within 5s");
+        .capture_stdout_json_and_result()
+        .await;
+        let (first, second, third, ()) =
+            results.expect("all three subscriptions should complete within 5s");
 
-        for body in [first, second, third] {
-            assert_eq!(body.matches("event: next").count(), 1, "{body}");
-            assert_eq!(body.matches("SUBSCRIBE_REJECTED").count(), 1, "{body}");
-            assert!(body.ends_with("event: complete\n\n"), "{body}");
-        }
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+        assert_snapshot!(first, @r#"
+        event: next
+        data: {"data":null,"errors":[{"message":"Unexpected error","extensions":{"code":"SUBSCRIBE_REJECTED","service":"reviews"}}]}
+
+        event: complete
+        "#);
         assert_eq!(REFUSAL_CALLS.load(Ordering::SeqCst), 1);
         assert!(subgraphs.get_requests_log("reviews").is_none());
+        assert!(router.shared_state().in_flight_requests.is_empty());
+
+        let error_counts: Vec<_> = logs
+            .lines_json
+            .iter()
+            .filter(|line| {
+                line.get("target")
+                    .is_some_and(|target| target == targets::SUMMARY)
+            })
+            .map(|line| line["error_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(error_counts, [1, 1, 1]);
+
+        let metrics = scrape_metrics(&router).await;
+        assert_eq!(
+            metric_sum(
+                &metrics,
+                "hive_router_graphql_errors_total",
+                &[r#"code="SUBSCRIBE_REJECTED""#],
+            ),
+            1.0,
+            "expected one SUBSCRIBE_REJECTED error, got:\n{metrics}"
+        );
     }
 
     #[ntex::test]
