@@ -29,7 +29,8 @@ mod websocket_connection_init_e2e_tests {
     use crate::testkit::{
         jwt_with_scopes,
         websocket::{RawFrame, RawWebSocketClient},
-        Started, TestRouter, TestSubgraphs,
+        websocket_subgraph::{MockWebSocketSubgraph, StreamEnd},
+        Started, TestRouter, TestSubgraphs, REVIEW_ADDED_QUERY,
     };
 
     /// What the test plugins did, tagged with the `id` of the connection's `connection_init`
@@ -462,6 +463,53 @@ mod websocket_connection_init_e2e_tests {
         assert_eq!(client.until_close().await.code, Some(4403));
         drop(client);
         wait_for(r#"end refused acknowledged=false close=Some((4403, "Forbidden token"))"#).await;
+    }
+
+    #[ntex::test]
+    async fn on_end_reports_a_retryable_close_from_a_running_subscription() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // the first event puts the close in the subscription task, not the setup handler
+            let subgraph = MockWebSocketSubgraph::builder()
+                .events(1, StreamEnd::Close(1011))
+                .start()
+                .await;
+            let router = TestRouter::builder()
+                .with_subgraphs_url(subgraph.url())
+                .inline_config(
+                    r#"
+                    supergraph:
+                        source: file
+                        path: supergraph.graphql
+                    websocket:
+                        enabled: true
+                        close_on_retryable_error: true
+                    subscriptions:
+                        enabled: true
+                        websocket:
+                            all: {}
+                    plugins:
+                        test_end_recorder:
+                            enabled: true
+                    "#,
+                )
+                .register_plugin::<EndRecorderPlugin>()
+                .build()
+                .start()
+                .await;
+
+            let mut client = connect(&router).await;
+            client.init_with(Some(r#"{"id":"stream-close"}"#)).await;
+            let event = first_result(&mut client, "1", REVIEW_ADDED_QUERY).await;
+            assert_eq!(event, json!({"data":{"reviewAdded":{"id":"1"}}}));
+            let close = client.until_close().await;
+            assert!(close.texts.is_empty(), "{close:?}");
+            assert_eq!(close.code, Some(4503));
+            assert_eq!(close.reason.as_deref(), Some("Service unavailable: SUBGRAPH_WEBSOCKET_CLIENT_FAILURE"));
+            drop(client);
+            wait_for(r#"end stream-close acknowledged=true close=Some((4503, "Service unavailable: SUBGRAPH_WEBSOCKET_CLIENT_FAILURE"))"#).await;
+        })
+        .await
+        .expect("the subscription and its connection did not end in time");
     }
 
     #[ntex::test]

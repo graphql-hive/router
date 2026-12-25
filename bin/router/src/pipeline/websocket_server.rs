@@ -266,7 +266,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                     &self.ws_uri,
                     &self.ws_path,
                     &self.upgrade_headers,
-                    self.init_hooks.get().map(Rc::as_ref),
+                    self.init_hooks.get(),
                 )
                 .await
             }
@@ -392,8 +392,17 @@ async fn watch_connection(
         sink.io().terminate();
         return;
     };
-    if let Some(hooks) = &init_hooks {
-        hooks.send_close(&sink, close).await;
+    send_close(&sink, close, init_hooks.as_deref()).await;
+}
+
+// closes sent outside the frame handler also need to reach the connection's end callbacks
+async fn send_close(
+    sink: &ws::WsSink,
+    close: ws::Message,
+    init_hooks: Option<&ConnectionInitHooks>,
+) {
+    if let Some(hooks) = init_hooks {
+        hooks.send_close(sink, close).await;
     } else {
         let _ = sink.send(close).await;
     }
@@ -434,7 +443,7 @@ async fn handle_text_frame(
     ws_uri: &Url,
     ws_path: &Path<Url>,
     upgrade_headers: &HeaderMap,
-    init_hooks: Option<&ConnectionInitHooks>,
+    init_hooks: Option<&Rc<ConnectionInitHooks>>,
 ) -> Option<ws::Message> {
     // IMPORTANT: we intentionally check if a supergraph is selected this "late" because
     // browsers cannot interpret a rejected HTTP Upgrade request and will show a cryptic
@@ -847,6 +856,7 @@ async fn handle_text_frame(
                           trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
 
                           let id_for_loop = id;
+                          let init_hooks = init_hooks.cloned();
                           // must be spawned - keeping the frame handler alive would prevent
                           // shutdown from cancelling the stream on disconnect
                           let request_scope = RequestTaskScope::capture();
@@ -867,10 +877,16 @@ async fn handle_text_frame(
                                               let cause = errors.last().and_then(|error| error.extensions.code.as_deref());
                                               let close = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause);
                                               // the protocol sends no `complete` after an `error`
-                                              if close.is_some() {
+                                              if let Some(close) = close {
+                                                  // several subscriptions can lose the same upstream connection at once
+                                                  if guard.state.borrow().closing {
+                                                      return;
+                                                  }
                                                   guard.state.borrow_mut().closing = true;
+                                                  send_close(&sink, close, init_hooks.as_deref()).await;
+                                              } else {
+                                                  let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
                                               }
-                                              let _ = sink.send(close.unwrap_or_else(|| ServerMessage::error(&id_for_loop, &errors))).await;
                                               return;
                                           }
                                           Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

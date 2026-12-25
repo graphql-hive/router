@@ -24,7 +24,7 @@ The router closes with `4503` when a subscription's upstream connection drops, a
 
 When a subgraph refuses a subscription (including the WebSocket upgrade) or a plugin or coprocessor ends an operation with a status at any stage before the plan runs, the router closes with `4503` for `408`, `429` or a `5xx` status. It closes with `4403` for `401` or `403` so the client can reconnect with new credentials (`graphql-ws` retries `4403` but gives up after `4401`). Once a query or mutation has run, a plugin changing the status or replacing the result does not trigger a retryable close. A non-JSON result closes the connection with `4500`. Subgraph failures in queries and mutations stay in the GraphQL result.
 
-This option applies after `connection_ack`. It does not affect a plugin's decision to refuse the connection in `on_websocket_connection_init`.
+This option applies after `connection_ack`. It does not affect a plugin's decision to refuse the connection in `on_websocket_connection_init`. The hook's `on_end` callback reports the retryable close code and reason, including when a running subscription fails.
 
 When a plugin answers subscription setup in `on_subgraph_execute`, its status follows the same rules as a subgraph refusal, even if the answer includes data. SSE and multipart clients still receive the answer as the only event, followed by completion. A plugin's answer to a query, mutation or entity fetch does not trigger a close. When the hook replaces the executor of a subscription, failures from that executor follow the same rules as a subgraph's.
 

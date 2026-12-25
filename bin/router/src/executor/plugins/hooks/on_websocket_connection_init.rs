@@ -148,7 +148,8 @@ pub struct OnWebSocketConnectionInitEndHookPayload {
     /// Whether the router acknowledged the connection with `connection_ack`.
     pub acknowledged: bool,
     /// The first close frame with a code the router recorded, sent or received. This includes
-    /// `1001` on shutdown and `1002` when `websocket.heartbeat.on_timeout` is `close`.
+    /// `1001` on shutdown, `1002` when `websocket.heartbeat.on_timeout` is `close`, and
+    /// `4403` or `4503` when a retryable failure ends a running subscription.
     /// Terminating the connection without a close frame leaves this `None`.
     pub close: Option<CloseFrame>,
 }
