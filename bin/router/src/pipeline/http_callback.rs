@@ -283,6 +283,30 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
+    fn subscription(sender: mpsc::Sender<CallbackMessage>) -> CallbackSubscription {
+        CallbackSubscription {
+            subgraph_name: "reviews".into(),
+            verifier: "secret".into(),
+            sender,
+            created_at: Instant::now(),
+            last_heartbeat: Default::default(),
+        }
+    }
+
+    #[test]
+    fn completion_after_a_heartbeat_timeout_returns_not_found() {
+        // model the lookup before the timeout and the registry after it removed the subscription
+        let before_timeout = CallbackSubscriptionsMap::default();
+        let (sender, _receiver) = mpsc::channel(1);
+        before_timeout.insert("1".into(), subscription(sender));
+        let after_timeout = CallbackSubscriptionsMap::default();
+
+        assert!(matches!(
+            handle_complete("1", None, before_timeout.get("1").unwrap(), &after_timeout),
+            Err(CallbackError::SubscriptionNotFound { subscription_id }) if subscription_id == "1"
+        ));
+    }
+
     #[tokio::test]
     async fn full_callback_buffer_keeps_the_terminal_error_after_the_last_event() {
         let subscriptions = CallbackSubscriptionsMap::default();
@@ -292,16 +316,7 @@ mod tests {
                 payload: BytesLib::new(),
             })
             .unwrap();
-        subscriptions.insert(
-            "1".into(),
-            CallbackSubscription {
-                subgraph_name: "reviews".into(),
-                verifier: "secret".into(),
-                sender,
-                created_at: Instant::now(),
-                last_heartbeat: Default::default(),
-            },
-        );
+        subscriptions.insert("1".into(), subscription(sender));
 
         handle_complete(
             "1",

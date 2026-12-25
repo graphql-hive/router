@@ -7,7 +7,9 @@ mod websocket_retryable_close_e2e_tests {
     use tempfile::NamedTempFile;
 
     use crate::testkit::{
-        non_listening_socket, some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
+        non_listening_socket,
+        otel::OtlpCollector,
+        some_header_map, subscribe_over_sse, supergraph_with_subgraphs,
         websocket::{RawFrame, RawWebSocketClient},
         websocket_subgraph::{InitReply, MockWebSocketSubgraph, StreamEnd},
         ClientResponseExt, ResponseLike, Started, TestRouter, TestSubgraphs,
@@ -320,6 +322,48 @@ mod websocket_retryable_close_e2e_tests {
                     "Service unavailable: SUBGRAPH_WEBSOCKET_CLIENT_FAILURE"
                 )
             ]
+        );
+    }
+
+    #[ntex::test]
+    async fn records_a_dropped_subscription_on_the_operation_span() {
+        let collector = OtlpCollector::start().await.unwrap();
+        let subgraph = MockWebSocketSubgraph::builder()
+            .events(1, StreamEnd::Close(1011))
+            .start()
+            .await;
+        let config = format!(
+            r#"{}
+            telemetry:
+                tracing:
+                    exporters:
+                        - kind: otlp
+                          endpoint: {}
+                          protocol: http
+                          batch_processor:
+                              scheduled_delay: 50ms
+                              max_export_timeout: 2s
+            "#,
+            config(true, "supergraph.graphql").trim_end(),
+            collector.http_traces_endpoint()
+        );
+        let router = router_with_config(subgraph.url(), config).await;
+        assert_eq!(
+            without_reasons(subscribe(&router).await),
+            [next_with_id(1), close(4503)]
+        );
+
+        let span = collector
+            .wait_for_span_by_hive_kind_one("graphql.operation")
+            .await;
+        assert_eq!(span.status.as_ref().map(|status| status.code), Some(2));
+        assert!(
+            span.events.iter().any(|event| {
+                event.attributes.get("hive.kind").map(String::as_str) == Some("graphql.error")
+                    && event.attributes.get("error.type").map(String::as_str)
+                        == Some("SUBGRAPH_WEBSOCKET_CLIENT_FAILURE")
+            }),
+            "{span:?}"
         );
     }
 
