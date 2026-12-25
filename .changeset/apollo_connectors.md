@@ -98,7 +98,7 @@ Coming from Apollo Router: its `router.yaml` does not load as is. Write `{ from_
 
 ## Anonymization
 
-`hive_router anonymize supergraph` turns connectors into the GraphQL subgraphs the query planner sees. You can use the result to reproduce query plans, but it no longer contains the REST endpoints or mappings needed to run the connectors.
+`hive_router anonymize supergraph` turns connectors into the GraphQL subgraphs the query planner sees. You can use the result to reproduce query plans, but not to run the connectors, because it contains no REST endpoints or mappings.
 
 ## Errors
 
