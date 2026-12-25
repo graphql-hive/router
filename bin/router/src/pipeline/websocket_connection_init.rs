@@ -116,7 +116,8 @@ impl ConnectionInitHooks {
         }
 
         // another frame may have closed the connection while a hook was running
-        if self.close_seen.get() || !sink.io().is_active() {
+        let io = sink.io();
+        if self.close_seen.get() || !io.is_active() || io.is_read_eof() {
             return None;
         }
 
@@ -482,14 +483,18 @@ mod tests {
         );
     }
 
-    #[ntex::test]
-    async fn a_hook_ready_at_the_deadline_times_out() {
+    async fn connection() -> (
+        ntex::web::test::TestServer,
+        ntex::ws::WsConnection<ntex::io::Sealed>,
+    ) {
         use ntex::web;
 
         crate::init_rustls_crypto_provider();
         let server = web::test::server(async |()| {
             web::App::new().service(web::resource("/").route(web::to(async |req: HttpRequest| {
-                let _ = ws::start(&req, None, async |_: ws::Frame| {
+                let io = req.io().expect("connection").clone();
+                let _ = ws::start(&req, None, async move |_: ws::Frame| {
+                    io.close();
                     Ok::<_, std::io::Error>(None)
                 })
                 .await;
@@ -499,6 +504,38 @@ mod tests {
             .await
             .expect("websocket connection timed out")
             .expect("websocket connection");
+        (server, connection)
+    }
+
+    #[ntex::test]
+    async fn a_ready_hook_cannot_acknowledge_after_read_eof() {
+        let (_server, connection) = connection().await;
+        let sink = connection.sink();
+        let (io, codec, _) = connection.into_inner();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            sink.send(ws::Message::Text("close".into())).await.unwrap();
+            assert_eq!(io.recv(&codec).await.unwrap(), None);
+        })
+        .await
+        .expect("the peer did not close the connection");
+        assert!(sink.io().is_read_eof());
+        assert!(sink.io().is_active());
+
+        let (hooks, _) = Fixture::new(vec![("ready", Step::Proceed)]).hooks();
+        let accepted = hooks
+            .run(
+                &TestRequest::with_uri("/graphql").to_http_request(),
+                &sink,
+                &SharedRequestContext::default(),
+                init_payload(),
+            )
+            .await;
+        assert!(accepted.is_none());
+    }
+
+    #[ntex::test]
+    async fn a_hook_ready_at_the_deadline_times_out() {
+        let (_server, connection) = connection().await;
         tokio::time::pause();
         let (mut hooks, _) = Fixture::new(vec![("ready", Step::Proceed)]).hooks();
         hooks.deadline = Instant::now();
