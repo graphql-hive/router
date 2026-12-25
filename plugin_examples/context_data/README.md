@@ -17,7 +17,7 @@ cargo run --package context-data-plugin-example
 
 ## Inserting data into context
 
-`payload.context` can accept any type but that type will be a singleton in the scope of a request.
+`payload.context` holds one entry per type for each request or WebSocket operation. On a WebSocket, `get_ref` also finds entries from the HTTP upgrade and `on_websocket_connection_init`. Inserting the same type shadows the connection's entry for this operation. `get_mut` only sees entries set by the operation itself.
 
 ```rust
 struct ContextData {

@@ -2,6 +2,6 @@
 hive-router: patch
 ---
 
-# Isolate GraphQL operations on the same WebSocket
+# Isolate GraphQL Operations on the Same WebSocket
 
-Each operation inherits the context set during the WebSocket upgrade. Changes to authentication, authorization, custom context keys and plugin data no longer leak into concurrent or later operations on the same connection.
+Each operation inherits the request context set during the HTTP upgrade and `on_websocket_connection_init`, including authentication. Changes to authorization, custom context keys and plugin data stay with that operation. Plugins can read connection entries with `get_ref`. `get_mut` only sees entries set by the operation itself.

@@ -85,10 +85,8 @@ pub struct CoprocessorRouterStageConfig {
     /// Configuration for `router.request` hook.
     ///
     /// For WebSocket connections, this hook runs once on the HTTP upgrade request.
-    /// The request context is shared by all operations on that connection, so context
-    /// entries set by this hook on the upgrade request are visible to the per-operation
-    /// stages (`graphql.request`, `graphql.analysis` and `graphql.response`) of every
-    /// operation on the connection.
+    /// Each operation inherits the context set here. Its `graphql.request`, `graphql.analysis`
+    /// and `graphql.response` stages work on a copy, so their writes stay with that operation.
     pub request: Option<CoprocessorHookConfig<CoprocessorRouterRequestIncludeConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Configuration for `router.response` hook.

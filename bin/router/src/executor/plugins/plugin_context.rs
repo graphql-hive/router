@@ -39,8 +39,9 @@ impl<'a> From<&'a HttpRequest> for RouterHttpRequest<'a> {
     }
 }
 
-/// Stores typed plugin data. WebSocket operations can read entries from the upgrade
-/// request, but inserts and mutable lookups only affect the current operation.
+/// Stores typed plugin data. Each WebSocket operation can read entries from the HTTP
+/// upgrade and `on_websocket_connection_init` with [`Self::get_ref`]. Inserts and
+/// mutable lookups only affect the current operation.
 #[derive(Default)]
 pub struct PluginContext {
     inner: DashMap<TypeId, Box<dyn Any + Send + Sync>>,
@@ -187,7 +188,7 @@ impl PluginContext {
             .or_else(|| self.parent.as_ref()?.get_ref())
     }
     /// Get a mutable reference to the entry of type T in the context, if it exists.
-    /// Entries inherited from the WebSocket upgrade request are not available here.
+    /// Entries inherited from the WebSocket connection are only available through [`Self::get_ref`].
     /// If no entry of that type exists, None is returned.
     ///
     /// Example:
