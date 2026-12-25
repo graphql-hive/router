@@ -2,20 +2,20 @@
 hive-router: major
 ---
 
-# Send a failed WebSocket subscription as an `error` message
+# Report a Failed WebSocket Subscription With an `error` Message
 
-When a subscription failed after it started, the router sent the failure to WebSocket clients as a `next` message carrying the errors, followed by `complete`. That happened when the subgraph connection dropped, when executing the plan for an event failed, and when the subgraph ended the subscription with a WebSocket `error` message or an HTTP callback `complete` with errors. Clients took it as an event and a normal end, and couldn't tell a failed subscription from a finished one without checking the error codes.
+When a subgraph connection drops, executing the plan for an event fails, or an HTTP callback misses its heartbeat, the router sends WebSocket clients the operation's `error` message unless `websocket.close_on_retryable_error` triggers a retryable close. `graphql-ws` and most other clients pass the [protocol's `error` message](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md#error) to the subscription's error handler.
 
-The router now sends these failures as the operation's `error` message, as the [GraphQL over WebSocket protocol](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md#error) describes for errors during execution, the same way it already did when a subscription failed to start. `graphql-ws` and most other clients pass it to the subscription's error handler. The errors are the same as before, error masking included. The router keeps all the errors from a subgraph's `error` message or HTTP callback `complete` and never closes the connection for them, even with `websocket.close_on_retryable_error`, because a new connection would send the same operation.
+The router preserves all errors from a subgraph's `error` message or HTTP callback `complete`, applies error masking and sends them as `error`. These failures do not trigger a retryable close because a new connection would send the same operation.
 
 ```json
 {"type":"error","id":"1","payload":[{"message":"Unexpected error","extensions":{"code":"SUBGRAPH_WEBSOCKET_CLIENT_FAILURE","service":"reviews"}}]}
 ```
 
-The protocol sends nothing after an `error` message, so the router no longer sends `complete` after one. Before, it did so when a supergraph reload ended a subscription.
+An `error` ends the operation without a `complete`, including when a supergraph reload ends a subscription. GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, go in `next` messages alongside the event's data.
 
-GraphQL errors a subgraph returns in an event, and errors resolving fields of an event, are still sent in `next` messages next to the event's data. For SSE and multipart clients, a subgraph's WebSocket `error`, an HTTP callback `complete` with errors and a callback heartbeat timeout now arrive as `{"errors":[...]}` instead of `{"data":null,"errors":[...]}`. Other payloads keep their previous format.
+For SSE and multipart clients, a subgraph's WebSocket `error`, an HTTP callback `complete` with errors and a callback heartbeat timeout arrive as `{"errors":[...]}` without a `data` field.
 
-A full subscription buffer no longer drops the error that ends a subscription, including when an HTTP callback completes with errors.
+When a subscription buffer is full, the terminal error waits for space, including when an HTTP callback completes with errors.
 
-When a subscription fails after it started, including when a callback completes with errors or its heartbeat times out, the router now records the client subscription as ended with reason `error` on every transport, and no longer counts the failure as a message sent to the client. Before, it recorded such a failure as `completed` and counted it as a sent message.
+On every transport, the router records a subscription that fails after it starts with end reason `error`. Only events count as messages sent to the client.

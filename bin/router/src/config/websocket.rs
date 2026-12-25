@@ -65,6 +65,10 @@ pub struct WebSocketConfig {
     /// or replacing the result does not trigger a close. Subgraph failures in queries and
     /// mutations stay in the GraphQL result.
     ///
+    /// A response from `on_subgraph_execute` answers a subgraph fetch, not the operation.
+    /// Its status does not trigger a close. If the hook replaces the subscription executor,
+    /// the same retry rules apply to failures from that executor.
+    ///
     /// If the router's own HTTP call to the coprocessor fails, connection failures, timeouts,
     /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
     ///
@@ -75,10 +79,9 @@ pub struct WebSocketConfig {
     /// Failures a new connection runs into again, like a `400` or an `error` message from the
     /// subgraph, are still sent as the result. The close reason names the error code or status.
     ///
-    /// Closing ends every operation on the connection, queries and mutations included, and
-    /// clients resubscribe all of them. The router ignores new operations received after it
-    /// sends the close. A mutation still running when the connection closes may run again if
-    /// the client retries it.
+    /// A retryable close disconnects every operation on the connection. The router ignores
+    /// new operations after sending the close, but running queries and mutations can finish.
+    /// A client that retries a mutation may run it twice.
     ///
     /// `graphql-ws` resets its retry count on every acknowledged connection, so a failure that
     /// keeps happening after that, like a subgraph that stays down or a `429` that keeps being
