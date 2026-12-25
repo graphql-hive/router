@@ -1596,25 +1596,19 @@ mod subscribe_hook_tests {
             ],
         );
 
-        let mut failures = 0;
-        let rejected = loop {
-            match subscribe(&map, &state).await {
-                Err(SubgraphExecutorError::MalformedResponse(None)) if failures < 10 => {
-                    failures += 1
-                }
-                Err(error) => break error,
-                Ok(_) => panic!("expected the subscription to fail"),
-            }
-        };
-
-        assert!(failures > 0);
-        assert!(
-            matches!(rejected, SubgraphExecutorError::CircuitBreakerRejected),
-            "expected the breaker to open, got {rejected:?}"
-        );
+        for _ in 0..4 {
+            assert!(matches!(
+                subscribe(&map, &state).await,
+                Err(SubgraphExecutorError::MalformedResponse(None))
+            ));
+        }
+        assert!(matches!(
+            subscribe(&map, &state).await,
+            Err(SubgraphExecutorError::CircuitBreakerRejected)
+        ));
         // the hook ran for the rejected subscription too, but the breaker didn't let it subscribe
-        assert_eq!(seen.lock().unwrap().len(), failures + 1);
-        assert_eq!(executor.calls.load(Ordering::SeqCst), failures);
+        assert_eq!(*seen.lock().unwrap(), [true; 5]);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 4);
     }
 }
 
