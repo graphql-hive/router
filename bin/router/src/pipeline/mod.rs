@@ -19,7 +19,10 @@ use crate::{
             client_request_details::{
                 JwtRequestDetails, MutableClientRequestDetails, OperationDetails, PathParams,
             },
-            plan::{CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult},
+            plan::{
+                CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
+                SingleResponseKind,
+            },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
         headers::response::{ResponseHeaderAggregator, ResponseHeaderSink},
@@ -529,9 +532,9 @@ pub async fn execute_planned_request<'exec>(
             }))
         }
         QueryPlanExecutionResult::Parts(result) => {
-            // the primary part already ran, response headers come from its fetches
+            // unless a plugin answered first, response headers come from the primary part's fetches
             let head = result.head;
-            if head.plugin_response {
+            if let Some(kind) = head.plugin_response {
                 return Ok(single_response(
                     PlanExecutionOutput {
                         body: head.body,
@@ -540,6 +543,7 @@ pub async fn execute_planned_request<'exec>(
                             .load(std::sync::atomic::Ordering::Relaxed),
                         status_code: head.status,
                     },
+                    kind,
                     response_mode,
                     &response_header_sink,
                 ));
@@ -559,7 +563,7 @@ pub async fn execute_planned_request<'exec>(
             }))
         }
         // drop the `guard` as soon as the response is ready
-        QueryPlanExecutionResult::Single(result) => {
+        QueryPlanExecutionResult::Single(result, kind) => {
             // that protocol is for subscriptions, fail here so the request isn't reported as a success
             if matches!(
                 response_mode,
@@ -569,6 +573,7 @@ pub async fn execute_planned_request<'exec>(
             }
             Ok(single_response(
                 result,
+                kind,
                 response_mode,
                 &response_header_sink,
             ))
@@ -580,6 +585,7 @@ pub async fn execute_planned_request<'exec>(
 /// `into_response`.
 fn single_response(
     result: PlanExecutionOutput,
+    kind: SingleResponseKind,
     response_mode: &ResponseMode,
     response_header_sink: &ResponseHeaderSink,
 ) -> SharedRouterResponse {
@@ -590,6 +596,7 @@ fn single_response(
     let headers =
         materialize_shared_response_headers(single_content_type.as_ref(), response_header_sink);
     SharedRouterResponse::Single(SharedRouterSingleResponse {
+        kind,
         body: crate::utils::vec_into_ntex_bytes(result.body),
         headers,
         status: result.status_code,
@@ -702,11 +709,14 @@ pub async fn execute_pipeline<'exec>(
                     ));
                 }
 
-                return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
-                    body,
-                    error_count: 0,
-                    status_code: response.status(),
-                }));
+                return Ok(QueryPlanExecutionResult::Single(
+                    PlanExecutionOutput {
+                        body,
+                        error_count: 0,
+                        status_code: response.status(),
+                    },
+                    SingleResponseKind::ShortCircuit,
+                ));
             }
         }
     }
@@ -732,7 +742,10 @@ pub async fn execute_pipeline<'exec>(
             match plugin.on_graphql_analysis(&mut analysis_payload).await {
                 OnGraphqlAnalysisHookResult::Proceed => {}
                 OnGraphqlAnalysisHookResult::EndWithResponse(response) => {
-                    return Ok(QueryPlanExecutionResult::Single(response));
+                    return Ok(QueryPlanExecutionResult::Single(
+                        response,
+                        SingleResponseKind::ShortCircuit,
+                    ));
                 }
             }
         }
@@ -771,7 +784,10 @@ pub async fn execute_pipeline<'exec>(
     let prepared_query_plan = match query_plan_result {
         QueryPlanResult::QueryPlan(prepared) => prepared,
         QueryPlanResult::EarlyResponse(response) => {
-            return Ok(QueryPlanExecutionResult::Single(response));
+            return Ok(QueryPlanExecutionResult::Single(
+                response,
+                SingleResponseKind::ShortCircuit,
+            ));
         }
     };
     let defer_layout = prepared_query_plan.defer.clone();

@@ -4,7 +4,7 @@ use crate::executor::execution::jwt_forward::JwtAuthForwardingPlan;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::execution::plan::{
     execute_query_plan, CoerceVariablesPayload, DeferExecution, ExecutionResultExtensions,
-    PlanExecutionOutput, QueryPlanExecutionOpts, QueryPlanExecutionResult,
+    PlanExecutionOutput, QueryPlanExecutionOpts, QueryPlanExecutionResult, SingleResponseKind,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -109,10 +109,13 @@ pub async fn execute_plan<'exec>(
             }))
             .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
 
-            return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
-                body,
-                ..Default::default()
-            }));
+            return Ok(QueryPlanExecutionResult::Single(
+                PlanExecutionOutput {
+                    body,
+                    ..Default::default()
+                },
+                SingleResponseKind::Result,
+            ));
         }
 
         // taken before the run starts, so a waiting operation holds none of its state. A plan

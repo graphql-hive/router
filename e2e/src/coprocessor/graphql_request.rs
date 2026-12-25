@@ -964,6 +964,40 @@ mod websocket {
     }
 
     #[ntex::test]
+    async fn bodyless_analysis_break_with_400_ends_only_the_websocket_operation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut coprocessor = TestCoprocessor::new().await;
+        let host = coprocessor.host_with_port();
+        let stage = coprocessor
+            .mock_stage("graphql.analysis")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json!({"version": 1, "control": { "break": 400 }}).to_string())
+            .expect(1)
+            .create();
+        let router = router_closing_on_retryable_errors(
+            &subgraphs,
+            &format!("http://{host}/coprocessor"),
+            "analysis",
+        )
+        .await;
+
+        let mut client = RawWebSocketClient::connect(&router).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            client.subscribe("1", "{ topProducts { name } }").await;
+            assert_eq!(
+                client.next_text().await,
+                r#"{"type":"error","id":"1","payload":[{"message":"Operation ended with status 400 Bad Request","extensions":{"code":"BAD_REQUEST"}}]}"#
+            );
+            client.send_text(r#"{"type":"ping"}"#).await;
+            assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
+        })
+        .await
+        .expect("the operation did not end in time");
+        stage.assert_async().await;
+    }
+
+    #[ntex::test]
     async fn websocket_operation_closes_when_the_coprocessor_is_unreachable() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let (socket, _listener) = non_listening_socket();

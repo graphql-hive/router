@@ -5,7 +5,7 @@ use crate::config::traffic_shaping::{
 };
 use crate::config::HiveRouterConfig;
 use crate::executor::coprocessor::{CoprocessorError, CoprocessorRuntime};
-use crate::executor::execution::plan::FailedExecutionResult;
+use crate::executor::execution::plan::{FailedExecutionResult, SingleResponseKind};
 use crate::executor::executors::common::InboundRequestFingerprint;
 use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
@@ -292,6 +292,8 @@ fn parts_response(
 
 #[derive(Clone)]
 pub struct SharedRouterSingleResponse {
+    /// Whether the operation was short-circuited, shared with every deduplicated client.
+    pub kind: SingleResponseKind,
     pub body: Bytes,
     pub headers: Arc<HeaderMap>,
     pub status: StatusCode,

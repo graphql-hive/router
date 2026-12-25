@@ -819,6 +819,61 @@ mod websocket_retryable_close_e2e_tests {
         assert_text_contains(&frames[1], r#""type":"complete""#);
     }
 
+    #[ntex::test]
+    async fn sends_the_executed_mutation_result_even_when_a_plugin_sets_500() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|_| {
+                Some(ResponseLike::new(
+                    StatusCode::OK,
+                    Some(
+                        json!({
+                            "data": { "reentryTest": { "ok": true } },
+                            "errors": [{ "message": "partial failure" }]
+                        })
+                        .to_string(),
+                    ),
+                    some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"{}
+            plugins:
+                test_error_status:
+                    enabled: true
+            "#,
+                config(true, "supergraph.graphql").trim_end()
+            ))
+            .register_plugin::<crate::defer::plugins::ErrorStatusPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let mut client = RawWebSocketClient::connect(&router).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            client
+                .subscribe("1", "mutation { reentryTest { ok } }")
+                .await;
+            let next: sonic_rs::Value = sonic_rs::from_str(&client.next_text().await).unwrap();
+            assert_eq!(next["type"], "next");
+            assert_eq!(next["id"], "1");
+            assert_eq!(
+                next["payload"]["data"],
+                json!({"reentryTest": {"ok": true}})
+            );
+            assert_eq!(next["payload"]["errors"][0]["message"], "Unexpected error");
+            assert_eq!(client.next_text().await, r#"{"type":"complete","id":"1"}"#);
+            client.send_text(r#"{"type":"ping"}"#).await;
+            assert_eq!(client.next_text().await, r#"{"type":"pong"}"#);
+        })
+        .await
+        .expect("the operation did not end in time");
+    }
+
     // transports other than WebSocket
 
     #[ntex::test]

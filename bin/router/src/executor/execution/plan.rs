@@ -221,8 +221,19 @@ impl SubscriptionFailure {
     }
 }
 
+/// Whether a single response ended the operation before execution. Only a short-circuit's
+/// status can ask a WebSocket client to retry. Replaying a result could repeat a mutation.
+#[derive(Clone, Copy)]
+pub enum SingleResponseKind {
+    /// A plugin or coprocessor answered before the plan ran.
+    ShortCircuit,
+    /// The operation's result, including a dry run or a replacement from an execution end hook.
+    Result,
+}
+
 pub enum QueryPlanExecutionResult {
-    Single(PlanExecutionOutput),
+    /// A whole response and whether it short-circuited execution.
+    Single(PlanExecutionOutput, SingleResponseKind),
     Stream(PlanSubscriptionOutput),
     /// An incremental (`@defer`) response, the primary part first.
     Parts(PlanPartsOutput),
@@ -244,9 +255,10 @@ pub struct PartsHead {
     /// The status of the response head. `on_graphql_error` can change it for the primary part,
     /// like for a regular response. Later parts can't, the head is out by then.
     pub status: StatusCode,
-    /// The body is a plugin's answer from `on_execute`, not a part. It goes out as a regular
-    /// response, the way it would without `@defer`.
-    pub plugin_response: bool,
+    /// When present, the body is a plugin's answer from `on_execute`, not a part. It goes out
+    /// as a regular response, the way it would without `@defer`. Only a start hook can
+    /// short-circuit execution. An end hook replaces the result after the primary part ran.
+    pub plugin_response: Option<SingleResponseKind>,
 }
 
 /// What the stream of [`execute_deferred`] gives: the head first, then the parts after it.
@@ -537,7 +549,7 @@ pub async fn execute_query_plan<'exec>(
                     defer: None,
                 };
                 match execute_query_plan_with_data(response.data, opts).await {
-                    Ok(result) => yield SubscriptionItem::Event(result.body),
+                    Ok((result, _)) => yield SubscriptionItem::Event(result.body),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
@@ -594,7 +606,7 @@ pub async fn execute_query_plan<'exec>(
 
     execute_query_plan_with_data(data, opts)
         .await
-        .map(QueryPlanExecutionResult::Single)
+        .map(|(output, kind)| QueryPlanExecutionResult::Single(output, kind))
 }
 
 /// The error the deferred parts end with when the request timed out, the same one a request
@@ -826,12 +838,12 @@ fn execute_deferred(
         };
         let plugin_state = owned_plugin_state.as_ref().map(OwnedPluginRequestState::borrow);
         // when a plugin answers for us, its answer is the only part
-        let answered_by_plugin = |output: PlanExecutionOutput| {
+        let answered_by_plugin = |output: PlanExecutionOutput, kind| {
             error_count.fetch_add(output.error_count, Ordering::Relaxed);
             DeferredItem::Head(PartsHead {
                 body: output.body,
                 status: output.status_code,
-                plugin_response: true,
+                plugin_response: Some(kind),
             })
         };
         let aliased_requests = AliasedRequests::default();
@@ -889,7 +901,7 @@ fn execute_deferred(
                 }
                 Err(response) => {
                     let output = on_execute_output(*response, &response_header_sink);
-                    yield answered_by_plugin(output);
+                    yield answered_by_plugin(output, SingleResponseKind::ShortCircuit);
                     return;
                 }
             };
@@ -1009,7 +1021,7 @@ fn execute_deferred(
                     let (response, headers) = *early;
                     response_header_sink.store(headers);
                     let output = on_execute_output(response, &response_header_sink);
-                    yield answered_by_plugin(output);
+                    yield answered_by_plugin(output, SingleResponseKind::Result);
                     return;
                 }
             };
@@ -1051,7 +1063,7 @@ fn execute_deferred(
                 yield DeferredItem::Head(PartsHead {
                     body: part,
                     status: status_code,
-                    plugin_response: false,
+                    plugin_response: None,
                 });
             }
             Err(failure) => {
@@ -1060,7 +1072,7 @@ fn execute_deferred(
                 yield DeferredItem::Head(PartsHead {
                     body: failure,
                     status: StatusCode::INTERNAL_SERVER_ERROR,
-                    plugin_response: false,
+                    plugin_response: None,
                 });
                 return;
             }
@@ -1195,7 +1207,7 @@ fn execute_deferred(
 async fn execute_query_plan_with_data<'exec>(
     mut data: Value<'exec>,
     mut opts: QueryPlanExecutionOpts<'exec>,
-) -> Result<PlanExecutionOutput, PlanExecutionError> {
+) -> Result<(PlanExecutionOutput, SingleResponseKind), PlanExecutionError> {
     // declared first so it outlives everything that borrows from it
     let aliased_requests = AliasedRequests::default();
     let mut errors = opts.initial_errors;
@@ -1232,7 +1244,12 @@ async fn execute_query_plan_with_data<'exec>(
                 on_end_callbacks = callbacks;
                 start_payload
             }
-            Err(response) => return Ok(on_execute_output(*response, &opts.response_header_sink)),
+            Err(response) => {
+                return Ok((
+                    on_execute_output(*response, &opts.response_header_sink),
+                    SingleResponseKind::ShortCircuit,
+                ))
+            }
         };
 
         // Give the ownership back to variables
@@ -1348,7 +1365,10 @@ async fn execute_query_plan_with_data<'exec>(
                 let (response, headers) = *early;
                 // an early response's own headers replace these when it has any
                 opts.response_header_sink.store(headers);
-                return Ok(on_execute_output(response, &opts.response_header_sink));
+                return Ok((
+                    on_execute_output(response, &opts.response_header_sink),
+                    SingleResponseKind::Result,
+                ));
             }
         };
 
@@ -1390,11 +1410,14 @@ async fn execute_query_plan_with_data<'exec>(
         affected_path: || None,
     })?;
 
-    Ok(PlanExecutionOutput {
-        body,
-        error_count,
-        status_code,
-    })
+    Ok((
+        PlanExecutionOutput {
+            body,
+            error_count,
+            status_code,
+        },
+        SingleResponseKind::Result,
+    ))
 }
 
 pub struct Executor<'exec> {

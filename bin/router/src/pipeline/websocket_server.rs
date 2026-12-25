@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
+use crate::executor::execution::plan::SingleResponseKind;
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, RetryableClose, ServerMessage, WS_SUBPROTOCOL,
 };
@@ -696,13 +697,15 @@ async fn handle_text_frame(
                   };
 
                   match shared_response {
-                      SharedRouterResponse::Single(response) => {
-                          if let Some(close) = close_for_status(close_on_retryable_error, &id, response.status) {
-                              return Some(close);
+                      SharedRouterResponse::Single(response) => match response.kind {
+                          SingleResponseKind::ShortCircuit => {
+                              forward_early_response(&sink, &id, response.into(), close_on_retryable_error).await
                           }
-                          let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
-                          Some(ServerMessage::complete(&id))
-                      }
+                          SingleResponseKind::Result => {
+                              let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
+                              Some(ServerMessage::complete(&id))
+                          }
+                      },
                       SharedRouterResponse::Parts(response) => {
                           let _ = sink.send(ServerMessage::next(&id, &response.primary)).await;
                           // the deferred parts are spawned and can be cancelled like a
@@ -881,19 +884,6 @@ fn retryable_close_frame(
     Some(close.into())
 }
 
-fn close_for_status(
-    close_on_retryable_error: bool,
-    id: &str,
-    status: http::StatusCode,
-) -> Option<ws::Message> {
-    retryable_close_frame(
-        close_on_retryable_error,
-        RetryableClose::from_status(status),
-        id,
-        Some(status.as_str()),
-    )
-}
-
 /// Sends a response that a plugin or coprocessor ended the operation with as the
 /// operation's only result.
 ///
@@ -905,7 +895,13 @@ async fn forward_early_response(
     mut response: HttpResponse,
     close_on_retryable_error: bool,
 ) -> Option<ws::Message> {
-    if let Some(close) = close_for_status(close_on_retryable_error, id, response.status()) {
+    let status = response.status();
+    if let Some(close) = retryable_close_frame(
+        close_on_retryable_error,
+        RetryableClose::from_status(status),
+        id,
+        Some(status.as_str()),
+    ) {
         return Some(close);
     }
 
@@ -928,7 +924,6 @@ async fn forward_early_response(
     let payload = match sonic_rs::from_slice::<sonic_rs::Value>(&body) {
         Ok(payload) => payload,
         Err(_) => {
-            let status = response.status();
             let reason = status.canonical_reason().unwrap_or("Unknown status");
             return Some(ServerMessage::error(
                 id,
