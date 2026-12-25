@@ -229,28 +229,34 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         frame: ws::Frame,
         ctx: Ctx<'_, Self, ws::WsSink>,
     ) -> Result<Self::Res, Self::Error> {
-        match parse_frame_to_text(frame, &self.state) {
-            Ok(text) => Ok(handle_text_frame(
-                text,
-                ctx.st().clone(),
-                self.state.clone(),
-                &self.schema_state,
-                &self.shared_state,
-                &self.req,
-                self.plugin_context.clone(),
-                &self.request_context,
-                &self.ws_uri,
-                &self.ws_path,
-                &self.upgrade_headers,
-            )
-            .await),
-            Err(FrameNotParsedToText::Message(msg)) => Ok(Some(msg)),
+        let reply = match parse_frame_to_text(frame, &self.state) {
+            Ok(text) => {
+                handle_text_frame(
+                    text,
+                    ctx.st().clone(),
+                    self.state.clone(),
+                    &self.schema_state,
+                    &self.shared_state,
+                    &self.req,
+                    self.plugin_context.clone(),
+                    &self.request_context,
+                    &self.ws_uri,
+                    &self.ws_path,
+                    &self.upgrade_headers,
+                )
+                .await
+            }
+            Err(FrameNotParsedToText::Message(msg)) => Some(msg),
             Err(FrameNotParsedToText::Closed(_)) => {
                 // we dont need to emit anything here because the conneciton is already closed
-                Ok(None)
+                None
             }
-            Err(FrameNotParsedToText::None) => Ok(None),
+            Err(FrameNotParsedToText::None) => None,
+        };
+        if matches!(reply, Some(ws::Message::Close(_))) {
+            self.state.borrow_mut().closing = true;
         }
+        Ok(reply)
     }
 
     async fn shutdown(&self, _: Ctx<'_, Self, ws::WsSink>) {
@@ -426,7 +432,7 @@ async fn handle_text_frame(
             None
         }
         ClientMessage::Subscribe { id, payload } => {
-            if shared_state.server_shutdown.is_cancelled() {
+            if state.borrow().closing || shared_state.server_shutdown.is_cancelled() {
                 return None;
             }
 
@@ -779,7 +785,6 @@ async fn handle_text_frame(
                           // making cancellation impossible
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
-                              let _guard = guard;
                               let mut client_op_guard = client_op_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
@@ -797,6 +802,9 @@ async fn handle_text_frame(
                                               let cause = errors.last().and_then(|error| error.extensions.code.as_deref());
                                               let close = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause);
                                               // the protocol sends no `complete` after an `error`
+                                              if close.is_some() {
+                                                  guard.state.borrow_mut().closing = true;
+                                              }
                                               let _ = sink.send(close.unwrap_or_else(|| ServerMessage::error(&id_for_loop, &errors))).await;
                                               return;
                                           }

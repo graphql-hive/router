@@ -27,6 +27,8 @@ pub struct WsState<T> {
     ///
     /// Do not confuse it with acknowledged_tx.
     pub handshake_received: bool,
+    /// The server has initiated a close and must not start new operations.
+    pub closing: bool,
     /// Sender to indicate that the handshake has been completed and that
     /// the timeout task should cancel.
     ///
@@ -46,6 +48,7 @@ impl<T> WsState<T> {
         Self {
             last_heartbeat: Instant::now(),
             handshake_received: false,
+            closing: false,
             acknowledged_tx: Some(acknowledged_tx),
             init_payload: None,
             subscriptions: HashMap::new(),

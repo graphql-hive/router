@@ -820,6 +820,42 @@ mod websocket_retryable_close_e2e_tests {
     }
 
     #[ntex::test]
+    async fn ignores_a_mutation_sent_before_the_client_reads_the_close() {
+        let mutation = Arc::new(tokio::sync::Notify::new());
+        let received = mutation.clone();
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(move |req| {
+                if req.path == "/products" {
+                    received.notify_one();
+                }
+                None
+            })
+            .build()
+            .start()
+            .await;
+        let router = router_with_plugin(
+            &subgraphs.url(),
+            true,
+            r#"{ status: 503, only_operations_containing: "__typename" }"#,
+        )
+        .await;
+        let mut client = RawWebSocketClient::connect(&router).await;
+
+        client.subscribe("1", "{ __typename }").await;
+        client
+            .subscribe("2", "mutation { reentryTest { ok } }")
+            .await;
+        assert_eq!(client.until_close().await.code, Some(4503));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), mutation.notified())
+                .await
+                .is_err(),
+            "the mutation reached products after the close"
+        );
+        client.send(ntex::ws::Message::Close(None)).await;
+    }
+
+    #[ntex::test]
     async fn sends_the_executed_mutation_result_even_when_a_plugin_sets_500() {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(|_| {
