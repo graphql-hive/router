@@ -22,7 +22,9 @@ websocket:
 
 The router closes with `4503` when a subscription's upstream connection drops, an HTTP callback heartbeat times out, a subgraph is unreachable, a supergraph reload ends a subscription, or no usable supergraph is loaded.
 
-When a subgraph refuses a subscription (including the WebSocket upgrade) or a plugin or coprocessor ends an operation with a status at any stage before the plan runs, the router closes with `4503` for `408`, `429` or a `5xx` status. It closes with `4403` for `401` or `403` so the client can reconnect with new credentials (`graphql-ws` retries `4403` but gives up after `4401`). Once a query or mutation has run, a plugin changing the status or replacing the result does not trigger a close. Subgraph failures in queries and mutations stay in the GraphQL result.
+When a subgraph refuses a subscription (including the WebSocket upgrade) or a plugin or coprocessor ends an operation with a status at any stage before the plan runs, the router closes with `4503` for `408`, `429` or a `5xx` status. It closes with `4403` for `401` or `403` so the client can reconnect with new credentials (`graphql-ws` retries `4403` but gives up after `4401`). Once a query or mutation has run, a plugin changing the status or replacing the result does not trigger a retryable close. A non-JSON result closes the connection with `4500`. Subgraph failures in queries and mutations stay in the GraphQL result.
+
+This option applies after `connection_ack`. It does not affect a plugin's decision to refuse the connection in `on_websocket_connection_init`.
 
 When a plugin answers subscription setup in `on_subgraph_execute`, its status follows the same rules as a subgraph refusal, even if the answer includes data. SSE and multipart clients still receive the answer as the only event, followed by completion. A plugin's answer to a query, mutation or entity fetch does not trigger a close. When the hook replaces the executor of a subscription, failures from that executor follow the same rules as a subgraph's.
 
@@ -34,4 +36,4 @@ A subgraph's close code from `4400` to `4599` is read as the HTTP status it stan
 
 Failures a new connection runs into again, like a `400`, a malformed SSE or multipart event, or an `error` message from the subgraph, are still sent as the result. The close reason names the error code after masking or the operation's status, and a debug log records each close.
 
-`graphql-ws` resets its retry count every time the router acknowledges a new connection. A failure that keeps happening after the connection is acknowledged, like a subgraph that stays down or a `429` that keeps being returned, therefore makes `graphql-ws` reconnect every few seconds for as long as it lasts, without the backoff growing and without ever giving up.
+A persistent failure after acknowledgement, like a subgraph that stays down or a `429` that keeps being returned, makes `graphql-ws` reconnect every few seconds for as long as it lasts. Each acknowledgement resets the retry count, so the delay never grows.

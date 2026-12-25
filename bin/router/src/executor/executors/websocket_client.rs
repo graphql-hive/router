@@ -427,7 +427,7 @@ async fn wait_for_ack(
                         };
 
                         match server_msg {
-                            ServerMessage::ConnectionAck {} => {
+                            ServerMessage::ConnectionAck { .. } => {
                                 state.borrow_mut().handshake_received = true;
                                 state.borrow_mut().complete_handshake();
                                 debug!(target: targets::WEBSOCKET_CLIENT, "Connection acknowledged");
@@ -545,7 +545,7 @@ fn handle_text_frame(text: String, state: &WsStateRef) -> Option<ws::Message> {
     trace!(target: targets::WEBSOCKET_CLIENT, type = server_msg.as_ref(), "Received server message");
 
     match server_msg {
-        ServerMessage::ConnectionAck {} => {
+        ServerMessage::ConnectionAck { .. } => {
             // already received during init, ignore duplicate
             // TODO: consider closing the connection with error,
             //       but it's not that big of a deal since ack is

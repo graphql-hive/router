@@ -70,11 +70,15 @@ pub struct WebSocketConfig {
     ///   can reconnect with new credentials. `graphql-ws` gives up after `4401`, but retries
     ///   `4403`.
     ///
-    /// These status rules apply when a subgraph refuses a subscription (including the WebSocket
-    /// upgrade) or a plugin or coprocessor ends an operation with that status at any stage
-    /// before the plan runs. Once a query or mutation has run, a plugin changing the status
-    /// or replacing the result does not trigger a close. Subgraph failures in queries and
-    /// mutations stay in the GraphQL result.
+    /// This setting applies after `connection_ack`. Before acknowledgement, a plugin can
+    /// refuse the connection in `on_websocket_connection_init` regardless of this setting.
+    /// There, `end_with_graphql_error` maps `401` to `4401` and `403` to `4403`.
+    ///
+    /// The status rules apply when a subgraph refuses a subscription (including the WebSocket
+    /// upgrade) or a plugin or coprocessor ends an operation before the plan runs. Once a
+    /// query or mutation has run, a plugin changing the status or replacing the result does
+    /// not trigger a retryable close. A non-JSON result closes the connection with `4500`.
+    /// Subgraph failures in queries and mutations stay in the GraphQL result.
     ///
     /// The same rules apply when `on_subgraph_execute` answers subscription setup, even if
     /// the answer includes data, or when the hook replaces the subscription executor and
@@ -100,10 +104,12 @@ pub struct WebSocketConfig {
     #[serde(default = "default_close_on_retryable_error")]
     pub close_on_retryable_error: bool,
 
-    /// How long a client has to send `connection_init` after the WebSocket connection opens.
+    /// How long the client has to send `connection_init` and the router's
+    /// `on_websocket_connection_init` hooks have to finish, counted from when the connection opens.
     ///
-    /// A client that doesn't send it in time is disconnected with the `4408` close code, as the
-    /// GraphQL over WebSocket protocol requires.
+    /// If the client doesn't send `connection_init` in time, the router closes the connection
+    /// with `4408`, as the GraphQL over WebSocket protocol requires. If the message arrived
+    /// but the hooks haven't finished by the deadline, the router closes with `4504`.
     ///
     /// Defaults to 10 seconds.
     #[serde(

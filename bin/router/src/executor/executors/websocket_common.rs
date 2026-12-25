@@ -18,16 +18,17 @@ pub struct WsState<T> {
     /// The moment of the last heartbeat received from the peer. This is used
     /// to detect stale connections and drop them on timeout.
     pub last_heartbeat: Instant,
-    /// Indicates whether the handshake message has been received.
+    /// Indicates whether the handshake message has been received or the handshake timed out.
     ///
     /// - Server received ConnectionInit
     /// - Client received ConnectionAck
     ///
-    /// This flag is used to enforce the peer cant send multiple handshake messages.
+    /// The server rejects duplicate or late `connection_init` messages, including those
+    /// received while it waits for the peer to answer the timeout close.
     ///
     /// Do not confuse it with acknowledged_tx.
     pub handshake_received: bool,
-    /// The server has initiated a close and must not start new operations.
+    /// Either peer has initiated a close, so the server must not start new operations.
     pub closing: bool,
     /// Sender to indicate that the handshake has been completed and that
     /// the timeout task should cancel.
@@ -36,9 +37,10 @@ pub struct WsState<T> {
     pub acknowledged_tx: Option<oneshot::Sender<()>>,
     /// Payload from the connection init message.
     pub init_payload: Option<ConnectionInitPayload>,
-    /// Active subscriptions in the WebSocket connection.
+    /// Active operations on the WebSocket connection.
     ///
-    /// - Server subscriptions map subscription IDs to their cancellation sender.
+    /// - The server maps operation IDs to guards so `complete` can cancel an operation even
+    ///   while its setup is pending.
     /// - Client subscriptions map subscription IDs to their response senders.
     pub subscriptions: HashMap<String, T>,
 }
@@ -105,7 +107,7 @@ pub async fn heartbeat<T>(
             match end {
                 HeartbeatEnd::Unresponsive => {
                     debug!(target: targets::WEBSOCKET_CLIENT, "WebSocket heartbeat timeout, closing connection");
-                    close_unresponsive_peer(&sink).await;
+                    let _ = sink.send(unresponsive_peer_close()).await;
                 }
                 HeartbeatEnd::PingFailed => {
                     warn!(target: targets::WEBSOCKET_CLIENT, "Failed to send WebSocket heartbeat ping, stopping heartbeat task");
@@ -147,41 +149,41 @@ pub(crate) async fn ping_until_unresponsive<T>(
     }
 }
 
-/// Closes the connection with a peer that stopped answering pings.
-pub(crate) async fn close_unresponsive_peer(sink: &WsSink) {
-    let _ = sink
-        .send(ws::Message::Close(Some(
-            // the peer is violating the WebSocket protocol by not responding
-            // to the PING frames with PONG frames as required by the spec,
-            // so we use the "Protocol Error" to close the connection
-            ws::CloseCode::Protocol.into(),
-        )))
-        .await;
+/// The close frame for a peer that stopped answering pings.
+pub(crate) fn unresponsive_peer_close() -> ws::Message {
+    ws::Message::Close(Some(
+        // the peer is violating the WebSocket protocol by not responding
+        // to the PING frames with PONG frames as required by the spec,
+        // so we use the "Protocol Error" to close the connection
+        ws::CloseCode::Protocol.into(),
+    ))
 }
 
-/// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided
-/// close code to close the connection on timeout.
+/// Returns the close frame for a missing handshake. The caller sends and records the close
+/// and passes in the timer so the `connection_init` hooks share its deadline.
 pub async fn handshake_timeout<T>(
-    state: Rc<RefCell<WsState<T>>>,
-    sink: WsSink,
+    state: &Rc<RefCell<WsState<T>>>,
     mut stop_rx: oneshot::Receiver<()>,
-    timeout: Duration,
+    timeout: tokio::time::Sleep,
     timeout_close_code: CloseCode,
-) {
+) -> Option<ws::Message> {
     tokio::select! {
-        _ = tokio::time::sleep(timeout) => {
+        _ = timeout => {
             // handshake_received should always be here false, but double check
             // just to avoid any potential race conditions
             if !state.borrow().handshake_received {
                 warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket handshake timeout, closing connection");
 
-                let _ = sink.send(timeout_close_code.into()).await;
+                // don't acknowledge a late `connection_init` while the connection is closing
+                state.borrow_mut().handshake_received = true;
+                return Some(timeout_close_code.into());
             }
         }
         _ = &mut stop_rx => {
             // cancelled, handshake was completed
         }
     }
+    None
 }
 
 /// The frame was handled but not parsed to text. In this case the

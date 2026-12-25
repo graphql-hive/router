@@ -11,6 +11,7 @@ use axum_server::{tls_rustls::RustlsConfig, Handle};
 use bytes::Bytes;
 use dashmap::DashMap;
 use hive_router::executor::plugin_trait::RouterPlugin;
+use jsonwebtoken::{encode, EncodingKey};
 use lazy_static::lazy_static;
 use mockito::Mock;
 use ntex::{
@@ -34,7 +35,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{sync::Semaphore, time};
@@ -55,6 +56,31 @@ use hive_router::{
     RouterPaths, RouterSharedState, SchemaState,
 };
 use subgraphs::{subgraphs_app, HTTPStreamingSubscriptionProtocol};
+
+/// Signs a test JWT with the given scopes using the key for `jwks.rsa512.json`.
+pub fn jwt_with_scopes(scopes: &str) -> String {
+    let payload = json!({
+        "sub": "user2",
+        "iat": 1516239022,
+        "exp": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time after the epoch")
+            .as_secs()
+            + 3600,
+        "scope": scopes,
+    });
+    encode(
+        &jsonwebtoken::Header {
+            alg: jsonwebtoken::Algorithm::RS512,
+            kid: Some("test_id".to_string()),
+            ..Default::default()
+        },
+        &payload,
+        &EncodingKey::from_rsa_pem(include_str!("../../jwks.rsa512.pem").as_bytes())
+            .expect("failed to read pem"),
+    )
+    .expect("failed to create token")
+}
 
 /// Binds a TCP listener to an OS-assigned port and returns that port number.
 /// The listener is immediately dropped, so the port is free for the caller to use.
@@ -1259,9 +1285,13 @@ impl TestRouter<Started> {
         );
         let ws_url = url.as_str().replace("http://", "ws://");
         let ws_uri = ws_url.parse::<http::Uri>().expect("Failed to parse ws url");
-        websocket_client::connect(&ws_uri, None)
-            .await
-            .expect("Failed to connect to websocket")
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            websocket_client::connect(&ws_uri, None),
+        )
+        .await
+        .expect("the router did not accept the websocket connection in time")
+        .expect("Failed to connect to websocket")
     }
 }
 

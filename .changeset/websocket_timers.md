@@ -24,7 +24,7 @@ traffic_shaping:
         connection_ack_timeout: 30s
 ```
 
-`connection_init_timeout` is how long a client has to send `connection_init` before the router closes the connection with `4408`.
+`connection_init_timeout` starts when the connection opens. It covers both the wait for the client's `connection_init` (close code `4408`) and the router's `on_websocket_connection_init` hooks (`4504`).
 
 `heartbeat.interval` sets how often the router pings each client, starting when the connection opens. At each interval, the router disconnects clients that have sent neither a WebSocket ping nor a pong for longer than `heartbeat.timeout`. The timeout must be longer than the interval. `heartbeat: null` disables both the pings and the silence check, but not the `connection_init` timeout.
 
