@@ -552,7 +552,11 @@ impl SubgraphExecutorMap {
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
                         match call_with_exclusions(&recloser, exec_fut).await {
-                            Err(excluded) => Err(excluded),
+                            Err(excluded) => {
+                                // the breaker let it through, so the gauge can't stay open
+                                circuit_breaker_metrics.record_success(subgraph_name);
+                                Err(excluded)
+                            }
                             Ok(Err(recloser::Error::Inner(e))) => {
                                 // The call was permitted by the breaker but the
                                 // inner future returned an error. The breaker
@@ -673,7 +677,11 @@ impl SubgraphExecutorMap {
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
                 match call_with_exclusions(&recloser, subscribe_fut).await {
-                    Err(excluded) => Err(excluded),
+                    Err(excluded) => {
+                        // the breaker let it through, so the gauge can't stay open
+                        circuit_breaker_metrics.record_success(subgraph_name);
+                        Err(excluded)
+                    }
                     // a stream, or a refusal with an unlisted status
                     Ok(Ok(setup)) => {
                         circuit_breaker_metrics.record_success(subgraph_name);
