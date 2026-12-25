@@ -874,6 +874,7 @@ pub async fn execute_pipeline<'exec>(
         planned_request,
         operation_span,
         response_header_sink,
+        request_context.clone(),
     )
     .await
 }

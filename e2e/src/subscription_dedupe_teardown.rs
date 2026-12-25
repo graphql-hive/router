@@ -17,7 +17,7 @@ mod subscription_dedupe_teardown_e2e_tests {
 
     use crate::testkit::{
         some_header_map, supergraph_temp_file_with_subgraphs, ClientResponseExt, Started,
-        TestRouter, TestSubgraphs,
+        TestRouter, TestSubgraphs, DEFAULT_SUBGRAPH_ORIGIN,
     };
 
     /// Never completes on its own: the first event arrives right away, the next ones every 200ms.
@@ -311,6 +311,7 @@ mod subscription_dedupe_teardown_e2e_tests {
         let file = supergraph_temp_file_with_subgraphs(
             concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql"),
             &subgraphs.url(),
+            &[DEFAULT_SUBGRAPH_ORIGIN],
         );
         let router = TestRouter::builder()
             .inline_config(format!(

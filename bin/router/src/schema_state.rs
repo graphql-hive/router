@@ -7,9 +7,13 @@ use crate::config::{
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackFailure, CallbackSubscriptionsMap};
+use crate::executor::introspection::schema::SchemaWithMetadata;
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
-    executors::{error::SubgraphExecutorError, map::HttpCallbackRuntimeConfig},
+    executors::{
+        error::SubgraphExecutorError,
+        map::{ConnectorBuildContext, HttpCallbackRuntimeConfig},
+    },
     hooks::on_supergraph_load::{
         OnSupergraphLoadEndHookPayload, OnSupergraphLoadStartHookPayload, Supergraph,
         SupergraphBuildError, SupergraphOptions, SupergraphSnapshot,
@@ -20,7 +24,11 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::query_planner::{
+    connectors::{mapping::Selection, Connector, Source},
+    consumer_schema::ConsumerSchema,
+    utils::parsing::safe_parse_schema,
+};
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -71,6 +79,8 @@ pub const DEFAULT_SUPERGRAPH_NAME: &str = "default";
 pub enum RouterSupergraphRuntimeError {
     #[error(transparent)]
     ExecutorInitError(#[from] SubgraphExecutorError),
+    #[error(transparent)]
+    ConnectorInitError(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     AuthorizationMetadataError(#[from] AuthorizationMetadataError),
     #[error(transparent)]
@@ -132,6 +142,38 @@ pub struct RouterSupergraphRuntime {
     supergraph_lifetime: CancellationToken,
 }
 
+/// Returns the request and response namespaces whose headers are read without naming a header.
+fn unnamed_header_namespaces(
+    connector: &Connector,
+    source: Option<&Source>,
+    base_url: bool,
+) -> HashSet<&'static str> {
+    let source = source.filter(|_| connector.http.is_some());
+    let errors = source
+        .and_then(|source| source.errors.as_ref())
+        .into_iter()
+        .chain(connector.errors.as_ref())
+        .flat_map(|errors| errors.message.iter().chain(&errors.extensions));
+    connector
+        .request_selections(source.map(|source| &source.http), base_url)
+        .chain(
+            connector
+                .is_success
+                .as_ref()
+                .or_else(|| source?.is_success.as_ref()),
+        )
+        .chain(errors)
+        .flat_map(Selection::variable_paths)
+        .filter_map(
+            |path| match (path.variable.as_str(), path.path.as_slice()) {
+                ("request", [key]) if key == "headers" => Some("request"),
+                ("response", [key]) if key == "headers" => Some("response"),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
 /// Warns about configuration for subgraphs absent from the selected snapshot instead of failing
 /// runtime construction.
 ///
@@ -178,6 +220,7 @@ fn reject_websocket_execution(
     snapshot: &SupergraphSnapshot,
 ) -> Result<(), RouterSupergraphRuntimeError> {
     let options = &snapshot.options;
+    let connectors = snapshot.planner.connectors.as_deref();
     // stays unallocated when there's nothing to report
     let mut over_websocket: Vec<&str> = snapshot
         .planner
@@ -185,6 +228,7 @@ fn reject_websocket_execution(
         .subgraph_endpoint_map
         .keys()
         .map(String::as_str)
+        .filter(|subgraph| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*subgraph)))
         .filter(|subgraph| {
             options.subscriptions.get_protocol_for_subgraph(subgraph)
                 == SubscriptionProtocol::WebSocket
@@ -212,55 +256,196 @@ impl RouterSupergraphRuntime {
             reject_websocket_execution(snapshot)?;
         }
 
-        let known_subgraphs: HashSet<_> = snapshot
+        let connectors = snapshot.planner.connectors.as_deref();
+        let mut known_subgraphs: HashSet<_> = snapshot
             .planner
             .supergraph()
             .subgraph_endpoint_map
             .keys()
             .map(String::as_str)
             .collect();
-        warn_unknown_subgraphs(
-            "traffic_shaping.subgraphs",
-            &known_subgraphs,
-            snapshot.options.traffic_shaping.subgraphs.keys(),
-        );
-        warn_unknown_subgraphs(
-            "override_subgraph_urls.subgraphs",
-            &known_subgraphs,
-            snapshot.options.override_subgraph_urls.subgraphs.keys(),
-        );
-        if let Some(headers) = snapshot.options.headers.subgraphs.as_ref() {
-            warn_unknown_subgraphs("headers.subgraphs", &known_subgraphs, headers.keys());
-        }
-        if let Some(demand_control) = snapshot.options.demand_control.as_ref() {
-            if let Some(subgraphs) = demand_control.default_list_size.subgraphs.as_ref() {
-                warn_unknown_subgraphs(
-                    "demand_control.default_list_size.subgraphs",
-                    &known_subgraphs,
-                    subgraphs.keys(),
-                );
-            }
-            if let Some(subgraphs) = demand_control.subgraphs_budget.subgraphs.as_ref() {
-                warn_unknown_subgraphs(
-                    "demand_control.subgraphs_budget.subgraphs",
-                    &known_subgraphs,
-                    subgraphs.keys(),
-                );
-            }
-        }
-        warn_unknown_subgraphs(
-            "subscriptions.callback.subgraphs",
-            &known_subgraphs,
-            snapshot.options.subscriptions.callback_subgraphs.iter(),
-        );
-        if let Some(websocket) = snapshot.options.subscriptions.websocket.as_ref() {
-            warn_unknown_subgraphs(
-                "subscriptions.websocket.subgraphs",
-                &known_subgraphs,
-                websocket.subgraphs.keys(),
+        let options = &snapshot.options;
+        let connector_subgraphs: HashSet<_> = connectors
+            .into_iter()
+            .flat_map(|defs| defs.graphs.values())
+            .map(|graph| graph.subgraph.as_str())
+            .collect();
+        let transport_subgraphs = options
+            .traffic_shaping
+            .subgraphs
+            .keys()
+            .map(|name| {
+                (
+                    "traffic_shaping.subgraphs",
+                    Some("traffic_shaping.connector.sources"),
+                    name,
+                )
+            })
+            .chain(options.override_subgraph_urls.subgraphs.keys().map(|name| {
+                (
+                    "override_subgraph_urls.subgraphs",
+                    Some("connectors.sources"),
+                    name,
+                )
+            }))
+            .chain(
+                options
+                    .headers
+                    .subgraphs
+                    .iter()
+                    .flat_map(HashMap::keys)
+                    .map(|name| ("headers.subgraphs", Some("headers.connector"), name)),
+            )
+            .chain(
+                options
+                    .subscriptions
+                    .callback_subgraphs
+                    .iter()
+                    .map(|name| ("subscriptions.callback.subgraphs", None, name)),
+            )
+            .chain(
+                options
+                    .subscriptions
+                    .websocket
+                    .iter()
+                    .flat_map(|websocket| websocket.subgraphs.keys())
+                    .map(|name| ("subscriptions.websocket.subgraphs", None, name)),
             );
+        for (setting, connector_setting, name) in transport_subgraphs {
+            let synthetic = connectors.is_some_and(|defs| defs.synthetic.contains_key(name));
+            if synthetic || connector_subgraphs.contains(name.as_str()) {
+                warn!(
+                    target: targets::SUPERGRAPH,
+                    setting,
+                    subgraph = name,
+                    connector_setting,
+                    graphql_transport_applies = !synthetic && known_subgraphs.contains(name.as_str()),
+                    "GraphQL transport configuration does not apply to connectors"
+                );
+            } else {
+                warn_unknown_subgraphs(setting, &known_subgraphs, [name]);
+            }
+        }
+        let declared_sources: HashSet<_> = connectors
+            .into_iter()
+            .flat_map(|defs| defs.graphs.values())
+            .flat_map(|graph| {
+                graph
+                    .sources
+                    .keys()
+                    .map(|name| format!("{}.{name}", graph.subgraph))
+            })
+            .collect();
+        let configured_sources = options
+            .connectors
+            .sources
+            .0
+            .keys()
+            .map(|key| ("connectors.sources", key))
+            .chain(
+                options
+                    .headers
+                    .connector
+                    .sources
+                    .0
+                    .keys()
+                    .map(|key| ("headers.connector.sources", key)),
+            )
+            .chain(
+                options
+                    .connector_limits
+                    .sources
+                    .0
+                    .keys()
+                    .map(|key| ("limits.connector.sources", key)),
+            )
+            .chain(
+                options
+                    .traffic_shaping
+                    .connector
+                    .sources
+                    .0
+                    .keys()
+                    .map(|key| ("traffic_shaping.connector.sources", key)),
+            );
+        for (setting, key) in configured_sources {
+            if !declared_sources.contains(key) {
+                warn!(target: targets::SUPERGRAPH, setting, source_key = key, "configuration refers to a connector source absent from the selected supergraph");
+            }
+        }
+        if let Some(defs) = connectors {
+            for synthetic in defs.synthetic.values() {
+                let Some(graph) = defs.graphs.get(&synthetic.origin_graph) else {
+                    continue;
+                };
+                let Some(connector) = graph.connectors.get(synthetic.connector_index) else {
+                    continue;
+                };
+                let source = connector
+                    .source
+                    .as_ref()
+                    .and_then(|name| graph.sources.get(name))
+                    .map(Arc::as_ref);
+                let has_override_url = source.is_some_and(|source| {
+                    options
+                        .connectors
+                        .sources
+                        .0
+                        .get(&format!("{}.{}", synthetic.origin_name, source.name))
+                        .is_some_and(|config| config.override_url.is_some())
+                });
+                let namespaces = unnamed_header_namespaces(connector, source, !has_override_url);
+                let headers = match (
+                    namespaces.contains("request"),
+                    namespaces.contains("response"),
+                ) {
+                    (true, true) => "request and response",
+                    (true, false) => "request",
+                    (false, true) => "response",
+                    (false, false) => continue,
+                };
+                warn!(
+                    target: targets::SUPERGRAPH,
+                    subgraph = %synthetic.origin_name,
+                    coordinate = %synthetic.coordinate,
+                    headers,
+                    "connector mapping reads headers with a computed key"
+                );
+            }
+        }
+        let demand_control_subgraphs = options.demand_control.iter().flat_map(|demand_control| {
+            demand_control
+                .default_list_size
+                .subgraphs
+                .iter()
+                .flat_map(HashMap::keys)
+                .map(|name| ("demand_control.default_list_size.subgraphs", name))
+                .chain(
+                    demand_control
+                        .subgraphs_budget
+                        .subgraphs
+                        .iter()
+                        .flat_map(HashMap::keys)
+                        .map(|name| ("demand_control.subgraphs_budget.subgraphs", name)),
+                )
+        });
+        for (setting, name) in demand_control_subgraphs {
+            if known_subgraphs.contains(name.as_str()) {
+                continue;
+            }
+            if connector_subgraphs.contains(name.as_str()) {
+                warn!(
+                    target: targets::SUPERGRAPH,
+                    setting,
+                    subgraph = name,
+                    "demand control configuration does not apply to connector fetches"
+                );
+            } else {
+                warn_unknown_subgraphs(setting, &known_subgraphs, [name]);
+            }
         }
         if let Some(error_masking) = snapshot.options.error_masking.subgraphs.as_ref() {
+            known_subgraphs.extend(connector_subgraphs);
             warn_unknown_subgraphs(
                 "error_masking.subgraphs",
                 &known_subgraphs,
@@ -268,15 +453,36 @@ impl RouterSupergraphRuntime {
             );
         }
 
-        let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            &snapshot.planner.supergraph().subgraph_endpoint_map,
+        let endpoints = snapshot
+            .planner
+            .supergraph()
+            .subgraph_endpoint_map
+            .iter()
+            .filter(|(name, _)| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name)));
+        let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoint_map(
+            endpoints,
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
             context.callback.clone(),
             context.telemetry.clone(),
             context.callback_subscriptions.clone(),
-        )?);
+        )?;
+        if let Some(definitions) = connectors.filter(|defs| !defs.synthetic.is_empty()) {
+            // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
+            let schema = Arc::new(
+                ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata(),
+            );
+            subgraph_executor_map
+                .register_connectors(ConnectorBuildContext {
+                    definitions,
+                    schema: &schema,
+                    document: &snapshot.supergraph_schema,
+                    options: &snapshot.options,
+                })
+                .map_err(|err| RouterSupergraphRuntimeError::ConnectorInitError(Box::new(err)))?;
+        }
+        let subgraph_executor_map = Arc::new(subgraph_executor_map);
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
             snapshot.planner.supergraph().known_subgraphs.values(),
@@ -331,7 +537,10 @@ impl RouterSupergraphRuntime {
             Ok(Self {
                 subgraph_executor_map,
                 operation_name_forward_config,
-                headers_plan: Arc::new(compile_headers_plan(&snapshot.options.headers)?),
+                headers_plan: Arc::new(compile_headers_plan(
+                    &snapshot.options.headers,
+                    Some(&snapshot.planner),
+                )?),
                 override_labels_evaluator: OverrideLabelsEvaluator::from_config(
                     &snapshot.options.override_labels,
                 )?,
@@ -840,6 +1049,17 @@ impl SchemaState {
                     .await
                     {
                         Ok(new_configured) => {
+                            let (connectors, connector_sources) = new_configured
+                                .snapshot
+                                .planner
+                                .connectors
+                                .as_deref()
+                                .map(|defs| {
+                                    defs.graphs.values().fold((0, 0), |(c, s), graph| {
+                                        (c + graph.connectors.len(), s + graph.sources.len())
+                                    })
+                                })
+                                .unzip();
                             // swapping in the new value here is enough: the previous
                             // `ConfiguredSupergraph`'s owner `Arc<Supergraph>` is only kept alive
                             // by this slot (ordinary requests only ever hold a snapshot),
@@ -847,12 +1067,29 @@ impl SchemaState {
                             // subscription producer selected from it terminates on its own -
                             // no global subscription closure needed here
                             configured_spawn_clone.store(Arc::new(Some(new_configured)));
-                            debug!("Supergraph updated successfully");
+                            info!(
+                                target: targets::SUPERGRAPH,
+                                connectors,
+                                connector_sources,
+                                "new supergraph activated"
+                            );
                             process_capture.finish_ok();
                         }
                         Err(e) => {
                             process_capture.finish_error();
-                            error!("Failed to build new supergraph data: {}", e);
+                            if configured_spawn_clone.load().is_some() {
+                                error!(
+                                    target: targets::SUPERGRAPH,
+                                    error = %e,
+                                    "supergraph failed to build, keeping the previous one"
+                                );
+                            } else {
+                                error!(
+                                    target: targets::SUPERGRAPH,
+                                    error = %e,
+                                    "supergraph failed to build"
+                                );
+                            }
                         }
                     }
                 }

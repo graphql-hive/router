@@ -16,6 +16,7 @@ use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperat
 
 use crate::executor::introspection::resolve::IntrospectionContext;
 use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::request_context::SharedRequestContext;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::query_planner::planner::plan_nodes::QueryPlan;
 use http::HeaderName;
@@ -45,13 +46,13 @@ pub struct PlannedRequest<'req> {
     pub defer: Option<DeferExecution>,
 }
 
-#[inline]
 pub async fn execute_plan<'exec>(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
     planned_request: PlannedRequest<'exec>,
     span: GraphQLOperationSpan,
     response_header_sink: ResponseHeaderSink,
+    request_context: SharedRequestContext,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let execute_span = GraphQLExecuteSpan::new();
 
@@ -164,8 +165,7 @@ pub async fn execute_plan<'exec>(
         };
 
         let operation_name = planned_request.client_request_details.operation.name;
-        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
-        let result = Box::pin(execute_query_plan(QueryPlanExecutionOpts {
+        let opts = QueryPlanExecutionOpts {
             query_plan: planned_request.query_plan_payload,
             operation_for_plan: planned_request
                 .normalized_payload
@@ -201,8 +201,9 @@ pub async fn execute_plan<'exec>(
             error_masking_runtime: supergraph.runtime.error_masking.clone(),
             connection_fingerprint: planned_request.connection_fingerprint,
             defer: planned_request.defer,
-        }))
-        .await;
+        };
+        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
+        let result = Box::pin(execute_query_plan(request_context, opts)).await;
         // the run finished, so it's timed; a run cut short drops the permit untimed
         if let Some(permit) = permit {
             permit.finish();

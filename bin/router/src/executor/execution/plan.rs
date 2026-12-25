@@ -53,6 +53,7 @@ use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::headers::cache_control;
+use crate::executor::request_context::SharedRequestContext;
 use crate::executor::{
     execution::{
         client_request_details::ClientRequestDetails,
@@ -67,7 +68,7 @@ use crate::executor::{
         common::SubgraphExecutionRequest,
         error::SubgraphExecutorError,
         http_callback::CallbackFailure,
-        map::{SubgraphExecutorMap, SubgraphSubscription},
+        map::{ConnectorOperationState, SubgraphExecutorMap, SubgraphSubscription},
         websocket_client::WsClientError,
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
@@ -366,7 +367,7 @@ fn log_plan_execution_error(error: &PlanExecutionError) {
     if let Some(subgraph_name) = error.subgraph_name() {
         error!(
             target: targets::GRAPHQL_EXECUTION,
-            subgraph = ?subgraph_name,
+            subgraph = %subgraph_name,
             error = ?error,
             "Error executing step",
         );
@@ -380,6 +381,7 @@ fn log_plan_execution_error(error: &PlanExecutionError) {
 }
 
 pub async fn execute_query_plan<'exec>(
+    request_context: SharedRequestContext,
     mut opts: QueryPlanExecutionOpts<'exec>,
 ) -> Result<QueryPlanExecutionResult, PlanExecutionError> {
     // subscription
@@ -485,7 +487,8 @@ pub async fn execute_query_plan<'exec>(
                     ..opts
                 };
                 // the plugin answered a subgraph fetch, so this is still a subscription event
-                let (result, _) = execute_query_plan_with_data(response.data, opts).await?;
+                let (result, _) =
+                    execute_query_plan_with_data(response.data, opts, &request_context).await?;
                 return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
                     body: PlanSubscriptionBody::Resolved {
                         body: result.body,
@@ -510,8 +513,10 @@ pub async fn execute_query_plan<'exec>(
         let error_masking_runtime = opts.error_masking_runtime.clone();
 
         let operation_name_factory = opts.operation_name_factory.clone();
+        let operation_span = opts.span.span.clone();
+        let execute_span = tracing::Span::current();
 
-        let body_stream = Box::pin(async_stream::stream! {
+        let mut body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
                 let mut initial_errors = opts.initial_errors.clone();
                 let response = match stream_result {
@@ -604,7 +609,8 @@ pub async fn execute_query_plan<'exec>(
                     connection_fingerprint: opts.connection_fingerprint,
                     defer: None,
                 };
-                match execute_query_plan_with_data(response.data, event_opts).await {
+                // each event gets its own connector budget but reads the subscription's context
+                match execute_query_plan_with_data(response.data, event_opts, &request_context).await {
                     Ok((result, _)) => yield SubscriptionEvent::Raw(result.body.into()),
                     Err(ref err) => {
                         // fatal error, stream it and stop
@@ -616,6 +622,14 @@ pub async fn execute_query_plan<'exec>(
             }
         });
 
+        // events are executed when the producer polls, outside the request's spans. like the
+        // deferred parts, enter them so the event fetches stay in the subscription's trace
+        let body_stream = Box::pin(futures::stream::poll_fn(move |cx| {
+            let _operation = operation_span.enter();
+            let _execute = execute_span.enter();
+            body_stream.poll_next_unpin(cx)
+        }));
+
         return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
             body: PlanSubscriptionBody::Live(body_stream),
             error_count: 0, // NOTE: errors can only happen before streaming started
@@ -625,7 +639,7 @@ pub async fn execute_query_plan<'exec>(
     // query or mutation
 
     if let Some(defer) = opts.defer.take() {
-        let (mut body, error_count) = execute_deferred(opts, defer);
+        let (mut body, error_count) = execute_deferred(opts, defer, request_context);
         // runs until the primary part is out, the response's head comes from it
         let head = match body.next().await {
             Some(DeferredItem::Head(head)) => head,
@@ -660,7 +674,7 @@ pub async fn execute_query_plan<'exec>(
         Value::Object(Vec::new())
     };
 
-    execute_query_plan_with_data(data, opts)
+    execute_query_plan_with_data(data, opts, &request_context)
         .await
         .map(|(output, kind)| QueryPlanExecutionResult::Single(output, kind))
 }
@@ -835,6 +849,7 @@ fn take_extensions(ctx: &mut ExecutionContext<'_>) -> HashMap<String, sonic_rs::
 fn execute_deferred(
     opts: QueryPlanExecutionOpts<'_>,
     defer: DeferExecution,
+    request_context: SharedRequestContext,
 ) -> (BoxStream<'static, DeferredItem>, Arc<AtomicUsize>) {
     // every field by name, so a new one has to be handled here: the stream outlives `opts`
     let QueryPlanExecutionOpts {
@@ -902,6 +917,7 @@ fn execute_deferred(
                 plugin_response: Some(kind),
             })
         };
+        let connectors = executors.connector_operation_state(&defer.query_plan, &request_context);
         let aliased_requests = AliasedRequests::default();
         let executor = Executor {
             variable_values: &variables,
@@ -992,7 +1008,7 @@ fn execute_deferred(
             }
         };
 
-        let mut run = FetchRun::new(&defer.query_plan);
+        let mut run = FetchRun::new(&defer.query_plan, connectors.as_ref());
         // the deferred part each fetch is for, to tell when a part is ready
         let fills: SmallVec<[Option<DeferId>; 16]> =
             run.fetches().iter().map(|node| part_of_fetch(node)).collect();
@@ -1263,8 +1279,12 @@ fn execute_deferred(
 async fn execute_query_plan_with_data<'exec>(
     mut data: Value<'exec>,
     mut opts: QueryPlanExecutionOpts<'exec>,
+    request_context: &SharedRequestContext,
 ) -> Result<(PlanExecutionOutput, SingleResponseKind), PlanExecutionError> {
     // declared first so it outlives everything that borrows from it
+    let connectors = opts
+        .executors
+        .connector_operation_state(opts.query_plan, request_context);
     let aliased_requests = AliasedRequests::default();
     let mut errors = opts.initial_errors;
 
@@ -1337,7 +1357,9 @@ async fn execute_query_plan_with_data<'exec>(
         }),
     };
 
-    executor.execute_plan(&mut exec_ctx, opts.query_plan).await;
+    executor
+        .execute_plan(&mut exec_ctx, opts.query_plan, connectors.as_ref())
+        .await;
 
     let error_count = exec_ctx.errors.len(); // Added for usage reporting
     record_errors(
@@ -1405,11 +1427,7 @@ async fn execute_query_plan_with_data<'exec>(
             errors,
             extensions: opts.extensions.extensions,
             response_size_estimate,
-            request_context: opts
-                .plugin_req_state
-                .as_ref()
-                .map(|state| state.request_context.for_plugin::<hooks::OnExecute>())
-                .expect("plugin state not available, but on_end_callbacks are present"),
+            request_context: request_context.for_plugin::<hooks::OnExecute>(),
             demand_control_cost,
             response_headers,
             has_next: false,
@@ -1658,6 +1676,7 @@ impl<'exec> ExecutionJob<'exec> {
 }
 
 struct PrepareExecutionJobOpts<'exec> {
+    connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     // The name of the subgraph
     subgraph_name: &'exec str,
     // Variable usages
@@ -1684,6 +1703,7 @@ type JobResult<'exec> = Result<ExecutionJob<'exec>, PlanExecutionError>;
 /// plan's schedule says which), results are merged as they come in, and every fetch that's done
 /// lets go of the ones waiting for it.
 struct FetchRun<'exec, 'wave> {
+    connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     fetches: SmallVec<[&'exec PlanNode; 16]>,
     schedule: &'exec PlanSchedule,
     /// How many fetches each one still waits for.
@@ -1751,7 +1771,10 @@ impl<'exec> Executor<'exec> {
 }
 
 impl<'exec, 'wave> FetchRun<'exec, 'wave> {
-    fn new(plan: &'exec QueryPlan) -> Self {
+    fn new(
+        plan: &'exec QueryPlan,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
+    ) -> Self {
         let fetches = plan.node().map(plan_fetches).unwrap_or_default();
         let schedule = plan.schedule();
         debug_assert_eq!(
@@ -1764,6 +1787,7 @@ impl<'exec, 'wave> FetchRun<'exec, 'wave> {
             .filter(|index| waits[*index as usize] == 0)
             .collect();
         Self {
+            connector_state,
             jobs_left: smallvec![0; fetches.len()],
             done: smallvec![false; fetches.len()],
             fetches,
@@ -1810,8 +1834,12 @@ impl<'exec, 'wave> FetchRun<'exec, 'wave> {
             let copy_into = executor
                 .copy_into(ctx, &mut copies)
                 .filter(|_| !self.failed);
-            let jobs =
-                executor.prepare_job_future(self.fetches[index as usize], &ctx.data, copy_into);
+            let jobs = executor.prepare_job_future(
+                self.fetches[index as usize],
+                &ctx.data,
+                copy_into,
+                self.connector_state,
+            );
             // in before anything waiting for this fetch is prepared, a fetch that copied
             // everything has no jobs and lets them go right away
             entity_reuse::merge_copies(&mut ctx.data, copies, executor.schema_metadata);
@@ -1912,8 +1940,13 @@ impl<'exec, 'wave> FetchRun<'exec, 'wave> {
 
 impl<'exec> Executor<'exec> {
     /// Runs the fetches of the plan, see [`FetchRun`].
-    async fn execute_plan(&self, ctx: &mut ExecutionContext<'exec>, plan: &'exec QueryPlan) {
-        let mut run = FetchRun::new(plan);
+    async fn execute_plan(
+        &self,
+        ctx: &mut ExecutionContext<'exec>,
+        plan: &'exec QueryPlan,
+        connectors: Option<&'exec ConnectorOperationState<'exec>>,
+    ) {
+        let mut run = FetchRun::new(plan, connectors);
         loop {
             run.start(self, ctx);
             if !run.next(self, ctx).await {
@@ -1938,8 +1971,10 @@ impl<'exec> Executor<'exec> {
         &'wave self,
         flatten_node: &'exec FlattenNode,
         fetch_node: &'exec FetchNode,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>> {
         self.prepare_execution_job(PrepareExecutionJobOpts {
+            connector_state,
             subgraph_name: &fetch_node.service_name,
             variable_usages: fetch_node.variable_usages.as_ref(),
             operation_name: self
@@ -2153,11 +2188,13 @@ impl<'exec> Executor<'exec> {
         node: &'exec PlanNode,
         data: &Value<'exec>,
         copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
+        connector_state: Option<&'exec ConnectorOperationState<'exec>>,
     ) -> Vec<BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>>> {
         match node {
             PlanNode::Fetch(fetch_node) if !self.runs(fetch_node.run_if.as_deref()) => Vec::new(),
             PlanNode::Fetch(fetch_node) => vec![self
                 .prepare_execution_job(PrepareExecutionJobOpts {
+                    connector_state,
                     subgraph_name: &fetch_node.service_name,
                     variable_usages: fetch_node.variable_usages.as_ref(),
                     operation_name: self
@@ -2202,6 +2239,7 @@ impl<'exec> Executor<'exec> {
                             unalias,
                         } = request;
                         self.prepare_execution_job(PrepareExecutionJobOpts {
+                            connector_state,
                             subgraph_name: &batch_fetch_node.service_name,
                             variable_usages: batch_fetch_node.variable_usages.as_ref(),
                             operation_name: self
@@ -2243,7 +2281,11 @@ impl<'exec> Executor<'exec> {
                 // a regular call. This happens when we perform subgraph re-entry.
                 // So we can just create the fetch step future with the info we have
                 let Some(requires_nodes) = fetch_node.requires.as_ref() else {
-                    return vec![self.prepare_root_reentry_fetch_job(flatten_node, fetch_node)];
+                    return vec![self.prepare_root_reentry_fetch_job(
+                        flatten_node,
+                        fetch_node,
+                        connector_state,
+                    )];
                 };
 
                 let Collected {
@@ -2285,6 +2327,7 @@ impl<'exec> Executor<'exec> {
                         } = request;
                         let target_entities = Arc::clone(&target_entities);
                         self.prepare_execution_job(PrepareExecutionJobOpts {
+                            connector_state,
                             subgraph_name: &fetch_node.service_name,
                             variable_usages: fetch_node.variable_usages.as_ref(),
                             operation_name: self
@@ -2857,24 +2900,36 @@ impl<'exec> Executor<'exec> {
         &self,
         opts: PrepareExecutionJobOpts<'exec>,
     ) -> Result<ExecutionJob<'exec>, PlanExecutionError> {
-        let subgraph_operation_span =
-            GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str);
+        let connector_span = self.executors.connector_operation_span(opts.subgraph_name);
+        let (span, subgraph_operation_span) = match &connector_span {
+            Some(span) => (span.clone(), None),
+            None => {
+                let span = GraphQLSubgraphOperationSpan::new(
+                    opts.subgraph_name,
+                    &opts.operation.document_str,
+                );
+                (span.span.clone(), Some(span))
+            }
+        };
 
         async {
             // TODO: We could optimize header map creation by caching them per service name
             let mut headers_map = HeaderMap::new();
             let subgraph_name_factory = || Some(opts.subgraph_name.to_string());
             let affected_path_factory = || opts.affected_path.map(|p| p.to_string());
-            modify_subgraph_request_headers(
-                self.headers_plan,
-                opts.subgraph_name,
-                self.client_request,
-                &mut headers_map,
-            )
-            .with_plan_context(LazyPlanContext {
-                subgraph_name: subgraph_name_factory,
-                affected_path: affected_path_factory,
-            })?;
+            let connector = connector_span.is_some();
+            if !connector {
+                modify_subgraph_request_headers(
+                    self.headers_plan,
+                    opts.subgraph_name,
+                    self.client_request,
+                    &mut headers_map,
+                )
+                .with_plan_context(LazyPlanContext {
+                    subgraph_name: subgraph_name_factory,
+                    affected_path: affected_path_factory,
+                })?;
+            }
             let variable_refs = select_fetch_variables(self.variable_values, opts.variable_usages);
 
             let mut subgraph_request = SubgraphExecutionRequest {
@@ -2893,22 +2948,25 @@ impl<'exec> Executor<'exec> {
                 is_query: matches!(opts.operation_kind, Some(OperationKind::Query)),
             };
 
-            let client_document_hash_str = opts.operation.hash.to_string();
-            subgraph_operation_span.record_operation_identity(GraphQLSpanOperationIdentity {
-                name: subgraph_request.operation_name.as_deref(),
-                operation_type: match opts.operation_kind {
-                    Some(OperationKind::Query) | None => "query",
-                    Some(OperationKind::Mutation) => "mutation",
-                    Some(OperationKind::Subscription) => "subscription",
-                },
-                client_document_hash: &client_document_hash_str,
-            });
+            if let Some(span) = &subgraph_operation_span {
+                span.record_operation_identity(GraphQLSpanOperationIdentity {
+                    name: subgraph_request.operation_name.as_deref(),
+                    operation_type: match opts.operation_kind {
+                        Some(OperationKind::Query) | None => "query",
+                        Some(OperationKind::Mutation) => "mutation",
+                        Some(OperationKind::Subscription) => "subscription",
+                    },
+                    client_document_hash: &opts.operation.hash.to_string(),
+                });
+            }
 
-            if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
-                subgraph_request.add_request_extensions_field(
-                    jwt_forwarding_plan.extension_field_name.clone(),
-                    jwt_forwarding_plan.extension_field_value.clone(),
-                );
+            if !connector {
+                if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
+                    subgraph_request.add_request_extensions_field(
+                        jwt_forwarding_plan.extension_field_name.clone(),
+                        jwt_forwarding_plan.extension_field_value.clone(),
+                    );
+                }
             }
 
             let mut response = self
@@ -2919,18 +2977,31 @@ impl<'exec> Executor<'exec> {
                     self.client_request,
                     self.plugin_req_state,
                     self.demand_control_context.as_deref(),
+                    opts.connector_state,
                 )
                 .await
                 .with_plan_context(LazyPlanContext {
-                    subgraph_name: subgraph_name_factory,
+                    // connector errors carry the original subgraph name so masking matches it
+                    subgraph_name: || {
+                        let name = self.executors.connector_subgraph(opts.subgraph_name);
+                        Some(name.unwrap_or(opts.subgraph_name).to_string())
+                    },
                     affected_path: affected_path_factory,
                 })?;
 
-            if let Some(errors) = &response.errors {
-                if !errors.is_empty() {
-                    subgraph_operation_span.record_error_count(errors.len());
-                    subgraph_operation_span
-                        .record_errors(|| errors.iter().map(|e| e.into()).collect());
+            if let Some(span) = &connector_span {
+                span.record(
+                    "hive.graphql.error.count",
+                    crate::telemetry::traces::spans::otel_int(
+                        response.errors.as_ref().map_or(0, Vec::len),
+                    ),
+                );
+            } else if let Some(errors) =
+                response.errors.as_ref().filter(|errors| !errors.is_empty())
+            {
+                if let Some(span) = &subgraph_operation_span {
+                    span.record_error_count(errors.len());
+                    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
                 }
             }
 
@@ -2952,11 +3023,14 @@ impl<'exec> Executor<'exec> {
             })
         }
         .inspect_err(|err: &PlanExecutionError| {
-            subgraph_operation_span.record_error_count(1);
-            subgraph_operation_span
-                .record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            if let Some(span) = &connector_span {
+                span.record("hive.graphql.error.count", 1i64);
+            } else if let Some(span) = &subgraph_operation_span {
+                span.record_error_count(1);
+                span.record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            }
         })
-        .instrument(subgraph_operation_span.clone())
+        .instrument(span)
         .await
     }
 }
@@ -3497,7 +3571,7 @@ mod tests {
             })),
             PlanSchedule::from_dependencies(2, Vec::new()),
         );
-        executor.execute_plan(&mut exec_ctx, &plan).await;
+        executor.execute_plan(&mut exec_ctx, &plan, None).await;
         mock_a.assert();
         mock_b.assert();
 

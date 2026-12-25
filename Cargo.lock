@@ -188,6 +188,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2816,6 +2822,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-federation-composition"
+version = "0.1.11"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=024bfba6471abcc8d70c9be31299fd13c0e991b6#024bfba6471abcc8d70c9be31299fd13c0e991b6"
+dependencies = [
+ "ahash",
+ "arcstr",
+ "heck 0.5.0",
+ "http",
+ "indexmap 2.15.0",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hive-router"
 version = "0.6.2"
 dependencies = [
@@ -2825,6 +2849,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "aws-lc-rs",
+ "base64 0.23.1",
  "bitflags",
  "blake3",
  "boxcar",
@@ -2840,6 +2865,7 @@ dependencies = [
  "dashmap",
  "datadog-opentelemetry",
  "dhat",
+ "encoding_rs",
  "envconfig",
  "flate2",
  "futures",
@@ -2848,7 +2874,9 @@ dependencies = [
  "graphql-differential",
  "graphql-tools",
  "headers-accept",
+ "heck 0.5.0",
  "hive-console-sdk",
+ "hive-federation-composition",
  "http",
  "http-body-util",
  "http-serde",

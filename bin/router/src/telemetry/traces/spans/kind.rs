@@ -35,6 +35,8 @@ pub enum HiveSpanKind {
     GraphQLSubgraphOperation,
     #[strum(serialize = "coprocessor")]
     Coprocessor,
+    #[strum(serialize = "graphql.connector.operation")]
+    GraphQLConnectorOperation,
 }
 
 impl HiveSpanKind {
