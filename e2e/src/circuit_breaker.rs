@@ -2917,21 +2917,8 @@ mod circuit_breaker_e2e_tests {
     /// failures, while a listed status on another subgraph does.
     #[ntex::test]
     async fn should_not_record_failure_metrics_for_ignored_refusals() {
-        let subgraphs = TestSubgraphs::builder()
-            .with_on_request(|req| match req.path.as_str() {
-                "/reviews" => Some(ResponseLike::new(
-                    reqwest::StatusCode::FORBIDDEN,
-                    None,
-                    None,
-                )),
-                "/accounts" => Some(ResponseLike::new(
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                    None,
-                    None,
-                )),
-                _ => None,
-            })
-            .build()
+        let subgraphs = MockWebSocketSubgraph::builder()
+            .init_replies([4403, 4401, 4503].map(InitReply::Close))
             .start()
             .await;
 
@@ -2941,7 +2928,7 @@ mod circuit_breaker_e2e_tests {
         let otlp_endpoint = otlp_collector.http_metrics_endpoint();
 
         let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
+            .with_subgraphs_url(subgraphs.url())
             .inline_config(format!(
                 r#"
                 supergraph:
@@ -2949,6 +2936,8 @@ mod circuit_breaker_e2e_tests {
                     path: supergraph.graphql
                 subscriptions:
                     enabled: true
+                    websocket:
+                        all: {{}}
                 telemetry:
                     metrics:
                         exporters:
@@ -2959,6 +2948,8 @@ mod circuit_breaker_e2e_tests {
                               max_export_timeout: 50ms
                 traffic_shaping:
                     all:
+                        websocket:
+                            execute_mode: websocket
                         circuit_breaker:
                             enabled: true
                             error_threshold: 99%
@@ -2970,32 +2961,54 @@ mod circuit_breaker_e2e_tests {
             .start()
             .await;
 
-        // the refusals first, so any failure they recorded is exported with the 503s
-        for _ in 1..=3 {
-            let body = subscribe_over_sse(&router).await;
-            assert!(
-                body.contains("SUBGRAPH_STREAM_STATUS_CODE_NOT_OK"),
-                "expected the 403, got: {body}"
-            );
-        }
-        for _ in 1..=3 {
-            let _ = router
-                .send_graphql_request("{ users { id } }", None, None)
-                .await;
-        }
+        // the refusals first, so any failure they recorded is exported with the 4503
+        let body = subscribe_over_sse(&router).await;
+        assert!(
+            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+            "{body}"
+        );
 
+        // the next call is allowed but excluded from the breaker's sample
+        router
+            .shared_state()
+            .telemetry_context
+            .metrics
+            .circuit_breaker
+            .record_short_circuit("reviews");
+        let body = subscribe_over_sse(&router).await;
+        assert!(
+            body.contains("SUBGRAPH_WEBSOCKET_HANDSHAKE_FAILURE"),
+            "{body}"
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            router.send_graphql_request("{ users { id } }", None, None),
+        )
+        .await
+        .expect("the accounts query did not finish in time");
+
+        let transition = [
+            (labels::SUBGRAPH_NAME, "reviews"),
+            (labels::CIRCUIT_BREAKER_FROM_STATE, "open"),
+            (labels::CIRCUIT_BREAKER_TO_STATE, "closed"),
+        ];
         let accounts = [(labels::SUBGRAPH_NAME, "accounts")];
         let metrics = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let metrics = otlp_collector.metrics_view().await;
-                if metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &accounts) >= 3.0 {
+                if metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &accounts) >= 1.0
+                    && metrics
+                        .latest_counter(names::CIRCUIT_BREAKER_STATE_TRANSITIONS_TOTAL, &transition)
+                        >= 1.0
+                {
                     return metrics;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .expect("the 503s from accounts should be exported as failures");
+        .expect("expected a failure for accounts and an open to closed transition for reviews");
 
         let reviews = [(labels::SUBGRAPH_NAME, "reviews")];
         let failures = metrics.latest_counter(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &reviews);
@@ -3003,7 +3016,11 @@ mod circuit_breaker_e2e_tests {
             failures, 0.0,
             "ignored refusals must not be recorded as failures, got {failures}"
         );
+        assert!(metrics.has_gauge(names::CIRCUIT_BREAKER_STATE, &reviews));
         let state = metrics.latest_gauge(names::CIRCUIT_BREAKER_STATE, &reviews);
-        assert_eq!(state, 0.0, "state gauge must stay 0 (closed), got {state}");
+        assert_eq!(
+            state, 0.0,
+            "state gauge must return to 0 (closed), got {state}"
+        );
     }
 }
