@@ -545,7 +545,7 @@ fn resolve_http_workers(workers: HttpWorkersConfig) -> Option<std::num::NonZeroU
 /// Counts the CPUs in the process' affinity mask, the cgroup cpuset on Linux.
 #[cfg(target_os = "linux")]
 fn cpuset_cpu_count() -> Option<std::num::NonZeroUsize> {
-    // shortcut: `cpu_set_t` holds 1024 CPUs, larger masks fail and fall back to ntex's count
+    // `cpu_set_t` holds 1024 CPUs, larger masks fail and fall back to ntex's count
     // SAFETY: `set` is a zeroed `cpu_set_t` and the kernel writes at most its size into it
     let count = unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
