@@ -40,7 +40,8 @@ type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 ///
 /// Operations on one client WebSocket share both contexts. Use [`Self::is_subscription`] to
 /// identify this executor call. Use one identity per connection when authorizing or partitioning
-/// requests based on context.
+/// requests based on context. If a WebSocket client sends `complete`, the router can drop the
+/// hook future at an `await` without running `on_end` callbacks.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.

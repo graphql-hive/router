@@ -10,7 +10,7 @@ mod subscription_plugin_hooks_e2e_tests {
         marker::PhantomData,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            Mutex,
+            LazyLock, Mutex,
         },
         time::Duration,
     };
@@ -19,6 +19,7 @@ mod subscription_plugin_hooks_e2e_tests {
     use futures::{stream, StreamExt};
     use hive_router::{
         async_trait,
+        background_tasks::CancellationToken,
         config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT,
         executor::{
             executors::{
@@ -27,7 +28,7 @@ mod subscription_plugin_hooks_e2e_tests {
                     SubgraphExecutorBoxedArc,
                 },
                 error::SubgraphExecutorError,
-                graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
+                graphql_transport_ws::{ClientMessage, ConnectionInitPayload, SubscribePayload},
                 websocket_client::WsClient,
             },
             plugin_context::PluginRequestState,
@@ -52,11 +53,13 @@ mod subscription_plugin_hooks_e2e_tests {
         GraphQLError,
     };
     use insta::assert_snapshot;
-    use ntex::{client::ClientResponse, http};
+    use ntex::{client::ClientResponse, http, ws};
+    use tokio::sync::Notify;
 
     use crate::testkit::{
         connection_init_log::ConnectionInitLog, metric_sum, scrape_metrics, some_header_map,
-        stdout::CaptureStdoutExt, ClientResponseExt, Started, TestRouter, TestSubgraphs,
+        stdout::CaptureStdoutExt, websocket::RawWebSocketClient, ClientResponseExt, Started,
+        TestRouter, TestSubgraphs,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -652,6 +655,179 @@ mod subscription_plugin_hooks_e2e_tests {
         drop(res);
 
         wait_for(&DROPPED_OVER_SSE, "the executor's stream should be dropped").await;
+    }
+
+    static SETUP_STARTED: Notify = Notify::const_new();
+    static SETUP_DROPPED: AtomicBool = AtomicBool::new(false);
+    static MUTATION_READY: Notify = Notify::const_new();
+    static MUTATION_DROPPED: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+    static RELEASE_MUTATION: Notify = Notify::const_new();
+    static QUERY_STARTED: Notify = Notify::const_new();
+    static QUERY_DROPPED: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+    static RELEASE_QUERY: Notify = Notify::const_new();
+
+    #[derive(Default)]
+    struct HoldFetchPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for HoldFetchPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_hold_fetch"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            if payload.is_subscription {
+                if !SETUP_DROPPED.load(Ordering::SeqCst) {
+                    let _guard = SetOnDrop(&SETUP_DROPPED);
+                    SETUP_STARTED.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            } else if payload.subgraph_name != "products" {
+                return payload.proceed();
+            } else if payload.execution_request.is_query {
+                let _guard = QUERY_DROPPED.clone().drop_guard();
+                QUERY_STARTED.notify_one();
+                RELEASE_QUERY.notified().await;
+            } else {
+                // hold the products response before the plan can fetch from accounts
+                let response = payload
+                    .executor
+                    .execute(payload.execution_request.clone(), None, None)
+                    .await
+                    .unwrap();
+                let guard = MUTATION_DROPPED.clone().drop_guard();
+                MUTATION_READY.notify_one();
+                RELEASE_MUTATION.notified().await;
+                guard.disarm();
+                return payload.end_with_response(response);
+            }
+            payload.proceed()
+        }
+    }
+
+    #[ntex::test]
+    async fn websocket_complete_drops_setup_and_a_deduplicated_client_takes_over() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph: { source: file, path: supergraph.graphql }
+                subscriptions: { enabled: true }
+                websocket: { enabled: true }
+                traffic_shaping:
+                    router:
+                        max_long_lived_clients: 2
+                        dedupe: { enabled: true, headers: none }
+                plugins:
+                    test_hold_fetch: { enabled: true }
+            "#,
+            )
+            .register_plugin::<HoldFetchPlugin>()
+            .build()
+            .start()
+            .await;
+
+        tokio::time::timeout(WAIT, async {
+            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+            client.init().await;
+            client.subscribe("1", SUBSCRIPTION).await;
+            SETUP_STARTED.notified().await;
+            let (events, ()) = tokio::join!(body(&router, SUBSCRIPTION, sse()), async {
+                // the websocket holds one slot, the sse client claims its entry just after taking the second
+                while router
+                    .shared_state()
+                    .long_lived_client_count
+                    .load(Ordering::Acquire)
+                    < 2
+                {
+                    tokio::task::yield_now().await;
+                }
+                client
+                    .send_batch([ClientMessage::complete("1".into()), ClientMessage::ping()])
+                    .await;
+                assert!(client.next_text().await.contains("pong"));
+            });
+            assert!(SETUP_DROPPED.load(Ordering::SeqCst));
+            assert!(
+                events.contains(r#""reviewAdded":{"product":{"upc":"1"}}"#),
+                "{events}"
+            );
+            assert!(events.contains("event: complete"), "{events}");
+        })
+        .await
+        .expect("the waiting subscriber should finish after the leader completes");
+    }
+
+    #[ntex::test]
+    async fn websocket_complete_stops_a_mutation_between_fetches() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router_with::<HoldFetchPlugin>(&subgraphs).await;
+        tokio::time::timeout(WAIT, async {
+            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+            client.init().await;
+            client
+                .subscribe("1", "mutation { reentryTest { ok query { me { id } } } }")
+                .await;
+            MUTATION_READY.notified().await;
+            client
+                .send_batch([ClientMessage::complete("1".into()), ClientMessage::ping()])
+                .await;
+            assert!(client.next_text().await.contains("pong"));
+            RELEASE_MUTATION.notify_one();
+            tokio::select! {
+                _ = MUTATION_DROPPED.cancelled() => {}
+                text = client.next_text() => panic!("unexpected mutation result: {text}"),
+            }
+            assert!(subgraphs.get_requests_log("accounts").is_none());
+        })
+        .await
+        .expect("complete should drop the mutation without sending a result");
+    }
+
+    #[ntex::test]
+    async fn websocket_complete_allows_immediate_id_reuse_but_a_running_query_rejects_duplicates() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = router_with::<HoldFetchPlugin>(&subgraphs).await;
+        tokio::time::timeout(WAIT, async {
+            let mut client = RawWebSocketClient::new(router.ws().await, WAIT);
+            client.init().await;
+            let query = || {
+                ClientMessage::subscribe(
+                    "1".into(),
+                    SubscribePayload {
+                        query: "{ topProducts { upc } }".into(),
+                        ..Default::default()
+                    },
+                )
+            };
+            client.send(query()).await;
+            QUERY_STARTED.notified().await;
+            // let the dispatcher register the second query before the first gets polled again
+            client
+                .send_batch([ClientMessage::complete("1".into()), query()])
+                .await;
+            QUERY_STARTED.notified().await;
+            QUERY_DROPPED.cancelled().await;
+            client.subscribe("1", "{ __typename }").await;
+            let frame = client.next_frame().await;
+            let Some(ws::Frame::Close(Some(reason))) = frame else {
+                panic!("expected a duplicate id close, got {frame:?}");
+            };
+            assert_eq!(u16::from(reason.code), 4409);
+            RELEASE_QUERY.notify_one();
+        })
+        .await
+        .expect("the second query should still own the id");
     }
 
     #[derive(Default)]
