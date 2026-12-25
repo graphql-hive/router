@@ -876,6 +876,18 @@ pub fn connection_fingerprint(
     ConnectionFingerprint::from_hash(hasher.finish())
 }
 
+/// Extends the inbound deduplication partition with the authentication a plugin or coprocessor
+/// set, so clients with different permissions never share a response.
+///
+/// Identical requests that are in flight at the same time run once and share the response.
+/// Authentication set by a plugin or coprocessor isn't part of the request, so without this two
+/// requests can look identical while only one of the clients may read a field. Requests with
+/// the same status and scopes still share.
+///
+/// `partition` is what plugins added with `add_inbound_dedupe_partition`, and it's returned
+/// unchanged when no plugin or coprocessor set the authentication. Only the status and scopes
+/// count, not who the client is, so a plugin that serves per-user responses has to add the
+/// user to the partition itself.
 fn authentication_partition(partition: Option<u64>, context: &RequestContext) -> Option<u64> {
     let auth = &context.authentication;
     // jwt runs after the dedupe claim, so its state can belong to a previous websocket operation
