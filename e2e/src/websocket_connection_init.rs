@@ -9,6 +9,7 @@ mod websocket_connection_init_e2e_tests {
         ntex::ws,
         plugins::{
             hooks::{
+                on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
                 on_http_request::{OnHttpRequestHookFuture, OnHttpRequestHookPayload},
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
                 on_subgraph_execute::{
@@ -288,6 +289,29 @@ mod websocket_connection_init_e2e_tests {
     }
 
     #[derive(Default)]
+    struct EmptyResponsePlugin;
+
+    #[async_trait]
+    impl RouterPlugin for EmptyResponsePlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_empty_response"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_analysis<'exec>(
+            &'exec self,
+            _payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
+        ) -> OnGraphqlAnalysisHookResult {
+            OnGraphqlAnalysisHookResult::EndWithResponse(Default::default())
+        }
+    }
+
+    #[derive(Default)]
     struct RejectPlugin;
 
     #[async_trait]
@@ -312,7 +336,7 @@ mod websocket_connection_init_e2e_tests {
     }
 
     /// A router with these plugins enabled, in this order: `test_end_recorder`,
-    /// `test_upgrade_context`, `test_token_auth`, `test_pending`, `test_reject`.
+    /// `test_upgrade_context`, `test_token_auth`, `test_pending`, `test_empty_response`, `test_reject`.
     async fn router(
         subgraphs: Option<&TestSubgraphs<Started>>,
         supergraph: &str,
@@ -337,6 +361,7 @@ mod websocket_connection_init_e2e_tests {
             .register_plugin::<UpgradeContextPlugin>()
             .register_plugin::<TokenAuthPlugin>()
             .register_plugin::<PendingPlugin>()
+            .register_plugin::<EmptyResponsePlugin>()
             .register_plugin::<RejectPlugin>()
             .build()
             .start()
@@ -789,6 +814,29 @@ traffic_shaping:
         assert_eq!(close.texts.len(), 1, "{close:?}");
         assert!(close.texts[0].contains(r#""type":"error""#), "{close:?}");
         assert_eq!(close.code, 4403, "{close:?}");
+    }
+
+    #[ntex::test]
+    async fn an_invalid_response_closes_with_4500_and_reports_the_close_to_the_hook() {
+        let router = router(
+            None,
+            "supergraph.graphql",
+            &["test_end_recorder", "test_empty_response"],
+            "",
+        )
+        .await;
+
+        let mut client = connect(&router).await;
+        client.init_with(Some(r#"{"id":"invalid-response"}"#)).await;
+        client.subscribe("1", "{ topProducts { name } }").await;
+        let close = client.until_close().await;
+        assert!(close.texts.is_empty(), "{close:?}");
+        assert_eq!(close.code, 4500);
+        drop(client);
+        wait_for(
+            r#"end invalid-response acknowledged=true close=Some((4500, "Internal Server Error"))"#,
+        )
+        .await;
     }
 
     #[ntex::test]

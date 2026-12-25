@@ -758,7 +758,11 @@ async fn handle_text_frame(
 
                   match shared_response {
                       SharedRouterResponse::Single(response) => {
-                          let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
+                          let next = ServerMessage::next(&id, &response.body);
+                          if matches!(next, ws::Message::Close(_)) {
+                              return Some(next);
+                          }
+                          let _ = sink.send(next).await;
                           Some(ServerMessage::complete(&id))
                       }
                       SharedRouterResponse::Parts(response) => {
