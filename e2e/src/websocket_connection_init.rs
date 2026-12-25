@@ -885,10 +885,12 @@ traffic_shaping:
 
         let mut client = connect(&router).await;
         client
-            .send_init(Some(r#"{"id":"empty-close","delayMs":1000}"#))
+            .send_init(Some(r#"{"id":"empty-close","waitFor":"empty close echoed"}"#))
             .await;
         wait_for("pending empty-close").await;
         client.send(ws::Message::Close(None)).await;
+        assert_eq!(client.next_frame().await, Some(ws::Frame::Close(None)));
+        record("empty close echoed".into());
 
         wait_for("dropped empty-close").await;
         drop(client);
