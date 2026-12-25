@@ -385,7 +385,8 @@ pub(crate) fn headers_from_fields<'a>(
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     ConnectionAck {
-        // NOTE: as per spec there is a "payload" field here, but we don't use it
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<sonic_rs::Object>,
     },
     Ping {},
     Pong {},
@@ -421,7 +422,8 @@ impl<'de> Deserialize<'de> for ServerMessage {
             .ok_or_else(|| serde::de::Error::missing_field("type"))?;
 
         match msg_type {
-            "connection_ack" => Ok(ServerMessage::ConnectionAck {}),
+            // note: we ignore the payload of a subgraph's connection_ack
+            "connection_ack" => Ok(ServerMessage::ConnectionAck { payload: None }),
             "ping" => Ok(ServerMessage::Ping {}),
             "pong" => Ok(ServerMessage::Pong {}),
             "next" => {
@@ -475,22 +477,9 @@ impl<'de> Deserialize<'de> for ServerMessage {
 }
 
 impl ServerMessage {
-    pub fn ack() -> ws::Message {
-        ServerMessage::ConnectionAck {}.into()
-    }
-
     /// `connection_ack`, carrying `payload` when there is one.
-    pub fn ack_with_payload(payload: Option<&sonic_rs::Object>) -> ws::Message {
-        let Some(payload) = payload else {
-            return Self::ack();
-        };
-        match sonic_rs::to_string(&ConnectionAckWithPayload { payload }) {
-            Ok(text) => ws::Message::Text(text.into()),
-            Err(e) => {
-                error!(target: targets::WEBSOCKET_SERVER, error = ?e, "Failed to serialize connection_ack payload to JSON");
-                CloseCode::InternalServerError(None).into()
-            }
-        }
+    pub fn ack(payload: Option<sonic_rs::Object>) -> ws::Message {
+        ServerMessage::ConnectionAck { payload }.into()
     }
 
     pub fn ping() -> ws::Message {
@@ -540,14 +529,6 @@ impl From<ServerMessage> for ws::Message {
             }
         }
     }
-}
-
-/// A `connection_ack` with a payload, a type of its own so [`ServerMessage::ConnectionAck`]
-/// keeps its shape.
-#[derive(Serialize)]
-#[serde(tag = "type", rename = "connection_ack")]
-struct ConnectionAckWithPayload<'a> {
-    payload: &'a sonic_rs::Object,
 }
 
 /// The code and reason of a close frame.
@@ -721,13 +702,13 @@ mod tests {
 
     #[test]
     fn connection_ack_carries_a_payload_only_when_set() {
-        let ws::Message::Text(ack) = ServerMessage::ack_with_payload(None) else {
+        let ws::Message::Text(ack) = ServerMessage::ack(None) else {
             panic!("expected a text frame");
         };
         assert_eq!(&ack[..], r#"{"type":"connection_ack"}"#);
 
         let payload = sonic_rs::json!({ "user": "1", "scopes": ["read"] });
-        let ws::Message::Text(ack) = ServerMessage::ack_with_payload(payload.as_object()) else {
+        let ws::Message::Text(ack) = ServerMessage::ack(payload.into_object()) else {
             panic!("expected a text frame");
         };
         let ack: Value = sonic_rs::from_str(&ack).expect("valid json");

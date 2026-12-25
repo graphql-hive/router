@@ -475,11 +475,7 @@ async fn handle_text_frame(
             // client sends right after the ack must find the connection acknowledged
             state.borrow_mut().complete_handshake();
 
-            let _ = sink
-                .send(ServerMessage::ack_with_payload(
-                    accepted.ack_payload.as_ref(),
-                ))
-                .await;
+            let _ = sink.send(ServerMessage::ack(accepted.ack_payload)).await;
 
             debug!(target: targets::WEBSOCKET_SERVER, "websocket connection acknowledged");
 
