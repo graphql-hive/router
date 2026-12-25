@@ -5,6 +5,7 @@ members = [
   "apq",
   "async_auth",
   "async_http_fetch",
+  "event_provider_http_server",
   "context_data",
   "forbid_anonymous_operations",
   "multipart",

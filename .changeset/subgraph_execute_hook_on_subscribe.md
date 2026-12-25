@@ -28,7 +28,7 @@ For WebSocket clients, a final status of `401` or `403` closes the connection wi
 
 The router masks the answer's errors like subgraph errors. They count towards each client's usage report and request summary. The router also records them in `hive.router.graphql.errors_total`, once per execution. End callbacks run over such an answer; when the subscription goes on to the executor they don't run, since a callback takes one response and a subscription has many.
 
-Over a client WebSocket, every operation on the connection shares the request context and plugin context. Don't infer the operation from either context. Use `payload.is_subscription` for this particular executor call. If you partition requests or authorize clients based on context, use one identity per client WebSocket.
+Each operation on a client WebSocket has its own request and plugin contexts. It inherits authentication and can read plugin data from the upgrade and `on_websocket_connection_init`. Use `payload.is_subscription` to identify subscription setup.
 
 What the hook doesn't cover:
 

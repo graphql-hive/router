@@ -461,6 +461,7 @@ pub async fn execute_query_plan<'exec>(
                 &fetch_node.service_name,
                 subgraph_request,
                 &opts.client_request,
+                &request_context,
                 opts.plugin_req_state.as_ref(),
             )
             .await

@@ -55,26 +55,50 @@ impl SelectionExt for Selection {
         variables: &'a Variables<'a, 'v>,
         problems: &mut usize,
     ) -> Result<Option<Json<'v>>, &'static str> {
-        let mut eval = Eval {
-            variables,
-            remaining: 64 * 1024 * 1024,
-            depth: 0,
-            problems: 0,
-            scanned: (&[], None),
-            searched: HashMap::default(),
-        };
-        let value = eval.value(&self.0, Scope::root(input));
-        *problems += eval.problems;
-        if eval.remaining == 0 {
-            *problems += 1;
-            return Err("Connector mapping evaluation limit exceeded");
+        evaluate(self, input, variables, problems, false)
+    }
+
+    fn apply_event<'a, 'v>(
+        &'v self,
+        input: At<'a, 'v>,
+        variables: &'a Variables<'a, 'v>,
+    ) -> Option<Json<'v>> {
+        if matches!(&self.0, Expr::Path(Head::Dollar, steps, None) if steps.is_empty()) {
+            return Some(input.to_json());
         }
-        Ok(value)
+        let mut problems = 0;
+        let value = evaluate(self, input, variables, &mut problems, true).ok()??;
+        (problems == 0).then_some(value)
     }
 
     fn prune(&self, fields: &FieldSet) -> Self {
         Selection(prune::prune(&self.0, fields))
     }
+}
+
+fn evaluate<'a, 'v>(
+    selection: &'v Selection,
+    input: At<'a, 'v>,
+    variables: &'a Variables<'a, 'v>,
+    problems: &mut usize,
+    partial_objects: bool,
+) -> Result<Option<Json<'v>>, &'static str> {
+    let mut eval = Eval {
+        variables,
+        remaining: 64 * 1024 * 1024,
+        depth: 0,
+        problems: 0,
+        scanned: (&[], None),
+        searched: HashMap::default(),
+        partial_objects,
+    };
+    let value = eval.value(&selection.0, Scope::root(input));
+    *problems += eval.problems;
+    if eval.remaining == 0 {
+        *problems += 1;
+        return Err("Connector mapping evaluation limit exceeded");
+    }
+    Ok(value)
 }
 
 /// Budget for a method call or a predicate, which take time even if they don't copy anything.
@@ -137,6 +161,8 @@ pub(super) struct Eval<'a, 'v> {
     pub(super) scanned: (&'v [Value], Option<Vec<f64>>),
     /// How often each large object was searched, and its fields by name once that's worth it.
     searched: HashMap<*const Object, (usize, SearchIndex<'v>)>,
+    /// Whether objects may lack fields and be null, like in events.
+    partial_objects: bool,
 }
 
 type SearchIndex<'v> = Option<HashMap<&'v str, &'v Value>>;
@@ -645,7 +671,7 @@ impl<'e, 'v> Eval<'e, 'v> {
             }
             Val::Owned(_) => (None, false),
         };
-        if result.is_none() && !(optional && is_object) {
+        if result.is_none() && !((optional || self.partial_objects) && is_object) {
             self.problems += 1;
         }
         result
@@ -676,6 +702,7 @@ impl<'e, 'v> Eval<'e, 'v> {
                     eval.selection(fields, scope.at(value))
                 });
             }
+            View::Null if self.partial_objects => return self.copy(scope.at),
             View::Object(_) => true,
             _ => false,
         };
