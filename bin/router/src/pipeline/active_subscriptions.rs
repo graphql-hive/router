@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use crate::executor::execution::plan::SubscriptionItem;
-use crate::executor::executors::graphql_transport_ws::RetryableClose;
+use crate::executor::execution::plan::{SubscriptionFailure, SubscriptionItem};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::telemetry::logging::targets;
 use bytes::Bytes;
@@ -21,22 +20,14 @@ pub enum SubscriptionEvent {
     Raw(Bytes),
     /// An upstream failure or an error sent by the router, such as a supergraph reload.
     /// Consumers should yield this as the final event and then stop.
-    Error {
-        errors: Vec<GraphQLError>,
-        /// How to close a WebSocket client instead, when a new connection can fix the error,
-        /// like after a supergraph reload. `None` sends the error to the operation instead.
-        retryable_close: Option<RetryableClose>,
-    },
+    Error(SubscriptionFailure),
 }
 
 impl From<SubscriptionItem> for SubscriptionEvent {
     fn from(item: SubscriptionItem) -> Self {
         match item {
             SubscriptionItem::Event(data) => Self::Raw(data.into()),
-            SubscriptionItem::Failure(failure) => Self::Error {
-                errors: failure.errors,
-                retryable_close: failure.retryable_close,
-            },
+            SubscriptionItem::Failure(failure) => Self::Error(failure),
         }
     }
 }
@@ -82,10 +73,10 @@ impl ActiveSubscriptions {
     /// Close all active subscriptions with an error and clear the registry. WebSocket clients
     /// receive the error as the operation's result. This does not close their connections.
     pub fn close_all_with_error(&self, errors: Vec<GraphQLError>) {
-        let item = SubscriptionEvent::Error {
+        let item = SubscriptionEvent::Error(SubscriptionFailure {
             errors,
             retryable_close: None,
-        };
+        });
         for entry in self.map.iter() {
             let _ = entry.send(item.clone());
         }

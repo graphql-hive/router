@@ -378,9 +378,9 @@ impl SharedRouterStreamResponse {
                         metrics.subscriptions.record_client_sent(transport);
                     }
                     // the failure payload is the last event, and the stream ends after it
-                    Ok(SubscriptionEvent::Error { errors, .. }) => {
+                    Ok(SubscriptionEvent::Error(failure)) => {
                         client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                        yield FailedExecutionResult { errors }.serialize();
+                        yield FailedExecutionResult { errors: failure.errors }.serialize();
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

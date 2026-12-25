@@ -208,7 +208,8 @@ pub enum SubscriptionItem {
 pub struct SubscriptionFailure {
     /// The errors as the client sees them, after error masking.
     pub errors: Vec<GraphQLError>,
-    /// How to close a WebSocket client instead, when a new connection can fix the failure.
+    /// How to close a WebSocket client instead, when a new connection can fix the failure,
+    /// like after a supergraph reload. `None` sends the error to the operation instead.
     pub retryable_close: Option<RetryableClose>,
 }
 

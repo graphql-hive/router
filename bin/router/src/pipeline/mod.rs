@@ -21,7 +21,7 @@ use crate::{
             },
             plan::{
                 CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
-                SingleResponseKind, SubscriptionItem,
+                SingleResponseKind, SubscriptionFailure, SubscriptionItem,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -505,13 +505,13 @@ pub async fn execute_planned_request<'exec>(
                             // broadcast, then stop draining.
                             // a new connection selects the current supergraph, so a WebSocket
                             // client may get a close it reconnects after instead
-                            producer_handle.send(SubscriptionEvent::Error {
+                            producer_handle.send(SubscriptionEvent::Error(SubscriptionFailure {
                                 errors: vec![GraphQLError::from_message_and_code(
                                     "subscription has been closed due to a schema reload",
                                     "SUBSCRIPTION_SCHEMA_RELOAD",
                                 )],
                                 retryable_close: Some(RetryableClose::ServiceUnavailable),
-                            });
+                            }));
                             break;
                         }
                     }

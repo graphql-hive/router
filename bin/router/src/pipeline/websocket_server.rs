@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
-use crate::executor::execution::plan::SingleResponseKind;
+use crate::executor::execution::plan::{SingleResponseKind, SubscriptionFailure};
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, RetryableClose, ServerMessage, WS_SUBPROTOCOL,
 };
@@ -796,7 +796,7 @@ async fn handle_text_frame(
                                               let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
                                               metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
                                           }
-                                          Ok(SubscriptionEvent::Error { errors, retryable_close }) => {
+                                          Ok(SubscriptionEvent::Error(SubscriptionFailure { errors, retryable_close })) => {
                                               client_op_guard.set_end_reason(SubscriptionEndReason::Error);
                                               // the error that ended it comes last, after the operation's own ones
                                               let cause = errors.last().and_then(|error| error.extensions.code.as_deref());
