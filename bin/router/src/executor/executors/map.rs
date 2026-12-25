@@ -737,17 +737,22 @@ impl SubgraphExecutorMap {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
-                match recloser.call(subscribe_fut).await {
+                match call_unless_slot_timeout(&recloser, subscribe_fut).await {
+                    Err(slot_timeout) => {
+                        // a plugin's executor can run out of slots too. the breaker let the call through
+                        circuit_breaker_metrics.record_success(subgraph_name);
+                        Err(slot_timeout)
+                    }
                     // a stream, or a refusal with an unlisted status
-                    Ok(setup) => {
+                    Ok(Ok(setup)) => {
                         circuit_breaker_metrics.record_success(subgraph_name);
                         setup
                     }
-                    Err(recloser::Error::Inner(e)) => {
+                    Ok(Err(recloser::Error::Inner(e))) => {
                         circuit_breaker_metrics.record_failure(subgraph_name);
                         Err(e)
                     }
-                    Err(recloser::Error::Rejected) => {
+                    Ok(Err(recloser::Error::Rejected)) => {
                         circuit_breaker_metrics.record_short_circuit(subgraph_name);
                         Err(SubgraphExecutorError::CircuitBreakerRejected)
                     }
@@ -1368,6 +1373,8 @@ mod subscribe_hook_tests {
     enum Subscribe {
         /// Streams [`EVENTS`].
         Events,
+        /// Times out before reaching the subgraph.
+        SlotTimeout,
         /// Fails to subscribe.
         Fails,
     }
@@ -1424,6 +1431,7 @@ mod subscribe_hook_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.subscribe {
                 Subscribe::Events => Ok(stream::iter(EVENTS.map(event)).boxed()),
+                Subscribe::SlotTimeout => Err(SubgraphExecutorError::RequestSlotTimeout),
                 Subscribe::Fails => Err(SubgraphExecutorError::MalformedResponse(None)),
             }
         }
@@ -1619,8 +1627,22 @@ mod subscribe_hook_tests {
         )
         .expect("the circuit breaker configuration should deserialize");
         let map = executor_map(SupergraphTrafficShapingConfig::from(&config));
-        let executor = EventsExecutor::that(Subscribe::Fails);
         let request = TestRequest::with_uri("/graphql").to_http_request();
+        // a replacement executor can time out locally without ever contacting the subgraph
+        let waiting = request_state(
+            &request,
+            [Hook::ReplaceExecutor(EventsExecutor::that(
+                Subscribe::SlotTimeout,
+            ))],
+        );
+        for _ in 0..5 {
+            assert!(matches!(
+                subscribe(&map, &waiting).await,
+                Err(SubgraphExecutorError::RequestSlotTimeout)
+            ));
+        }
+
+        let executor = EventsExecutor::that(Subscribe::Fails);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let state = request_state(
             &request,

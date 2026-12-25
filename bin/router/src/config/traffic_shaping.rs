@@ -1543,7 +1543,11 @@ pub struct TrafficShapingSubgraphCircuitBreakerConfig {
     /// closed while the other requests fail.
     ///
     /// A setup failure without a status, like an unreachable subgraph, counts
-    /// as a failure.
+    /// as a failure. A timeout waiting for a local request slot is excluded
+    /// because the request never reached the subgraph.
+    ///
+    /// The breaker applies to the executor selected by `on_subgraph_execute`.
+    /// A plugin that answers the request itself bypasses the breaker.
     ///
     /// The breaker only sees whether a subscription starts. A connection
     /// that drops after it starts never counts. With `reuse_connections: false`,
