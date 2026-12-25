@@ -648,7 +648,7 @@ traffic_shaping:
             enabled: true
 "#;
     const SUBSCRIPTION: &str =
-        "subscription { reviewAdded(intervalInMs: 300) { id product { upc price } } }";
+        "subscription { reviewAddedLooping(intervalInMs: 300) { id product { upc price } } }";
 
     #[ntex::test]
     async fn dedupe_does_not_share_subscription_events_across_scopes() {
@@ -668,7 +668,7 @@ traffic_shaping:
             .await;
         let event = first_result(&mut reader, "1", SUBSCRIPTION).await;
         assert!(
-            event["data"]["reviewAdded"]["product"]["price"].is_number(),
+            event["data"]["reviewAddedLooping"]["product"]["price"].is_number(),
             "{event}"
         );
 
@@ -677,11 +677,12 @@ traffic_shaping:
             .init_with(Some(r#"{"token":"shipping","headers":{}}"#))
             .await;
         let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(denied(&event), ["reviewAdded.product.price"], "{event}");
+        assert_eq!(denied(&event), ["reviewAddedLooping.product.price"], "{event}");
         assert!(
-            event["data"]["reviewAdded"]["product"]["price"].is_null(),
+            event["data"]["reviewAddedLooping"]["product"]["price"].is_null(),
             "{event}"
         );
+        assert_eq!(subgraphs.active_subscriptions(), 2);
     }
 
     #[ntex::test]
@@ -709,20 +710,19 @@ traffic_shaping:
         for client in [&mut returning, &mut fresh] {
             let event = first_result(client, "2", SUBSCRIPTION).await;
             assert!(
-                event["data"]["reviewAdded"]["product"]["price"].is_number(),
+                event["data"]["reviewAddedLooping"]["product"]["price"].is_number(),
                 "{event}"
             );
         }
 
+        assert_eq!(subgraphs.active_subscriptions(), 1);
+
         let mut shipping = connect(&router).await;
         shipping.init_with(Some(&init("shipping"))).await;
         let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(denied(&event), ["reviewAdded.product.price"], "{event}");
+        assert_eq!(denied(&event), ["reviewAddedLooping.product.price"], "{event}");
         assert_eq!(
-            subgraphs
-                .get_requests_log("reviews")
-                .unwrap_or_default()
-                .len(),
+            subgraphs.active_subscriptions(),
             2,
             "only the two JWT subscribers should share a stream"
         );
