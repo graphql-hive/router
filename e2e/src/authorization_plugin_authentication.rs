@@ -6,11 +6,11 @@ mod authorization_plugin_authentication_e2e_tests {
         plugins::hooks::on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
         plugins::plugin_trait::{RouterPlugin, StartHookPayload},
     };
-    use jsonwebtoken::{encode, EncodingKey};
-    use sonic_rs::{json, JsonContainerTrait, JsonValueTrait, Value};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-    use crate::testkit::{some_header_map, ClientResponseExt, Started, TestRouter, TestSubgraphs};
+    use crate::testkit::{
+        jwt_with_scopes, some_header_map, ClientResponseExt, Started, TestRouter, TestSubgraphs,
+    };
 
     /// Authenticates requests from an `x-session` header, the way a plugin would from a session
     /// cookie it decrypts: `x-session: price` is a user with the `read:price` scope,
@@ -64,30 +64,6 @@ mod authorization_plugin_authentication_e2e_tests {
             http::header::HeaderName::from_static("x-session") => value.to_string()
         }
         .unwrap()
-    }
-
-    fn jwt_with_scopes(scopes: &str) -> String {
-        let payload = json!({
-            "sub": "user2",
-            "iat": 1516239022,
-            "exp": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                + 3600,
-            "scope": scopes,
-        });
-        encode::<Value>(
-            &jsonwebtoken::Header {
-                alg: jsonwebtoken::Algorithm::RS512,
-                kid: Some("test_id".to_string()),
-                ..Default::default()
-            },
-            &payload,
-            &EncodingKey::from_rsa_pem(include_str!("../jwks.rsa512.pem").as_bytes())
-                .expect("failed to read pem"),
-        )
-        .expect("failed to create token")
     }
 
     /// The data, and the sorted paths the errors say were denied

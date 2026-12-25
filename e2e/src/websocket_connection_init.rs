@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod websocket_connection_init_e2e_tests {
-    use std::sync::Mutex;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::{atomic::Ordering, Mutex};
+    use std::time::Duration;
 
     use hive_router::{
         async_trait,
@@ -24,10 +24,11 @@ mod websocket_connection_init_e2e_tests {
         },
         GraphQLError,
     };
-    use jsonwebtoken::{encode, EncodingKey};
     use sonic_rs::{json, JsonContainerTrait, JsonValueTrait, Value};
 
-    use crate::testkit::{websocket::RawWebSocketClient, Started, TestRouter, TestSubgraphs};
+    use crate::testkit::{
+        jwt_with_scopes, websocket::RawWebSocketClient, Started, TestRouter, TestSubgraphs,
+    };
 
     /// What the test plugins did, tagged with the `id` of the connection's `connection_init`
     /// payload so tests only look at their own connections.
@@ -311,32 +312,8 @@ mod websocket_connection_init_e2e_tests {
         }
     }
 
-    #[derive(Default)]
-    struct RejectPlugin;
-
-    #[async_trait]
-    impl RouterPlugin for RejectPlugin {
-        type Config = ();
-
-        fn plugin_name() -> &'static str {
-            "test_reject"
-        }
-
-        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
-            payload.initialize_plugin_with_defaults()
-        }
-
-        async fn on_websocket_connection_init<'exec>(
-            &'exec self,
-            payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
-        ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
-            record(format!("hook {}", connection_id(&payload)));
-            payload.end_with_response(CloseCode::Forbidden("Forbidden".into()))
-        }
-    }
-
     /// A router with these plugins enabled, in this order: `test_end_recorder`,
-    /// `test_upgrade_context`, `test_token_auth`, `test_pending`, `test_empty_response`, `test_reject`.
+    /// `test_upgrade_context`, `test_token_auth`, `test_pending`, `test_empty_response`.
     async fn router(
         subgraphs: Option<&TestSubgraphs<Started>>,
         supergraph: &str,
@@ -362,7 +339,6 @@ mod websocket_connection_init_e2e_tests {
             .register_plugin::<TokenAuthPlugin>()
             .register_plugin::<PendingPlugin>()
             .register_plugin::<EmptyResponsePlugin>()
-            .register_plugin::<RejectPlugin>()
             .build()
             .start()
             .await
@@ -677,7 +653,11 @@ traffic_shaping:
             .init_with(Some(r#"{"token":"shipping","headers":{}}"#))
             .await;
         let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(denied(&event), ["reviewAddedLooping.product.price"], "{event}");
+        assert_eq!(
+            denied(&event),
+            ["reviewAddedLooping.product.price"],
+            "{event}"
+        );
         assert!(
             event["data"]["reviewAddedLooping"]["product"]["price"].is_null(),
             "{event}"
@@ -720,36 +700,16 @@ traffic_shaping:
         let mut shipping = connect(&router).await;
         shipping.init_with(Some(&init("shipping"))).await;
         let event = first_result(&mut shipping, "1", SUBSCRIPTION).await;
-        assert_eq!(denied(&event), ["reviewAddedLooping.product.price"], "{event}");
+        assert_eq!(
+            denied(&event),
+            ["reviewAddedLooping.product.price"],
+            "{event}"
+        );
         assert_eq!(
             subgraphs.active_subscriptions(),
             2,
             "only the two JWT subscribers should share a stream"
         );
-    }
-
-    fn jwt_with_scopes(scopes: &str) -> String {
-        let payload = json!({
-            "sub": "user2",
-            "iat": 1516239022,
-            "exp": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time after the epoch")
-                .as_secs()
-                + 3600,
-            "scope": scopes,
-        });
-        encode::<Value>(
-            &jsonwebtoken::Header {
-                alg: jsonwebtoken::Algorithm::RS512,
-                kid: Some("test_id".to_string()),
-                ..Default::default()
-            },
-            &payload,
-            &EncodingKey::from_rsa_pem(include_str!("../jwks.rsa512.pem").as_bytes())
-                .expect("failed to read pem"),
-        )
-        .expect("failed to create token")
     }
 
     fn jwt_config(require_authentication: bool) -> String {
@@ -885,7 +845,9 @@ traffic_shaping:
 
         let mut client = connect(&router).await;
         client
-            .send_init(Some(r#"{"id":"empty-close","waitFor":"empty close echoed"}"#))
+            .send_init(Some(
+                r#"{"id":"empty-close","waitFor":"empty close echoed"}"#,
+            ))
             .await;
         wait_for("pending empty-close").await;
         client.send(ws::Message::Close(None)).await;
@@ -999,15 +961,12 @@ traffic_shaping:
         wait_for(r#"end twice acknowledged=false close=Some((4429, "Too many initialisation requests"))"#).await;
     }
 
-    /// Opens connections until one is accepted, the router frees a slot once it's done with
-    /// a closed connection.
-    async fn wait_for_a_slot(router: &TestRouter<Started>) -> RawWebSocketClient {
+    /// Waits for the router to release all long-lived client slots.
+    async fn wait_for_no_clients(router: &TestRouter<Started>) {
+        let count = &router.shared_state().long_lived_client_count;
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(connection) = router.try_ws().await {
-                    return RawWebSocketClient::new(connection, Duration::from_secs(5));
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -1031,7 +990,7 @@ traffic_shaping:
 
         wait_for("dropped gone").await;
         wait_for("end gone acknowledged=false close=None").await;
-        wait_for_a_slot(&router).await;
+        wait_for_no_clients(&router).await;
     }
 
     #[ntex::test]
@@ -1072,8 +1031,7 @@ traffic_shaping:
         wait_for(r#"end late acknowledged=false close=Some((4504, "Connection acknowledgement timeout"))"#).await;
         // the silent client's connection has no id, its hook would have recorded `hook `
         assert!(!recorded("hook "), "no hook ran for the silent client");
-        let _first = wait_for_a_slot(&router).await;
-        let _second = wait_for_a_slot(&router).await;
+        wait_for_no_clients(&router).await;
     }
 
     async fn send_after_close(conn: ws::WsConnection<ntex::io::Sealed>, code: u16, id: &str) {
@@ -1118,7 +1076,7 @@ traffic_shaping:
         .await
         .expect("the router did not close the connection");
 
-        wait_for_a_slot(&router).await;
+        wait_for_no_clients(&router).await;
         assert!(!recorded("hook after-timeout"));
         assert!(subgraphs
             .get_requests_log("products")
@@ -1132,7 +1090,7 @@ traffic_shaping:
         let router = router(
             Some(&subgraphs),
             "supergraph.graphql",
-            &["test_reject"],
+            &["test_end_recorder"],
             "traffic_shaping:\n    router:\n        max_long_lived_clients: 1",
         )
         .await;
@@ -1152,7 +1110,7 @@ traffic_shaping:
         .await
         .expect("the router did not close the connection");
 
-        wait_for_a_slot(&router).await;
+        wait_for_no_clients(&router).await;
         assert!(subgraphs
             .get_requests_log("products")
             .unwrap_or_default()
