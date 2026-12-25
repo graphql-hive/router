@@ -60,10 +60,13 @@ pub struct WebSocketConfig {
     ///   `4403`.
     ///
     /// These status rules apply when a subgraph refuses a subscription (including the WebSocket
-    /// upgrade) or a plugin or coprocessor ends any operation with that status. If the router's
-    /// own HTTP call to the coprocessor fails, connection failures, timeouts, body read failures,
-    /// `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
-    /// Subgraph failures in queries and mutations stay in the GraphQL result.
+    /// upgrade) or a plugin or coprocessor ends an operation with that status at any stage
+    /// before the plan runs. Once a query or mutation has run, the router always sends its
+    /// result, even if a plugin changes the status or replaces the result. Subgraph failures
+    /// in queries and mutations stay in the GraphQL result.
+    ///
+    /// If the router's own HTTP call to the coprocessor fails, connection failures, timeouts,
+    /// body read failures, `408`, `429` and `5xx` give `4503`, but `401` and `403` do not give `4403`.
     ///
     /// A subgraph's close code from `4400` to `4599` is read as the status it stands for
     /// (`4403` is `403`), except for `4401` and `4429`. Both mean the router broke the
