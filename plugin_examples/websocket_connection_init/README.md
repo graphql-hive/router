@@ -1,8 +1,8 @@
 # WebSocket Connection Init
 
-This example plugin authenticates WebSocket connections from a token in their `connection_init` payload, using the `on_websocket_connection_init` hook. The hook runs once per connection, before the router acknowledges it with `connection_ack`, so a refused client never gets the acknowledgement.
+This plugin authenticates a WebSocket connection once, before the router sends `connection_ack`. It uses the authenticated user's ID for subgraph requests and the user's ID and scopes for inbound deduplication.
 
-## How to run?
+## Run the Example
 
 From `plugin_examples/websocket_connection_init`:
 
@@ -10,36 +10,29 @@ From `plugin_examples/websocket_connection_init`:
 cargo run --package websocket-connection-init-plugin-example
 ```
 
-Then connect with a `graphql-transport-ws` client and send `{"type":"connection_init","payload":{"token":"reader-token"}}`.
+Connect with a `graphql-transport-ws` client and send:
 
-## Authenticating the connection
-
-The hook reads the token from the client's `connection_init` payload. Its fields become operation headers according to `websocket.headers`. A connection without a token is closed with `4401`, which `graphql-ws` clients don't retry, and one with an unknown token with `4403`, which they retry with a growing delay:
-
-```rust
-let Some(scopes) = self.tokens.get(token) else {
-    return payload.end_with_graphql_error(
-        GraphQLError::from_message_and_code("Unknown token", "FORBIDDEN"),
-        StatusCode::FORBIDDEN, // closes with 4403 "Unknown token"
-    );
-};
+```json
+{"type":"connection_init","payload":{"token":"reader-token"}}
 ```
 
-A known token marks the connection as authenticated with the token's scopes. `@authenticated` and `@requiresScopes` are then checked against them for every operation of this connection:
+The token in `router.config.yaml` identifies user `1` with the `read:price` scope. Try a query and a subscription on the same connection:
 
-```rust
-let written = payload.request_context.write().map(|mut write| {
-    write
-        .authentication()
-        .set_authenticated(scopes.iter().cloned());
-});
-if let Err(err) = written {
-    tracing::error!(error = ?err, "failed to write the request context");
-    return payload.end_with_graphql_error(
-        GraphQLError::from_message_and_code("Internal error", "INTERNAL_ERROR"),
-        StatusCode::INTERNAL_SERVER_ERROR,
-    );
-}
+```graphql
+query Prices { me { id } topProducts(first: 1) { price } }
+subscription Reviews { reviewAdded { id body } }
 ```
 
-The plugin also registers an `on_end` callback, which runs once the connection is closed and logs how it ended.
+## Authenticate the Connection
+
+`on_websocket_connection_init` reads the token from the client's read-only payload. The example sets `websocket.headers.source: none` so the token stays out of operation headers. The hook can still read it.
+
+A missing token closes the connection with `4401`, which `graphql-ws` treats as fatal. An unknown token closes it with `4403`, which `graphql-ws` retries with a growing delay. Neither receives an acknowledgement.
+
+For a known token, the hook calls `set_authenticated` with the user's scopes for `@authenticated` and `@requiresScopes`. It stores the user in the connection's plugin context and registers an `on_end` callback to log how the connection ends.
+
+## Partition Requests and Set Subgraph Headers
+
+Inbound deduplication compares operations and selected headers, not the authentication a plugin sets. In `on_graphql_params`, the plugin calls `add_inbound_dedupe_partition` with a hash of the user's ID and scopes so users with different access cannot share a response.
+
+`on_subgraph_execute` reads the user with `payload.context.get_ref::<User>()` and sets `x-user-id` on the subgraph request. The hook runs for query fetches and once at subscription setup, not on each event.

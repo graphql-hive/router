@@ -45,6 +45,16 @@ mod tests {
             );
             assert!(client.next_text().await.contains(r#""type":"complete""#));
         }
+
+        // the same connection user reaches both query fetches and subscription setup
+        client
+            .subscribe("3", "subscription { reviewAdded(intervalInMs: 0) { id } }")
+            .await;
+        assert!(client.next_text().await.contains("reviewAdded"));
+        for subgraph in ["products", "reviews"] {
+            let requests = subgraphs.get_requests_log(subgraph).unwrap();
+            assert_eq!(requests[0].headers["x-user-id"], "1");
+        }
     }
 
     #[ntex::test]

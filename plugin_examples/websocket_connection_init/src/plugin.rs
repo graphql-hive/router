@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use hive_router::{
@@ -6,7 +7,11 @@ use hive_router::{
     http::StatusCode,
     plugins::{
         hooks::{
+            on_graphql_params::{OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult},
             on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+            on_subgraph_execute::{
+                OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+            },
             on_websocket_connection_init::{
                 CloseFrame, OnWebSocketConnectionInitStartHookPayload,
                 OnWebSocketConnectionInitStartHookResult,
@@ -24,15 +29,21 @@ const TOKEN_FIELD: &str = "token";
 
 #[derive(Deserialize)]
 pub struct WebSocketTokenAuthConfig {
-    /// The scopes of each token a client can send.
-    pub tokens: HashMap<String, HashSet<String>>,
+    /// The user each token authenticates.
+    tokens: HashMap<String, User>,
+}
+
+#[derive(Clone, Deserialize, Hash)]
+struct User {
+    id: u64,
+    scopes: Vec<String>,
 }
 
 /// Authenticates WebSocket connections from the token in their `connection_init` payload,
 /// before the router acknowledges them. A connection without a token is closed with `4401`,
 /// one with an unknown token with `4403`.
 pub struct WebSocketTokenAuthPlugin {
-    tokens: HashMap<String, HashSet<String>>,
+    tokens: HashMap<String, User>,
 }
 
 #[async_trait]
@@ -54,7 +65,7 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
         &'exec self,
         payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
     ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
-        // the header policy still applies to the token, so only read it here
+        // the hook can read the token even with websocket.headers.source set to none
         let token = payload
             .connection_init_payload
             .and_then(|init| init.fields.get(TOKEN_FIELD));
@@ -65,7 +76,7 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
                 StatusCode::UNAUTHORIZED,
             );
         };
-        let Some(scopes) = self.tokens.get(token) else {
+        let Some(user) = self.tokens.get(token) else {
             // 4403 "Unknown token": `graphql-ws` clients retry, with a growing delay
             return payload.end_with_graphql_error(
                 GraphQLError::from_message_and_code("Unknown token", "FORBIDDEN"),
@@ -78,7 +89,7 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
         let written = payload.request_context.write().map(|mut write| {
             write
                 .authentication()
-                .set_authenticated(scopes.iter().cloned());
+                .set_authenticated(user.scopes.iter().cloned());
         });
         if let Err(err) = written {
             tracing::error!(error = ?err, "failed to write the request context");
@@ -88,6 +99,8 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
             );
         }
 
+        // every operation on this connection needs the same user
+        payload.context.insert(user.clone());
         let opened = Instant::now();
         payload.on_end(move |end| {
             tracing::info!(
@@ -98,5 +111,35 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
             );
             end.proceed()
         })
+    }
+
+    async fn on_graphql_params<'exec>(
+        &'exec self,
+        payload: OnGraphQLParamsStartHookPayload<'exec>,
+    ) -> OnGraphQLParamsStartHookResult<'exec> {
+        // hash both id and scopes, then release the context read before writing the partition
+        let partition = payload.context.get_ref::<User>().map(|user| {
+            let mut hasher = DefaultHasher::new();
+            user.hash(&mut hasher);
+            hasher.finish()
+        });
+        if let Some(partition) = partition {
+            payload.add_inbound_dedupe_partition(partition);
+        }
+        payload.proceed()
+    }
+
+    async fn on_subgraph_execute<'exec>(
+        &'exec self,
+        mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+    ) -> OnSubgraphExecuteStartHookResult<'exec> {
+        // the same header applies to query fetches and subscription setup
+        if let Some(user) = payload.context.get_ref::<User>() {
+            payload
+                .execution_request
+                .headers
+                .insert("x-user-id", user.id.into());
+        }
+        payload.proceed()
     }
 }
