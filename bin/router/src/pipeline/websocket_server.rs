@@ -20,7 +20,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
-use crate::executor::execution::plan::SubscriptionFailure;
+use crate::executor::execution::plan::{SubscriptionEvent, SubscriptionFailure};
 use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, RetryableClose, ServerMessage, WS_SUBPROTOCOL,
 };
@@ -39,7 +39,6 @@ use crate::telemetry::metrics::subscription_metrics::{
 use crate::telemetry::traces::spans::graphql::GraphQLOperationSpan;
 
 use crate::jwt::errors::JwtError;
-use crate::pipeline::active_subscriptions::SubscriptionEvent;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::execution_request::{OperationPreparation, OperationPreparationResult};
 use crate::pipeline::header::{ResponseMode, SingleContentType, StreamContentType};

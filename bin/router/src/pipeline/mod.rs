@@ -21,8 +21,8 @@ use crate::{
             },
             plan::{
                 CoerceVariablesPayload, PlanExecutionOutput, PlanSubscriptionBody,
-                QueryPlanExecutionResult, SingleResponseKind, SubscriptionFailure,
-                SubscriptionItem,
+                QueryPlanExecutionResult, SingleResponseKind, SubscriptionEvent,
+                SubscriptionFailure,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -65,7 +65,6 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
     pipeline::{
-        active_subscriptions::SubscriptionEvent,
         authorization::{collect_required_policies, enforce_operation_authorization},
         client_identification::identify_client,
         coerce_variables::coerce_request_variables,
@@ -501,9 +500,9 @@ pub async fn execute_planned_request<'exec>(
                         chunk = body_stream.next() => {
                             match chunk {
                                 Some(chunk) => {
-                                    let terminal = matches!(chunk, SubscriptionItem::Failure(_));
-                                    if !producer_handle.send(chunk.into()) || terminal {
-                                        // terminal item or all receivers gone, stop draining
+                                    let terminal = matches!(chunk, SubscriptionEvent::Error(_));
+                                    if !producer_handle.send(chunk) || terminal {
+                                        // stop draining after the final error or when all receivers are gone
                                         break;
                                     }
                                 }

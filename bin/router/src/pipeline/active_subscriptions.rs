@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use crate::executor::execution::plan::{SubscriptionFailure, SubscriptionItem};
+use crate::executor::execution::plan::{SubscriptionEvent, SubscriptionFailure};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::telemetry::logging::targets;
-use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 use tracing::trace;
@@ -12,25 +11,6 @@ use ulid::Ulid;
 use crate::shared_state::SharedRouterResponseGuard;
 
 pub type SubscriptionId = String;
-
-#[derive(Clone, Debug)]
-pub enum SubscriptionEvent {
-    /// A normal subscription event from the upstream, already serialized.
-    /// Uses Bytes for zero-copy cloning across broadcast receivers.
-    Raw(Bytes),
-    /// An upstream failure or an error sent by the router, such as a supergraph reload.
-    /// Consumers should yield this as the final event and then stop.
-    Error(SubscriptionFailure),
-}
-
-impl From<SubscriptionItem> for SubscriptionEvent {
-    fn from(item: SubscriptionItem) -> Self {
-        match item {
-            SubscriptionItem::Event(data) => Self::Raw(data.into()),
-            SubscriptionItem::Failure(failure) => Self::Error(failure),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct ActiveSubscriptions {

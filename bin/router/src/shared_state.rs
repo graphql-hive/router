@@ -5,7 +5,7 @@ use crate::config::traffic_shaping::{
 };
 use crate::config::HiveRouterConfig;
 use crate::executor::coprocessor::{CoprocessorError, CoprocessorRuntime};
-use crate::executor::execution::plan::FailedExecutionResult;
+use crate::executor::execution::plan::{FailedExecutionResult, SubscriptionEvent};
 use crate::executor::executors::common::InboundRequestFingerprint;
 use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
@@ -39,7 +39,7 @@ use crate::http_utils::laboratory::{
 };
 use crate::jwt::context::JwtTokenPayload;
 use crate::jwt::JwtAuthRuntime;
-use crate::pipeline::active_subscriptions::{ActiveSubscriptions, SubscriptionEvent};
+use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::cors::{CORSConfigError, Cors};
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::header::{ResponseMode, StreamContentType};

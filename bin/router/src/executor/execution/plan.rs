@@ -31,6 +31,7 @@ use crate::telemetry::traces::spans::graphql::{
 };
 use crate::telemetry::traces::spans::observed_error::ObservedError;
 use ahash::{HashMap as AHashMap, HashMapExt};
+use bytes::Bytes;
 use futures::TryFutureExt;
 use futures::{
     future::{join, ready, BoxFuture, Join, Ready},
@@ -195,7 +196,7 @@ impl DeferExecution {
 /// The serialized events of a subscription.
 pub enum PlanSubscriptionBody {
     /// Events from a running subgraph subscription.
-    Live(BoxStream<'static, SubscriptionItem>),
+    Live(BoxStream<'static, SubscriptionEvent>),
     /// A plugin answered during setup. Every client gets this single event and then completion.
     Resolved(Vec<u8>),
 }
@@ -206,12 +207,15 @@ pub struct PlanSubscriptionOutput {
     pub error_count: usize,
 }
 
-/// An item of a subscription's body.
-pub enum SubscriptionItem {
-    /// An event, serialized.
-    Event(Vec<u8>),
-    /// The failure that ended the subscription. Always the last item.
-    Failure(SubscriptionFailure),
+/// An event in a subscription's response stream.
+#[derive(Clone, Debug)]
+pub enum SubscriptionEvent {
+    /// A serialized subscription result. `Bytes` lets broadcast receivers share the payload
+    /// without copying it.
+    Raw(Bytes),
+    /// An upstream failure or a router error, such as a supergraph reload. This is always
+    /// the last event. Consumers must stop after delivering it.
+    Error(SubscriptionFailure),
 }
 
 /// The masked failure that ends a subscription. The transport chooses how to send it.
@@ -513,7 +517,7 @@ pub async fn execute_query_plan<'exec>(
                     // read below) and not allow the caller to decide and potentially decide wrong.
                     // that still holds: the body never hands out the error itself. the failure
                     // is masked here and is always the last item, so the caller
-                    // can't keep the stream going or act on the error. `SubscriptionItem::Failure`
+                    // can't keep the stream going or act on the error. `SubscriptionEvent::Error`
                     // only lets it pick the framing of that last item: a WebSocket client gets
                     // an `error` message, or with `close_on_retryable_error` a close it
                     // reconnects after, instead of the payload.
@@ -540,7 +544,7 @@ pub async fn execute_query_plan<'exec>(
                                     affected_path: || None,
                                 });
                                 log_plan_execution_error(&err);
-                                yield SubscriptionItem::Failure(SubscriptionFailure::new(&err, error_masking_runtime.as_ref(), &opts.span));
+                                yield SubscriptionEvent::Error(SubscriptionFailure::new(&err, error_masking_runtime.as_ref(), &opts.span));
                                 return;
                             }
                         }
@@ -549,7 +553,7 @@ pub async fn execute_query_plan<'exec>(
                             None, error_masking_runtime.as_ref().as_ref(), initial_errors,
                         );
                         trim_error_paths(&mut errors, &opts.projection_plan);
-                        yield SubscriptionItem::Failure(SubscriptionFailure { errors, retryable_close });
+                        yield SubscriptionEvent::Error(SubscriptionFailure { errors, retryable_close });
                         return;
                     }
                 };
@@ -594,11 +598,11 @@ pub async fn execute_query_plan<'exec>(
                     defer: None,
                 };
                 match execute_query_plan_with_data(response.data, event_opts).await {
-                    Ok((result, _)) => yield SubscriptionItem::Event(result.body),
+                    Ok((result, _)) => yield SubscriptionEvent::Raw(result.body.into()),
                     Err(ref err) => {
                         // fatal error, stream it and stop
                         log_plan_execution_error(err);
-                        yield SubscriptionItem::Failure(SubscriptionFailure::new(err, error_masking_runtime.as_ref(), &opts.span));
+                        yield SubscriptionEvent::Error(SubscriptionFailure::new(err, error_masking_runtime.as_ref(), &opts.span));
                         return;
                     }
                 }
