@@ -1,6 +1,11 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use futures::StreamExt;
+use hive_router::background_tasks::CancellationToken;
 use hive_router::config::traffic_shaping::DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT;
 use hive_router::executor::executors::{
     graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
@@ -9,6 +14,9 @@ use hive_router::executor::executors::{
 use hive_router::executor::response::subgraph_response::SubgraphResponse;
 use hive_router::ntex::util::Bytes;
 use hive_router::plugins::{
+    event_provider::{
+        BoxStream, EventMessage, EventProvider, EventProviderError, EventSubscription,
+    },
     hooks::{
         on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
         on_subgraph_execute::{
@@ -22,8 +30,10 @@ use sonic_rs::JsonValueTrait;
 use tokio::time::timeout;
 
 use crate::testkit::{
-    coprocessor::TestCoprocessor, event_provider::EventProviderHttpServerPlugin, Gate, Started,
-    TestRouter,
+    coprocessor::TestCoprocessor,
+    event_provider::EventProviderHttpServerPlugin,
+    websocket::{subscribe_expect_error, RawWebSocketClient},
+    Gate, Started, TestRouter,
 };
 
 pub(crate) const CONFIG: &str = r#"
@@ -566,19 +576,16 @@ traffic_shaping:
         .unwrap();
     timeout(Duration::from_secs(5), async {
         for _ in 0..3 {
-            let mut stream = client
-                .subscribe(
-                    SubscribePayload {
-                        query: "subscription { updates { id } }".into(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .unwrap();
-            let response = stream.next().await.unwrap().unwrap();
+            let errors = subscribe_expect_error(
+                &mut client,
+                SubscribePayload {
+                    query: "subscription { updates { id } }".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
             assert_eq!(
-                json!(response.errors)[0]["extensions"]["code"],
+                json!(errors)[0]["extensions"]["code"],
                 "EVENT_SUBSCRIPTION_NO_CHANNELS"
             );
         }
@@ -608,7 +615,7 @@ traffic_shaping:
 }
 
 #[ntex::test]
-async fn should_report_no_channels_and_complete_the_subscription() {
+async fn should_report_no_channels_as_an_operation_error() {
     let router = TestRouter::builder()
         .register_plugin::<EventProviderHttpServerPlugin>()
         .inline_config(CONFIG)
@@ -619,30 +626,116 @@ async fn should_report_no_channels_and_complete_the_subscription() {
         .init(None, DEFAULT_WEBSOCKET_CONNECTION_ACK_TIMEOUT)
         .await
         .unwrap();
-    let mut stream = client
-        .subscribe(
-            SubscribePayload {
-                query: "subscription { updates { id } }".into(),
-                ..Default::default()
-            },
-            None,
+    let errors = subscribe_expect_error(
+        &mut client,
+        SubscribePayload {
+            query: "subscription { updates { id } }".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    insta::assert_json_snapshot!(errors, @r#"
+    [
+      {
+        "message": "Internal server error",
+        "extensions": {
+          "code": "EVENT_SUBSCRIPTION_NO_CHANNELS"
+        }
+      }
+    ]
+    "#);
+}
+
+#[derive(Default)]
+struct TestProvider;
+
+#[hive_router::async_trait]
+impl RouterPlugin for TestProvider {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "test_provider"
+    }
+
+    fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.register_event_provider("bus", Arc::new(Self))?;
+        payload.initialize_plugin_with_defaults()
+    }
+}
+
+static SETUP_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static SETUP_DROPPED: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+
+#[hive_router::async_trait]
+impl EventProvider for TestProvider {
+    async fn subscribe(
+        &self,
+        subscription: &EventSubscription<'_>,
+    ) -> Result<BoxStream<'static, Result<EventMessage, EventProviderError>>, EventProviderError>
+    {
+        if subscription.channels() == ["quote:1"] {
+            // signal from inside setup so complete can't race ahead of the provider
+            let _guard = SETUP_DROPPED.clone().drop_guard();
+            SETUP_STARTED.notify_one();
+            return std::future::pending().await;
+        }
+        Ok(futures::stream::iter([
+            Ok(EventMessage::new(r#"{"id":2}"#)),
+            Err(EventProviderError::new("disconnected")),
+        ])
+        .boxed())
+    }
+}
+
+async fn provider_router() -> TestRouter<Started> {
+    TestRouter::builder()
+        .register_plugin::<TestProvider>()
+        .inline_config(
+            CONFIG.replace("event_provider_http_server", TestProvider::plugin_name())
+                + "\ntraffic_shaping:\n  all: { request_timeout: 30s }",
         )
+        .build()
+        .start()
         .await
-        .unwrap();
+}
+
+#[ntex::test]
+async fn client_complete_drops_event_provider_setup() {
+    let router = provider_router().await;
+    let mut client = RawWebSocketClient::connect(&router).await;
     timeout(Duration::from_secs(5), async {
-        let response = stream.next().await.unwrap().unwrap();
-        insta::assert_json_snapshot!(response.errors.unwrap(), @r#"
-        [
-          {
-            "message": "Internal server error",
-            "extensions": {
-              "code": "EVENT_SUBSCRIPTION_NO_CHANNELS"
-            }
-          }
-        ]
-        "#);
-        assert!(stream.next().await.is_none());
+        client
+            .subscribe("a", "subscription { updates(ids: [1]) { id } }")
+            .await;
+        SETUP_STARTED.notified().await;
+        client.complete("a").await;
+        SETUP_DROPPED.cancelled().await;
     })
     .await
-    .unwrap();
+    .expect("complete should cancel provider setup before the subgraph timeout");
+}
+
+#[ntex::test]
+async fn event_provider_stream_error_ends_only_the_operation() {
+    let router = provider_router().await;
+    let mut client = RawWebSocketClient::connect(&router).await;
+    client
+        .subscribe("a", "subscription { updates(ids: [2]) { id } }")
+        .await;
+    let event: Value = serde_json::from_str(&client.next_text().await).unwrap();
+    assert_eq!(event["payload"]["data"]["updates"]["id"], "2");
+    let error: Value = serde_json::from_str(&client.next_text().await).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["id"], "a");
+    assert_eq!(
+        error["payload"][0]["extensions"]["code"],
+        "EVENT_PROVIDER_ERROR"
+    );
+    assert_eq!(error["payload"][0]["extensions"]["service"], "events");
+
+    // the next frame must belong to the query, not a trailing complete or a socket close
+    client.subscribe("b", "query { __typename }").await;
+    let next: Value = serde_json::from_str(&client.next_text().await).unwrap();
+    assert_eq!(next["id"], "b");
+    assert_eq!(next["type"], "next");
 }
