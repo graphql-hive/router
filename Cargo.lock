@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "hive-console-sdk"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "hive-router"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4680,7 +4680,7 @@ dependencies = [
 
 [[package]]
 name = "node-addon"
-version = "0.0.64"
+version = "0.0.65"
 dependencies = [
  "graphql-tools",
  "hive-router",
