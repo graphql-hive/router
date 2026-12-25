@@ -793,7 +793,8 @@ async fn handle_text_frame(
                                           }
                                           Ok(SubscriptionEvent::Error { errors, retryable_close }) => {
                                               client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                              let cause = errors.first().and_then(|error| error.extensions.code.as_deref());
+                                              // the error that ended it comes last, after the operation's own ones
+                                              let cause = errors.last().and_then(|error| error.extensions.code.as_deref());
                                               let close = retryable_close_frame(close_on_retryable_error, retryable_close, &id_for_loop, cause);
                                               // the protocol sends no `complete` after an `error`
                                               let _ = sink.send(close.unwrap_or_else(|| ServerMessage::error(&id_for_loop, &errors))).await;
