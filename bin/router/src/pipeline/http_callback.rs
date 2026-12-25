@@ -203,16 +203,21 @@ fn handle_complete(
     errors: Option<Vec<GraphQLError>>,
     subscription: Ref<'_, String, CallbackSubscription>,
     callback_subscriptions: &CallbackSubscriptionsMap,
-) {
+) -> Result<(), CallbackError> {
     trace!(target: targets::SUBSCRIPTIONS, subscription_id = %subscription_id, "Received complete message");
     drop(subscription);
-    if let Some((_, subscription)) = callback_subscriptions.remove(subscription_id) {
-        subscription.complete(
-            errors
-                .filter(|errors| !errors.is_empty())
-                .map(CallbackFailure::Operation),
-        );
-    }
+    // a missed heartbeat can end it right before us, then this completion went nowhere
+    let (_, subscription) = callback_subscriptions
+        .remove(subscription_id)
+        .ok_or_else(|| CallbackError::SubscriptionNotFound {
+            subscription_id: subscription_id.to_string(),
+        })?;
+    subscription.complete(
+        errors
+            .filter(|errors| !errors.is_empty())
+            .map(CallbackFailure::Operation),
+    );
+    Ok(())
 }
 
 pub async fn handler(
@@ -264,7 +269,7 @@ pub async fn handler(
             payload.errors,
             subscription,
             callback_subscriptions,
-        ),
+        )?,
     };
 
     Ok(HttpResponse::NoContent()
@@ -305,7 +310,8 @@ mod tests {
             )]),
             subscriptions.get("1").unwrap(),
             &subscriptions,
-        );
+        )
+        .unwrap();
         assert!(subscriptions.is_empty());
         assert!(matches!(
             receiver.try_recv(),
