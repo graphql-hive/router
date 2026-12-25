@@ -157,25 +157,9 @@ pub(crate) fn unresponsive_peer_close() -> ws::Message {
 }
 
 /// Monitor handshake timeout and close connection if handshake not completed in time. Uses the provided
-/// close code to close the connection on timeout.
+/// close code to close the connection on timeout. The caller passes in the timer so the
+/// `connection_init` hooks share its deadline.
 pub async fn handshake_timeout<T>(
-    state: Rc<RefCell<WsState<T>>>,
-    sink: WsSink,
-    stop_rx: oneshot::Receiver<()>,
-    timeout: Duration,
-    timeout_close_code: CloseCode,
-) {
-    wait_for_handshake(
-        state,
-        sink,
-        stop_rx,
-        tokio::time::sleep(timeout),
-        timeout_close_code,
-    )
-    .await;
-}
-
-pub(crate) async fn wait_for_handshake<T>(
     state: Rc<RefCell<WsState<T>>>,
     sink: WsSink,
     mut stop_rx: oneshot::Receiver<()>,
@@ -189,6 +173,7 @@ pub(crate) async fn wait_for_handshake<T>(
             if !state.borrow().handshake_received {
                 warn!(target: targets::WEBSOCKET_CLIENT, "WebSocket handshake timeout, closing connection");
 
+                // don't acknowledge a late `connection_init` while the connection is closing
                 state.borrow_mut().handshake_received = true;
                 let _ = sink.send(timeout_close_code.into()).await;
             }

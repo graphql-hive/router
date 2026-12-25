@@ -25,7 +25,7 @@ use crate::executor::executors::graphql_transport_ws::{
     ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
-    parse_frame_to_text, ping_until_unresponsive, unresponsive_peer_close, wait_for_handshake,
+    handshake_timeout, parse_frame_to_text, ping_until_unresponsive, unresponsive_peer_close,
     FrameNotParsedToText, HeartbeatEnd, WsState,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
@@ -209,6 +209,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 debug!(target: targets::WEBSOCKET_SERVER, "websocket connection accepted");
             }
 
+            // start one timer here so the hooks and the handshake task share the same deadline
             let timeout = tokio::time::sleep(
                 self.shared_state
                     .router_config
@@ -236,7 +237,7 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
                 self.shared_state.clone(),
                 self.init_hooks.get().cloned(),
             ));
-            rt::spawn(wait_for_handshake(
+            rt::spawn(handshake_timeout(
                 self.state.clone(),
                 sink,
                 acknowledged_rx,
