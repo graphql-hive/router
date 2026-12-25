@@ -28,7 +28,7 @@ pub(crate) struct RenderError {
     pub reason: &'static str,
 }
 
-// shortcut: limit each subscription to 100 channels, make configurable when providers need different limits
+// client arguments can fan out into channels, so cap how many one subscription opens
 const MAX_CHANNELS: usize = 100;
 
 /// A channel template exceeded a subscription fan-out limit.
