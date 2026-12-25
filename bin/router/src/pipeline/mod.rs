@@ -20,8 +20,8 @@ use crate::{
                 JwtRequestDetails, MutableClientRequestDetails, OperationDetails, PathParams,
             },
             plan::{
-                CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
-                SingleResponseKind, SubscriptionFailure, SubscriptionItem,
+                CoerceVariablesPayload, PlanExecutionOutput, PlanSubscriptionBody,
+                QueryPlanExecutionResult, SingleResponseKind, SubscriptionFailure, SubscriptionItem,
             },
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
@@ -86,7 +86,7 @@ use crate::{
     shared_state::{
         RouterRequestDedupeHeaderPolicy, RouterSharedState, SharedRouterPartsResponse,
         SharedRouterResponse, SharedRouterResponseGuard, SharedRouterSingleResponse,
-        SharedRouterStreamResponse,
+        SharedRouterStreamBody, SharedRouterStreamResponse,
     },
 };
 
@@ -467,6 +467,22 @@ pub async fn execute_planned_request<'exec>(
                 .stream_content_type()
                 .ok_or(ClientPipelineError::SubscriptionsTransportNotSupported)?;
 
+            let headers = materialize_shared_response_headers(
+                stream_content_type.as_ref(),
+                &response_header_sink,
+            );
+            let mut body_stream = match result.body {
+                PlanSubscriptionBody::Resolved(body) => {
+                    // a broadcast would miss clients that join after the only event went out
+                    return Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
+                        body: SharedRouterStreamBody::Resolved(body.into()),
+                        headers,
+                        error_count: result.error_count,
+                    }));
+                }
+                PlanSubscriptionBody::Live(stream) => stream,
+            };
+
             let (producer_handle, receiver) = shared_state.active_subscriptions.register(guard);
 
             // subscribe the sender before spawning the pump so the channel always has
@@ -474,7 +490,6 @@ pub async fn execute_planned_request<'exec>(
             // between spawn and the consumer calling subscribe()
             let sender = producer_handle.sender().clone();
 
-            let mut body_stream = result.body;
             let supergraph = supergraph.clone();
             // the pump drives per-event execution (entity resolution), so it keeps the logging
             // context of the request that created the subscription
@@ -520,16 +535,13 @@ pub async fn execute_planned_request<'exec>(
                 drop(supergraph);
             }));
 
-            let headers = materialize_shared_response_headers(
-                stream_content_type.as_ref(),
-                &response_header_sink,
-            );
-
             Ok(SharedRouterResponse::Stream(SharedRouterStreamResponse {
-                body: sender,
+                body: SharedRouterStreamBody::Live {
+                    sender,
+                    receiver: Some(receiver),
+                },
                 headers,
                 error_count: result.error_count,
-                receiver: Some(receiver),
             }))
         }
         QueryPlanExecutionResult::Parts(result) => {

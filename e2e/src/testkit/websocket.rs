@@ -16,6 +16,7 @@ use hive_router::{
     GraphQLError,
 };
 use ntex::{
+    codec::Encoder,
     io::{Io, Sealed},
     util::Either,
     ws,
@@ -140,6 +141,18 @@ impl RawWebSocketClient {
     /// Sends a text frame.
     pub async fn send_text(&mut self, text: &str) {
         self.send(ws::Message::Text(text.to_string().into())).await;
+    }
+
+    /// Writes several frames together without flushing between them.
+    pub async fn send_batch(&mut self, messages: impl IntoIterator<Item = ws::Message>) {
+        self.io
+            .with_write_src(|buf| {
+                for message in messages {
+                    self.codec.encode(message, buf).unwrap();
+                }
+            })
+            .unwrap();
+        self.io.flush(true).await.unwrap();
     }
 
     /// Sends `connection_init` and reads frames up to the router's `connection_ack`.

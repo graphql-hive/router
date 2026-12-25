@@ -11,6 +11,37 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
+/// The request for a subgraph fetch, including subscription setup. The hook runs for every
+/// query and mutation fetch, and once when the router subscribes to the subgraph a subscription
+/// starts with, never for each event. [`Self::is_subscription`] tells the two apart.
+///
+/// For a subscription:
+/// - request changes apply, and the router calls `subscribe` on the executor the plugins leave,
+///   so replacing `executor` replaces where the events come from.
+/// - a response from `end_with_response` is the subscription's only event, then it completes,
+///   without contacting the subgraph. Earlier end callbacks run over it. Its errors bypass
+///   `on_graphql_error`, but configured error masking still applies.
+/// - otherwise end callbacks don't run: not when the stream is created, not for its events and
+///   not when it completes.
+/// - the fetches to other subgraphs that resolve each event (or a plugin's response) don't run
+///   this hook.
+/// - with `reuse_connections` on (the default), operations to the same subgraph WebSocket target
+///   (subgraph, resolved WebSocket URL, compression and `connection_ack` timeout) can share a
+///   connection if their fingerprints match. Only the opener sends headers in `connection_init`.
+///   The router computes the initial `execution_request.connection_fingerprint` before the hook
+///   but looks up the connection afterwards. Use
+///   [`ConnectionFingerprint::from_hash`](crate::executor::executors::common::ConnectionFingerprint::from_hash)
+///   in the hook to combine the initial fingerprint with an identity and keep connections separate.
+/// - with inbound deduplication on, only the leader runs the hook. If it answers, the leader
+///   and every client that joined while setup was in flight receive the answer once. Later
+///   requests run the hook again.
+/// - when the router can't resolve the subgraph's endpoint or build its subscription executor,
+///   the subscription fails before the hook runs, so a plugin can't stand in for that executor.
+///
+/// Operations on one client WebSocket share both contexts. Use [`Self::is_subscription`] to
+/// identify this executor call. Use one identity per connection when authorizing or partitioning
+/// requests based on context. If a WebSocket client sends `complete`, the router can drop the
+/// hook future at an `await` without running `on_end` callbacks.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.
@@ -22,20 +53,26 @@ pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     ///  payload.proceed()
     /// ```
     pub router_http_request: &'exec RouterHttpRequest<'exec>,
-    /// The context object that can be used to share data across different plugin hooks for the same request.
-    /// It is unique per request and is dropped after the response is sent.
+    /// Plugin data shared across hooks for one request or all operations on one client WebSocket.
     ///
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
+    /// The request context, shared by all operations on a client WebSocket.
     pub request_context: RequestContextApi,
 
     /// The name of the subgraph for which the execution is happening.
     pub subgraph_name: &'exec str,
     /// The executor instance that will be used to execute the query plan for the incoming GraphQL request.
+    /// For a subscription, it's the subgraph's subscription executor and its `subscribe` is called.
     pub executor: SubgraphExecutorBoxedArc,
 
     /// The execution request object that contains all the details about the execution such as the query plan, variables, etc.
     pub execution_request: SubgraphExecutionRequest<'exec>,
+
+    /// `true` when the router sets up a subscription with this request, and calls the executor's
+    /// `subscribe`. `false` for a fetch the router calls `execute` for: a query or mutation, or
+    /// an entity fetch.
+    pub is_subscription: bool,
 }
 
 impl<'exec> StartHookPayload<OnSubgraphExecuteEndHookPayload<'exec>, SubgraphResponse<'exec>>
@@ -54,11 +91,11 @@ pub struct OnSubgraphExecuteEndHookPayload<'exec> {
     /// The execution result from the subgraph execution for the incoming GraphQL request.
     /// Plugins can modify the execution result before it is sent back to the client.
     pub execution_result: SubgraphResponse<'exec>,
-    /// The context object that can be used to share data across different plugin hooks for the same request.
-    /// It is unique per request and is dropped after the response is sent.
+    /// Plugin data shared across hooks for one request or all operations on one client WebSocket.
     ///
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
+    /// The request context, shared by all operations on a client WebSocket.
     pub request_context: RequestContextApi,
 }
 

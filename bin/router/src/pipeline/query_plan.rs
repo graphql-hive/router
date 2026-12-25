@@ -138,7 +138,7 @@ pub async fn plan_operation_with_cache(
                 .planner
                 .plan_from_normalized_operation(
                     operation,
-                    (&request_override_context.clone()).into(),
+                    &(&request_override_context.clone()).into(),
                     cancellation_token,
                 )
                 .and_then(|plan| {

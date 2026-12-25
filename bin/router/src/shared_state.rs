@@ -30,6 +30,7 @@ use std::{
     collections::HashSet,
     sync::{Arc, OnceLock},
 };
+use tokio::sync::broadcast;
 use tracing::debug;
 
 #[cfg(not(feature = "graphiql"))]
@@ -108,16 +109,20 @@ pub enum SharedRouterResponse {
 }
 
 impl SharedRouterResponse {
-    /// Clones a deduplicated response for a joining client. A stream joiner gets its own
+    /// Clones a deduplicated response for a joining client. A live stream joiner gets its own
     /// receiver. Returns `None` when the joiner would be the stream's only receiver, which
     /// means every other client is gone and the upstream may already be closing.
     pub(crate) fn try_join(&self) -> Option<Self> {
         let mut response = self.clone();
-        if let Self::Stream(stream) = &mut response {
-            stream.receiver = Some(stream.body.subscribe());
+        if let Self::Stream(SharedRouterStreamResponse {
+            body: SharedRouterStreamBody::Live { sender, receiver },
+            ..
+        }) = &mut response
+        {
+            *receiver = Some(sender.subscribe());
             // subscribe first so the last client can't leave between the check and the join.
             // if we're alone, the pump may already have seen the channel close
-            if stream.body.receiver_count() == 1 {
+            if sender.receiver_count() == 1 {
                 return None;
             }
         }
@@ -320,26 +325,65 @@ impl From<SharedRouterSingleResponse> for web::HttpResponse {
 // status is always 200 for streaming responses, errors are sent through the stream.
 // stream content type is not included because we can deduplicate subscriptions across
 // different content types, the response format is decided when converting to response
+#[derive(Clone)]
 pub struct SharedRouterStreamResponse {
-    pub body: tokio::sync::broadcast::Sender<SubscriptionEvent>,
+    pub body: SharedRouterStreamBody,
     pub headers: Arc<HeaderMap>,
     pub error_count: usize,
-    // the leader gets the receiver that was subscribed before the pump was spawned, so
-    // there is no window where the channel has zero receivers and events can be lost.
-    // the cached clone gets None and joiners subscribe via body.subscribe() when joining.
-    // a deduplicated response must never be stored with a receiver: the dedupe entry lives
-    // as long as the upstream, and a receiver in it would keep the upstream alive after
-    // every client is gone.
-    pub receiver: Option<tokio::sync::broadcast::Receiver<SubscriptionEvent>>,
 }
 
-impl Clone for SharedRouterStreamResponse {
+/// The events shared by clients of the same subscription.
+pub enum SharedRouterStreamBody {
+    /// Clients receive events from a shared upstream subscription. The leader's receiver
+    /// subscribes before the pump starts so it can't miss the first event. Clones omit the
+    /// receiver, and each joiner subscribes separately. Never store a deduplicated response
+    /// with a receiver: it would keep the upstream alive after every client leaves.
+    Live {
+        sender: broadcast::Sender<SubscriptionEvent>,
+        receiver: Option<broadcast::Receiver<SubscriptionEvent>>,
+    },
+    /// The leader and each client that joined during setup receive the plugin's answer once.
+    Resolved(bytes::Bytes),
+}
+
+impl Clone for SharedRouterStreamBody {
     fn clone(&self) -> Self {
-        Self {
-            body: self.body.clone(),
-            headers: self.headers.clone(),
-            error_count: self.error_count,
-            receiver: None,
+        match self {
+            Self::Live { sender, .. } => Self::Live {
+                sender: sender.clone(),
+                receiver: None,
+            },
+            Self::Resolved(body) => Self::Resolved(body.clone()),
+        }
+    }
+}
+
+impl SharedRouterStreamBody {
+    pub(crate) fn into_receiver(self) -> SubscriptionReceiver {
+        match self {
+            // leader already has a pre-subscribed receiver to avoid missing
+            // any potential events emitted. joiners, on the other hand, subscribe
+            Self::Live { sender, receiver } => {
+                SubscriptionReceiver::Live(receiver.unwrap_or_else(|| sender.subscribe()))
+            }
+            Self::Resolved(body) => SubscriptionReceiver::Resolved(Some(body)),
+        }
+    }
+}
+
+pub(crate) enum SubscriptionReceiver {
+    Live(broadcast::Receiver<SubscriptionEvent>),
+    Resolved(Option<bytes::Bytes>),
+}
+
+impl SubscriptionReceiver {
+    pub(crate) async fn recv(&mut self) -> Result<SubscriptionEvent, broadcast::error::RecvError> {
+        match self {
+            Self::Live(receiver) => receiver.recv().await,
+            Self::Resolved(body) => body
+                .take()
+                .map(SubscriptionEvent::Raw)
+                .ok_or(broadcast::error::RecvError::Closed),
         }
     }
 }
@@ -351,9 +395,7 @@ impl SharedRouterStreamResponse {
         metrics: &Arc<Metrics>,
         long_lived_client_guard: Option<LongLivedClientGuard>,
     ) -> web::HttpResponse {
-        // leader already has a pre-subscribed receiver to avoid missing
-        // any potential events emitted. joiners, on the other hand, subscribe
-        let mut receiver = self.receiver.unwrap_or_else(|| self.body.subscribe());
+        let mut receiver = self.body.into_receiver();
 
         let transport = match stream_content_type {
             StreamContentType::IncrementalDelivery(_) | StreamContentType::ApolloMultipartHTTP => {
@@ -651,7 +693,7 @@ mod tests {
     async fn joining_a_stopping_subscription_replaces_only_the_old_producer() {
         use super::{
             ActiveSubscriptions, InboundRequestFingerprint, RouterInflightRequestsMap,
-            SharedRouterResponse, SharedRouterStreamResponse,
+            SharedRouterResponse, SharedRouterStreamBody, SharedRouterStreamResponse,
         };
         use crate::executor::executors::inflight::InFlightRole;
         use std::future::ready;
@@ -662,14 +704,16 @@ mod tests {
         let mut producers = Vec::new();
         let mut start = |guard| {
             let (producer, receiver) = active.register(Some(guard));
-            let body = producer.sender().clone();
+            let body = SharedRouterStreamBody::Live {
+                sender: producer.sender().clone(),
+                receiver: Some(receiver),
+            };
             producers.push(producer);
             ready(Ok::<_, ()>(SharedRouterResponse::Stream(
                 SharedRouterStreamResponse {
                     body,
                     headers: Default::default(),
                     error_count: 0,
-                    receiver: Some(receiver),
                 },
             )))
         };

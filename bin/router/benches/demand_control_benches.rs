@@ -253,7 +253,7 @@ fn estimated_cost_benchmarks(c: &mut Criterion) {
         let query_plan = planner
             .plan_from_normalized_operation(
                 &operation,
-                PlannerOverrideContext::default(),
+                &PlannerOverrideContext::default(),
                 &CancellationToken::new(),
             )
             .unwrap();

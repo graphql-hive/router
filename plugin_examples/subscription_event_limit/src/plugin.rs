@@ -1,0 +1,109 @@
+use std::time::Duration;
+
+use futures::{stream::BoxStream, StreamExt};
+use hive_router::{
+    async_trait,
+    executor::{
+        executors::{
+            common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
+            error::SubgraphExecutorError,
+        },
+        plugin_context::PluginRequestState,
+        response::subgraph_response::SubgraphResponse,
+    },
+    http::Uri,
+    plugins::{
+        hooks::{
+            on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+            on_subgraph_execute::{
+                OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+            },
+        },
+        plugin_trait::{RouterPlugin, StartHookPayload},
+    },
+};
+use serde::Deserialize;
+
+/// Configures the event limit for each subscription.
+#[derive(Deserialize)]
+pub struct SubscriptionEventLimitConfig {
+    /// How many events a subscription gets before it completes.
+    pub max_events: usize,
+}
+
+/// Completes each subscription after the configured number of events.
+pub struct SubscriptionEventLimitPlugin {
+    max_events: usize,
+}
+
+#[async_trait]
+impl RouterPlugin for SubscriptionEventLimitPlugin {
+    type Config = SubscriptionEventLimitConfig;
+
+    fn plugin_name() -> &'static str {
+        "subscription_event_limit"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin(Self {
+            max_events: payload.config()?.max_events,
+        })
+    }
+
+    async fn on_subgraph_execute<'exec>(
+        &'exec self,
+        mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+    ) -> OnSubgraphExecuteStartHookResult<'exec> {
+        // only wrap subscription executors
+        if !payload.is_subscription {
+            return payload.proceed();
+        }
+
+        // the hook runs once, so limit the stream in the executor
+        payload.executor = EventLimitExecutor {
+            inner: payload.executor,
+            max_events: self.max_events,
+        }
+        .to_boxed_arc();
+        payload.proceed()
+    }
+}
+
+/// Subscribes with the router's executor, and completes the subscription after `max_events`
+/// events.
+struct EventLimitExecutor {
+    inner: SubgraphExecutorBoxedArc,
+    max_events: usize,
+}
+
+#[async_trait]
+impl SubgraphExecutor for EventLimitExecutor {
+    fn executor_name(&self) -> &str {
+        self.inner.executor_name()
+    }
+
+    fn endpoint(&self) -> &Uri {
+        self.inner.endpoint()
+    }
+
+    async fn execute<'a>(
+        &self,
+        _execution_request: SubgraphExecutionRequest<'a>,
+        _timeout: Option<Duration>,
+        _plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        unreachable!("the plugin only sets this executor for subscriptions")
+    }
+
+    async fn subscribe<'a>(
+        &self,
+        execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+    ) -> Result<
+        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+        SubgraphExecutorError,
+    > {
+        let events = self.inner.subscribe(execution_request, timeout).await?;
+        Ok(events.take(self.max_events).boxed())
+    }
+}
