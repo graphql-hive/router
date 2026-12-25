@@ -5,7 +5,7 @@ node-addon: patch
 
 # Plan fields that an entity key only partly covers
 
-An operation could fail to plan with "no paths found" when it selected more of an object field than an entity key contains.
+The planner finds a path when an operation selects more of an object field than an entity key contains.
 
 ```graphql
 # subgraph a
@@ -17,4 +17,4 @@ type User @key(fields: "id org { id }") { id: ID! org: Org @shareable }
 type Org @shareable { id: ID! name: String }
 ```
 
-`{ users { org { id name } } }` now plans: `org { id }` is fetched from `a` for the key, and `org { id name }` from `b`.
+For `{ users { org { id name } } }`, the router fetches `org { id }` from `a` for the key, and `org { id name }` from `b`.

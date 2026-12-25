@@ -677,7 +677,7 @@ fn coerce<'v>(
     ty: &gql::Type,
     depth: usize,
 ) -> Json<'v> {
-    // shortcut: cap recursion for cyclic SDL defaults, replace when schema validation rejects them.
+    // cap recursion, cyclic SDL defaults never end otherwise
     if depth >= 128 {
         return value;
     }

@@ -3660,7 +3660,7 @@ fn same_context_value_under_a_condition_shares_its_variable() -> Result<(), Box<
 /// Both fields read context from `expedition` under `itinerary @include(if: $show)`. Their
 /// context selections land inside `... on Expedition @include(if: $show)` in the root fetch.
 /// `transferMinutes` needs another fetch for `destination { hub }`. Its path omits the
-/// fragment, so merging it used to fail to find `expedition.destination`.
+/// fragment, so merging it has to find `expedition.destination` inside the fragment.
 #[test]
 fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Result<(), Box<dyn Error>>
 {

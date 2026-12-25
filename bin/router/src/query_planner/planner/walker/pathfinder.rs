@@ -1235,7 +1235,7 @@ impl<'graph> PathSearch<'graph> {
 ///
 /// For `{ users { org { id name } } }`, `User/a -> User/b` requires `org { id }` and the
 /// target is `org { id name }`. `name` exists only in `b`, so this edge is the only path.
-/// Skipping it on any overlap (as an earlier version did) fails with `NoPathsFound`.
+/// Skipping it on any overlap fails with `NoPathsFound`.
 ///
 /// What must not regress (see the tests in `tests/issues.rs`):
 /// - `requires_self_dependency_false_positive`: a requirement sharing only the top-level
