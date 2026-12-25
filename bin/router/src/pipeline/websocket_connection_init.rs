@@ -30,24 +30,6 @@ type EndCallback = Box<
         + Send,
 >;
 
-/// What the router acknowledges a connection with once every plugin proceeded.
-pub(crate) struct AcceptedConnectionInit {
-    /// The `connection_init` payload the plugins left, the router reads headers from it.
-    pub init_payload: Option<ConnectionInitPayload>,
-    /// The `connection_ack` payload, if a plugin set one.
-    pub ack_payload: Option<sonic_rs::Object>,
-}
-
-impl AcceptedConnectionInit {
-    /// A connection without hooks keeps the client's payload and gets a bare `connection_ack`.
-    pub(crate) fn without_hooks(init_payload: Option<ConnectionInitPayload>) -> Self {
-        Self {
-            init_payload,
-            ack_payload: None,
-        }
-    }
-}
-
 /// The hooks of one connection, on a router with plugins. A connection whose subprotocol was
 /// refused has none, its hooks never run.
 pub(crate) struct ConnectionInitHooks {
@@ -80,15 +62,15 @@ impl ConnectionInitHooks {
 
     /// Runs the hooks for the client's `connection_init`, until they are done, the deadline
     /// passes or the connection starts closing, whichever comes first. The hooks' future is dropped in
-    /// the last two cases. Returns what to acknowledge the connection with, or `None` when the
-    /// connection is closed without an acknowledgement.
+    /// the last two cases. `Some` carries the optional `connection_ack` payload. `None` means
+    /// the connection closed without an acknowledgement.
     pub(crate) async fn run(
         &self,
         req: &HttpRequest,
         sink: &ws::WsSink,
         request_context: &SharedRequestContext,
-        init_payload: Option<ConnectionInitPayload>,
-    ) -> Option<AcceptedConnectionInit> {
+        init_payload: Option<&ConnectionInitPayload>,
+    ) -> Option<Option<sonic_rs::Object>> {
         let router_http_request = req.into();
         let payload = OnWebSocketConnectionInitStartHookPayload {
             router_http_request: &router_http_request,
@@ -118,10 +100,7 @@ impl ConnectionInitHooks {
         }
 
         match outcome {
-            Some(Ok(payload)) => Some(AcceptedConnectionInit {
-                init_payload: payload.connection_init_payload,
-                ack_payload: payload.connection_ack_payload,
-            }),
+            Some(Ok(ack_payload)) => Some(ack_payload),
             Some(Err(close)) => {
                 debug!(target: targets::WEBSOCKET_SERVER, code = close.code(), "websocket connection closed by a plugin before acknowledgement");
                 self.send_close(sink, close.into()).await;
@@ -208,14 +187,14 @@ async fn client_gone(sink: &ws::WsSink) {
     }
 }
 
-/// Runs the plugins' hooks in order on one payload. Returns the payload the plugins left, or
+/// Runs the plugins' hooks in order on one payload. Returns the acknowledgement payload or
 /// the close of the first plugin that ended the hook, after which the others don't run. Every
 /// end callback is pushed to `end_callbacks` as soon as its plugin returns.
 async fn run_hooks<'exec>(
     plugins: &'exec [RouterPluginBoxed],
     mut payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
     end_callbacks: &RefCell<Vec<EndCallback>>,
-) -> Result<OnWebSocketConnectionInitStartHookPayload<'exec>, CloseCode> {
+) -> Result<Option<sonic_rs::Object>, CloseCode> {
     for plugin in plugins {
         let result = plugin.on_websocket_connection_init(payload).await;
         payload = result.payload;
@@ -225,7 +204,7 @@ async fn run_hooks<'exec>(
             StartControlFlow::EndWithResponse(close) => return Err(close),
         }
     }
-    Ok(payload)
+    Ok(payload.connection_ack_payload)
 }
 
 #[cfg(test)]
@@ -252,7 +231,7 @@ mod tests {
 
     /// What a test plugin does in its hook.
     enum Step {
-        /// Adds `seen_by_<name>` to the payload and the plugin's name to the context.
+        /// Records the plugin's name in the context so later plugins can read it.
         Proceed,
         /// Proceeds after checking that an earlier plugin's change is there.
         ExpectEarlier(&'static str),
@@ -294,10 +273,6 @@ mod tests {
                 .push(format!("hook {}", self.name));
             match &self.step {
                 Step::Proceed => {
-                    if let Some(init) = payload.connection_init_payload.as_mut() {
-                        init.fields
-                            .insert(format!("seen_by_{}", self.name), Value::from(true));
-                    }
                     if payload.context.get_ref::<Visited>().is_none() {
                         payload.context.insert(Visited::default());
                     }
@@ -310,12 +285,6 @@ mod tests {
                     payload.proceed()
                 }
                 Step::ExpectEarlier(earlier) => {
-                    let init = payload.connection_init_payload.as_ref().expect("a payload");
-                    assert_eq!(
-                        init.fields.get(&format!("seen_by_{earlier}")),
-                        Some(&Value::from(true)),
-                        "the earlier plugin's payload change"
-                    );
                     let visited = payload
                         .context
                         .get_ref::<Visited>()
@@ -391,19 +360,12 @@ mod tests {
         }
     }
 
-    fn init_payload() -> Option<ConnectionInitPayload> {
-        Some(ConnectionInitPayload::new(HashMap::from([(
-            "token".to_string(),
-            Value::from("abc"),
-        )])))
-    }
-
     /// Runs the plugins' hooks like the router, without a connection.
     async fn run(
         plugins: &[RouterPluginBoxed],
         context: &PluginContext,
         end_callbacks: &RefCell<Vec<EndCallback>>,
-    ) -> Result<(Option<ConnectionInitPayload>, Option<sonic_rs::Object>), CloseCode> {
+    ) -> Result<Option<sonic_rs::Object>, CloseCode> {
         let req = TestRequest::with_uri("/graphql").to_http_request();
         let router_http_request = RouterHttpRequest::from(&req);
         let payload = OnWebSocketConnectionInitStartHookPayload {
@@ -411,21 +373,14 @@ mod tests {
             context,
             request_context: SharedRequestContext::default()
                 .for_plugin::<hooks::OnWebSocketConnectionInit>(),
-            connection_init_payload: init_payload(),
+            connection_init_payload: None,
             connection_ack_payload: None,
         };
-        run_hooks(plugins, payload, end_callbacks)
-            .await
-            .map(|payload| {
-                (
-                    payload.connection_init_payload,
-                    payload.connection_ack_payload,
-                )
-            })
+        run_hooks(plugins, payload, end_callbacks).await
     }
 
     #[ntex::test]
-    async fn later_plugins_see_what_earlier_plugins_changed() {
+    async fn later_plugins_see_earlier_plugins_context_entries() {
         let fixture = Fixture::new(vec![
             ("first", Step::Proceed),
             ("second", Step::ExpectEarlier("first")),
@@ -433,13 +388,10 @@ mod tests {
         ]);
         let context = PluginContext::default();
 
-        let (init, ack) = run(&fixture.plugins, &context, &RefCell::default())
+        let ack = run(&fixture.plugins, &context, &RefCell::default())
             .await
             .expect("no plugin closes the connection");
 
-        let init = init.expect("the client sent a payload");
-        assert_eq!(init.fields.get("token"), Some(&Value::from("abc")));
-        assert_eq!(init.fields.get("seen_by_first"), Some(&Value::from(true)));
         assert_eq!(
             ack.map(|ack| Value::from(ack)),
             Some(sonic_rs::json!({ "by": "third" }))
@@ -449,12 +401,10 @@ mod tests {
 
     #[ntex::test]
     async fn without_plugins_that_implement_the_hook_nothing_changes() {
-        let (init, ack) = run(&[], &PluginContext::default(), &RefCell::default())
+        let ack = run(&[], &PluginContext::default(), &RefCell::default())
             .await
             .expect("no plugin closes the connection");
 
-        let init = init.expect("the client sent a payload");
-        assert_eq!(init.fields.len(), 1);
         assert_eq!(ack, None);
     }
 
@@ -525,7 +475,7 @@ mod tests {
                 &TestRequest::with_uri("/graphql").to_http_request(),
                 &sink,
                 &SharedRequestContext::default(),
-                init_payload(),
+                None,
             )
             .await;
         assert!(accepted.is_none());
@@ -542,7 +492,7 @@ mod tests {
                 &TestRequest::with_uri("/graphql").to_http_request(),
                 &connection.sink(),
                 &SharedRequestContext::default(),
-                init_payload(),
+                None,
             )
             .await;
 
@@ -565,7 +515,7 @@ mod tests {
         let req = TestRequest::with_uri("/graphql").to_http_request();
         let sink = connection.sink();
         let context = SharedRequestContext::default();
-        let mut run = std::pin::pin!(hooks.run(&req, &sink, &context, init_payload()));
+        let mut run = std::pin::pin!(hooks.run(&req, &sink, &context, None));
         assert!(futures::poll!(&mut run).is_pending());
         hooks.record_sent(Some(&CloseCode::Unauthorized.into()));
         assert!(matches!(
@@ -703,15 +653,16 @@ mod tests {
         let req = TestRequest::with_uri("/graphql").to_http_request();
         let router_http_request = RouterHttpRequest::from(&req);
         let context = PluginContext::default();
+        let init = ConnectionInitPayload::new(HashMap::from([
+            ("headers".to_string(), sonic_rs::json!({ "x-token": "abc" })),
+            ("x-ignored".to_string(), Value::from("top-level")),
+        ]));
         let mut payload = OnWebSocketConnectionInitStartHookPayload {
             router_http_request: &router_http_request,
             context: &context,
             request_context: SharedRequestContext::default()
                 .for_plugin::<hooks::OnWebSocketConnectionInit>(),
-            connection_init_payload: Some(ConnectionInitPayload::new(HashMap::from([
-                ("headers".to_string(), sonic_rs::json!({ "x-token": "abc" })),
-                ("x-ignored".to_string(), Value::from("top-level")),
-            ]))),
+            connection_init_payload: Some(&init),
             connection_ack_payload: None,
         };
 

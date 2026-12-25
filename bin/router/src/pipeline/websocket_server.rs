@@ -46,7 +46,7 @@ use crate::pipeline::header::{ResponseMode, SingleContentType, StreamContentType
 use crate::pipeline::operation::{
     execute_operation, OperationOutcome, OperationRequest, Transport,
 };
-use crate::pipeline::websocket_connection_init::{AcceptedConnectionInit, ConnectionInitHooks};
+use crate::pipeline::websocket_connection_init::ConnectionInitHooks;
 use crate::schema_state::SchemaState;
 use crate::shared_state::{RouterSharedState, SharedRouterResponse};
 use crate::telemetry::logging::request_id::WithRequestIdentifiers;
@@ -455,19 +455,23 @@ async fn handle_text_frame(
             }
             state.borrow_mut().handshake_received = true;
 
-            let accepted = match init_hooks {
-                Some(init_hooks) => init_hooks.run(req, &sink, request_context, payload).await,
-                None => Some(AcceptedConnectionInit::without_hooks(payload)),
+            let ack_payload = match init_hooks {
+                // `None` from run: a plugin closed the connection, the hooks timed out or the client is gone
+                Some(hooks) => {
+                    hooks
+                        .run(req, &sink, request_context, payload.as_ref())
+                        .await?
+                }
+                None => None,
             };
-            // `None`: a plugin closed the connection, the hooks timed out or the client is gone
-            let accepted = accepted?;
 
-            state.borrow_mut().init_payload = accepted.init_payload;
+            // keep the client's payload for the header policy on each operation
+            state.borrow_mut().init_payload = payload;
             // before sending the ack: the send can yield on backpressure, and a subscribe the
             // client sends right after the ack must find the connection acknowledged
             state.borrow_mut().complete_handshake();
 
-            let _ = sink.send(ServerMessage::ack(accepted.ack_payload)).await;
+            let _ = sink.send(ServerMessage::ack(ack_payload)).await;
 
             debug!(target: targets::WEBSOCKET_SERVER, "websocket connection acknowledged");
 

@@ -52,12 +52,11 @@ type RequestContextApi = RequestContextPluginApi<super::OnWebSocketConnectionIni
 /// ```
 /// async fn on_websocket_connection_init<'exec>(
 ///     &'exec self,
-///     mut payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+///     payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
 /// ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
 ///     let token = payload
 ///         .connection_init_payload
-///         .as_mut()
-///         .and_then(|init| init.fields.remove("token"));
+///         .and_then(|init| init.fields.get("token"));
 ///     let Some(scopes) = self.scopes_for(token) else {
 ///         return payload.end_with_graphql_error(
 ///             GraphQLError::from_message_and_code("Forbidden", "FORBIDDEN"),
@@ -94,12 +93,11 @@ pub struct OnWebSocketConnectionInitStartHookPayload<'exec> {
     /// `@authenticated` and `@requiresScopes`. The JWT module's `require_authentication` still
     /// applies to each operation.
     pub request_context: RequestContextApi,
-    /// The `payload` of the client's `connection_init` message, `None` when it sent none.
-    ///
-    /// The router keeps what the plugins leave here, so a plugin can change or remove fields,
-    /// like a token it has read, before the router reads headers from it for the connection's
-    /// operations.
-    pub connection_init_payload: Option<ConnectionInitPayload>,
+    /// The read-only `payload` the client sent in `connection_init`, or `None` if it sent none.
+    /// Its fields become operation headers according to `websocket.headers`. To change what
+    /// subgraphs receive, store data in the plugin context here and read it in
+    /// `on_subgraph_execute` to set the subgraph request headers.
+    pub connection_init_payload: Option<&'exec ConnectionInitPayload>,
     /// Sent to the client as the `payload` of `connection_ack` when set. The router sends
     /// `{"type":"connection_ack"}` without a payload when it's `None`.
     pub connection_ack_payload: Option<sonic_rs::Object>,
@@ -114,7 +112,6 @@ impl<'exec> OnWebSocketConnectionInitStartHookPayload<'exec> {
     /// `websocket.headers` configuration.
     pub fn connection_init_headers(&self) -> HeaderMap {
         self.connection_init_payload
-            .as_ref()
             .map(ConnectionInitPayload::headers)
             .unwrap_or_default()
     }

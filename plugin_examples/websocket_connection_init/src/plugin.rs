@@ -52,14 +52,13 @@ impl RouterPlugin for WebSocketTokenAuthPlugin {
 
     async fn on_websocket_connection_init<'exec>(
         &'exec self,
-        mut payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
+        payload: OnWebSocketConnectionInitStartHookPayload<'exec>,
     ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
-        // removed from the payload, so the router doesn't send it to subgraphs as a header
+        // the header policy still applies to the token, so only read it here
         let token = payload
             .connection_init_payload
-            .as_mut()
-            .and_then(|init| init.fields.remove(TOKEN_FIELD));
-        let Some(token) = token.as_ref().and_then(|token| token.as_str()) else {
+            .and_then(|init| init.fields.get(TOKEN_FIELD));
+        let Some(token) = token.and_then(|token| token.as_str()) else {
             // 4401: `graphql-ws` clients don't reconnect without credentials
             return payload.end_with_graphql_error(
                 GraphQLError::from_message_and_code("Missing token", "UNAUTHENTICATED"),

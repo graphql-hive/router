@@ -63,7 +63,6 @@ mod websocket_connection_init_e2e_tests {
     fn connection_id(payload: &OnWebSocketConnectionInitStartHookPayload<'_>) -> String {
         payload
             .connection_init_payload
-            .as_ref()
             .and_then(|init| init.fields.get("id"))
             .and_then(|id| id.as_str())
             .unwrap_or_default()
@@ -151,8 +150,8 @@ mod websocket_connection_init_e2e_tests {
     /// The user a connection authenticated as.
     struct ConnectionUser(&'static str);
 
-    /// Authenticates connections from the `token` of their `connection_init` payload and
-    /// removes it from the payload: `reader` is a user with the `read:price` scope,
+    /// Authenticates connections from the `token` of their `connection_init` payload.
+    /// `reader` is a user with the `read:price` scope,
     /// `shipping` has `read:shipping`, `anonymous` is let through unauthenticated,
     /// no token closes with `4401`, `custom` with
     /// `4499` and any other token with `4403`. Sends the user to subgraphs in
@@ -178,9 +177,8 @@ mod websocket_connection_init_e2e_tests {
         ) -> OnWebSocketConnectionInitStartHookResult<'exec> {
             let token = payload
                 .connection_init_payload
-                .as_mut()
-                .and_then(|init| init.fields.remove("token"));
-            let (user, scope) = match token.as_ref().and_then(|token| token.as_str()) {
+                .and_then(|init| init.fields.get("token"));
+            let (user, scope) = match token.and_then(|token| token.as_str()) {
                 Some("reader") => ("reader", "read:price"),
                 Some("shipping") => ("shipping", "read:shipping"),
                 Some("anonymous") => return payload.proceed(),
@@ -209,10 +207,6 @@ mod websocket_connection_init_e2e_tests {
                 .authentication()
                 .set_authenticated([scope]);
             payload.context.insert(ConnectionUser(user));
-            if let Some(init) = payload.connection_init_payload.as_mut() {
-                init.fields
-                    .insert("x-authenticated-user".to_string(), json!(user));
-            }
             payload.connection_ack_payload = json!({ "user": user }).into_object();
             payload.proceed()
         }
@@ -268,10 +262,7 @@ mod websocket_connection_init_e2e_tests {
             let id = connection_id(&payload);
             let _dropped = DropRecorder(id.clone());
             record(format!("pending {id}"));
-            let fields = payload
-                .connection_init_payload
-                .as_ref()
-                .map(|init| &init.fields);
+            let fields = payload.connection_init_payload.map(|init| &init.fields);
             if let Some(event) = fields
                 .and_then(|fields| fields.get("waitFor"))
                 .and_then(|event| event.as_str())
@@ -486,7 +477,7 @@ mod websocket_connection_init_e2e_tests {
     }
 
     #[ntex::test]
-    async fn the_hook_can_change_and_strip_the_connection_init_payload() {
+    async fn reading_the_token_preserves_the_clients_headers() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = router(
             Some(&subgraphs),
@@ -500,8 +491,6 @@ headers:
                 named: x-context
             - propagate:
                 named: token
-            - propagate:
-                named: x-authenticated-user
 "#,
         )
         .await;
@@ -519,17 +508,9 @@ headers:
             .last()
             .expect("a products request")
             .headers;
-        assert_eq!(
-            headers.get("x-context").expect("kept by the hook"),
-            "sent-by-client"
-        );
-        assert_eq!(
-            headers
-                .get("x-authenticated-user")
-                .expect("added by the hook"),
-            "reader"
-        );
-        assert!(headers.get("token").is_none(), "removed by the hook");
+        // the header policy sees the client's fields even when a hook reads them for auth
+        assert_eq!(headers["x-context"], "sent-by-client");
+        assert_eq!(headers["token"], "reader");
     }
 
     #[ntex::test]

@@ -14,7 +14,7 @@ Then connect with a `graphql-transport-ws` client and send `{"type":"connection_
 
 ## Authenticating the connection
 
-The hook takes the token out of the `connection_init` payload, so the router doesn't propagate it to subgraphs as a header. A connection without a token is closed with `4401`, which `graphql-ws` clients don't retry, and one with an unknown token with `4403`, which they retry with a growing delay:
+The hook reads the token from the client's `connection_init` payload. Its fields become operation headers according to `websocket.headers`. A connection without a token is closed with `4401`, which `graphql-ws` clients don't retry, and one with an unknown token with `4403`, which they retry with a growing delay:
 
 ```rust
 let Some(scopes) = self.tokens.get(token) else {
