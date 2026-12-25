@@ -965,6 +965,11 @@ pub struct TrafficShapingRouterDedupeConfig {
     /// hash, variables, and extensions). The `headers` configuration below controls which
     /// headers participate in that key for all operation types.
     ///
+    /// The key does not include who the client is or what it may read. If responses depend on that,
+    /// keep the header carrying the credentials in the key. A plugin that authenticates clients can
+    /// call `add_inbound_dedupe_partition` instead, and a coprocessor can set a header that
+    /// identifies the client at the `graphql.request` stage.
+    ///
     /// For queries, concurrent HTTP requests that produce the same fingerprint share a single
     /// in-flight execution - only the first one runs, and the rest wait for and receive the
     /// same result.
