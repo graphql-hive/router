@@ -4,6 +4,7 @@ use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
 use hive_router::executor::executors::websocket_client;
 use ntex::{
+    codec::Encoder,
     io::{Io, Sealed},
     util::Either,
     ws,
@@ -49,6 +50,18 @@ impl RawWebSocketClient {
             .send(message, &self.codec)
             .await
             .expect("failed to send a frame");
+    }
+
+    /// Writes several frames together without flushing between them.
+    pub async fn send_batch(&mut self, messages: impl IntoIterator<Item = ws::Message>) {
+        self.io
+            .with_write_src(|buf| {
+                for message in messages {
+                    self.codec.encode(message, buf).unwrap();
+                }
+            })
+            .unwrap();
+        self.io.flush(true).await.unwrap();
     }
 
     /// Sends `connection_init` and reads frames up to the router's `connection_ack`.

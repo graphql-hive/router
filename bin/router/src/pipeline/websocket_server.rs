@@ -16,7 +16,7 @@ use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
@@ -54,7 +54,7 @@ use crate::telemetry::request_scope::RequestTaskScope;
 use crate::telemetry::{traces::hive_trace_context::HiveTraceScope, HeaderExtractor};
 use crate::RouterAppState;
 
-type WsStateRef = Rc<RefCell<WsState<tokio::sync::mpsc::Sender<()>>>>;
+type WsStateRef = Rc<RefCell<WsState<DropGuard>>>;
 
 pub async fn ws_index(state: &RouterAppState, _: (), req: HttpRequest) -> HttpResponse {
     // the ws connection service outlives the handler, so it owns its own arcs
@@ -260,9 +260,8 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
         if let Some(tx) = self.state.borrow_mut().acknowledged_tx.take() {
             let _ = tx.send(());
         }
-        // clearing the map will drop all the senders, which will
-        // in turn cancel all active subscription streams and perform
-        // the cleanup in there
+        // ntex has drained the frame handlers. dropping the token guards
+        // cancels the remaining subscription and deferred response tasks
         self.state.borrow_mut().subscriptions.clear();
         // drop conn_guard here to decrement the connection counter
         self.conn_guard.borrow_mut().take();
@@ -328,28 +327,20 @@ async fn close_after_heartbeat(
     }
 }
 
-/// Ensure a subscription is removed from active subscriptions when dropped (server-side).
+/// Releases the operation id when the server finishes the operation.
 struct SubscriptionGuard {
     state: WsStateRef,
     id: String,
-    /// Its own registration. A client can `complete` an operation and start another one with
-    /// the same id before this one's task ends, the guard leaves that one's alone. Weak, so the
-    /// channel still closes when the connection drops the registrations.
-    own: mpsc::WeakSender<()>,
+    /// A cancelled token means the registration was already removed. The client may have
+    /// started another operation with the same id before this task ends.
+    token: CancellationToken,
 }
 
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
-        let mut state = self.state.borrow_mut();
-        let ours = self.own.upgrade().is_some_and(|own| {
-            state
-                .subscriptions
-                .get(&self.id)
-                .is_some_and(|registered| registered.same_channel(&own))
-        });
-        if ours {
-            state.subscriptions.remove(&self.id);
-            trace!(target: targets::WEBSOCKET_SERVER, id = %self.id, "Subscription removed from active subscriptions");
+        if !self.token.is_cancelled() {
+            self.state.borrow_mut().subscriptions.remove(&self.id);
+            trace!(target: targets::WEBSOCKET_SERVER, id = %self.id, "Operation id released");
         }
     }
 }
@@ -437,6 +428,17 @@ async fn handle_text_frame(
                 return Some(CloseCode::SubscriberAlreadyExists(id).into());
             }
 
+            let token = CancellationToken::new();
+            state
+                .borrow_mut()
+                .subscriptions
+                .insert(id.clone(), token.clone().drop_guard());
+            let guard = SubscriptionGuard {
+                state: state.clone(),
+                id: id.clone(),
+                token: token.clone(),
+            };
+
             let started_at = Instant::now();
             let operation_span = GraphQLOperationSpan::new();
             if let Some(selected) = supergraph {
@@ -500,8 +502,7 @@ async fn handle_text_frame(
                         .extract(&headers, &parent_ctx));
                 let headers = Arc::new(headers);
 
-                let inner_res = async {
-                  let _summary = summary::SummaryOnDrop::new(started_at);
+                let operation = async {
                   let Some(supergraph) = supergraph else {
                       // IMPORTANT: we dont do this earlier because router might be loading the
                       // supergraph as we speak, so we simply reject the operation request instead
@@ -694,26 +695,11 @@ async fn handle_text_frame(
                       }
                       SharedRouterResponse::Parts(response) => {
                           let _ = sink.send(ServerMessage::next(&id, &response.primary)).await;
-                          // the deferred parts are spawned and can be cancelled like a
-                          // subscription, waiting for them here would hold up every other
-                          // message on the connection, `complete` included
-                          let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-                          let own = cancel_tx.downgrade();
-                          state
-                              .borrow_mut()
-                              .subscriptions
-                              .insert(id.clone(), cancel_tx);
-                          let guard = SubscriptionGuard {
-                              state: state.clone(),
-                              id: id.clone(),
-                              own: own.clone(),
-                          };
+                          // spawn deferred parts like a subscription so shutdown can
+                          // cancel them instead of waiting for the handler to finish
                           let mut rest = response.take_rest();
-                          let sink = sink.clone();
-                          let id = id.clone();
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
-                              let _guard = guard;
                               // every part and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id
@@ -726,7 +712,7 @@ async fn handle_text_frame(
                               tokio::select! {
                                   biased;
                                   // dropping `rest` stops the deferred fetches
-                                  _ = cancel_rx.recv() => {
+                                  _ = guard.token.cancelled() => {
                                       trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Deferred operation cancelled");
                                   }
                                   _ = forward => {}
@@ -735,37 +721,18 @@ async fn handle_text_frame(
                           None
                       }
                       SharedRouterResponse::Stream(response) => {
-                          let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-                          let own = cancel_tx.downgrade();
-
-                          state
-                              .borrow_mut()
-                              .subscriptions
-                              .insert(id.clone(), cancel_tx);
-
-                          let guard = SubscriptionGuard {
-                              state: state.clone(),
-                              id: id.clone(),
-                              own: own.clone(),
-                          };
-
-                          let mut receiver = response
-                              .receiver
-                              .unwrap_or_else(|| response.body.subscribe());
+                          let mut receiver = response.body.into_receiver();
 
                           let client_op_guard = shared_state.telemetry_context.metrics.subscriptions.active_client_operation(SubscriptionTransport::WebSocket);
                           let metrics = shared_state.telemetry_context.metrics.clone();
 
                           trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Subscription started");
 
-                          let sink = sink.clone();
-                          let id_for_loop = id.clone();
-                          // must be spawned - blocking the frame handler would prevent
-                          // ClientMessage::Complete from being received and processed,
-                          // making cancellation impossible
+                          let id_for_loop = id;
+                          // must be spawned - keeping the frame handler alive would prevent
+                          // shutdown from cancelling the stream on disconnect
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
-                              let _guard = guard;
                               let mut client_op_guard = client_op_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
@@ -800,7 +767,7 @@ async fn handle_text_frame(
                               };
                               tokio::select! {
                                   biased;
-                                  _ = cancel_rx.recv() => {
+                                  _ = guard.token.cancelled() => {
                                       trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription cancelled");
                                   }
                                   _ = forward => {}
@@ -810,9 +777,16 @@ async fn handle_text_frame(
                           None
                       }
                   }
-                }.with_request_id(request_identifiers.clone()).with_request_summary().await;
+                };
 
-                inner_res
+                async {
+                    let _summary = summary::SummaryOnDrop::new(started_at);
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        result = operation => result,
+                    }
+                }.with_request_id(request_identifiers).with_request_summary().await
             }
             .instrument(span_clone)
             .await
@@ -825,9 +799,8 @@ async fn handle_text_frame(
                 return Some(msg);
             }
 
-            if let Some(cancel_tx) = state.borrow_mut().subscriptions.remove(&id) {
-                trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Client requested subscription cancellation");
-                let _ = cancel_tx.try_send(());
+            if state.borrow_mut().subscriptions.remove(&id).is_some() {
+                trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Client requested operation cancellation");
             }
             None
         }

@@ -1,3 +1,4 @@
+pub mod connection_init_log;
 pub mod coprocessor;
 pub mod mock_subgraphs;
 pub mod otel;
@@ -1250,6 +1251,33 @@ impl TestRouter<Started> {
             .await
             .expect("Failed to connect to websocket")
     }
+}
+
+/// Scrapes the router's Prometheus endpoint.
+pub async fn scrape_metrics(router: &TestRouter<Started>) -> String {
+    time::timeout(Duration::from_secs(5), async {
+        router
+            .serv()
+            .get("/metrics")
+            .send()
+            .await
+            .expect("failed to scrape /metrics")
+            .string_body()
+            .await
+    })
+    .await
+    .expect("the metrics scrape should complete within 5s")
+}
+
+/// Sums every series of the Prometheus metric `name` whose labels contain all
+/// of `labels`, so a value recorded twice under different labels still adds up.
+pub fn metric_sum(metrics: &str, name: &str, labels: &[&str]) -> f64 {
+    metrics
+        .lines()
+        .filter_map(|line| line.strip_prefix(name)?.strip_prefix('{'))
+        .filter(|series| labels.iter().all(|label| series.contains(label)))
+        .filter_map(|series| series.rsplit_once(' ')?.1.parse::<f64>().ok())
+        .sum()
 }
 
 pub trait ClientResponseExt {
