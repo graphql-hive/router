@@ -20,9 +20,9 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn, Instrument};
 
 use crate::config::websocket::WebSocketHeartbeatTimeoutAction;
-use crate::executor::executors::graphql_transport_ws::headers_from_fields;
 use crate::executor::executors::graphql_transport_ws::{
-    ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage, WS_SUBPROTOCOL,
+    headers_from_fields, ClientMessage, CloseCode, ConnectionInitPayload, ServerMessage,
+    WS_SUBPROTOCOL,
 };
 use crate::executor::executors::websocket_common::{
     handshake_timeout, parse_frame_to_text, ping_until_unresponsive, unresponsive_peer_close,

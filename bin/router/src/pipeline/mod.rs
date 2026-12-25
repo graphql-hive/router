@@ -877,7 +877,8 @@ pub fn connection_fingerprint(
 }
 
 /// Extends the inbound deduplication partition with the authentication a plugin or coprocessor
-/// set, so clients with different permissions never share a response.
+/// set, so clients with different permissions don't share a response. Only authentication set
+/// before deduplication counts, `on_graphql_analysis` runs too late for it.
 ///
 /// Identical requests that are in flight at the same time run once and share the response.
 /// Authentication set by a plugin or coprocessor isn't part of the request, so without this two
