@@ -80,7 +80,10 @@ use crate::background_tasks::{BackgroundTask, CancellationToken};
 use crate::cache_state::register_cache_size_observers;
 pub use crate::config::humantime_serde;
 use crate::config::{
-    http_server::HttpWorkersConfig, load_config, subscriptions::CallbackConfig, HiveRouterConfig,
+    http_server::{HttpAffinityConfig, HttpWorkersConfig},
+    load_config,
+    subscriptions::CallbackConfig,
+    HiveRouterConfig,
 };
 pub use crate::embedded::{
     ExecuteError, ExecutionRequest, ExecutionResponse, Router, RouterBuildError, RouterBuilder,
@@ -502,6 +505,13 @@ fn to_ntex_keep_alive(duration: std::time::Duration) -> KeepAlive {
     }
 }
 
+fn ntex_affinity(affinity: HttpAffinityConfig) -> ntex::server::Affinity {
+    match affinity {
+        HttpAffinityConfig::Disabled => ntex::server::Affinity::Disabled,
+        HttpAffinityConfig::Cpu => ntex::server::Affinity::Cpu,
+    }
+}
+
 /// Resolves `http.workers` into an explicit worker count. `None` leaves the count to ntex,
 /// which uses `std::thread::available_parallelism()`.
 fn resolve_http_workers(workers: HttpWorkersConfig) -> Option<std::num::NonZeroUsize> {
@@ -703,7 +713,7 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
             let cb_cfg = SharedCfg::new("HIVE_ROUTER_CALLBACK")
                 .add(build_http_service_config(router_config));
             let cb_server = cb_server_builder
-                // see `affinity` on the main server below
+                // never pinned, `http.affinity` only applies to the main server
                 .affinity(ntex::server::Affinity::Disabled)
                 .graceful_shutdown_timeout(router_config.shutdown_timeout())
                 .bind(&cb_addr, cb_cfg)
@@ -774,15 +784,17 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     let cfg = SharedCfg::new("HIVE_ROUTER").add(build_http_service_config(router_config));
 
     // ntex pins workers to cores by default, but the plan ignores cgroup cpu quotas and
-    // starts at the same core for every server (main, callback, metrics) and every pod on
-    // the node. blocking pool threads inherit the pin too, so let the os scheduler place them
+    // starts at the same core for every server and every pod on the node. blocking pool
+    // threads inherit the pin too. so the os scheduler places workers, unless
+    // `http.affinity` asks for pinning, which suits a router with dedicated cpus. the
+    // callback and metrics servers are never pinned
     //
     // with no pinning, ntex's default balancing picks the less busy of two random workers.
     // when many connections open at once, the worker that was just busy looks busy for all
     // of them and can end up with none, sitting idle while the others queue. hand them out
-    // in turn instead.
+    // in turn instead, with `cpu` affinity too.
     server = server
-        .affinity(ntex::server::Affinity::Disabled)
+        .affinity(ntex_affinity(router_config.affinity()))
         .load_balancing(ntex::server::LoadBalancing::RoundRobin)
         .graceful_shutdown_timeout(router_config.shutdown_timeout());
 

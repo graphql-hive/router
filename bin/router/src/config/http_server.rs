@@ -53,6 +53,32 @@ pub struct HttpServerConfig {
     #[serde(default)]
     pub workers: HttpWorkersConfig,
 
+    /// Whether HTTP server worker threads are pinned to CPUs.
+    ///
+    /// - `disabled` (default): workers are not pinned, the OS scheduler places them.
+    /// - `cpu`: each worker is pinned to one logical CPU. With more workers than CPUs,
+    ///   several workers share a CPU. Only supported on Linux, Android and Windows,
+    ///   other platforms ignore it.
+    ///
+    /// Use `cpu` only when the router has its own dedicated CPUs. Do not use it when:
+    ///
+    /// - The router runs under a CPU limit (a cgroup CPU quota, such as Kubernetes'
+    ///   `resources.limits.cpu`) without exclusive CPUs. The CPUs are chosen from the
+    ///   CPU affinity mask, and the quota is ignored.
+    /// - Several routers (processes or pods) run on the same machine and share CPUs.
+    ///   Each chooses independently, so they can pin their workers to the same cores.
+    /// - The router does heavy blocking work. Blocking threads started by a worker
+    ///   inherit its CPU, and compete with that worker for it.
+    ///
+    /// ```yaml
+    /// http:
+    ///   affinity: cpu
+    /// ```
+    ///
+    /// Can also be set via the `ROUTER_HTTP_AFFINITY` environment variable.
+    #[serde(default)]
+    pub affinity: HttpAffinityConfig,
+
     /// How long the HTTP server waits for in-flight requests to complete after
     /// receiving a termination signal (`SIGTERM`), before remaining workers are
     /// force-dropped.
@@ -87,9 +113,22 @@ impl Default for HttpServerConfig {
             port: http_server_port_default(),
             graphql_endpoint: graphql_endpoint_default(),
             workers: HttpWorkersConfig::default(),
+            affinity: HttpAffinityConfig::default(),
             shutdown_timeout: http_server_shutdown_timeout_default(),
         }
     }
+}
+
+/// How HTTP server worker threads are placed on CPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HttpAffinityConfig {
+    /// Workers are not pinned, the OS scheduler places them.
+    #[default]
+    Disabled,
+    /// Each worker is pinned to one logical CPU.
+    Cpu,
 }
 
 /// How the number of HTTP server worker threads is determined.
@@ -240,7 +279,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use super::{HttpServerConfig, HttpWorkersConfig};
+    use super::{HttpAffinityConfig, HttpServerConfig, HttpWorkersConfig};
 
     fn workers_from_json(json: &str) -> Result<HttpWorkersConfig, serde_json::Error> {
         serde_json::from_str::<HttpServerConfig>(&format!(r#"{{ "workers": {json} }}"#))
@@ -306,6 +345,18 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(workers).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn affinity_defaults_to_disabled() {
+        let config: HttpServerConfig =
+            serde_json::from_str("{}").expect("empty config should deserialize");
+
+        assert_eq!(config.affinity, HttpAffinityConfig::Disabled);
+        assert_eq!(
+            HttpServerConfig::default().affinity,
+            HttpAffinityConfig::Disabled
+        );
     }
 
     #[test]
