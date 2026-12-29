@@ -1,7 +1,5 @@
 use bytes::Bytes;
 use http::Request;
-use http_body_util::Full;
-use hyper::body::Body;
 use tracing::{field::Empty, info_span, Level, Span};
 
 use super::{http_request::HttpClientRequestSpan, kind::HiveSpanKind, otel_int, TARGET_NAME};
@@ -26,7 +24,7 @@ pub(crate) fn operation_span(subgraph: &str, source: Option<&str>, coordinate: &
 
 impl HttpClientRequestSpan {
     pub(crate) fn for_connector(
-        request: &Request<Full<Bytes>>,
+        request: &Request<Bytes>,
         subgraph: &str,
         source: Option<&str>,
         template: &str,
@@ -45,7 +43,7 @@ impl HttpClientRequestSpan {
             "server.address" = safe_authority.map(|(host, _)| host),
             "server.port" = safe_authority.map(|(_, port)| otel_int(port)),
             "url.scheme" = request.uri().scheme_static_str(),
-            "http.request.body.size" = request.body().size_hint().exact().map(otel_int),
+            "http.request.body.size" = otel_int(request.body().len() as u64),
             "http.request.method" = request.method().as_static_str(),
             "network.protocol.version" = request.version().as_static_str(),
             "http.response.status_code" = Empty,
