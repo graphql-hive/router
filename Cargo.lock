@@ -2027,7 +2027,7 @@ dependencies = [
  "insta",
  "jsonwebtoken",
  "lazy_static",
- "libdd-trace-protobuf 5.1.1",
+ "libdd-trace-protobuf 5.2.0",
  "libdd-trace-utils 16.0.0",
  "mockito",
  "ntex",
@@ -4091,7 +4091,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31ceafaba82e03add2e5b95a101c13c6a212b5712fe22d87b19b1e5e297610c8"
 dependencies = [
  "anyhow",
- "libdd-trace-protobuf 5.1.1",
+ "libdd-trace-protobuf 5.2.0",
 ]
 
 [[package]]
@@ -4124,9 +4124,9 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-protobuf"
-version = "5.1.1"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "393dffe95ff0982bcd5fb6a92fbf245791483115ea7ce1e49004c5b3e52ce75c"
+checksum = "4460be844471ae04ff8630d406123700a8340ab63295c4f40fd6bdb000a3ca58"
 dependencies = [
  "prost 0.14.6",
  "serde",
@@ -4225,7 +4225,7 @@ dependencies = [
  "libdd-tinybytes",
  "libdd-trace-model",
  "libdd-trace-normalization 4.3.1",
- "libdd-trace-protobuf 5.1.1",
+ "libdd-trace-protobuf 5.2.0",
  "prost 0.14.6",
  "rand 0.8.6",
  "rmp",
