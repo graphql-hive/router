@@ -4804,9 +4804,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-bytes"
-version = "1.16.2"
+version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "443f1cb21df60d5c7a380442032179004b3714b393b91caa92ae13bfced2acbb"
+checksum = "d45eb65dd12b423b6aa05c6523921a278805df647b6d2eeaa65de73fee272948"
 dependencies = [
  "bytes",
  "serde",
@@ -4849,13 +4849,14 @@ dependencies = [
 
 [[package]]
 name = "ntex-h2"
-version = "4.7.1"
+version = "4.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f25b84f03a569d7ffe72fe3433bbb787d805c8796003b60390e63141e26b33"
+checksum = "d723ab0bd6ae2aa2997c3c1d779c02725fe589b818e966380bc5b90bfe616fff"
 dependencies = [
  "bitflags",
  "fastrand",
  "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "log",
  "ntex-bytes",
  "ntex-codec",
@@ -4888,9 +4889,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-httparse"
-version = "2.4.2"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97cb46332c754436d816a71b875d6e4b85c5c5335b062bbc51e76528289e8196"
+checksum = "1284cc52c7ffe8546f9cc7ba558634d31b04ad4793f0b03ac89a16f936392d1a"
 dependencies = [
  "simdutf8",
 ]
@@ -4927,9 +4928,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-macros"
-version = "4.8.0"
+version = "4.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371125dfe11ba933a8f30edc28f9f7c02a0f435ac87fedb6f79f93b373525fb9"
+checksum = "bde4d914b32eb6f558371a9bf446cc25cf45ffc3e542917bbdc4a4e2bec02e43"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4992,9 +4993,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-rt"
-version = "4.10.1"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "221c6e45fb02cd8a0695590244680cdeb06e78e84ebe82a6db38dc5f372bcebe"
+checksum = "fc91d05a264987a6ba26a26555f0abab40494d01c2d12c2b82711850f73c1484"
 dependencies = [
  "async-channel",
  "atomic-waker",
@@ -5044,9 +5045,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-service"
-version = "5.10.1"
+version = "5.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ae0df0ba0ec6d8103d2219412b185f61bab510f84e64d759376730f400209f8"
+checksum = "f4417dd94507a9e8cd6a477eef2d244bad429a084a2f0a91e858225ff48a8ccf"
 dependencies = [
  "foldhash 0.2.0",
  "log",
@@ -5082,9 +5083,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-util"
-version = "4.11.1"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f899c498e31750b9a91fc6a8eca5b77cf4120b3e0dee697a1710f61d8d42d65f"
+checksum = "2136d415222a1f7a6b9ab8c7f7c3ab7ae0c14e374e211acd344062a968f5b1cc"
 dependencies = [
  "backoff",
  "bitflags",
