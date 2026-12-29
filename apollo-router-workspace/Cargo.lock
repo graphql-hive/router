@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "hive-console-sdk"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "ahash",
  "anyhow",
