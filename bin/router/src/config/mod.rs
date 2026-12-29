@@ -282,6 +282,10 @@ impl HiveRouterConfig {
         self.http.workers
     }
 
+    pub fn affinity(&self) -> http_server::HttpAffinityConfig {
+        self.http.affinity
+    }
+
     pub fn keep_alive(&self) -> std::time::Duration {
         self.traffic_shaping.router.keep_alive
     }

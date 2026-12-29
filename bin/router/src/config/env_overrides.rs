@@ -40,6 +40,8 @@ pub struct EnvVarOverrides {
     pub http_host: Option<String>,
     #[envconfig(from = "ROUTER_HTTP_WORKERS")]
     pub http_workers: Option<String>,
+    #[envconfig(from = "ROUTER_HTTP_AFFINITY")]
+    pub http_affinity: Option<String>,
     #[envconfig(from = "ROUTER_HTTP_KEEP_ALIVE")]
     pub http_keep_alive: Option<String>,
     #[envconfig(from = "ROUTER_HTTP_SHUTDOWN_TIMEOUT")]
@@ -192,6 +194,11 @@ impl EnvVarOverrides {
             // passed through as a string; `HttpWorkersConfig` accepts numeric strings as well as
             // `cpuset` and `container`, and rejects `0`.
             config = config.set_override("http.workers", http_workers)?;
+        }
+
+        if let Some(http_affinity) = self.http_affinity.take() {
+            debug!(target: CONFIG_LOGGING_TARGET, value = http_affinity, "overriding 'http.affinity'");
+            config = config.set_override("http.affinity", http_affinity)?;
         }
 
         if let Some(http_keep_alive) = self.http_keep_alive.take() {
@@ -368,7 +375,10 @@ mod tests {
 
     use config_rs::{Config, File, FileFormat};
 
-    use crate::config::{http_server::HttpWorkersConfig, HiveRouterConfig};
+    use crate::config::{
+        http_server::{HttpAffinityConfig, HttpWorkersConfig},
+        HiveRouterConfig,
+    };
 
     use super::*;
 
@@ -618,6 +628,64 @@ http:
                     .contains(r#"expected a positive integer, "cpuset" or "container""#),
                 "unexpected error: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn http_affinity_from_config_file() {
+        for (yaml, expected) in [
+            ("http: {}\n", HttpAffinityConfig::Disabled),
+            (
+                "http:\n  affinity: disabled\n",
+                HttpAffinityConfig::Disabled,
+            ),
+            ("http:\n  affinity: cpu\n", HttpAffinityConfig::Cpu),
+        ] {
+            let config = config_from_yaml_and_overrides(yaml, EnvVarOverrides::default())
+                .unwrap_or_else(|err| panic!("{yaml:?} should deserialize: {err}"));
+
+            assert_eq!(config.http.affinity, expected, "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn http_affinity_override_wins_over_config_file_value() {
+        for (file, value, expected) in [
+            ("disabled", "cpu", HttpAffinityConfig::Cpu),
+            ("cpu", "disabled", HttpAffinityConfig::Disabled),
+        ] {
+            let config = config_from_yaml_and_overrides(
+                &format!("http:\n  affinity: {file}\n"),
+                EnvVarOverrides {
+                    http_affinity: Some(value.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                config.http.affinity, expected,
+                "ROUTER_HTTP_AFFINITY={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_affinity_rejects_unknown_values() {
+        let override_err = config_from_yaml_and_overrides(
+            "",
+            EnvVarOverrides {
+                http_affinity: Some("core".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ROUTER_HTTP_AFFINITY=core should be rejected");
+        let file_err =
+            config_from_yaml_and_overrides("http:\n  affinity: core\n", EnvVarOverrides::default())
+                .expect_err("affinity: core should be rejected");
+
+        for err in [override_err, file_err] {
+            assert!(err.to_string().contains("core"), "unexpected error: {err}");
         }
     }
 
