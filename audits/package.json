@@ -15,7 +15,7 @@
     "graphql": "^17.1.0",
     "graphql-http": "1.23.1",
     "start-server-and-test": "3.0.13",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "packageManager": "npm@11.11.1"
 }
