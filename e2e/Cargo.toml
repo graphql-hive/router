@@ -9,7 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { workspace = true }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["sync"] }
 ntex = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing = { workspace = true }

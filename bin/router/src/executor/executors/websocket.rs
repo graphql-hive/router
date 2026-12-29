@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::subscriptions::SubgraphBufferConfig;
 use crate::telemetry::logging::targets;
 use async_trait::async_trait;
 use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use futures_util::StreamExt;
 use ntex::rt;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::telemetry::metrics::subscription_metrics::SubscriptionTransport;
@@ -15,7 +15,7 @@ use crate::telemetry::TelemetryContext;
 
 use crate::executor::executors::common::{SubgraphExecutionRequest, SubgraphExecutor};
 use crate::executor::executors::error::SubgraphExecutorError;
-use crate::executor::executors::subscription_buffer::drain_into;
+use crate::executor::executors::subscription_buffer::{self, drain_into};
 use crate::executor::executors::websocket_client::{self, WsClient, WsClientError};
 use crate::executor::executors::websocket_pool::{
     WebSocketConnectionId, WebSocketInit, WebSocketPool, WebSocketTarget,
@@ -25,7 +25,7 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 pub struct WsSubgraphExecutor {
     target: Arc<WebSocketTarget>,
     tls_config: Option<Arc<rustls::ClientConfig>>,
-    buffer_capacity: usize,
+    buffer: SubgraphBufferConfig,
     telemetry_context: Arc<TelemetryContext>,
     pool: Arc<WebSocketPool>,
     idle_timeout: Duration,
@@ -37,7 +37,7 @@ impl WsSubgraphExecutor {
     pub fn new(
         target: Arc<WebSocketTarget>,
         tls_config: Option<Arc<rustls::ClientConfig>>,
-        buffer_capacity: usize,
+        buffer: SubgraphBufferConfig,
         telemetry_context: Arc<TelemetryContext>,
         pool: Arc<WebSocketPool>,
         idle_timeout: Duration,
@@ -46,7 +46,7 @@ impl WsSubgraphExecutor {
         Self {
             target,
             tls_config,
-            buffer_capacity,
+            buffer,
             telemetry_context,
             pool,
             idle_timeout,
@@ -98,7 +98,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                             WebSocketInit {
                                 headers: execution_request.headers.clone(),
                                 tls_config: self.tls_config.clone(),
-                                buffer_capacity: self.buffer_capacity,
+                                buffer: self.buffer,
                                 idle_timeout: self.idle_timeout,
                                 telemetry_context: self.telemetry_context.clone(),
                             },
@@ -214,7 +214,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
                         WebSocketInit {
                             headers: execution_request.headers.clone(),
                             tls_config: self.tls_config.clone(),
-                            buffer_capacity: self.buffer_capacity,
+                            buffer: self.buffer,
                             idle_timeout: self.idle_timeout,
                             telemetry_context: self.telemetry_context.clone(),
                         },
@@ -226,9 +226,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
 
         // buffer decouples the emitting subgraph from slow downstream consumers, dropping
         // messages under backpressure instead of throttling the subgraph
-        let (tx, mut rx) = mpsc::channel::<Result<SubgraphResponse<'static>, SubgraphExecutorError>>(
-            self.buffer_capacity,
-        );
+        let (tx, mut rx) = subscription_buffer::channel(self.buffer);
 
         let endpoint = self.target.endpoint.clone();
         let subgraph_name = self.target.subgraph_name.clone();
@@ -253,8 +251,8 @@ impl SubgraphExecutor for WsSubgraphExecutor {
         // and sends responses through the channel. The spawned future itself stays local
         // to ntex runtime, so it can hold non-Send websocket client state.
         // this task ends when the websocket stream completes or the client drops the receiver.
-        // If the channel fills due to back-pressure, the latest event is dropped (with a
-        // warning log) and the subscription continues.
+        // if the channel fills, the overflow policy decides which event to drop
+        // and the subscription continues.
         drop(rt::spawn(async move {
             let wsconn = match websocket_client::connect_with_permessage_deflate(
                 &endpoint,
@@ -265,7 +263,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
             {
                 Ok(client) => client,
                 Err(e) => {
-                    let _ = tx.try_send(Err(SubgraphExecutorError::WebSocketConnectFailure(
+                    tx.finish(Err(SubgraphExecutorError::WebSocketConnectFailure(
                         endpoint.to_string(),
                         e.to_string(),
                         e.response_status(),
@@ -278,7 +276,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
             let mut client = match client.init(init_payload, connection_ack_timeout).await {
                 Ok(client) => client,
                 Err(e) => {
-                    let _ = tx.try_send(Err(SubgraphExecutorError::WebSocketHandshakeFailure(
+                    tx.finish(Err(SubgraphExecutorError::WebSocketHandshakeFailure(
                         endpoint.to_string(),
                         e.to_string(),
                         e.close_code(),
@@ -307,7 +305,7 @@ impl SubgraphExecutor for WsSubgraphExecutor {
             {
                 Ok(stream) => stream.map(|item| item.map_err(SubgraphExecutorError::from)),
                 Err(error) => {
-                    let _ = tx.try_send(Err(error.into()));
+                    tx.finish(Err(error.into()));
                     return;
                 }
             };

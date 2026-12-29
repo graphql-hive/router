@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::config::subscriptions::SubgraphBufferConfig;
 use crate::config::traffic_shaping::{
     AcceptEncodingConfig, ClientTLSConfig, CompressionAlgorithm, HttpClientMode,
     SupergraphTrafficShapingConfig, TrafficShapingSubgraphRequestCompressionConfig,
@@ -76,7 +77,7 @@ pub struct HTTPSubgraphExecutor {
     pub dedupe_enabled: bool,
     pub in_flight_requests: InflightRequestsMap,
     pub telemetry_context: Arc<TelemetryContext>,
-    pub subgraph_buffer_capacity: usize,
+    pub subgraph_buffer: SubgraphBufferConfig,
     pub compression: TrafficShapingSubgraphRequestCompressionConfig,
     apq: SubgraphApq,
     /// Waits for a slot under `max_connections_per_host`.
@@ -475,7 +476,7 @@ impl HTTPSubgraphExecutor {
         dedupe_enabled: bool,
         in_flight_requests: InflightRequestsMap,
         telemetry_context: Arc<TelemetryContext>,
-        subgraph_buffer_capacity: usize,
+        subgraph_buffer: SubgraphBufferConfig,
         compression: TrafficShapingSubgraphRequestCompressionConfig,
         accept_encoding: AcceptEncodingConfig,
         apq_enabled: bool,
@@ -518,7 +519,7 @@ impl HTTPSubgraphExecutor {
             dedupe_enabled,
             in_flight_requests,
             telemetry_context,
-            subgraph_buffer_capacity,
+            subgraph_buffer,
             compression,
             apq: SubgraphApq::new(apq_enabled),
             slot_wait_metrics,
@@ -1212,7 +1213,6 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         SubgraphExecutorError,
     > {
         let custom_scalar_paths = execution_request.custom_scalar_paths.cloned();
-        let buffer_capacity = self.subgraph_buffer_capacity;
         let body = build_request_body(&execution_request)?;
 
         let mut req = hyper::Request::builder()
@@ -1328,7 +1328,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
             // messages under backpressure instead of throttling the subgraph
             Ok(subscription_buffer::buffered(
                 mapped,
-                buffer_capacity,
+                self.subgraph_buffer,
                 self.telemetry_context.clone(),
                 SubscriptionTransport::HttpMultipart,
                 self.subgraph_name.clone(),
@@ -1378,7 +1378,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
             // messages under backpressure instead of throttling the subgraph
             Ok(subscription_buffer::buffered(
                 mapped,
-                buffer_capacity,
+                self.subgraph_buffer,
                 self.telemetry_context.clone(),
                 SubscriptionTransport::HttpSse,
                 self.subgraph_name.clone(),

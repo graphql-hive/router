@@ -1,14 +1,29 @@
-use std::error::Error;
+use std::{collections::hash_map::Entry, error::Error, sync::Arc};
 
 use crate::background_tasks::{BackgroundTask, BackgroundTasksManager};
-use crate::config::HiveRouterConfig;
+use crate::config::{subscriptions::EventProviderConfig, HiveRouterConfig};
+use crate::executor::executors::event_provider::{EventProvider, EventProviders};
 use crate::executor::plugin_trait::RouterPlugin;
 use crate::BoxError;
+
+pub(crate) type BackgroundTaskRegistration =
+    Box<dyn FnOnce(&mut BackgroundTasksManager) + Send + Sync>;
+
+/// Where a payload sends background tasks and event providers.
+enum Registrations<'a> {
+    // the public `new`: tasks start right away and there's nowhere to put providers
+    Direct(&'a mut BackgroundTasksManager),
+    // the plugin registry: both are committed only if the plugin initializes
+    Staged {
+        background_tasks: &'a mut Vec<BackgroundTaskRegistration>,
+        event_providers: &'a mut EventProviders,
+    },
+}
 
 pub struct OnPluginInitPayload<'a, TRouterPlugin: RouterPlugin> {
     config: &'a serde_json::Value,
     router_config: &'a HiveRouterConfig,
-    bg_tasks_manager: &'a mut BackgroundTasksManager,
+    registrations: Registrations<'a>,
     phantom: std::marker::PhantomData<TRouterPlugin>,
 }
 
@@ -18,6 +33,8 @@ impl<'a, TRouterPlugin> OnPluginInitPayload<'a, TRouterPlugin>
 where
     TRouterPlugin: RouterPlugin,
 {
+    /// Creates a payload that starts background tasks right away. Event providers can't be
+    /// registered through it, because only the router's plugin registry collects them.
     pub fn new(
         config: &'a serde_json::Value,
         router_config: &'a HiveRouterConfig,
@@ -26,7 +43,24 @@ where
         Self {
             config,
             router_config,
-            bg_tasks_manager,
+            registrations: Registrations::Direct(bg_tasks_manager),
+            phantom: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn staged(
+        config: &'a serde_json::Value,
+        router_config: &'a HiveRouterConfig,
+        background_tasks: &'a mut Vec<BackgroundTaskRegistration>,
+        event_providers: &'a mut EventProviders,
+    ) -> Self {
+        Self {
+            config,
+            router_config,
+            registrations: Registrations::Staged {
+                background_tasks,
+                event_providers,
+            },
             phantom: std::marker::PhantomData,
         }
     }
@@ -36,6 +70,55 @@ where
     /// router-wide settings (e.g. the configured GraphQL path or telemetry setup).
     pub fn router_config(&self) -> &HiveRouterConfig {
         self.router_config
+    }
+
+    /// Names bound to this plugin via `event_providers.<name>: { kind: plugin, plugin: <this plugin> }`.
+    pub fn event_provider_names(&self) -> impl Iterator<Item = &'a str> + 'a {
+        self.router_config
+            .event_providers
+            .iter()
+            .filter_map(|(name, config)| match config {
+                EventProviderConfig::Plugin { plugin }
+                    if plugin == TRouterPlugin::plugin_name() =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+    }
+
+    /// Registers a provider for the lifetime of the router, across supergraph reloads.
+    /// The name must be bound to this plugin and registered exactly once. Registrations
+    /// take effect only if the plugin initializes successfully and remains enabled.
+    pub fn register_event_provider(
+        &mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn EventProvider>,
+    ) -> Result<(), Box<dyn Error>> {
+        let name = name.into();
+        if !self.event_provider_names().any(|bound| bound == name) {
+            let plugin_name = TRouterPlugin::plugin_name();
+            return Err(
+                format!("Event provider '{name}' is not bound to plugin '{plugin_name}'").into(),
+            );
+        }
+        let Registrations::Staged {
+            event_providers, ..
+        } = &mut self.registrations
+        else {
+            return Err(
+                "Event providers can only be registered by the router's plugin registry".into(),
+            );
+        };
+        match event_providers.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(provider);
+                Ok(())
+            }
+            Entry::Occupied(entry) => {
+                Err(format!("Event provider '{}' is already registered", entry.key()).into())
+            }
+        }
     }
 
     /// Parse the plugin config into the expected config struct for the plugin.
@@ -56,8 +139,12 @@ where
         Ok(config)
     }
 
-    /// Register a background task to be run by the router.
+    /// Registers a background task to be run by the router.
     /// The registered task struct should implement the `BackgroundTask` trait.
+    /// The router starts the task only after `on_plugin_init` returns `Ok(Some(plugin))`.
+    /// If the plugin disables itself or initialization fails, the router drops the task
+    /// without starting it. A payload created with [`OnPluginInitPayload::new`] starts the
+    /// task right away.
     ///
     /// [Refer to the docs for more details](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#background-tasks)
     ///
@@ -96,7 +183,12 @@ where
     where
         T: BackgroundTask + 'static,
     {
-        self.bg_tasks_manager.register_task(task)
+        match &mut self.registrations {
+            Registrations::Direct(manager) => manager.register_task(task),
+            Registrations::Staged {
+                background_tasks, ..
+            } => background_tasks.push(Box::new(move |manager| manager.register_task(task))),
+        }
     }
     /// Returning this will disable the plugin and it won't be initialized.
     /// This can be used if the plugin determines during initialization that it shouldn't run

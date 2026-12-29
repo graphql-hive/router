@@ -212,11 +212,14 @@ fn handle_complete(
         .ok_or_else(|| CallbackError::SubscriptionNotFound {
             subscription_id: subscription_id.to_string(),
         })?;
-    subscription.complete(
-        errors
-            .filter(|errors| !errors.is_empty())
-            .map(CallbackFailure::Operation),
-    );
+    let failure = errors
+        .filter(|errors| !errors.is_empty())
+        .map(CallbackFailure::Operation);
+    // the subgraph can wait for this callback before answering the subscription post,
+    // and the router only starts draining the buffer after that answer
+    subscription
+        .sender
+        .finish(CallbackMessage::Complete(failure));
     Ok(())
 }
 
@@ -280,10 +283,11 @@ pub async fn handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::subscriptions::SubgraphBufferConfig;
+    use crate::executor::executors::subscription_buffer::{channel, Sender};
     use std::time::{Duration, Instant};
-    use tokio::sync::mpsc;
 
-    fn subscription(sender: mpsc::Sender<CallbackMessage>) -> CallbackSubscription {
+    fn subscription(sender: Sender<CallbackMessage>) -> CallbackSubscription {
         CallbackSubscription {
             subgraph_name: "reviews".into(),
             verifier: "secret".into(),
@@ -297,7 +301,10 @@ mod tests {
     fn completion_after_a_heartbeat_timeout_returns_not_found() {
         // model the lookup before the timeout and the registry after it removed the subscription
         let before_timeout = CallbackSubscriptionsMap::default();
-        let (sender, _receiver) = mpsc::channel(1);
+        let (sender, _receiver) = channel(SubgraphBufferConfig {
+            capacity: 1,
+            overflow: Default::default(),
+        });
         before_timeout.insert("1".into(), subscription(sender));
         let after_timeout = CallbackSubscriptionsMap::default();
 
@@ -310,12 +317,16 @@ mod tests {
     #[tokio::test]
     async fn full_callback_buffer_keeps_the_terminal_error_after_the_last_event() {
         let subscriptions = CallbackSubscriptionsMap::default();
-        let (sender, mut receiver) = mpsc::channel(1);
-        sender
-            .try_send(CallbackMessage::Next {
+        let (sender, mut receiver) = channel(SubgraphBufferConfig {
+            capacity: 1,
+            overflow: Default::default(),
+        });
+        assert!(matches!(
+            sender.try_send(CallbackMessage::Next {
                 payload: BytesLib::new(),
-            })
-            .unwrap();
+            }),
+            SendOutcome::Sent
+        ));
         subscriptions.insert("1".into(), subscription(sender));
 
         handle_complete(
@@ -328,13 +339,12 @@ mod tests {
         )
         .unwrap();
         assert!(subscriptions.is_empty());
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(CallbackMessage::Next { .. })
-        ));
-        let terminal = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .unwrap();
+        let (first, terminal) = tokio::time::timeout(Duration::from_secs(1), async {
+            (receiver.recv().await, receiver.recv().await)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(first, Some(CallbackMessage::Next { .. })));
         assert!(matches!(
             terminal,
             Some(CallbackMessage::Complete(Some(CallbackFailure::Operation(errors)))) if errors[0].message == "failed"

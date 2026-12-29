@@ -35,6 +35,6 @@ For a known token, the hook calls `set_authenticated` with the user's scopes for
 
 Inbound deduplication compares operations and selected headers, not the authentication a plugin sets. In `on_graphql_params`, the plugin calls `add_inbound_dedupe_partition` with a hash of the user's ID and scopes so users with different access cannot share a response.
 
-`on_subgraph_execute` reads the user with `payload.context.get_ref::<User>()` and sets `x-user-id` on the subgraph request. The hook runs for query fetches and once at subscription setup, not on each event.
+Each operation inherits the connection's authentication and gets its own plugin context. `on_subgraph_execute` reads the connection's user with `payload.context.get_ref::<User>()` and sets `x-user-id` on the subgraph request. `get_mut` only sees entries set by the operation. The hook runs for query fetches and once at subscription setup, not on each event.
 
 The router reuses WebSocket connections to subgraphs, and only the operation that opens one sends its headers. The plugin adds the user to `execution_request.connection_fingerprint`, so users never share a connection opened with another user's `x-user-id`.

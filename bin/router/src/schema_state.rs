@@ -6,13 +6,16 @@ use crate::config::{
     supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
-use crate::executor::executors::http_callback::{CallbackFailure, CallbackSubscriptionsMap};
+use crate::executor::executors::http_callback::{
+    CallbackFailure, CallbackMessage, CallbackSubscriptionsMap,
+};
 use crate::executor::introspection::schema::SchemaWithMetadata;
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
     executors::{
         error::SubgraphExecutorError,
-        map::{ConnectorBuildContext, HttpCallbackRuntimeConfig},
+        event_provider::EventProviders,
+        map::{HttpCallbackRuntimeConfig, LocalSubgraphBuildContext},
     },
     hooks::on_supergraph_load::{
         OnSupergraphLoadEndHookPayload, OnSupergraphLoadStartHookPayload, Supergraph,
@@ -458,7 +461,10 @@ impl RouterSupergraphRuntime {
             .supergraph()
             .subgraph_endpoint_map
             .iter()
-            .filter(|(name, _)| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name)));
+            .filter(|(name, _)| {
+                !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name))
+                    && !snapshot.planner.events.graphs.contains_key(*name)
+            });
         let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoint_map(
             endpoints,
             snapshot.options.traffic_shaping.clone(),
@@ -468,14 +474,17 @@ impl RouterSupergraphRuntime {
             context.telemetry.clone(),
             context.callback_subscriptions.clone(),
         )?;
-        if let Some(definitions) = connectors.filter(|defs| !defs.synthetic.is_empty()) {
+        if connectors.is_some_and(|defs| !defs.synthetic.is_empty())
+            || !snapshot.planner.events.graphs.is_empty()
+        {
             // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
             let schema = Arc::new(
                 ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata(),
             );
             subgraph_executor_map
-                .register_connectors(ConnectorBuildContext {
-                    definitions,
+                .register_local_subgraphs(LocalSubgraphBuildContext {
+                    event_providers: &context.event_providers,
+                    planner: &snapshot.planner,
                     schema: &schema,
                     document: &snapshot.supergraph_schema,
                     options: &snapshot.options,
@@ -592,6 +601,7 @@ impl Drop for RouterSupergraphRuntime {
 }
 
 pub struct RouterSupergraphRuntimeContext {
+    event_providers: EventProviders,
     telemetry: Arc<TelemetryContext>,
     /// Cache limits every supergraph runtime starts from.
     /// A plugin variant can override each of these through `SupergraphOptions::cache`.
@@ -981,6 +991,7 @@ impl SchemaState {
         telemetry_context: Arc<TelemetryContext>,
         router_config: &'static HiveRouterConfig,
         plugins: Option<Arc<Vec<RouterPluginBoxed>>>,
+        event_providers: EventProviders,
         active_subscriptions: ActiveSubscriptions,
         storage_manager: Arc<StorageManager>,
         persisted_documents_background_tasks: PersistedDocumentsBackgroundTaskController,
@@ -996,6 +1007,7 @@ impl SchemaState {
         // would silently break callback routing and heartbeat enforcement for it
         let callback_subscriptions: CallbackSubscriptionsMap = Arc::new(DashMap::new());
         let runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers,
             telemetry: telemetry_context.clone(),
             cache: router_config.cache.supergraph.clone(),
             callback_subscriptions: callback_subscriptions.clone(),
@@ -1369,7 +1381,10 @@ impl BackgroundTask for CallbackHeartbeatEnforcerTask {
                 );
 
                 if let Some((_, sub)) = self.callback_subscriptions.remove(&id) {
-                    sub.complete(Some(CallbackFailure::HeartbeatTimeout));
+                    // don't wait for a slow client while other subscriptions need heartbeat checks
+                    sub.sender.finish(CallbackMessage::Complete(Some(
+                        CallbackFailure::HeartbeatTimeout,
+                    )));
                 }
             }
         }
@@ -1395,6 +1410,7 @@ mod plugin_runtime_cache_tests {
         let (hive_usage_reporting_background_tasks, _) =
             crate::pipeline::usage_reporting::HiveUsageReportingBackgroundTasks::new();
         let runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: Default::default(),
             telemetry: telemetry_context.clone(),
             cache: Default::default(),
             callback_subscriptions: callback_subscriptions.clone(),
@@ -1425,6 +1441,7 @@ mod plugin_runtime_cache_tests {
     fn test_schema_state_with_hive_usage_reporting() -> SchemaState {
         let mut state = test_schema_state();
         state.runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: state.runtime_context.event_providers.clone(),
             telemetry: state.runtime_context.telemetry.clone(),
             cache: Default::default(),
             callback_subscriptions: state.runtime_context.callback_subscriptions.clone(),
@@ -1473,6 +1490,7 @@ mod plugin_runtime_cache_tests {
         let mut state = test_schema_state();
         let context = state.runtime_context.clone();
         state.runtime_context = Arc::new(RouterSupergraphRuntimeContext {
+            event_providers: context.event_providers.clone(),
             telemetry: context.telemetry.clone(),
             cache,
             callback_subscriptions: context.callback_subscriptions.clone(),
@@ -1600,6 +1618,226 @@ mod plugin_runtime_cache_tests {
         assert_eq!(runtime.plan_cache.policy().time_to_live(), None);
         assert_eq!(runtime.plan_cache.policy().time_to_idle(), None);
         assert_eq!(runtime.plan_cache.policy().max_capacity(), Some(9));
+    }
+
+    #[ntex::test]
+    async fn events_require_a_configured_provider_before_activation() {
+        crate::init_rustls_crypto_provider();
+        let state = test_schema_state();
+        let owner = Supergraph::from_sdl(
+            "test",
+            include_str!("query_planner/tests/fixtures/events/supergraph.graphql"),
+            SupergraphOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            RouterSupergraphRuntime::build(&owner.snapshot(), &state.runtime_context).await,
+            Err(RouterSupergraphRuntimeError::ConnectorInitError(error))
+                if error.to_string() == "Unknown event provider 'bus' for subgraph 'events'"
+        ));
+    }
+
+    mod event_providers {
+        use super::*;
+        use crate::{
+            config::{subscriptions::EventProviderConfig, PluginConfig},
+            executor::{
+                executors::event_provider::{
+                    EventMessage, EventProvider, EventProviderError, EventSubscription,
+                },
+                hooks::on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                plugin_trait::RouterPlugin,
+            },
+            PluginRegistry,
+        };
+        use futures::stream::BoxStream;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Weak,
+        };
+
+        struct TestPlugin;
+
+        static TASK_STARTED: AtomicBool = AtomicBool::new(false);
+        static PROVIDER: Mutex<Weak<TestPlugin>> = Mutex::new(Weak::new());
+
+        struct ProviderTask {
+            _provider: Arc<TestPlugin>,
+        }
+
+        #[async_trait]
+        impl BackgroundTask for ProviderTask {
+            fn id(&self) -> &str {
+                "provider"
+            }
+
+            async fn run(&self, token: CancellationToken) {
+                TASK_STARTED.store(true, Ordering::SeqCst);
+                token.cancelled().await;
+            }
+        }
+
+        #[async_trait]
+        impl EventProvider for TestPlugin {
+            async fn subscribe(
+                &self,
+                _: &EventSubscription<'_>,
+            ) -> Result<
+                BoxStream<'static, Result<EventMessage, EventProviderError>>,
+                EventProviderError,
+            > {
+                unreachable!()
+            }
+        }
+
+        impl RouterPlugin for TestPlugin {
+            type Config = String;
+
+            fn plugin_name() -> &'static str {
+                "test"
+            }
+
+            fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+                let mode = payload.config()?;
+                assert_eq!(payload.event_provider_names().collect::<Vec<_>>(), ["bus"]);
+                if mode != "skip" {
+                    let provider = Arc::new(Self);
+                    if matches!(mode.as_str(), "disable" | "error") {
+                        *PROVIDER.lock().unwrap() = Arc::downgrade(&provider);
+                        payload.register_background_task(ProviderTask {
+                            _provider: provider.clone(),
+                        });
+                    }
+                    payload.register_event_provider("bus", provider)?;
+                }
+                match mode.as_str() {
+                    "disable" => return payload.disable_plugin(),
+                    "error" => return Err("failed".into()),
+                    "duplicate" => payload.register_event_provider("bus", Arc::new(Self))?,
+                    "unbound" => payload.register_event_provider("other", Arc::new(Self))?,
+                    _ => {}
+                }
+                payload.initialize_plugin(Self)
+            }
+        }
+
+        async fn start(
+            mode: &str,
+        ) -> Result<(&'static HiveRouterConfig, Arc<SchemaState>), crate::error::RouterInitError>
+        {
+            crate::init_rustls_crypto_provider();
+            let mut config = HiveRouterConfig::default();
+            config.supergraph = SupergraphSource::Plugin;
+            config.event_providers.insert(
+                "bus".into(),
+                EventProviderConfig::Plugin {
+                    plugin: "test".into(),
+                },
+            );
+            if mode != "missing" {
+                config.plugins.insert(
+                    "test".into(),
+                    PluginConfig {
+                        enabled: mode != "disabled",
+                        warn_on_error: mode == "error",
+                        config: mode.into(),
+                    },
+                );
+            }
+            let config = config.into_static();
+            let (_, state) = crate::configure_app_from_config(
+                config,
+                TelemetryContext::from_propagation_config(&Default::default(), &Default::default()),
+                &mut BackgroundTasksManager::new(),
+                PluginRegistry::new().register::<TestPlugin>(),
+            )
+            .await?;
+            Ok((config, state))
+        }
+
+        #[ntex::test]
+        async fn rejects_missing_or_disabled_plugins() {
+            for mode in ["missing", "disabled"] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "Event provider 'bus' requires plugin 'test' to be configured and enabled"
+                );
+            }
+        }
+
+        #[ntex::test]
+        async fn requires_registration_from_enabled_plugins() {
+            let error = start("skip").await.err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Plugin 'test' did not register event provider 'bus'"
+            );
+        }
+
+        #[ntex::test]
+        async fn discards_providers_and_tasks_when_plugins_disable_themselves_or_fail() {
+            for mode in ["disable", "error"] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "Plugin 'test' did not register event provider 'bus'"
+                );
+                assert!(PROVIDER.lock().unwrap().upgrade().is_none());
+                assert!(!TASK_STARTED.load(Ordering::SeqCst));
+            }
+        }
+
+        #[ntex::test]
+        async fn rejects_duplicate_and_unbound_registrations() {
+            for (mode, reason) in [
+                ("duplicate", "Event provider 'bus' is already registered"),
+                (
+                    "unbound",
+                    "Event provider 'other' is not bound to plugin 'test'",
+                ),
+            ] {
+                let error = start(mode).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    format!("Failed to initialize the plugin 'test': {reason}")
+                );
+            }
+        }
+
+        #[ntex::test]
+        async fn reuses_the_registered_provider_across_reloads_and_plugin_selections() {
+            let (config, state) = start("register").await.unwrap();
+            let sdl = include_str!("query_planner/tests/fixtures/events/supergraph.graphql");
+            let provider = &state.runtime_context.event_providers["bus"];
+            for schema in [sdl.to_owned(), sdl.replace("updates(", "changes(")] {
+                let next = ConfiguredSupergraph::build(
+                    schema,
+                    &state.configured,
+                    config,
+                    None,
+                    &state.runtime_context,
+                )
+                .await
+                .unwrap();
+                assert!(Arc::ptr_eq(
+                    provider,
+                    next.runtime
+                        .subgraph_executor_map
+                        .event_provider("events", "quote")
+                ));
+                state.configured.store(Arc::new(Some(next)));
+            }
+            let selected =
+                Supergraph::from_sdl("variant", sdl, SupergraphOptions::default()).unwrap();
+            let runtime = state.resolve_runtime(&selected.snapshot()).await.unwrap();
+            assert!(Arc::ptr_eq(
+                provider,
+                runtime
+                    .subgraph_executor_map
+                    .event_provider("events", "quote")
+            ));
+        }
     }
 
     #[ntex::test]
@@ -1905,6 +2143,7 @@ mod plugin_runtime_cache_tests {
             RouterSupergraphRuntime::build(
                 &owner.snapshot(),
                 &RouterSupergraphRuntimeContext {
+                    event_providers: Default::default(),
                     telemetry: Arc::new(TelemetryContext::from_propagation_config(
                         &Default::default(),
                         &Default::default(),

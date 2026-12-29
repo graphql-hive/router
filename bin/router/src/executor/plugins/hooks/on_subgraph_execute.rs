@@ -11,7 +11,7 @@ use crate::executor::{
 
 type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 
-/// The request for a GraphQL subgraph fetch, including subscription setup. The hook runs for
+/// The request for a subgraph fetch, including event subscription setup. The hook runs for
 /// query and mutation fetches and once when the router subscribes to the subgraph a subscription
 /// starts with, never for each event. [`Self::is_subscription`] tells the two apart.
 /// Apollo Connectors call REST APIs directly, so their fetches run neither `on_subgraph_execute`
@@ -44,10 +44,10 @@ type RequestContextApi = RequestContextPluginApi<super::OnSubgraphExecute>;
 /// - when the router can't resolve the subgraph's endpoint or build its subscription executor,
 ///   the subscription fails before the hook runs, so a plugin can't stand in for that executor.
 ///
-/// Operations on one client WebSocket share both contexts. Use [`Self::is_subscription`] to
-/// identify this executor call. Use one identity per connection when authorizing or partitioning
-/// requests based on context. If a WebSocket client sends `complete`, the router can drop the
-/// hook future at an `await` without running `on_end` callbacks.
+/// Each operation on a client WebSocket inherits the connection's authentication and can read
+/// plugin entries from the upgrade and `on_websocket_connection_init`. Writes stay with that
+/// operation. If a WebSocket client sends `complete`, the router can drop the hook future at an
+/// `await` without running `on_end` callbacks.
 pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     /// The incoming HTTP request to the router for which the GraphQL execution is happening.
     /// It includes all the details of the request such as headers, body, etc.
@@ -59,11 +59,11 @@ pub struct OnSubgraphExecuteStartHookPayload<'exec> {
     ///  payload.proceed()
     /// ```
     pub router_http_request: &'exec RouterHttpRequest<'exec>,
-    /// Plugin data shared across hooks for one request or all operations on one client WebSocket.
+    /// Plugin data shared across hooks for this request or WebSocket operation.
     ///
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
-    /// The request context, shared by all operations on a client WebSocket.
+    /// The request context for this operation.
     pub request_context: RequestContextApi,
 
     /// The name of the subgraph for which the execution is happening.
@@ -120,11 +120,11 @@ pub struct OnSubgraphExecuteEndHookPayload<'exec> {
     /// The execution result from the subgraph execution for the incoming GraphQL request.
     /// Plugins can modify the execution result before it is sent back to the client.
     pub execution_result: SubgraphResponse<'exec>,
-    /// Plugin data shared across hooks for one request or all operations on one client WebSocket.
+    /// Plugin data shared across hooks for this request or WebSocket operation.
     ///
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
-    /// The request context, shared by all operations on a client WebSocket.
+    /// The request context for this operation.
     pub request_context: RequestContextApi,
 }
 

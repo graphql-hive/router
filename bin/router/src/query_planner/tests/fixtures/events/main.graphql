@@ -1,0 +1,10 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@shareable"])
+
+type Query { quote(id: ID!): Quote }
+
+type Quote @key(fields: "id") {
+  id: ID!
+  price: String @shareable
+  name: String
+}

@@ -2,12 +2,50 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::config::primitives::absolute_path::AbsolutePath;
 use crate::config::primitives::value_or_expression::ValueOrExpression;
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Default, Clone)]
+/// Selects the transport for a named subscription event provider.
+///
+/// A subgraph whose subscription fields use `@eventStream` is an event subgraph. It has no
+/// server behind it, but the router treats it as a regular, synthetic subgraph: it is planned,
+/// buffered and deduplicated (unless it reads `$context`) like any other, plugins see its
+/// subscription setup, and the `subscriptions` buffer settings and the `traffic_shaping` timeout
+/// and circuit breaker for its subgraph name apply to it. It never uses `subscriptions.callback`
+/// or `subscriptions.websocket`, because the provider is its transport.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum EventProviderConfig {
+    /// Uses a provider registered by an enabled router plugin.
+    #[non_exhaustive]
+    Plugin {
+        /// The name of the plugin that registers this provider during initialization.
+        plugin: String,
+    },
+}
+
+/// Determines which event to discard when a subgraph subscription buffer is full.
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubgraphBufferOverflow {
+    /// Discard the incoming event and keep the queued events.
+    #[default]
+    DropNewest,
+    /// Discard the oldest queued event and keep the incoming event.
+    DropOldest,
+}
+
+/// Subscription settings.
+///
+/// Event subgraphs, whose subscription fields use `@eventStream`, are synthetic subgraphs.
+/// `enabled`, `broadcast_capacity`, `subgraph_buffer_capacity` and `subgraph_buffer_overflow`
+/// apply to them like to any other subgraph. `callback` and `websocket` don't, because their
+/// event provider is the transport.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SubscriptionsConfig {
@@ -21,7 +59,7 @@ pub struct SubscriptionsConfig {
     /// Each active subscription has its own broadcast channel. This value controls how many events
     /// can be buffered in that channel before slow consumers start lagging. If a consumer falls too
     /// far behind and the buffer is full, it will skip the missed messages and continue from the
-    /// latest available event.
+    /// oldest event still available in the broadcast channel.
     ///
     /// Subscription events are typically low-frequency, so the default of 32 is sufficient for most
     /// use cases. Increase this value if you expect bursts of events or have slow consumers that
@@ -33,30 +71,57 @@ pub struct SubscriptionsConfig {
     /// The capacity of the per-subscription buffer between a subgraph and the router's
     /// processing pipeline.
     ///
-    /// When a subscription is established, the router reads events from the subgraph (over
-    /// HTTP streaming or WebSocket) and runs each one through entity resolution before fanning
-    /// it out to listeners. If that processing is slower than the rate at which the subgraph
-    /// emits events, this buffer absorbs the difference so the subgraph is never throttled by
-    /// the router's processing speed.
+    /// Each subscription has one buffer, whether it uses HTTP streaming, WebSocket, HTTP
+    /// callbacks or an event subgraph. The router processes one event at a time. While it
+    /// fetches entities for that event, new events wait in this buffer. Event subgraphs
+    /// buffer messages before decoding them.
     ///
-    /// When the buffer is full, the newest event is dropped (and logged) instead of slowing
-    /// down or tearing down the connection to the subgraph. The subscription stays alive and
-    /// the subgraph keeps emitting unaffected.
-    ///
-    /// A larger capacity gives the router more headroom to catch up during bursts at the cost
-    /// of memory and potentially staler events under sustained backpressure. A smaller capacity
-    /// keeps memory minimal and drops eagerly, which is appropriate when only the latest events
-    /// matter.
+    /// A larger capacity absorbs longer bursts at the cost of memory and potentially staler
+    /// events. A smaller capacity drops events sooner. When the buffer fills, the router
+    /// applies `subgraph_buffer_overflow` without stopping the subscription.
     ///
     /// Defaults to 1024.
-    #[serde(default = "default_subgraph_buffer_capacity")]
+    #[serde(
+        default = "default_subgraph_buffer_capacity",
+        deserialize_with = "deserialize_capacity"
+    )]
+    #[schemars(with = "NonZeroUsize")]
     pub subgraph_buffer_capacity: usize,
+    /// Determines which event to drop when the subgraph buffer is full.
+    ///
+    /// - `drop_newest` (default) discards the incoming event and keeps the queued events.
+    /// - `drop_oldest` discards the oldest queued event to make room for the incoming event.
+    ///
+    /// For latest-only delivery of snapshots, use `drop_oldest` with `subgraph_buffer_capacity: 1`.
+    /// This keeps only the latest pending event without cancelling any entity fetch in progress.
+    /// For event subgraphs, the latest message across all channels of the subscription wins,
+    /// not the latest message per channel.
+    ///
+    /// After processing, the router broadcasts results to clients. A slow client can still miss
+    /// older results if it falls behind the separate buffer controlled by `broadcast_capacity`.
+    #[serde(default)]
+    pub subgraph_buffer_overflow: SubgraphBufferOverflow,
     /// Configuration for subgraphs using the HTTP Callback protocol.
+    /// Event subgraphs ignore it, their event provider is the transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<CallbackConfig>,
     /// Configuration for subgraphs using WebSocket protocol.
+    /// Event subgraphs ignore it, their event provider is the transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket: Option<WebSocketConfig>,
+}
+
+impl Default for SubscriptionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            broadcast_capacity: default_broadcast_capacity(),
+            subgraph_buffer_capacity: default_subgraph_buffer_capacity(),
+            subgraph_buffer_overflow: Default::default(),
+            callback: None,
+            websocket: None,
+        }
+    }
 }
 
 /// Configuration for the HTTP Callback subscription mode.
@@ -113,6 +178,12 @@ fn default_subgraph_buffer_capacity() -> usize {
     1024
 }
 
+fn deserialize_capacity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    NonZeroUsize::deserialize(deserializer).map(NonZeroUsize::get)
+}
+
 fn default_callback_path() -> AbsolutePath {
     AbsolutePath::try_from("/callback").expect("default callback path is valid")
 }
@@ -156,22 +227,25 @@ pub struct WebSocketSubgraphConfig {
     pub path: Option<AbsolutePath>,
 }
 
+/// Buffer settings shared by all subgraph subscription transports.
+#[derive(Clone, Copy)]
+pub struct SubgraphBufferConfig {
+    pub capacity: usize,
+    pub overflow: SubgraphBufferOverflow,
+}
+
 /// Subscription settings used by subgraph executors for one supergraph.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct SupergraphSubscriptionsConfig {
     pub callback_subgraphs: HashSet<String>,
     pub websocket: Option<WebSocketConfig>,
-    pub subgraph_buffer_capacity: usize,
+    pub subgraph_buffer: SubgraphBufferConfig,
 }
 
 impl Default for SupergraphSubscriptionsConfig {
     fn default() -> Self {
-        Self {
-            callback_subgraphs: HashSet::new(),
-            websocket: None,
-            subgraph_buffer_capacity: default_subgraph_buffer_capacity(),
-        }
+        Self::from(&SubscriptionsConfig::default())
     }
 }
 
@@ -184,7 +258,10 @@ impl From<&SubscriptionsConfig> for SupergraphSubscriptionsConfig {
                 .map(|callback| callback.subgraphs.clone())
                 .unwrap_or_default(),
             websocket: config.websocket.clone(),
-            subgraph_buffer_capacity: config.subgraph_buffer_capacity,
+            subgraph_buffer: SubgraphBufferConfig {
+                capacity: config.subgraph_buffer_capacity,
+                overflow: config.subgraph_buffer_overflow,
+            },
         }
     }
 }
@@ -221,6 +298,36 @@ impl SupergraphSubscriptionsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subgraph_buffer_capacity_must_be_positive() {
+        assert!(
+            serde_json::from_str::<SubscriptionsConfig>(r#"{"subgraph_buffer_capacity":0}"#)
+                .is_err()
+        );
+        let config: SubscriptionsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.subgraph_buffer_capacity, 1024);
+        assert_eq!(
+            config.subgraph_buffer_capacity,
+            SubscriptionsConfig::default().subgraph_buffer_capacity
+        );
+    }
+
+    #[test]
+    fn subgraph_buffer_overflow_defaults_to_drop_newest() {
+        let config: SubscriptionsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            config.subgraph_buffer_overflow,
+            SubgraphBufferOverflow::DropNewest
+        );
+        let config: SubscriptionsConfig = serde_json::from_str(
+            r#"{"subgraph_buffer_capacity":1,"subgraph_buffer_overflow":"drop_oldest"}"#,
+        )
+        .unwrap();
+        let buffer = SupergraphSubscriptionsConfig::from(&config).subgraph_buffer;
+        assert_eq!(buffer.capacity, 1);
+        assert_eq!(buffer.overflow, SubgraphBufferOverflow::DropOldest);
+    }
 
     #[test]
     fn callback_path_must_be_absolute() {

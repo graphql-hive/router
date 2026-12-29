@@ -17,7 +17,7 @@ pub(crate) use hive_federation_composition::connectors::mapping::*;
 pub(crate) use hive_federation_composition::connectors::mapping::__internal::*;
 pub(crate) use methods::scalar_string;
 pub(crate) use prune::FieldSetExt;
-pub(crate) use template::{TemplateExt, TemplateMode};
+pub(crate) use template::{ChannelError, TemplateExt, TemplateMode};
 pub(crate) use value::{
     keep, to_document, At, Documents, Field, Fields, Items, Json, ObjectBuilder, Val, View,
 };
@@ -33,6 +33,13 @@ pub(crate) trait SelectionExt {
         variables: &'a Variables<'a, 'v>,
         problems: &mut usize,
     ) -> Result<Option<Json<'v>>, &'static str>;
+
+    /// Events may omit object fields, but other mapping failures invalidate the message.
+    fn apply_event<'a, 'v>(
+        &'v self,
+        input: At<'a, 'v>,
+        variables: &'a Variables<'a, 'v>,
+    ) -> Option<Json<'v>>;
 
     /// Returns a mapping that skips unneeded output fields where safe. An empty set
     /// requests the whole value. The result may still contain extra fields, including

@@ -235,6 +235,10 @@ impl SharedRequestContext {
         Ok(self.read_lock()?.clone())
     }
 
+    pub(crate) fn fork(&self) -> Result<Self, RequestContextError> {
+        Ok(Self(Arc::new(Mutex::new(self.snapshot()?))))
+    }
+
     pub fn update(&self, f: impl FnOnce(&mut RequestContext)) -> Result<(), RequestContextError> {
         let mut context = self.read_lock()?;
         f(&mut context);

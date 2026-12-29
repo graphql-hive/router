@@ -654,10 +654,16 @@ async fn handle_text_frame(
                       extensions: payload.extensions,
                   };
 
+                  // inherit connection_init authentication without sharing writes between operations
+                  let request_context = match request_context.fork() {
+                      Ok(context) => context,
+                      Err(err) => return Some(PipelineError::from(err).into_server_message(&id, shared_state, &supergraph.snapshot.name, close_on_retryable_error)),
+                  };
+
                   // synthetic router http request for plugins - there's no real http request
                   // in the ws subscribe flow, so we assemble one from the ws path and merged headers.
                   // of course there is the http upgrade request, but that one is useless for the plugin system
-                  let plugin_req_state = if let (Some(plugins), Some(ref plugin_context)) = (
+                  let plugin_req_state = if let (Some(plugins), Some(plugin_context)) = (
                       shared_state.plugins.as_ref(),
                       plugin_context,
                   ) {
@@ -672,7 +678,7 @@ async fn handle_text_frame(
                               query_string: ws_uri.query().map(|q| q.as_str()).unwrap_or(""),
                               match_info: ws_path,
                           },
-                          context: plugin_context.clone(),
+                          context: Arc::new(PluginContext::with_parent(plugin_context)),
                           request_context: request_context.clone(),
                       })
                   } else {
@@ -700,7 +706,7 @@ async fn handle_text_frame(
 
                   let payload = match OperationPreparation::prepare_with_params(
                       req.into(),
-                      request_context,
+                      &request_context,
                       shared_state,
                       supergraph,
                       &plugin_req_state,
@@ -778,7 +784,7 @@ async fn handle_text_frame(
                           client_version,
                           supergraph,
                           plugin_req_state,
-                          request_context,
+                          request_context: &request_context,
                           response_mode: &response_mode,
                           response_header_sink: response_header_sink.clone(),
                           operation_span,

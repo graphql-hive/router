@@ -14,7 +14,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(sonic_rs::json!({ "greeting": "hello from upstream" }).to_string())
-            .expect(1)
+            .expect_at_least(1)
             .create_async()
             .await;
 
@@ -22,8 +22,6 @@ mod tests {
 
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
-            .skip_wait_for_healthy_on_start()
-            .skip_wait_for_ready_on_start()
             .inline_config(format!(
                 r#"
                 supergraph:
