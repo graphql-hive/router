@@ -1,6 +1,7 @@
 pub mod common;
 pub mod connection_age;
 pub mod dedupe;
+pub mod dns;
 pub mod error;
 pub mod graphql_transport_ws;
 pub mod http;

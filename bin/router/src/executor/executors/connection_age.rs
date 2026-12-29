@@ -26,10 +26,11 @@ use tokio::net::TcpStream;
 use tokio::time::error::Elapsed;
 use tower_service::Service;
 
+use super::dns::HickoryResolver;
 use super::http::HttpClient;
 
 // hyper-util doesn't export the connector's error type by name.
-type ConnectError = <HttpConnector as Service<Uri>>::Error;
+type ConnectError = <HttpConnector<HickoryResolver> as Service<Uri>>::Error;
 
 /// When a connection should stop taking new requests. Stored in the connection's metadata.
 #[derive(Clone, Copy, Debug)]
@@ -38,12 +39,12 @@ struct ConnectionDeadline(Instant);
 /// `HttpConnector` that gives every connection a deadline when `max_age` is set.
 #[derive(Clone)]
 pub struct AgedConnector {
-    inner: HttpConnector,
+    inner: HttpConnector<HickoryResolver>,
     max_age: Option<Duration>,
 }
 
 impl AgedConnector {
-    pub fn new(inner: HttpConnector, max_age: Option<Duration>) -> Self {
+    pub fn new(inner: HttpConnector<HickoryResolver>, max_age: Option<Duration>) -> Self {
         Self { inner, max_age }
     }
 }
