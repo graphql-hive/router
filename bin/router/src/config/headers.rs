@@ -8,24 +8,7 @@ type RegExp = String;
 
 /// Standard hop-by-hop headers that are never forwarded to subgraphs and are
 /// filtered from client responses, regardless of rules.
-pub const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "proxy-connection",
-    "host",
-    "content-length",
-    // The router decompresses client request bodies before subgraph fetches (and, symmetrically,
-    // would decompress subgraph responses before returning them to the client). Forwarding the
-    // original `content-encoding` would describe a body that no longer matches it, causing the
-    // receiving side to fail decompressing already-plaintext bytes.
-    "content-encoding",
-];
+pub const HOP_BY_HOP_HEADERS: &[&str] = hive_federation_composition::connectors::HOP_BY_HOP_HEADERS;
 
 /// Headers that must never be comma-joined. If multiple values exist, they
 /// are emitted as separate header fields (e.g. multiple `Set-Cookie` lines).
@@ -50,6 +33,11 @@ pub static NEVER_JOIN_HEADERS: &[&str] = &["set-cookie", "www-authenticate"];
 #[schemars(example = headers_example_1())]
 #[non_exhaustive]
 pub struct HeadersConfig {
+    /// Request header rules for Apollo Connectors, separate from `all` and `subgraphs`.
+    /// No connector rules are configured by default.
+    #[serde(default)]
+    pub connector: super::connectors::ConnectorHeadersConfig,
+
     /// Rules applied to all subgraphs (global defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<HeaderRules>,
@@ -65,6 +53,7 @@ pub struct HeadersConfig {
 
 fn headers_example_1() -> HeadersConfig {
     HeadersConfig {
+        connector: Default::default(),
         all: Some(HeaderRules {
             request: Some(vec![
                 RequestHeaderRule::Propagate(RequestPropagateRule {

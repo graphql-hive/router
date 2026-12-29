@@ -51,7 +51,9 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = Planner::prepare_supergraph_state(&parsed_schema)
+                .expect("failed to load connectors")
+                .0;
             let graph =
                 Graph::graph_from_supergraph_state(&supergraph).expect("failed to create graph");
             println!("{}", graph);
@@ -126,7 +128,9 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = Planner::prepare_supergraph_state(&parsed_schema)
+                .expect("failed to load connectors")
+                .0;
             let document_text =
                 std::fs::read_to_string(&args[3]).expect("Unable to read input file");
             let parsed_document = parse_operation(&document_text);
@@ -139,7 +143,9 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = Planner::prepare_supergraph_state(&parsed_schema)
+                .expect("failed to load connectors")
+                .0;
             let document_text =
                 std::fs::read_to_string(&args[3]).expect("Unable to read input file");
             let parsed_document = parse_operation(&document_text);
@@ -251,7 +257,11 @@ fn load_graph_operation(
     let supergraph_sdl =
         std::fs::read_to_string(supergraph_path).expect("Unable to read input file");
     let parsed_schema = parse_schema(&supergraph_sdl);
-    let supergraph = Box::leak(Box::new(SupergraphState::new(&parsed_schema)));
+    let supergraph = Box::leak(Box::new(
+        Planner::prepare_supergraph_state(&parsed_schema)
+            .expect("failed to load connectors")
+            .0,
+    ));
     let graph = Graph::graph_from_supergraph_state(supergraph).expect("failed to create graph");
     let operation = get_operation(operation_path, supergraph);
 

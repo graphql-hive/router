@@ -1,0 +1,10 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key"])
+
+type Query {
+  document: Document
+}
+
+type Document @key(fields: "id") {
+  id: ID!
+  title: String
+}

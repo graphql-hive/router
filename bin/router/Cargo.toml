@@ -75,6 +75,15 @@ name = "executor_benches"
 harness = false
 
 [[bench]]
+name = "connector_benches"
+harness = false
+
+[[bench]]
+name = "connector_mapping_benches"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "demand_control_benches"
 harness = false
 
@@ -87,6 +96,7 @@ harness = false
 # without its `ring` feature: the SDK's clients use the crypto provider the process installed
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.25", default-features = false }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
+hive-federation-composition = { git = "https://github.com/graphql-hive/federation-composition-rs", rev = "024bfba6471abcc8d70c9be31299fd13c0e991b6", version = "0.1.11" }
 
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -130,7 +140,8 @@ retry-policies = { workspace = true}
 reqwest-retry = { workspace = true }
 reqwest-middleware = { workspace = true }
 vrl = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+encoding_rs = "0.8.35"
 regex-automata = { workspace = true }
 ahash = { workspace = true }
 rustls = { workspace = true }
@@ -145,6 +156,8 @@ ring = { version = "0.17.14", optional = true }
 # process installed.
 reqwest-no-provider = { package = "reqwest", version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 percent-encoding = "2.3.2"
+base64 = "0.23"
+heck = "0.5"
 matchit = "0.9.2"
 
 moka = { workspace = true }

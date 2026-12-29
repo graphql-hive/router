@@ -608,7 +608,11 @@ async fn handle_text_frame(
                         .extract(&headers, &parent_ctx));
                 let headers = Arc::new(headers);
 
-                let operation = async {
+                async {
+                  // start before the cancellation check so even an unpolled operation gets a summary
+                  // moved into the spawned work of streamed responses, so the summary waits for it
+                  let summary_guard = summary::SummaryOnDrop::new(started_at);
+                  let operation = async {
                   let Some(supergraph) = supergraph else {
                       // IMPORTANT: we dont do this earlier because router might be loading the
                       // supergraph as we speak, so we simply reject the operation request instead
@@ -821,6 +825,7 @@ async fn handle_text_frame(
                           let mut rest = response.take_rest();
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
+                              let _summary = summary_guard;
                               // every part and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id
@@ -861,6 +866,7 @@ async fn handle_text_frame(
                           // shutdown from cancelling the stream on disconnect
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
+                              let _summary = summary_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id
@@ -917,15 +923,13 @@ async fn handle_text_frame(
                           None
                       }
                   }
-                };
+                  };
 
-                async {
-                    let _summary = summary::SummaryOnDrop::new(started_at);
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => None,
-                        result = operation => result,
-                    }
+                  tokio::select! {
+                      biased;
+                      _ = token.cancelled() => None,
+                      result = operation => result,
+                  }
                 }.with_request_id(request_identifiers).with_request_summary().await
             }
             .instrument(span_clone)

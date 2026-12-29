@@ -33,7 +33,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Condvar, Mutex, PoisonError,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -122,17 +122,25 @@ pub use some_header_map;
 ///
 /// It will replace all occurrences of `0.0.0.0:4200` with the test subgraphs address.
 pub fn supergraph_with_subgraphs(supergraph: &str, subgraphs: &str) -> String {
-    supergraph.replace("http://0.0.0.0:4200", subgraphs)
+    supergraph.replace(DEFAULT_SUBGRAPH_ORIGIN, subgraphs)
 }
 
+pub const DEFAULT_SUBGRAPH_ORIGIN: &str = "http://0.0.0.0:4200";
+
 /// Creates a temporary supergraph file with the content of the given file but with the subgraphs
-/// address replaced with the test subgraphs address.
+/// addresses at the given origins replaced with the test subgraphs address.
 ///
 /// The temp file will be automatically deleted when the returned TempPath is dropped.
-pub fn supergraph_temp_file_with_subgraphs(supergraph_file: &str, subgraphs: &str) -> TempPath {
-    let original =
+pub fn supergraph_temp_file_with_subgraphs(
+    supergraph_file: &str,
+    subgraphs: &str,
+    origins: &[&str],
+) -> TempPath {
+    let mut with_addr =
         std::fs::read_to_string(supergraph_file).expect("failed to read supergraph file");
-    let with_addr = supergraph_with_subgraphs(&original, subgraphs);
+    for origin in origins {
+        with_addr = with_addr.replace(origin, subgraphs);
+    }
 
     let temp_file =
         NamedTempFile::with_suffix(".graphql").expect("failed to create temp supergraph file");
@@ -482,11 +490,8 @@ impl TestSubgraphs<Built> {
     }
 
     pub async fn start(self) -> TestSubgraphs<Started> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind tcp listener");
-        let addr = listener.local_addr().expect("failed to get local address");
-        drop(listener); // release the listener; the axum_server will bind to the same addr
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind tcp listener");
 
         let (mut app, active_subscriptions) = subgraphs_app(self.subscriptions_protocol.clone());
 
@@ -532,20 +537,23 @@ impl TestSubgraphs<Built> {
         let server_handle_clone = server_handle.clone();
         tokio::spawn(async move {
             if let Some(rustls_config) = self.rustls_config {
-                axum_server::bind_rustls(addr, rustls_config)
+                axum_server::tls_rustls::from_tcp_rustls(listener, rustls_config)
+                    .expect("failed to start subgraphs server")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs server");
             } else if self.http2_only {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to start subgraphs h2c server")
                     .http2_only()
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs h2c server");
             } else {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to start subgraphs server")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
@@ -646,9 +654,11 @@ pub struct TestRouterBuilder {
     config: Option<HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     subgraphs_url: Option<String>,
+    subgraph_origins: &'static [&'static str],
     port: u16,
     listener: Option<std::net::TcpListener>,
     real_http_server: bool,
+    capture_logs: bool,
 }
 
 impl TestRouterBuilder {
@@ -659,9 +669,11 @@ impl TestRouterBuilder {
             config: None,
             plugins: vec![],
             subgraphs_url: None,
+            subgraph_origins: &[DEFAULT_SUBGRAPH_ORIGIN],
             port: 0,
             listener: None,
             real_http_server: false,
+            capture_logs: false,
         }
     }
 
@@ -692,6 +704,12 @@ impl TestRouterBuilder {
 
     pub fn with_subgraphs_url(mut self, subgraphs_url: String) -> Self {
         self.subgraphs_url = Some(subgraphs_url);
+        self
+    }
+
+    /// Sets the subgraph origins in the supergraph that get replaced with the subgraphs url.
+    pub fn with_subgraph_origins(mut self, origins: &'static [&'static str]) -> Self {
+        self.subgraph_origins = origins;
         self
     }
 
@@ -727,6 +745,13 @@ impl TestRouterBuilder {
         self
     }
 
+    /// Keeps an in-memory copy of everything the router logs, so the test can read it with
+    /// [`TestRouter::logs`]. Off by default because the copy grows with every log line.
+    pub fn capture_logs(mut self) -> Self {
+        self.capture_logs = true;
+        self
+    }
+
     pub fn register_plugin<P: RouterPlugin>(mut self) -> Self {
         self.plugins.push(Box::new(|registry: PluginRegistry| {
             registry.register::<P>()
@@ -748,6 +773,7 @@ impl TestRouterBuilder {
                     let temp_path = supergraph_temp_file_with_subgraphs(
                         supergraph_path.absolute.as_str(),
                         &subgraphs_url,
+                        self.subgraph_origins,
                     );
 
                     let supergraph_file_path =
@@ -779,6 +805,7 @@ impl TestRouterBuilder {
             config: Some(config.into_static()),
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            capture_logs: self.capture_logs,
             handle: None,
             _hold_until_drop,
             _state: PhantomData,
@@ -816,12 +843,29 @@ impl RealHttpServer {
     }
 }
 
+/// An in-memory copy of everything one test router logged. The router writes to it
+/// synchronously, so a log line is readable as soon as the code that emitted it returns.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct TestRouterHandle {
     schema_state: Arc<SchemaState>,
     shared_state: Arc<RouterSharedState>,
     serv: ntex::util::Either<test::TestServer, RealHttpServer>,
     bg_tasks_manager: BackgroundTasksManager,
     telemetry: Telemetry,
+    logs: Option<LogSink>,
 }
 
 impl Drop for TestRouterHandle {
@@ -898,6 +942,7 @@ pub struct TestRouter<State> {
     config: Option<&'static HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     real_http_server: bool,
+    capture_logs: bool,
     handle: Option<TestRouterHandle>,
     _hold_until_drop: Vec<Box<dyn Any>>,
     _state: PhantomData<State>,
@@ -913,8 +958,12 @@ impl TestRouter<Built> {
     pub async fn start_without_healthcheck(mut self) -> TestRouter<Started> {
         init_rustls_crypto_provider();
         let config = self.config.take().unwrap();
-        let (telemetry, subscriber) = Telemetry::init_testing_subscriber(config)
-            .expect("failed to initialize telemetry subscriber");
+        let logs = self.capture_logs.then(LogSink::default);
+        let log_writer = logs.clone();
+        let (telemetry, subscriber) = Telemetry::init_testing_subscriber(config, move || {
+            tracing_subscriber::fmt::writer::OptionalWriter::from(log_writer.clone())
+        })
+        .expect("failed to initialize telemetry subscriber");
         let subscription_guard = tracing::subscriber::set_default(subscriber);
         let prometheus = telemetry
             .prometheus
@@ -1134,10 +1183,12 @@ impl TestRouter<Built> {
                 serv,
                 bg_tasks_manager,
                 telemetry,
+                logs,
             }),
             config: self.config,
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            capture_logs: self.capture_logs,
             _hold_until_drop: hold_until_drop,
             _state: PhantomData,
         }
@@ -1188,6 +1239,30 @@ impl TestRouter<Started> {
             .as_ref()
             .right()
             .expect("real_serv() requires TestRouterBuilder::with_real_http_server()")
+    }
+
+    /// Returns every line this router logged so far, parsed as JSON. Unlike capturing
+    /// stdout, this only sees this router and needs no waiting, but the router must be
+    /// configured with `log: { format: json }` and built with
+    /// [`TestRouterBuilder::capture_logs`].
+    pub fn logs(&self) -> stdout::StdOutCaptureBridge {
+        let logs = self
+            .handle
+            .as_ref()
+            .unwrap()
+            .logs
+            .as_ref()
+            .expect("logs() requires TestRouterBuilder::capture_logs()")
+            .0
+            .lock()
+            .unwrap()
+            .clone();
+        stdout::StdOutCaptureBridge::new(
+            String::from_utf8_lossy(&logs)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 
     /// Waits for the /health endpoint to return 200 OK, with an optional timeout (defaults to 5 seconds).
@@ -1422,6 +1497,67 @@ pub async fn wait_until_mock_matched(mock: &Mock) -> Result<(), String> {
         if now.elapsed() > timeout {
             return Err(format!("timeout after {:?}", now.elapsed()));
         }
+    }
+}
+
+/// Holds mock responses until the test lets them through, so tests can order upstream work
+/// without sleeping.
+///
+/// A blocking mock callback (for example a mockito chunked body, which runs on its own thread)
+/// calls the function from [`Gate::waiter`] with a name. That records the arrival and blocks until
+/// the test calls [`Gate::release`] once for every earlier arrival and this one, or drops the
+/// gate. Dropping opens it for good, so a failing test never leaves a mock thread blocked.
+#[derive(Default)]
+pub struct Gate(Arc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    // arrivals in order and how many of them were released
+    state: Mutex<(Vec<&'static str>, usize)>,
+    released: Condvar,
+    arrived: tokio::sync::Notify,
+}
+
+impl Gate {
+    pub fn waiter(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
+        let gate = self.0.clone();
+        move |name| {
+            let mut state = gate.state.lock().unwrap();
+            let index = state.0.len();
+            state.0.push(name);
+            gate.arrived.notify_one();
+            let _state = gate
+                .released
+                .wait_while(state, |(_, released)| *released <= index)
+                .unwrap();
+        }
+    }
+
+    /// Waits until at least `count` requests arrived and returns all arrivals in order.
+    pub async fn arrivals(&self, count: usize) -> Vec<&'static str> {
+        loop {
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.0.len() >= count {
+                    return state.0.clone();
+                }
+            }
+            self.0.arrived.notified().await;
+        }
+    }
+
+    /// Lets the earliest held arrival through, or the next one to arrive.
+    pub fn release(&self) {
+        self.0.state.lock().unwrap().1 += 1;
+        self.0.released.notify_all();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 = usize::MAX;
+        self.0.released.notify_all();
     }
 }
 

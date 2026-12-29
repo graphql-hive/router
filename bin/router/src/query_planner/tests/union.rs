@@ -45,6 +45,28 @@ fn union_member_resolvable() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn aliased_union_typename_is_fetched_by_name() -> Result<(), Box<dyn Error>> {
+    let document = parse_operation("{ media { kind: __typename } }");
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/union-intersection.supergraph.graphql",
+        document,
+    )?;
+
+    insta::assert_snapshot!(format!("{query_plan}"), @r#"
+    QueryPlan {
+      Fetch(service: "a") {
+        {
+          media {
+            __typename
+          }
+        }
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
 fn union_member_unresolvable() -> Result<(), Box<dyn Error>> {
     init_logger();
 

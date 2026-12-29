@@ -1,0 +1,40 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key", "@external", "@requires", "@override", "@shareable"])
+  @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+type Query {
+  stock(filter: StockFilter): [Stock!]!
+    @connect(http: {GET: "https://stock.example.com", queryParams: "color: $args.filter.color"}, selection: "id color")
+  compareStock: StockComparison
+    @connect(http: {GET: "https://stock.example.com/comparison"}, selection: "early { id color } late { id }")
+}
+
+type StockComparison {
+  early: Stock
+  late: Stock
+}
+
+input StockFilter {
+  color: Color = GREEN
+  warehouse: WarehouseFilter
+}
+
+input WarehouseFilter {
+  name: String
+}
+
+enum Color { RED GREEN }
+
+type Stock @key(fields: "id") {
+  id: ID!
+  color: Color @shareable
+  available: Boolean @connect(selection: "$(true)")
+  warehouse: Warehouse @external
+  leadTime: Int @override(from: "inventory", label: "percent(50)")
+    @requires(fields: "warehouse { postcode }")
+    @connect(http: {GET: "https://stock.example.com/{$this.id}/{$this.warehouse.postcode}"}, selection: "$.days")
+}
+
+type Warehouse @external {
+  postcode: String!
+}
