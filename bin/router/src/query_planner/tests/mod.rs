@@ -281,16 +281,30 @@ fn test_bench_operation() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Converts the benchmark plan to its executable form. The serialized output is what other tools
-/// depend on, so it must stay the same after the planning data is dropped.
+/// Converts plans to their executable form. The serialized output is what other tools depend on,
+/// so it must stay the same after the planning data is dropped. Executable plans keep their
+/// paths only as tries, so this also checks the paths told again from them.
 #[test]
 fn preparing_a_plan_preserves_its_wire_form() -> Result<(), Box<dyn std::error::Error>> {
     init_logger();
-    let document = parse_operation(&std::fs::read_to_string("../../bench/operation.graphql")?);
-    let planning = build_query_plan_with_defaults("../../bench/supergraph.graphql", document)?;
-    let before = serde_json::to_string(&planning)?;
-    let executable =
-        planning.into_executable(&read_supergraph_state("../../bench/supergraph.graphql"));
-    assert_eq!(serde_json::to_string(&executable)?, before);
+    let bench_operation = std::fs::read_to_string("../../bench/operation.graphql")?;
+    for (supergraph, operation) in [
+        ("../../bench/supergraph.graphql", bench_operation.as_str()),
+        // batches with type conditions in their paths, with a context
+        (
+            "fixture/tests/context-basic.supergraph.graphql",
+            "{ viewer { ... on User { txs { fromUnion } } ... on Other { txs { fromUnion } } } }",
+        ),
+        // batches with type conditions in their paths, one per union member
+        (
+            "fixture/tests/union-member-entity-fields.supergraph.graphql",
+            "{ card { components { __typename ... on ComponentA { product { id a } } ... on ComponentB { product { id b } } ... on ComponentC { product { id c } } } } }",
+        ),
+    ] {
+        let planning = build_query_plan_with_defaults(supergraph, parse_operation(operation))?;
+        let json = serde_json::to_string(&planning)?;
+        let executable = planning.into_executable(&read_supergraph_state(supergraph));
+        assert_eq!(serde_json::to_string(&executable)?, json, "{operation}");
+    }
     Ok(())
 }
