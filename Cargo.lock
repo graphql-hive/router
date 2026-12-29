@@ -6430,9 +6430,9 @@ dependencies = [
 
 [[package]]
 name = "recloser"
-version = "1.4.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c6baa991249ea64604766a394f49a5977507bcc8b12772a3ca68a26aed045c9"
+checksum = "7c23910630764f5e7d13fc2677bc28c98e9f01aaeda105c147c359785697c60f"
 dependencies = [
  "crossbeam-epoch",
  "pin-project",
