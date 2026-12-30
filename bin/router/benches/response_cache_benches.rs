@@ -74,6 +74,7 @@ fn key_builder(
 ) -> KeyBuilder {
     KeyBuilder::new(KeyParts {
         subgraph_name: "products",
+        config: &[3; 32],
         endpoint: "http://products",
         schema_hash: &[7; 32],
         operation,
