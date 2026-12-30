@@ -2113,4 +2113,53 @@ response_cache:
             assert_eq!(cache_control, Some(expected), "{args} {default}");
         }
     }
+
+    /// A key field the client aliased: the root entry is still tagged with the entity, and not
+    /// with whatever another field put under the key field's name.
+    #[ntex::test]
+    async fn entity_invalidation_reaches_root_entries_with_aliased_keys() {
+        for (query, purged) in [
+            (r#"{ topProducts(first: 1) { productId: upc name } }"#, true),
+            (r#"{ topProducts(first: 1) { upc: name } }"#, false),
+        ] {
+            let subgraphs = subgraphs_with("public, max-age=60").await;
+            let port = crate::testkit::get_available_port();
+            let key = "a-shared-key-that-is-long-enough-1234";
+            let config = config(
+                &format!(
+                    "  invalidation:\n    enabled: true\n    listen: 127.0.0.1:{port}\n    shared_key: \"{key}\""
+                ),
+                "",
+            );
+            let router = router(&subgraphs, &config).build().start().await;
+            let res = router.send_graphql_request(query, None, None).await;
+            let body = json(res).await;
+            let alias = query.split_once("{ topProducts(first: 1) { ").unwrap().1;
+            let alias = alias.split_once(':').unwrap().0;
+            let value = body["data"]["topProducts"][0][alias].as_str().unwrap();
+            settle(&router).await;
+            let log = subgraphs.get_requests_log("products").unwrap();
+            let sent = String::from_utf8(log[0].body.clone().unwrap().to_vec()).unwrap();
+            assert!(sent.contains(&format!("{alias}:")), "{sent}");
+
+            // by the real upc, or by the name the client called `upc`
+            let upc = if purged { value } else { "1" };
+            let value = if purged { upc } else { value };
+            let res = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/invalidation"))
+                .header("authorization", key)
+                .body(
+                    serde_json::json!([
+                        { "kind": "entity", "type": "Product", "key": { "upc": value } }
+                    ])
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 202);
+            let body: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(body["count"], u64::from(purged), "{query}");
+        }
+    }
 }

@@ -3,12 +3,13 @@
 
 use std::{fmt::Write as _, sync::Arc};
 
-use ahash::HashMap as AHashMap;
+use ahash::{HashMap as AHashMap, HashSet as AHashSet};
 use graphql_tools::{
     parser::query,
     static_graphql::schema::{self, Document as SchemaDocument, TypeDefinition},
 };
 use hive_federation_composition::cache::{self, TagFormatPart};
+use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value as Json};
 use tracing::warn;
 
@@ -294,6 +295,9 @@ pub struct RootTagPlan {
     fragments: Box<[TagFragment]>,
     /// The top-level fields, for `@cacheTag`.
     root_fields: Box<[RootField]>,
+    /// An alias renames a key field or `__typename`, or takes its name. Then `nodes` keeps
+    /// those fields too, and keys are read through them.
+    aliased: bool,
 }
 
 /// A run of `RootTagPlan::text` or `RootTagPlan::nodes`.
@@ -590,24 +594,41 @@ impl RootTagPlan {
                 ..Self::default()
             });
         };
-        let mut builder = Builder {
-            metadata,
-            keys,
-            text: String::new(),
-            names: AHashMap::default(),
-            nodes: Vec::new(),
-            definitions: &fragments,
-            compiled: AHashMap::default(),
-            fragments: Vec::new(),
-        };
+        let mut key_names = AHashSet::from_iter(["__typename"]);
+        for fields in keys.values().flatten() {
+            collect_names(fields, &mut key_names);
+        }
         let root_type = metadata.query_type();
-        let root = builder.selections(selection_set, Some(root_type));
+        let build = |aliased| {
+            let mut builder = Builder {
+                metadata,
+                keys,
+                key_names: &key_names,
+                aliased,
+                found_alias: false,
+                text: String::new(),
+                names: AHashMap::default(),
+                nodes: Vec::new(),
+                definitions: &fragments,
+                compiled: AHashMap::default(),
+                fragments: Vec::new(),
+            };
+            let root = builder.selections(selection_set, Some(root_type));
+            (root, builder)
+        };
+        let (mut root, mut builder) = build(false);
+        // rare, so only then built again with the key fields kept
+        let aliased = builder.found_alias;
+        if aliased {
+            (root, builder) = build(true);
+        }
         Some(Self {
             text: builder.text.into_boxed_str(),
             nodes: builder.nodes.into_boxed_slice(),
             root,
             fragments: builder.fragments.into_boxed_slice(),
             root_fields,
+            aliased,
         })
     }
 
@@ -657,11 +678,17 @@ impl RootTagPlan {
                 }
             }
             Value::Object(fields) => {
-                let concrete = Value::object_get(fields, "__typename")
-                    .and_then(Value::as_str)
-                    .or_else(|| metadata.is_object_type(type_name).then_some(type_name));
+                let concrete = self.concrete_type(fields, &[selections], type_name, metadata);
                 if let Some(concrete) = concrete {
-                    entity_tags_of(concrete, value, keys, tags);
+                    match keys.and_then(|keys| keys.get(concrete)) {
+                        Some(type_keys) if self.aliased => {
+                            let sets: Vec<_> = type_keys.iter().map(Vec::as_slice).collect();
+                            let key =
+                                self.key_view(fields, &[selections], concrete, &sets, metadata);
+                            entity_tags_of(concrete, &key, keys, tags);
+                        }
+                        _ => entity_tags_of(concrete, value, keys, tags),
+                    }
                 }
                 let field_type = concrete.unwrap_or(type_name);
                 self.walk_selections(fields, selections, field_type, metadata, keys, tags);
@@ -729,6 +756,151 @@ impl RootTagPlan {
         }
     }
 
+    /// The object's type: its `__typename`, or the position's type when that's an object type.
+    fn concrete_type<'v>(
+        &self,
+        data: &'v [(&str, Value)],
+        selections: &[Span],
+        type_name: &'v str,
+        metadata: &SchemaMetadata,
+    ) -> Option<&'v str> {
+        let object_type = metadata.is_object_type(type_name).then_some(type_name);
+        if !self.aliased {
+            return Value::object_get(data, "__typename")
+                .and_then(Value::as_str)
+                .or(object_type);
+        }
+        object_type.or_else(|| {
+            let mut found = SmallVec::new();
+            for span in selections {
+                self.fields_named(*span, None, "__typename", metadata, &mut found);
+            }
+            found
+                .iter()
+                .find_map(|(key, _)| Value::object_get(data, self.name(*key))?.as_str())
+        })
+    }
+
+    /// The response key and children of each selection of the field `name`, on an object of
+    /// `type_name`. Every type condition applies when `type_name` is `None`.
+    fn fields_named(
+        &self,
+        selections: Span,
+        type_name: Option<&str>,
+        name: &str,
+        metadata: &SchemaMetadata,
+        out: &mut FoundFields,
+    ) {
+        let applies = |condition: Option<Span>| {
+            type_name.is_none_or(|type_name| {
+                applies(condition.map(|c| self.name(c)), type_name, metadata)
+            })
+        };
+        for node in self.nodes(selections) {
+            match *node {
+                TagNode::Field {
+                    name: field,
+                    key,
+                    children,
+                } => {
+                    if self.name(field) == name {
+                        out.push((key, children));
+                    }
+                }
+                TagNode::Inline {
+                    condition,
+                    children,
+                } => {
+                    if applies(condition) {
+                        self.fields_named(children, type_name, name, metadata, out);
+                    }
+                }
+                TagNode::Spread(index) => {
+                    let fragment = self.fragments[index as usize];
+                    if applies(Some(fragment.condition)) {
+                        self.fields_named(fragment.children, type_name, name, metadata, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fields of `keys` in `data`, under their schema names whatever the operation called
+    /// them. Sorted by name, like [`Value::object_get`] needs.
+    fn key_view<'v>(
+        &self,
+        data: &'v [(&str, Value)],
+        selections: &[Span],
+        type_name: &str,
+        keys: &[&'v [KeyField]],
+        metadata: &SchemaMetadata,
+    ) -> Value<'v> {
+        let mut names: Vec<&str> = keys
+            .iter()
+            .flat_map(|fields| fields.iter().map(|field| field.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut view = Vec::with_capacity(names.len());
+        for name in names {
+            let mut found = FoundFields::new();
+            for span in selections {
+                self.fields_named(*span, Some(type_name), name, metadata, &mut found);
+            }
+            let Some(value) = found
+                .first()
+                .and_then(|(key, _)| Value::object_get(data, self.name(*key)))
+            else {
+                continue;
+            };
+            let nested: Vec<&[KeyField]> = keys
+                .iter()
+                .flat_map(|fields| fields.iter())
+                .filter(|field| field.name == name)
+                .filter_map(|field| field.fields.as_deref())
+                .collect();
+            let field_type = metadata
+                .type_fields
+                .get(type_name)
+                .and_then(|fields| fields.get(name));
+            let value = match field_type {
+                Some(field_type) if !nested.is_empty() => {
+                    let children: SmallVec<[Span; 2]> =
+                        found.iter().map(|(_, children)| *children).collect();
+                    let type_name = &field_type.output_type_name;
+                    self.nested_view(value, &children, type_name, &nested, metadata)
+                }
+                _ => value.clone(),
+            };
+            view.push((name, value));
+        }
+        Value::Object(view)
+    }
+
+    fn nested_view<'v>(
+        &self,
+        value: &'v Value,
+        selections: &[Span],
+        type_name: &str,
+        keys: &[&'v [KeyField]],
+        metadata: &SchemaMetadata,
+    ) -> Value<'v> {
+        match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.nested_view(item, selections, type_name, keys, metadata))
+                    .collect(),
+            ),
+            Value::Object(data) => {
+                let concrete = self.concrete_type(data, selections, type_name, metadata);
+                let type_name = concrete.unwrap_or(type_name);
+                self.key_view(data, selections, type_name, keys, metadata)
+            }
+            _ => value.clone(),
+        }
+    }
+
     /// Adds the `@cacheTag` tags of every root field the operation selects to `out`, once per
     /// alias.
     pub fn cache_tags(
@@ -760,9 +932,26 @@ impl RootTagPlan {
     }
 }
 
+/// `(response key, children)` of the selections of one field.
+type FoundFields = SmallVec<[(Span, Span); 2]>;
+
+/// Every field name of a `@key`, at any depth.
+fn collect_names<'k>(fields: &'k [KeyField], names: &mut AHashSet<&'k str>) {
+    for field in fields {
+        names.insert(&field.name);
+        collect_names(field.fields.as_deref().unwrap_or_default(), names);
+    }
+}
+
 struct Builder<'d, 'm> {
     metadata: &'m SchemaMetadata,
     keys: &'m KeyShapesByType,
+    /// The names in any `@key`, and `__typename`.
+    key_names: &'m AHashSet<&'m str>,
+    /// Keep every field named in `key_names`.
+    aliased: bool,
+    /// An alias involves one of `key_names`.
+    found_alias: bool,
     text: String,
     names: AHashMap<&'d str, Span>,
     nodes: Vec<TagNode>,
@@ -803,7 +992,12 @@ impl<'d> Builder<'d, '_> {
         for selected in definitions.selections(set) {
             match selected {
                 Selected::Field(field) => {
-                    if field.selection_set.items.is_empty() {
+                    let is_key = self.key_names.contains(field.name);
+                    if let Some(alias) = field.alias.filter(|alias| *alias != field.name) {
+                        self.found_alias |= is_key || self.key_names.contains(alias);
+                    }
+                    let keep = self.aliased && is_key;
+                    if field.selection_set.items.is_empty() && !keep {
                         continue;
                     }
                     let child_type = type_name.and_then(|type_name| {
@@ -817,7 +1011,8 @@ impl<'d> Builder<'d, '_> {
                         )
                     });
                     let children = self.selections(&field.selection_set, child_type);
-                    let leads_to_entity = children.start != children.end
+                    let leads_to_entity = keep
+                        || children.start != children.end
                         || child_type.is_none_or(|child_type| self.may_be_entity(child_type));
                     if leads_to_entity {
                         kept.push(TagNode::Field {
@@ -1451,6 +1646,64 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(tags, expected);
+    }
+
+    #[test]
+    fn root_tags_read_key_fields_by_their_response_keys() {
+        let supergraph = supergraph();
+        let metadata = &supergraph.metadata;
+        let leaf = |name: &str| KeyField {
+            name: name.into(),
+            fields: None,
+        };
+        // `reviews { id } upc`, so there's a nested key field too
+        let shapes = KeyShapesByType::from_iter([(
+            "Product".to_string(),
+            vec![vec![
+                KeyField {
+                    name: "reviews".into(),
+                    fields: Some(vec![leaf("id")]),
+                },
+                leaf("upc"),
+            ]],
+        )]);
+        let tags = |operation: &str, data: &str| {
+            let plan =
+                RootTagPlan::compile(operation, metadata, Some(&shapes), "products").unwrap();
+            let data: Value = sonic_rs::from_str(data).unwrap();
+            plan.entity_tags(&data, metadata, Some(&shapes))
+        };
+        let expected = vec![Tag::entity(
+            "Product",
+            &json(r#"{"upc":"1","reviews":[{"id":"r"}]}"#),
+        )];
+        for (operation, data) in [
+            (
+                "{ topProducts { code: upc all: reviews { key: id } } }",
+                r#"{"topProducts":[{"all":[{"key":"r"}],"code":"1"}]}"#,
+            ),
+            // selected across fragments
+            (
+                "{ topProducts { ...F ... on Product { reviews { key: id } } } } \
+                 fragment F on Product { code: upc reviews { body } }",
+                r#"{"topProducts":[{"code":"1","reviews":[{"body":"b","key":"r"}]}]}"#,
+            ),
+        ] {
+            assert_eq!(tags(operation, data), expected, "{operation}");
+        }
+        // another field under a key field's name isn't the key field
+        for (operation, data) in [
+            (
+                "{ topProducts { upc: name reviews { id } } }",
+                r#"{"topProducts":[{"reviews":[{"id":"r"}],"upc":"1"}]}"#,
+            ),
+            (
+                "{ topProducts { upc reviews { id: body } } }",
+                r#"{"topProducts":[{"reviews":[{"id":"r"}],"upc":"1"}]}"#,
+            ),
+        ] {
+            assert_eq!(tags(operation, data), vec![], "{operation}");
+        }
     }
 
     #[test]
