@@ -398,43 +398,92 @@ impl Argument {
         }
     }
 
-    /// The value at `path` inside this argument.
+    /// The value at `path` inside this argument. `Ok(None)` when it's null or missing,
+    /// itself or anywhere along the path. `Err` when the path runs into a list or a scalar.
     fn value_at<'v>(
         &'v self,
         path: &[Box<str>],
         variables: Option<&'v VariablesMap>,
-    ) -> Option<TagValue<'v>> {
+    ) -> Result<Option<TagValue<'v>>, UnmatchedTags> {
         match self {
-            Argument::Scalar(scalar) => path.is_empty().then_some(TagValue::Scalar(scalar)),
-            Argument::Variable(name) => json_at(variables?.get(&**name)?, path).map(TagValue::Json),
-            Argument::List => None,
+            Argument::Scalar(Scalar::Null) => Ok(None),
+            Argument::Scalar(scalar) if path.is_empty() => Ok(Some(TagValue::Scalar(scalar))),
+            Argument::Scalar(_) | Argument::List => Err(UnmatchedTags),
+            // a variable the request left out leaves the field out
+            Argument::Variable(name) => match variables.and_then(|v| v.get(&**name)) {
+                Some(value) => json_argument_at(value, path),
+                None => Ok(None),
+            },
             Argument::Object(fields) => {
-                let (name, rest) = path.split_first()?;
-                let (_, field) = fields.iter().find(|(field, _)| field == name)?;
-                field.value_at(rest, variables)
+                let Some((name, rest)) = path.split_first() else {
+                    return Ok(Some(TagValue::Object));
+                };
+                match fields.iter().find(|(field, _)| field == name) {
+                    Some((_, field)) => field.value_at(rest, variables),
+                    None => Ok(None),
+                }
             }
         }
     }
 }
 
 /// The value at `path` of a root field's arguments: the operation's argument, or the
-/// default the subgraph applies when the operation leaves it out.
+/// default the subgraph applies when the operation leaves it out. `Ok(None)` when it's null
+/// or missing, and there's no default.
 fn argument_value_at<'v>(
     arguments: &'v [(Box<str>, Argument)],
     defaults: &'v [(Box<str>, Argument)],
     variables: Option<&'v VariablesMap>,
     path: &[Box<str>],
-) -> Option<TagValue<'v>> {
-    let (name, rest) = path.split_first()?;
+) -> Result<Option<TagValue<'v>>, UnmatchedTags> {
+    let Some((name, rest)) = path.split_first() else {
+        return Err(UnmatchedTags);
+    };
     let named = |list: &'v [(Box<str>, Argument)]| {
         list.iter()
             .find(|(argument, _)| argument == name)
             .map(|(_, value)| value)
     };
+    // an explicit null is a value: the default only fills in an argument left out
     match named(arguments).filter(|value| value.is_set(variables)) {
         Some(value) => value.value_at(rest, variables),
-        None => named(defaults)?.value_at(rest, None),
+        None => match named(defaults) {
+            Some(value) => value.value_at(rest, None),
+            None => Ok(None),
+        },
     }
+}
+
+/// `json_at` for an argument: null or missing along the path is `Ok(None)`.
+fn json_argument_at<'v>(
+    mut value: &'v Json,
+    path: &[Box<str>],
+) -> Result<Option<TagValue<'v>>, UnmatchedTags> {
+    for segment in path {
+        if value.is_null() {
+            return Ok(None);
+        }
+        if !JsonValueTrait::is_object(value) {
+            return Err(UnmatchedTags);
+        }
+        match value.get(&**segment) {
+            Some(inner) => value = inner,
+            None => return Ok(None),
+        }
+    }
+    Ok((!value.is_null()).then_some(TagValue::Json(value)))
+}
+
+/// A `$key` value of a representation. Unlike an argument, a missing or null one fails: a
+/// `@key` field is never null, so one that is means the representation isn't what the
+/// format expects.
+fn key_value_at<'v>(
+    representation: &'v Json,
+    path: &[Box<str>],
+) -> Result<Option<TagValue<'v>>, UnmatchedTags> {
+    json_at(representation, path)
+        .map(|value| Some(TagValue::Json(value)))
+        .ok_or(UnmatchedTags)
 }
 
 fn json_at<'v>(mut value: &'v Json, path: &[Box<str>]) -> Option<&'v Json> {
@@ -448,6 +497,8 @@ fn json_at<'v>(mut value: &'v Json, path: &[Box<str>]) -> Option<&'v Json> {
 enum TagValue<'v> {
     Scalar(&'v Scalar),
     Json(&'v Json),
+    /// An object literal, taken whole.
+    Object,
 }
 
 impl TagValue<'_> {
@@ -455,6 +506,7 @@ impl TagValue<'_> {
     /// object can't be written.
     fn write(&self, tag: &mut String) -> Result<(), UnmatchedTags> {
         match self {
+            TagValue::Object => return Err(UnmatchedTags),
             TagValue::Scalar(Scalar::String(string)) => tag.push_str(string),
             TagValue::Scalar(Scalar::Bool(boolean)) => {
                 let _ = write!(tag, "{boolean}");
@@ -872,8 +924,9 @@ pub struct TagFormat(cache::TagFormat);
 
 impl TagFormat {
     /// `product-{$key.id}`. Every value has to use `namespace`, `$key` or `$args`: rendering
-    /// reads only the path. Composition checks the paths exist, and one that doesn't leaves
-    /// the tag unbuilt, so the data isn't cached. `Err` says why it can't be used.
+    /// reads only the path. Composition checks the paths exist. A `$key` value missing from a
+    /// representation leaves the tag unbuilt, so the data isn't cached, while a null or
+    /// missing `$args` value is written as nothing. `Err` says why it can't be used.
     fn parse(format: &str, namespace: &str) -> Result<Self, String> {
         let parsed = cache::TagFormat::parse(format)?;
         if let Some((used, _)) = parsed.values().find(|(used, _)| *used != namespace) {
@@ -882,18 +935,20 @@ impl TagFormat {
         Ok(Self(parsed))
     }
 
-    /// The tag, with each value from `value_at`. `Err` when one is missing or can't be
-    /// written.
+    /// The tag, with each value from `value_at`. A value it gives as `None` is written as
+    /// nothing. `Err` when `value_at` fails or a value can't be written.
     fn render<'v>(
         &self,
-        value_at: impl Fn(&[Box<str>]) -> Option<TagValue<'v>>,
+        value_at: impl Fn(&[Box<str>]) -> Result<Option<TagValue<'v>>, UnmatchedTags>,
     ) -> Result<String, UnmatchedTags> {
         let mut tag = String::new();
         for part in self.0.parts() {
             match part {
                 TagFormatPart::Text(text) => tag.push_str(text),
                 TagFormatPart::Value { path, .. } => {
-                    value_at(path).ok_or(UnmatchedTags)?.write(&mut tag)?
+                    if let Some(value) = value_at(path)? {
+                        value.write(&mut tag)?;
+                    }
                 }
             }
         }
@@ -942,7 +997,16 @@ impl CacheTagFormats {
             for field in fields.into_iter().flatten() {
                 for (subgraph, format) in cache_tag_directives(&field.directives, graphs) {
                     warn_reserved(&subgraph, &field.name, &format);
-                    let parsed = TagFormat::parse(&format, "$args");
+                    // a missing argument is written as nothing, so one the field doesn't
+                    // have would never fail on its own
+                    let parsed = TagFormat::parse(&format, "$args").and_then(|parsed| {
+                        let unknown = parsed.0.values().find_map(|(_, path)| {
+                            let name = path.first()?;
+                            (!field.arguments.iter().any(|a| *a.name == **name))
+                                .then(|| format!("`{name}` isn't an argument of the field"))
+                        });
+                        unknown.map_or(Ok(parsed), Err)
+                    });
                     let defaults = field
                         .arguments
                         .iter()
@@ -992,7 +1056,7 @@ impl CacheTagFormats {
             out.push(Tag::CacheTag {
                 subgraph: Arc::clone(subgraph),
                 tag: format
-                    .render(|path| json_at(representation, path).map(TagValue::Json))?
+                    .render(|path| key_value_at(representation, path))?
                     .into(),
             });
         }
@@ -1118,7 +1182,25 @@ mod tests {
     }
 
     fn render_json(format: &TagFormat, value: &Json) -> Result<String, UnmatchedTags> {
-        format.render(|path| json_at(value, path).map(TagValue::Json))
+        format.render(|path| key_value_at(value, path))
+    }
+
+    #[test]
+    fn null_or_missing_arguments_are_written_as_nothing() {
+        let format = TagFormat::parse("p-{$args.input.id}", "$args").unwrap();
+        let render = |value: &str| {
+            let value = json(value);
+            format.render(|path| json_argument_at(&value, path))
+        };
+        assert_eq!(render(r#"{"input":{"id":"1"}}"#), Ok("p-1".to_string()));
+        assert_eq!(render(r#"{"input":{"id":null}}"#), Ok("p-".to_string()));
+        assert_eq!(render(r#"{"input":{}}"#), Ok("p-".to_string()));
+        assert_eq!(render(r#"{"input":null}"#), Ok("p-".to_string()));
+        assert_eq!(render("{}"), Ok("p-".to_string()));
+        // a list or an object still can't be written, or reached into
+        assert_eq!(render(r#"{"input":{"id":[1]}}"#), Err(UnmatchedTags));
+        assert_eq!(render(r#"{"input":{"id":{}}}"#), Err(UnmatchedTags));
+        assert_eq!(render(r#"{"input":[{"id":1}]}"#), Err(UnmatchedTags));
     }
 
     #[test]
@@ -1169,7 +1251,7 @@ mod tests {
             )
             .replace(
                 "users: [User] @join__field(graph: ACCOUNTS)",
-                "users(purpose: link__Purpose = SECURITY, filter: link__Import = {purpose: EXECUTION}): [User] @join__field(graph: ACCOUNTS) @join__directive(graphs: [ACCOUNTS], name: \"federation__cacheTag\", args: {format: \"users-{$args.purpose}-{$args.filter.purpose}\"})",
+                "users(purpose: link__Purpose = SECURITY, filter: link__Import = {purpose: EXECUTION}, limit: Int): [User] @join__field(graph: ACCOUNTS) @join__directive(graphs: [ACCOUNTS], name: \"federation__cacheTag\", args: {format: \"users-{$args.purpose}-{$args.filter.purpose}-{$args.limit}\"})",
             );
         Supergraph::from_sdl("test", &sdl, SupergraphOptions::with_response_cache()).unwrap()
     }
@@ -1213,20 +1295,35 @@ mod tests {
             tags("{ topProducts { upc } }", "products"),
             Ok(vec!["top-5".to_string()])
         );
-        // a format naming an argument the field doesn't have can't be built
+        // a format naming an argument the field doesn't have is broken, so it's never built
         assert_eq!(
             tags(r#"{ user(id: "1") { id } }"#, "accounts"),
             Err(UnmatchedTags)
         );
-        // enum and object defaults too
+        // enum and object defaults too, and `limit`, left out without one, is written as nothing
         assert_eq!(
             tags("{ users { id } }", "accounts"),
-            Ok(vec!["users-SECURITY-EXECUTION".to_string()])
+            Ok(vec!["users-SECURITY-EXECUTION-".to_string()])
+        );
+        // an explicit null is written as nothing, the default only fills in what's left out
+        assert_eq!(
+            tags("{ topProducts(first: null) { upc } }", "products"),
+            Ok(vec!["top-".to_string()])
+        );
+        // a field missing from an object, or a null object, is written as nothing
+        assert_eq!(
+            tags("{ users(filter: {}, limit: 3) { id } }", "accounts"),
+            Ok(vec!["users-SECURITY--3".to_string()])
+        );
+        assert_eq!(
+            tags("{ users(filter: null) { id } }", "accounts"),
+            Ok(vec!["users-SECURITY--".to_string()])
         );
         assert_eq!(tags("{ me { id } }", "accounts"), Ok(vec![]));
 
         let variables: VariablesMap = [
             ("first", "3"),
+            ("null", "null"),
             ("purpose", r#""EXECUTION""#),
             ("filter", r#"{"purpose":"SECURITY"}"#),
         ]
@@ -1255,13 +1352,29 @@ mod tests {
             ),
             Ok(vec!["top-5".to_string()])
         );
+        // a variable set to null is written as nothing
+        assert_eq!(
+            tags(
+                "query($null: Int) { topProducts(first: $null) { upc } }",
+                "products"
+            ),
+            Ok(vec!["top-".to_string()])
+        );
+        // a variable the request left out, inside an object, leaves its field out
+        assert_eq!(
+            tags(
+                "query($none: link__Purpose) { users(filter: {purpose: $none}) { id } }",
+                "accounts"
+            ),
+            Ok(vec!["users-SECURITY--".to_string()])
+        );
         // a variable inside an object, next to the other argument's default
         assert_eq!(
             tags(
                 "query($purpose: link__Purpose) { users(filter: {purpose: $purpose}) { id } }",
                 "accounts"
             ),
-            Ok(vec!["users-SECURITY-EXECUTION".to_string()])
+            Ok(vec!["users-SECURITY-EXECUTION-".to_string()])
         );
         // a whole object from a variable
         assert_eq!(
@@ -1269,7 +1382,7 @@ mod tests {
                 "query($filter: link__Import) { users(filter: $filter) { id } }",
                 "accounts"
             ),
-            Ok(vec!["users-SECURITY-SECURITY".to_string()])
+            Ok(vec!["users-SECURITY-SECURITY-".to_string()])
         );
         assert_eq!(
             tags("{ topProducts(first: 2.5) { upc } }", "products"),

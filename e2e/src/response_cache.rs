@@ -844,10 +844,10 @@ response_cache:
             .starts_with("public, max-age="));
     }
 
-    /// Cache tags reach the CDN even when the client sent `no-store`, but a tag that can't be
-    /// built keeps the response from the CDN and from the router.
+    /// Cache tags reach the CDN even when the client sent `no-store`, and a null argument
+    /// still gives a tag.
     #[ntex::test]
-    async fn cache_tags_reach_the_cdn_unless_one_cant_be_built() {
+    async fn cache_tags_reach_the_cdn() {
         let subgraphs = subgraphs_with("public, max-age=60").await;
         let config = config("  cdn:\n    cache_tags:\n      enabled: true", "").replace(
             "path: supergraph.graphql",
@@ -877,21 +877,17 @@ response_cache:
         assert_eq!(requests(&subgraphs, "products"), 2);
         assert_eq!(tags(&hit), expected);
 
-        // `first` is null, so `top-products-{$args.first}` can't be built
+        // a null `first` is written as nothing, and the response is cached all the same
         let query = r#"query ($first: Int) { topProducts(first: $first) { upc } }"#;
         let variables = || Some(sonic_rs::json!({ "first": null }));
+        let expected = Some("subgraph-products,type-products-Query,top-products-".to_string());
         let res = router.send_graphql_request(query, variables(), None).await;
         assert_eq!(requests(&subgraphs, "products"), 3);
-        // a purge by the missing tag couldn't reach a CDN copy, so there's none
-        assert!(tags(&res).is_none());
-        assert_eq!(
-            res.header("cache-control").unwrap().to_str().unwrap(),
-            "private, max-age=60"
-        );
-        // and the router doesn't store it either
+        assert_eq!(tags(&res), expected);
         settle(&router).await;
-        router.send_graphql_request(query, variables(), None).await;
-        assert_eq!(requests(&subgraphs, "products"), 4);
+        let hit = router.send_graphql_request(query, variables(), None).await;
+        assert_eq!(requests(&subgraphs, "products"), 3);
+        assert_eq!(tags(&hit), expected);
     }
 
     #[ntex::test]

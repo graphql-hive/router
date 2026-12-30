@@ -56,6 +56,8 @@ Hints on `@inaccessible` types and fields count too, since `@requires` and `@key
 
 An endpoint on its own address removes entries by subgraph, type, `@cacheTag` tag, entity key, or scope id. It's off by default and needs a `shared_key` of at least 32 characters. An entity key must hold one of the type's full `@key`s.
 
+A `@cacheTag` value from a null or missing argument is written as nothing, so `p-{$args.id}` gives `p-`.
+
 **Metrics**
 
 Under `hive.router.response_cache`:
