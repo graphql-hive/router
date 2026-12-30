@@ -1114,26 +1114,21 @@ fn warn_reserved(subgraph: &str, coordinate: &str, format: &str) {
     }
 }
 
-/// `(subgraph, format)` of every `@cacheTag` in `directives`. Composition writes
-/// `federation__cacheTag`; `cacheTag` is the name in a supergraph that imports the directive by
-/// its bare name.
+/// `(subgraph, format)` of every `@cacheTag` in `directives`, which composition writes as
+/// `federation__cacheTag`.
 fn cache_tag_directives(
     directives: &[schema::Directive],
     graphs: &JoinGraphs,
 ) -> Vec<(String, String)> {
-    join_directives(
-        directives,
-        graphs,
-        &[cache::CACHE_TAG_JOIN_DIRECTIVE, "cacheTag"],
-    )
-    .into_iter()
-    .filter_map(
-        |(subgraph, args)| match args.iter().find(|(name, _)| name == "format") {
-            Some((_, schema::Value::String(format))) => Some((subgraph, format.clone())),
-            _ => None,
-        },
-    )
-    .collect()
+    join_directives(directives, graphs, &[cache::CACHE_TAG_JOIN_DIRECTIVE])
+        .into_iter()
+        .filter_map(
+            |(subgraph, args)| match args.iter().find(|(name, _)| name == "format") {
+                Some((_, schema::Value::String(format))) => Some((subgraph, format.clone())),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]
