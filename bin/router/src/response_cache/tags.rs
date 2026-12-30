@@ -9,7 +9,7 @@ use graphql_tools::{
     static_graphql::schema::{self, Document as SchemaDocument, TypeDefinition},
 };
 use hive_federation_composition::cache::{self, TagFormatPart};
-use smallvec::SmallVec;
+use smallvec::{smallvec, SmallVec};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value as Json};
 use tracing::warn;
 
@@ -695,8 +695,7 @@ impl RootTagPlan {
                         Some(type_keys) if self.aliased => {
                             for key_fields in type_keys {
                                 let key = self.key_view(
-                                    fields,
-                                    &[selections],
+                                    &[(fields.as_slice(), smallvec![selections])],
                                     concrete,
                                     key_fields,
                                     metadata,
@@ -856,15 +855,15 @@ impl RootTagPlan {
         }
     }
 
-    /// The fields of a `@key` in `data`, under their schema names whatever the operation
+    /// The fields of a `@key` in one object, under their schema names whatever the operation
     /// called them. Sorted by name, like [`Value::object_get`] needs, as key shapes are.
     ///
-    /// A field selected under several response keys is read from the first one the data has
-    /// all of the key under, with that one's own sub-selections.
+    /// `objects` is that object as each alias leading to it has it, with the alias's own
+    /// sub-selections. A leaf is read from the first one that has it, a nested field is
+    /// combined from all of them.
     fn key_view<'v>(
         &self,
-        data: &'v [(&str, Value)],
-        selections: &[Span],
+        objects: &[AliasedValue<'v, &'v [(&'v str, Value<'v>)]>],
         type_name: &str,
         key_fields: &'v [KeyField],
         metadata: &SchemaMetadata,
@@ -872,32 +871,50 @@ impl RootTagPlan {
         let mut view = Vec::with_capacity(key_fields.len());
         for key_field in key_fields {
             let name = key_field.name.as_str();
-            let mut found = FoundFields::new();
-            for span in selections {
-                self.fields_named(*span, Some(type_name), name, metadata, &mut found);
+            let mut values: SmallVec<[AliasedValue<'v, &'v Value<'v>>; 2]> = SmallVec::new();
+            for (data, selections) in objects {
+                let data = *data;
+                let mut found = FoundFields::new();
+                for span in selections {
+                    self.fields_named(*span, Some(type_name), name, metadata, &mut found);
+                }
+                for (index, (key, _)) in found.iter().enumerate() {
+                    let response_key = self.name(*key);
+                    if found[..index]
+                        .iter()
+                        .any(|(key, _)| self.name(*key) == response_key)
+                    {
+                        continue;
+                    }
+                    let Some(value) = Value::object_get(data, response_key) else {
+                        continue;
+                    };
+                    let children = found
+                        .iter()
+                        .filter(|(key, _)| self.name(*key) == response_key)
+                        .map(|(_, children)| *children)
+                        .collect();
+                    values.push((value, children));
+                }
             }
+            let projects = |value: &Value| {
+                write_projected(value, key_field.fields.as_deref(), &mut Vec::new()).is_some()
+            };
             let field_type = metadata
                 .type_fields
                 .get(type_name)
                 .and_then(|fields| fields.get(name));
-            let value = found.iter().find_map(|(key, _)| {
-                let response_key = self.name(*key);
-                let value = Value::object_get(data, response_key)?;
-                let value = match (field_type, key_field.fields.as_deref()) {
-                    (Some(field_type), Some(nested)) => {
-                        let children: SmallVec<[Span; 2]> = found
-                            .iter()
-                            .filter(|(key, _)| self.name(*key) == response_key)
-                            .map(|(_, children)| *children)
-                            .collect();
-                        let type_name = &field_type.output_type_name;
-                        self.nested_view(value, &children, type_name, nested, metadata)
-                    }
-                    _ => value.clone(),
-                };
-                write_projected(&value, key_field.fields.as_deref(), &mut Vec::new())?;
-                Some(value)
-            });
+            let value = match (field_type, key_field.fields.as_deref()) {
+                (Some(field_type), Some(nested)) => {
+                    let type_name = &field_type.output_type_name;
+                    self.nested_view(&values, type_name, nested, metadata)
+                        .filter(projects)
+                }
+                _ => values
+                    .iter()
+                    .find(|(value, _)| projects(value))
+                    .map(|(value, _)| (*value).clone()),
+            };
             if let Some(value) = value {
                 view.push((name, value));
             }
@@ -905,28 +922,54 @@ impl RootTagPlan {
         Value::Object(view)
     }
 
+    /// The value of a nested `@key` field, combined from what each alias has of it. Lists are
+    /// combined item by item, as the aliases name the same list.
     fn nested_view<'v>(
         &self,
-        value: &'v Value,
-        selections: &[Span],
+        values: &[AliasedValue<'v, &'v Value<'v>>],
         type_name: &str,
         key_fields: &'v [KeyField],
         metadata: &SchemaMetadata,
-    ) -> Value<'v> {
-        match value {
+    ) -> Option<Value<'v>> {
+        // an alias can be null on its own, when resolving it failed
+        let (first, _) = values
+            .iter()
+            .find(|(value, _)| !matches!(value, Value::Null))
+            .or_else(|| values.first())?;
+        Some(match first {
             Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|item| self.nested_view(item, selections, type_name, key_fields, metadata))
+                (0..items.len())
+                    .map(|index| {
+                        let items: SmallVec<[_; 2]> = values
+                            .iter()
+                            .filter_map(|(value, selections)| match value {
+                                Value::Array(items) => {
+                                    Some((items.get(index)?, selections.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        self.nested_view(&items, type_name, key_fields, metadata)
+                            .unwrap_or(Value::Null)
+                    })
                     .collect(),
             ),
-            Value::Object(data) => {
-                let concrete = self.concrete_type(data, selections, type_name, metadata);
+            Value::Object(_) => {
+                let objects: SmallVec<[_; 2]> = values
+                    .iter()
+                    .filter_map(|(value, selections)| match value {
+                        Value::Object(data) => Some((data.as_slice(), selections.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let concrete = objects.iter().find_map(|(data, selections)| {
+                    self.concrete_type(data, selections, type_name, metadata)
+                });
                 let type_name = concrete.unwrap_or(type_name);
-                self.key_view(data, selections, type_name, key_fields, metadata)
+                self.key_view(&objects, type_name, key_fields, metadata)
             }
-            _ => value.clone(),
-        }
+            value => (*value).clone(),
+        })
     }
 
     /// Adds the `@cacheTag` tags of every root field the operation selects to `out`, once per
@@ -959,6 +1002,9 @@ impl RootTagPlan {
         Ok(())
     }
 }
+
+/// A value under one response key, and the sub-selections made there.
+type AliasedValue<'v, T> = (T, SmallVec<[Span; 2]>);
 
 /// `(response key, children)` of the selections of one field.
 type FoundFields = SmallVec<[(Span, Span); 2]>;
@@ -1749,6 +1795,68 @@ mod tests {
             ),
         ] {
             assert_eq!(tags(operation, data), vec![], "{operation}");
+        }
+    }
+
+    #[test]
+    fn root_tags_combine_a_nested_key_split_across_aliases() {
+        let supergraph = supergraph();
+        let metadata = &supergraph.metadata;
+        let leaf = |name: &str| KeyField {
+            name: name.into(),
+            fields: None,
+        };
+        let nested = |name: &str, fields| KeyField {
+            name: name.into(),
+            fields: Some(fields),
+        };
+        // an object under a list, and a list under an object
+        for (type_name, key, unaliased, unaliased_data, aliased) in [
+            (
+                "Review",
+                vec![nested("product", vec![leaf("name"), leaf("upc")])],
+                "{ topProducts { reviews { product { name upc } } } }",
+                r#"{"topProducts":[{"reviews":[{"product":{"name":"n","upc":"1"}}]}]}"#,
+                [
+                    (
+                        "{ topProducts { reviews { a: product { name } b: product { upc } } } }",
+                        r#"{"topProducts":[{"reviews":[{"a":{"name":"n"},"b":{"upc":"1"}}]}]}"#,
+                    ),
+                    (
+                        "{ topProducts { reviews { a: product { n: name } ... on Review { b: product { u: upc } } } } }",
+                        r#"{"topProducts":[{"reviews":[{"a":{"n":"n"},"b":{"u":"1"}}]}]}"#,
+                    ),
+                ],
+            ),
+            (
+                "Product",
+                vec![nested("reviews", vec![leaf("body"), leaf("id")])],
+                "{ topProducts { reviews { body id } } }",
+                r#"{"topProducts":[{"reviews":[{"body":"x","id":"r"},{"body":"y","id":"s"}]}]}"#,
+                [
+                    (
+                        "{ topProducts { a: reviews { body } b: reviews { id } } }",
+                        r#"{"topProducts":[{"a":[{"body":"x"},{"body":"y"}],"b":[{"id":"r"},{"id":"s"}]}]}"#,
+                    ),
+                    (
+                        "{ topProducts { a: reviews { t: body } b: reviews { key: id } } }",
+                        r#"{"topProducts":[{"a":[{"t":"x"},{"t":"y"}],"b":[{"key":"r"},{"key":"s"}]}]}"#,
+                    ),
+                ],
+            ),
+        ] {
+            let shapes = KeyShapesByType::from_iter([(type_name.to_string(), vec![key])]);
+            let tags = |operation: &str, data: &str| {
+                let plan =
+                    RootTagPlan::compile(operation, metadata, Some(&shapes), "products").unwrap();
+                let data: Value = sonic_rs::from_str(data).unwrap();
+                plan.entity_tags(&data, metadata, Some(&shapes))
+            };
+            let expected = tags(unaliased, unaliased_data);
+            assert_eq!(expected.len(), 1, "{unaliased}");
+            for (operation, data) in aliased {
+                assert_eq!(tags(operation, data), expected, "{operation}");
+            }
         }
     }
 
