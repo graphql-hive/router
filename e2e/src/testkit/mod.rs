@@ -462,9 +462,12 @@ async fn handle_on_request(
         let rebuilt_body = axum::body::Body::from(body_bytes);
         let rebuilt = axum::extract::Request::from_parts(parts, rebuilt_body);
         let mut subgraph_resp = next.run(rebuilt).await;
-        for (name, value) in new_resp.headers {
-            if let Some(name) = name {
-                subgraph_resp.headers_mut().insert(name, value);
+        for name in new_resp.headers.keys() {
+            subgraph_resp.headers_mut().remove(name);
+            for value in new_resp.headers.get_all(name) {
+                subgraph_resp
+                    .headers_mut()
+                    .append(name.clone(), value.clone());
             }
         }
         return subgraph_resp;

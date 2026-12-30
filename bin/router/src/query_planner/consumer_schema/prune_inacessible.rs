@@ -22,6 +22,26 @@ impl PruneInaccessible {
         result
     }
 
+    /// Whether an object, interface or union, or a field of one, is `@inaccessible`.
+    pub(crate) fn prunes_output_types(schema: &Document<'static, String>) -> bool {
+        schema.definitions.iter().any(|definition| {
+            let (directives, fields) = match definition {
+                Definition::TypeDefinition(TypeDefinition::Object(t)) => {
+                    (&t.directives, t.fields.as_slice())
+                }
+                Definition::TypeDefinition(TypeDefinition::Interface(t)) => {
+                    (&t.directives, t.fields.as_slice())
+                }
+                Definition::TypeDefinition(TypeDefinition::Union(t)) => (&t.directives, &[][..]),
+                _ => return false,
+            };
+            Self::has_inaccessible_directive(directives)
+                || fields
+                    .iter()
+                    .any(|field| Self::has_inaccessible_directive(&field.directives))
+        })
+    }
+
     pub(crate) fn has_inaccessible_directive<'a, T: Text<'a> + Clone>(
         directives: &Vec<Directive<'a, T>>,
     ) -> bool {

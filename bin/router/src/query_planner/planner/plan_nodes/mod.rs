@@ -22,7 +22,7 @@ use crate::query_planner::{
 use serde::{Deserialize, Serialize};
 
 mod state;
-pub use state::{Executable, FetchIdList, PlanState, Planning};
+pub use state::{Executable, FetchIdList, OperationDigest, PlanState, Planning};
 pub mod dependencies;
 use crate::query_planner::planner::error::QueryPlanError;
 use crate::query_planner::planner::query_plan::QUERY_PLAN_KIND;
@@ -257,6 +257,9 @@ pub struct FetchNode<S: PlanState = Executable> {
     /// the same thing in one wave share it.
     #[serde(skip)]
     pub entity_reuse: Option<std::sync::Arc<EntityReuse>>,
+    /// The response cache's plans for this fetch, made on first use.
+    #[serde(skip)]
+    pub response_cache: S::CachePlans,
 }
 
 /// What a fetch with `@fromContext` arguments needs at execution time.
@@ -344,6 +347,9 @@ pub struct BatchFetchNode<S: PlanState = Executable> {
     /// on any of them depends on the batch.
     #[serde(skip)]
     pub completes: S::FetchIds,
+    /// The response cache's plans for this fetch, made on first use.
+    #[serde(skip)]
+    pub response_cache: S::CachePlans,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -552,6 +558,18 @@ pub struct EntityBatchAlias {
     /// Where entities this alias asks for might already be in the response.
     #[serde(skip)]
     pub entity_reuse: Option<std::sync::Arc<EntityReuse>>,
+    /// The fetch this alias was merged from, as it would go out on its own. The response
+    /// cache keys the alias's entities by it, so a batch and a Flatten with the same
+    /// selection share entries.
+    #[serde(skip)]
+    pub unbatched: Option<std::sync::Arc<UnbatchedFetch>>,
+}
+
+/// The operation digest and client variables of a fetch before it was batched.
+#[derive(Debug)]
+pub struct UnbatchedFetch {
+    pub operation_digest: OperationDigest,
+    pub variable_usages: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -804,6 +822,17 @@ fn finish_draft(
     Ok(())
 }
 
+/// The digest of the text a draft is written out to, as `finish_draft` writes it.
+pub(crate) fn draft_operation_digest(
+    operation: OperationDefinition,
+    supergraph: &SupergraphState,
+    subgraph: &str,
+) -> Result<OperationDigest, QueryPlanError> {
+    let operation =
+        PlanningFetchOperation::from_anonymous_operation(minify(operation, supergraph, subgraph)?);
+    Ok(OperationDigest::of(&operation.operation.document_str))
+}
+
 /// `minify_operation`, failing as a planning error.
 fn minify(
     operation: OperationDefinition,
@@ -917,6 +946,7 @@ impl FetchNode<Planning> {
             depends_on,
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            response_cache: (),
         })
     }
 }
@@ -1273,8 +1303,10 @@ mod stored_size_tests {
             // keep no dependency ids, the plan's schedule has them by position. `defer` is an
             // `Option<DeferId>`
             // +16 B for the operation's cached APQ hash
-            ("FetchNode", size_of::<FetchNode>(), 296),
-            ("BatchFetchNode", size_of::<BatchFetchNode>(), 192),
+            // +16 B for the response cache's slot, empty until the fetch goes through the
+            // cache, in both fetch nodes
+            ("FetchNode", size_of::<FetchNode>(), 312),
+            ("BatchFetchNode", size_of::<BatchFetchNode>(), 208),
             (
                 "SubgraphFetchOperation",
                 size_of::<crate::query_planner::ast::operation::SubgraphFetchOperation>(),

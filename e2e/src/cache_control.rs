@@ -431,6 +431,7 @@ mod cache_control_e2e_tests {
                             - insert:
                                 name: cache-control
                                 value: "public, max-age=180"
+                                algorithm: append
                 "#,
             )
             .build()
@@ -509,12 +510,12 @@ mod cache_control_e2e_tests {
         );
     }
 
-    // scenario 8: public only when all subgraphs agree
+    // scenario 8: a subgraph without Cache-Control makes the response no-store
     // subgraph A (products): Cache-Control: public, max-age=200
     // subgraph B (inventory): no Cache-Control header (omitted)
-    // expected: not public (one subgraph did not assert public)
+    // expected: no-store (inventory never allowed caching its data)
     #[ntex::test]
-    async fn public_only_when_all_agree() {
+    async fn no_store_when_a_subgraph_sends_no_cache_control() {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(|req| {
                 if req.path.contains("products") {
@@ -560,15 +561,63 @@ mod cache_control_e2e_tests {
 
         assert_eq!(res.status(), 200);
 
-        let cc = cache_control(&res).unwrap_or_default();
-        assert!(!cc.contains("public"), "didnt expect public cache-control");
-        assert!(
-            cc.contains("max-age=200"),
-            "expected max-age=200 from products but got: {cc}"
-        )
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some("no-store, no-cache, must-revalidate")
+        );
     }
 
-    // scenario 9: subgraph-level insert rule overrides what the subgraph sends
+    // scenario 8b: a `default` on the propagate rule fills in for the silent subgraph
+    // subgraph A (products): Cache-Control: public, max-age=200
+    // subgraph B (inventory): no Cache-Control header, gets the default
+    // expected: public, max-age=60 (the default's lifetime is the lowest)
+    #[ntex::test]
+    async fn propagate_default_fills_in_for_a_silent_subgraph() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("products").then(|| {
+                    ResponseLike::new(
+                        StatusCode::OK,
+                        None,
+                        some_header_map! {
+                            http::header::CACHE_CONTROL => "public, max-age=200"
+                        },
+                    )
+                })
+            })
+            .build()
+            .start()
+            .await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                headers:
+                    all:
+                        response:
+                            - propagate:
+                                named: cache-control
+                                algorithm: append
+                                default: "public, max-age=60"
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(r#"{ topProducts(first: 1) { upc inStock } }"#, None, None)
+            .await;
+
+        assert_eq!(res.status(), 200);
+        assert_eq!(cache_control(&res).as_deref(), Some("public, max-age=60"));
+    }
+
+    // scenario 9: subgraph-level insert rule replaces what the subgraph sends
     // by not propagating the subgraph header and inserting a fixed value instead
     #[ntex::test]
     async fn subgraph_pinned_cache_control_from_config() {
@@ -605,6 +654,7 @@ mod cache_control_e2e_tests {
                                 - insert:
                                     name: cache-control
                                     value: "public, max-age=120"
+                                    algorithm: append
                 "#,
             )
             .build()
@@ -658,6 +708,7 @@ mod cache_control_e2e_tests {
                             - insert:
                                 name: cache-control
                                 value: "public, max-age=300"
+                                algorithm: append
                 "#,
             )
             .build()
@@ -681,8 +732,8 @@ mod cache_control_e2e_tests {
     //
     // - accounts sends no cache-control -> global default "public, max-age=180"
     //   is used
-    // - products sends "public, max-age=300" but the subgraph insert rule pins
-    //   it to "no-cache"
+    // - products sends "public, max-age=300" and the subgraph insert rule adds
+    //   "no-cache"
     // - "no-cache" poisons the merge, so the result is "no-store, no-cache"
     //   regardless of the default
     #[ntex::test]
@@ -694,7 +745,7 @@ mod cache_control_e2e_tests {
                         StatusCode::OK,
                         None,
                         some_header_map! {
-                            // products sends its own value; the insert rule replaces it
+                            // products sends its own value; the insert rule's is merged with it
                             http::header::CACHE_CONTROL => "public, max-age=300"
                         },
                     ))
@@ -727,6 +778,7 @@ mod cache_control_e2e_tests {
                                 - insert:
                                     name: cache-control
                                     value: "no-cache"
+                                    algorithm: append
                 "#,
             )
             .build()
@@ -747,7 +799,7 @@ mod cache_control_e2e_tests {
 
         let cc = cache_control(&res).expect("expected cache-control header");
 
-        // products insert rule pins to no-cache, which poisons the merge
+        // products insert rule adds no-cache, which poisons the merge
         // no-cache short-circuits the entire result regardless of the accounts default
         assert!(
             cc.contains("no-store") && cc.contains("no-cache"),
@@ -756,45 +808,6 @@ mod cache_control_e2e_tests {
         assert!(
             !cc.contains("max-age"),
             "expected max-age to be absent after poison but got: {cc}"
-        );
-    }
-
-    // scenario 12: propagate default is used when the subgraph sends no cache-control
-    #[ntex::test]
-    async fn propagate_default_when_subgraph_sends_nothing() {
-        // accounts sends no cache-control header at all
-        let subgraphs = TestSubgraphs::builder().build().start().await;
-
-        let router = TestRouter::builder()
-            .with_subgraphs(&subgraphs)
-            .inline_config(
-                r#"
-                supergraph:
-                    source: file
-                    path: supergraph.graphql
-                headers:
-                    all:
-                        response:
-                            - propagate:
-                                named: cache-control
-                                algorithm: append
-                                default: "public, max-age=180"
-                "#,
-            )
-            .build()
-            .start()
-            .await;
-
-        let res = router
-            .send_graphql_request(r#"{ me { name } }"#, None, None)
-            .await;
-
-        assert_eq!(res.status(), 200);
-
-        let cc = cache_control(&res).expect("expected cache-control header from default");
-        assert!(
-            cc.contains("public") && cc.contains("max-age=180"),
-            "expected public, max-age=180 from propagate default but got: {cc}"
         );
     }
 

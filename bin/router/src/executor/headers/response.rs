@@ -16,7 +16,10 @@ use ntex::http::HeaderMap as NtexHeaderMap;
 use std::iter::once;
 use std::sync::{Arc, Mutex};
 
-use super::sanitizer::{is_denied_response_header, is_never_join_header};
+use super::{
+    cache_control::split_directives,
+    sanitizer::{is_denied_response_header, is_never_join_header},
+};
 use http::{header::InvalidHeaderValue, HeaderMap, HeaderName, HeaderValue};
 
 pub fn apply_subgraph_response_headers(
@@ -35,12 +38,14 @@ pub fn apply_subgraph_response_headers(
         client_request: client_request_details,
     };
 
+    accumulator.wrote_cache_control = false;
     for action in global_actions
         .iter()
         .chain(subgraph_actions.into_iter().flatten())
     {
         action.apply_response_headers(&ctx, accumulator)?;
     }
+    accumulator.silent_response |= !accumulator.wrote_cache_control;
 
     Ok(())
 }
@@ -82,6 +87,40 @@ impl ApplyResponseHeader for ResponseHeaderRule {
     }
 }
 
+/// Every line of `name` in one response, joined with `, ` the way HTTP reads a list header
+/// sent on several lines (RFC 9110 5.3), so the `Cache-Control` merge sees one policy per
+/// response. Empty lines are left out. `None` when there's no line.
+///
+/// A line with broken quoting is returned alone, so the merge reads it as `no-store`: joined,
+/// it could close on a later line and hide that line's directives inside a quoted string.
+fn joined_lines(headers: &http::HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+    let lines = || {
+        headers
+            .get_all(name)
+            .iter()
+            .filter(|value| !value.as_bytes().trim_ascii().is_empty())
+    };
+    let mut rest = lines();
+    let first = rest.next()?;
+    let Some(second) = rest.next() else {
+        return Some(first.clone());
+    };
+    // a line that isn't ASCII poisons the merge joined too
+    let broken = lines().find(|line| {
+        line.to_str()
+            .is_ok_and(|line| split_directives(line).is_none())
+    });
+    if let Some(broken) = broken {
+        return Some(broken.clone());
+    }
+    let mut joined = first.as_bytes().to_vec();
+    for value in std::iter::once(second).chain(rest) {
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(value.as_bytes());
+    }
+    HeaderValue::from_bytes(&joined).ok()
+}
+
 impl ApplyResponseHeader for ResponsePropagateNamed {
     fn apply_response_headers(
         &self,
@@ -95,24 +134,24 @@ impl ApplyResponseHeader for ResponsePropagateNamed {
                 continue;
             }
 
-            if is_never_join_header(header_name) {
+            let destination_name = self.rename.as_ref().unwrap_or(header_name);
+
+            if destination_name == http::header::CACHE_CONTROL {
+                // every line counts, a later one may say `private`
+                if let Some(header_value) = joined_lines(ctx.subgraph_headers, header_name) {
+                    matched = true;
+                    accumulator.write(destination_name, &header_value, self.strategy);
+                }
+            } else if is_never_join_header(header_name) {
                 // Never-join-headers (like `set-cookie`) can appear multiple
                 // times in a single subgraph response, so we need to propagate them all
                 for header_value in ctx.subgraph_headers.get_all(header_name) {
                     matched = true;
-                    accumulator.write(
-                        self.rename.as_ref().unwrap_or(header_name),
-                        header_value,
-                        self.strategy,
-                    );
+                    accumulator.write(destination_name, header_value, self.strategy);
                 }
             } else if let Some(header_value) = ctx.subgraph_headers.get(header_name) {
                 matched = true;
-                accumulator.write(
-                    self.rename.as_ref().unwrap_or(header_name),
-                    header_value,
-                    self.strategy,
-                );
+                accumulator.write(destination_name, header_value, self.strategy);
             }
         }
 
@@ -138,6 +177,7 @@ impl ApplyResponseHeader for ResponsePropagateRegex {
         ctx: &ResponseExpressionContext,
         accumulator: &mut ResponseHeaderAggregator,
     ) -> Result<(), HeaderRuleRuntimeError> {
+        let mut cache_control = false;
         for (header_name, header_value) in ctx.subgraph_headers {
             if is_denied_response_header(header_name) {
                 continue;
@@ -161,7 +201,16 @@ impl ApplyResponseHeader for ResponsePropagateRegex {
                 continue;
             }
 
+            if header_name == http::header::CACHE_CONTROL {
+                cache_control = true;
+                continue;
+            }
             accumulator.write(header_name, header_value, self.strategy);
+        }
+        if cache_control {
+            if let Some(value) = joined_lines(ctx.subgraph_headers, &http::header::CACHE_CONTROL) {
+                accumulator.write(&http::header::CACHE_CONTROL, &value, self.strategy);
+            }
         }
 
         Ok(())
@@ -317,6 +366,11 @@ type AggregatedHeader = (HeaderAggregationStrategy, Vec<HeaderValue>);
 #[derive(Default, Debug)]
 pub struct ResponseHeaderAggregator {
     pub entries: HashMap<HeaderName, AggregatedHeader>,
+    /// The response being applied gave a `Cache-Control`.
+    wrote_cache_control: bool,
+    /// Some subgraph response gave none. Counting values can't tell: one response can give
+    /// several.
+    pub(crate) silent_response: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -353,6 +407,10 @@ impl ResponseHeaderAggregator {
         value: &HeaderValue,
         strategy: HeaderAggregationStrategy,
     ) {
+        // an empty value says nothing
+        if name == http::header::CACHE_CONTROL && !value.as_bytes().trim_ascii().is_empty() {
+            self.wrote_cache_control = true;
+        }
         let strategy = if is_never_join_header(name) {
             HeaderAggregationStrategy::Append
         } else {

@@ -85,6 +85,7 @@ impl FetchNode<Planning> {
             depends_on: (),
             reuse_waits: (),
             entity_reuse: self.entity_reuse,
+            response_cache: Default::default(),
         }
     }
 }
@@ -107,6 +108,7 @@ impl PlanNode<Planning> {
                 defer: batch.defer,
                 depends_on: (),
                 completes: (),
+                response_cache: Default::default(),
             })),
             Self::Flatten(flatten) => PlanNode::Flatten(FlattenNode {
                 path: flatten.path,

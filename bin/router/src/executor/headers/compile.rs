@@ -112,6 +112,14 @@ impl HeaderRuleCompiler<Vec<ResponseHeaderRule>> for config::ResponseHeaderRule 
                 }
             }
             config::ResponseHeaderRule::Insert(rule) => {
+                // an inserted value has to go through the merge like a subgraph's own, or it
+                // replaces a `private` or `no-store`
+                if build_header_name(&rule.name)? == http::header::CACHE_CONTROL
+                    && !matches!(rule.algorithm, Some(config::AggregationAlgo::Append))
+                {
+                    return Err(HeaderRuleCompileError::CacheControlRequiresAppend);
+                }
+
                 let aggregation_strategy = rule.algorithm.into();
                 match &rule.source {
                     config::InsertSource::Value { value } => {
@@ -234,6 +242,11 @@ fn validate_cache_control(
         .header_names
         .iter()
         .any(|n| n.as_str() == "cache-control");
+    // only a named match can be renamed, a regex one keeps its name
+    let renames_to = spec
+        .rename_header
+        .as_ref()
+        .is_some_and(|n| n.as_str() == "cache-control");
     let regex_includes = spec
         .include_regex
         .as_ref()
@@ -242,7 +255,7 @@ fn validate_cache_control(
         .exclude_regex
         .as_ref()
         .is_some_and(|re| re.is_match("cache-control"));
-    let will_propagate = named_includes || (regex_includes && !regex_excludes);
+    let will_propagate = named_includes || renames_to || (regex_includes && !regex_excludes);
     if !matches!(algorithm, config::AggregationAlgo::Append) && will_propagate {
         return Err(HeaderRuleCompileError::CacheControlRequiresAppend);
     }
@@ -595,6 +608,75 @@ mod tests {
                 matches!(err, HeaderRuleCompileError::CacheControlRequiresAppend),
                 "expected CacheControlRequiresAppend for {algo:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_cache_control_rename_destination_requires_append() {
+        let compile = |algorithm| {
+            let rule = config::ResponseHeaderRule::Propagate(config::ResponsePropagateRule {
+                spec: config::MatchSpec {
+                    named: Some(config::OneOrMany::One("x-policy".to_string())),
+                    matching: None,
+                    exclude: None,
+                },
+                rename: Some("Cache-Control".to_string()),
+                default: None,
+                algorithm,
+            });
+            rule.compile(&mut Vec::new())
+        };
+        for algo in [
+            config::AggregationAlgo::First,
+            config::AggregationAlgo::Last,
+        ] {
+            assert!(
+                matches!(
+                    compile(algo),
+                    Err(HeaderRuleCompileError::CacheControlRequiresAppend)
+                ),
+                "expected CacheControlRequiresAppend for {algo:?}"
+            );
+        }
+        compile(config::AggregationAlgo::Append).unwrap();
+    }
+
+    #[test]
+    fn test_cache_control_insert_requires_append() {
+        let compile = |source: config::InsertSource, algorithm| {
+            let rule = config::ResponseHeaderRule::Insert(config::ResponseInsertRule {
+                name: "Cache-Control".to_string(),
+                source,
+                algorithm,
+            });
+            rule.compile(&mut Vec::new())
+        };
+        for source in [
+            config::InsertSource::Value {
+                value: "public, max-age=60".to_string(),
+            },
+            config::InsertSource::Expression {
+                expression: r#""public, max-age=60""#.to_string(),
+            },
+        ] {
+            for algorithm in [
+                None,
+                Some(config::AggregationAlgo::First),
+                Some(config::AggregationAlgo::Last),
+            ] {
+                let err = compile(source.clone(), algorithm).expect_err(&format!(
+                    "expected an error for {source:?} with {algorithm:?}"
+                ));
+                assert!(matches!(
+                    err,
+                    HeaderRuleCompileError::CacheControlRequiresAppend
+                ));
+                assert!(
+                    err.to_string().contains("defaults to 'last'"),
+                    "the message must say an insert without algorithm is refused: {err}"
+                );
+            }
+            compile(source, Some(config::AggregationAlgo::Append)).unwrap();
         }
     }
 

@@ -15,6 +15,7 @@ mod tests {
             ClientRequestDetails, JwtRequestDetails, OperationDetails,
         },
         headers::{
+            cache_control::finalize,
             compile::compile_headers_plan,
             request::modify_subgraph_request_headers,
             response::{apply_subgraph_response_headers, ResponseHeaderAggregator},
@@ -674,5 +675,229 @@ mod tests {
         insta::assert_snapshot!(out.to_string(), @r#"
           x-keep: hi
         "#);
+    }
+
+    // the merge counts which responses gave a policy, not how many lines came in
+    #[test]
+    fn a_silent_response_isnt_hidden_by_another_ones_lines() {
+        let regex = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    matching: "^cache-.*"
+                    algorithm: append
+        "#;
+        let twice = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        let public = "public, max-age=60";
+        for (yaml, first, second, expected) in [
+            (regex, &[public, public][..], &[][..], "no-store"),
+            (twice, &[public], &[], "no-store"),
+            // an empty header says nothing either
+            (regex, &[public, public], &[""], "no-store"),
+            (regex, &[public, public], &[public], "public, max-age=60"),
+            // one response's lines are one policy, as if sent on one line
+            (
+                regex,
+                &["public", "max-age=60"],
+                &[public],
+                "public, max-age=60",
+            ),
+            (
+                twice,
+                &["public", "max-age=60"],
+                &[public],
+                "public, max-age=60",
+            ),
+            (
+                twice,
+                &[public, "private"],
+                &[public],
+                "private, max-age=60",
+            ),
+            // joined, these two would read as one quoted value hiding `private`
+            (
+                regex,
+                &["public, max-age=60, vendor=\"x", "private, y\""],
+                &[public],
+                "no-store",
+            ),
+            (
+                twice,
+                &["public, max-age=60, vendor=\"x", "private, y\""],
+                &[public],
+                "no-store",
+            ),
+            // a broken line after a good one
+            (twice, &[public, "vendor=\""], &[public], "no-store"),
+        ] {
+            let config = parse_yaml_config(String::from(yaml)).unwrap();
+            let plan = compile_headers_plan(&config.headers).unwrap();
+            let mut accumulator = ResponseHeaderAggregator::default();
+            for lines in [first, second] {
+                let mut headers = HeaderMap::new();
+                for line in lines {
+                    headers.append(http::header::CACHE_CONTROL, header_value_owned(line));
+                }
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+            }
+            finalize(&mut accumulator, false, 2);
+            let value = accumulator.entries[&http::header::CACHE_CONTROL].1[0]
+                .to_str()
+                .unwrap();
+            assert!(value.starts_with(expected), "{first:?} {second:?}: {value}");
+        }
+    }
+
+    // the storage parser poisons on such a value, so the client merge can't skip it
+    #[test]
+    fn a_non_ascii_cache_control_poisons_the_client_merge() {
+        let yaml = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        let config = parse_yaml_config(String::from(yaml)).unwrap();
+        let plan = compile_headers_plan(&config.headers).unwrap();
+        let odd: &[u8] = b"private, vendor=\"\xff\"";
+        let public: &[u8] = b"public, max-age=60";
+        for responses in [&[odd, public][..], &[public, odd], &[odd]] {
+            let mut accumulator = ResponseHeaderAggregator::default();
+            for line in responses {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::CACHE_CONTROL,
+                    HeaderValue::from_bytes(line).unwrap(),
+                );
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+            }
+            finalize(&mut accumulator, false, responses.len());
+            let value = accumulator
+                .entries
+                .get(&http::header::CACHE_CONTROL)
+                .map(|(_, values)| values[0].clone());
+            assert_eq!(
+                value,
+                Some(header_value_owned("no-store, no-cache")),
+                "{responses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inserted_public_value_cant_override_a_subgraph() {
+        let insert_first = r#"
+          headers:
+            all:
+              response:
+                - insert:
+                    name: cache-control
+                    value: "public, max-age=60"
+                    algorithm: append
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let insert_last = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+                - insert:
+                    name: cache-control
+                    expression: '"public, max-age=60"'
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        for yaml in [insert_first, insert_last] {
+            let config = parse_yaml_config(String::from(yaml)).unwrap();
+            let plan = compile_headers_plan(&config.headers).unwrap();
+            for (subgraph, expected) in [
+                ("private, max-age=5", "private, max-age=5"),
+                ("no-store", "no-store, no-cache"),
+            ] {
+                let mut accumulator = ResponseHeaderAggregator::default();
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::CACHE_CONTROL, header_value_owned(subgraph));
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+                finalize(&mut accumulator, false, 1);
+                assert_eq!(
+                    accumulator.entries[&http::header::CACHE_CONTROL].1,
+                    [header_value_owned(expected)],
+                    "{subgraph}"
+                );
+            }
+        }
     }
 }
