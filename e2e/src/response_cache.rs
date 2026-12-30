@@ -2048,14 +2048,25 @@ response_cache:
     #[ntex::test]
     async fn hints_beat_the_propagation_default() {
         let default = "\n          default: \"public, max-age=60\"";
-        for (args, default, expected) in [
-            ("{maxAge: 0, scope: PUBLIC}", default, "no-store, no-cache"),
+        // without it, a hint without a `maxAge` is `maxAge: 0`
+        let unlimited =
+            "\n  subgraphs:\n    all:\n      cache_control:\n        missing_max_age: unlimited";
+        for (args, default, settings, expected) in [
+            (
+                "{maxAge: 0, scope: PUBLIC}",
+                default,
+                "",
+                "no-store, no-cache",
+            ),
             (
                 "{maxAge: 300, scope: PRIVATE}",
                 default,
+                "",
                 "private, max-age=300",
             ),
-            ("{maxAge: 0, scope: PUBLIC}", "", "no-store, no-cache"),
+            ("{maxAge: 0, scope: PUBLIC}", "", "", "no-store, no-cache"),
+            // no lifetime at all, so nothing but `private` to say
+            ("{scope: PRIVATE}", default, unlimited, "private, max-age=0"),
         ] {
             let mut server = mockito::Server::new_async().await;
             server
@@ -2097,7 +2108,7 @@ headers:
           named: cache-control
           algorithm: append{default}
 response_cache:
-  enabled: true
+  enabled: true{settings}
 "#,
                     path = file.path().display(),
                     host = server.host_with_port(),
