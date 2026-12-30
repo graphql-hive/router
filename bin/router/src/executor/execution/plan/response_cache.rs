@@ -691,7 +691,8 @@ impl<'exec> Executor<'exec> {
     ) -> Result<Vec<Tag>, UnmatchedTags> {
         let formats = &self.schema_metadata.cache_tag_formats;
         let mut tags = Vec::new();
-        // cache tags are always built, but only an entity `@cacheTag` reads the representation
+        // cache tags are always built, for the reason in `root_tags`, but only an entity
+        // `@cacheTag` reads the representation
         if !entity_index && !formats.has_entity_formats(subgraph) {
             return Ok(tags);
         }
@@ -738,7 +739,9 @@ impl<'exec> Executor<'exec> {
         } else {
             Vec::new()
         };
-        // cache tags are always built, whatever the indexes
+        // cache tags are always built, and a tag that can't be built blocks the write, even
+        // with the `cache_tag` index and the CDN header off: an entry stored without its tags
+        // would still be served once the index is turned on, but no purge by tag would reach it
         root_operation.cache_tags(
             &self.schema_metadata.cache_tag_formats,
             subgraph,
