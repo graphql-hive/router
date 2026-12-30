@@ -681,11 +681,18 @@ impl RootTagPlan {
                 let concrete = self.concrete_type(fields, &[selections], type_name, metadata);
                 if let Some(concrete) = concrete {
                     match keys.and_then(|keys| keys.get(concrete)) {
+                        // one view per `@key`: two of them can need different aliases
                         Some(type_keys) if self.aliased => {
-                            let sets: Vec<_> = type_keys.iter().map(Vec::as_slice).collect();
-                            let key =
-                                self.key_view(fields, &[selections], concrete, &sets, metadata);
-                            entity_tags_of(concrete, &key, keys, tags);
+                            for key_fields in type_keys {
+                                let key = self.key_view(
+                                    fields,
+                                    &[selections],
+                                    concrete,
+                                    key_fields,
+                                    metadata,
+                                );
+                                entity_tags_of(concrete, &key, keys, tags);
+                            }
                         }
                         _ => entity_tags_of(concrete, value, keys, tags),
                     }
@@ -825,54 +832,51 @@ impl RootTagPlan {
         }
     }
 
-    /// The fields of `keys` in `data`, under their schema names whatever the operation called
-    /// them. Sorted by name, like [`Value::object_get`] needs.
+    /// The fields of a `@key` in `data`, under their schema names whatever the operation
+    /// called them. Sorted by name, like [`Value::object_get`] needs, as key shapes are.
+    ///
+    /// A field selected under several response keys is read from the first one the data has
+    /// all of the key under, with that one's own sub-selections.
     fn key_view<'v>(
         &self,
         data: &'v [(&str, Value)],
         selections: &[Span],
         type_name: &str,
-        keys: &[&'v [KeyField]],
+        key_fields: &'v [KeyField],
         metadata: &SchemaMetadata,
     ) -> Value<'v> {
-        let mut names: Vec<&str> = keys
-            .iter()
-            .flat_map(|fields| fields.iter().map(|field| field.name.as_str()))
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        let mut view = Vec::with_capacity(names.len());
-        for name in names {
+        let mut view = Vec::with_capacity(key_fields.len());
+        for key_field in key_fields {
+            let name = key_field.name.as_str();
             let mut found = FoundFields::new();
             for span in selections {
                 self.fields_named(*span, Some(type_name), name, metadata, &mut found);
             }
-            let Some(value) = found
-                .first()
-                .and_then(|(key, _)| Value::object_get(data, self.name(*key)))
-            else {
-                continue;
-            };
-            let nested: Vec<&[KeyField]> = keys
-                .iter()
-                .flat_map(|fields| fields.iter())
-                .filter(|field| field.name == name)
-                .filter_map(|field| field.fields.as_deref())
-                .collect();
             let field_type = metadata
                 .type_fields
                 .get(type_name)
                 .and_then(|fields| fields.get(name));
-            let value = match field_type {
-                Some(field_type) if !nested.is_empty() => {
-                    let children: SmallVec<[Span; 2]> =
-                        found.iter().map(|(_, children)| *children).collect();
-                    let type_name = &field_type.output_type_name;
-                    self.nested_view(value, &children, type_name, &nested, metadata)
-                }
-                _ => value.clone(),
-            };
-            view.push((name, value));
+            let value = found.iter().find_map(|(key, _)| {
+                let response_key = self.name(*key);
+                let value = Value::object_get(data, response_key)?;
+                let value = match (field_type, key_field.fields.as_deref()) {
+                    (Some(field_type), Some(nested)) => {
+                        let children: SmallVec<[Span; 2]> = found
+                            .iter()
+                            .filter(|(key, _)| self.name(*key) == response_key)
+                            .map(|(_, children)| *children)
+                            .collect();
+                        let type_name = &field_type.output_type_name;
+                        self.nested_view(value, &children, type_name, nested, metadata)
+                    }
+                    _ => value.clone(),
+                };
+                write_projected(&value, key_field.fields.as_deref(), &mut Vec::new())?;
+                Some(value)
+            });
+            if let Some(value) = value {
+                view.push((name, value));
+            }
         }
         Value::Object(view)
     }
@@ -882,20 +886,20 @@ impl RootTagPlan {
         value: &'v Value,
         selections: &[Span],
         type_name: &str,
-        keys: &[&'v [KeyField]],
+        key_fields: &'v [KeyField],
         metadata: &SchemaMetadata,
     ) -> Value<'v> {
         match value {
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.nested_view(item, selections, type_name, keys, metadata))
+                    .map(|item| self.nested_view(item, selections, type_name, key_fields, metadata))
                     .collect(),
             ),
             Value::Object(data) => {
                 let concrete = self.concrete_type(data, selections, type_name, metadata);
                 let type_name = concrete.unwrap_or(type_name);
-                self.key_view(data, selections, type_name, keys, metadata)
+                self.key_view(data, selections, type_name, key_fields, metadata)
             }
             _ => value.clone(),
         }
@@ -1687,6 +1691,24 @@ mod tests {
                 "{ topProducts { ...F ... on Product { reviews { key: id } } } } \
                  fragment F on Product { code: upc reviews { body } }",
                 r#"{"topProducts":[{"code":"1","reviews":[{"body":"b","key":"r"}]}]}"#,
+            ),
+        ] {
+            assert_eq!(tags(operation, data), expected, "{operation}");
+        }
+        // selected under several response keys: the one in the data that has the whole key
+        for (operation, data) in [
+            (
+                "query($skip: Boolean!) { topProducts { first: upc @skip(if: $skip) second: upc reviews { id } } }",
+                r#"{"topProducts":[{"reviews":[{"id":"r"}],"second":"1"}]}"#,
+            ),
+            (
+                "{ topProducts { upc a: reviews { body } b: reviews { id } } }",
+                r#"{"topProducts":[{"a":[{"body":"x"}],"b":[{"id":"r"}],"upc":"1"}]}"#,
+            ),
+            (
+                "{ topProducts { upc a: reviews { body } ... on Product { ...F } } } \
+                 fragment F on Product { b: reviews { key: body } b: reviews { id } }",
+                r#"{"topProducts":[{"a":[{"body":"x"}],"b":[{"id":"r","key":"x"}],"upc":"1"}]}"#,
             ),
         ] {
             assert_eq!(tags(operation, data), expected, "{operation}");
