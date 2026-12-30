@@ -2893,7 +2893,7 @@ dependencies = [
 [[package]]
 name = "hive-federation-composition"
 version = "0.1.11"
-source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=bb4d1c1a44cf673703df020fe52725a334b08173#bb4d1c1a44cf673703df020fe52725a334b08173"
+source = "git+https://github.com/graphql-hive/federation-composition-rs?rev=a4f676a4d99252da05110c29bbb0621699f8b689#a4f676a4d99252da05110c29bbb0621699f8b689"
 dependencies = [
  "ahash",
  "arcstr",
