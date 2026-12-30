@@ -890,6 +890,44 @@ response_cache:
         assert_eq!(tags(&hit), expected);
     }
 
+    /// A tag that can't be built keeps the response from the CDN and from the router. The
+    /// format is a selection set, which other compositions accept and this router can't read.
+    #[ntex::test]
+    async fn a_tag_that_cant_be_built_keeps_the_response_private() {
+        let subgraphs = subgraphs_with("public, max-age=60").await;
+        let supergraph = std::fs::read_to_string("supergraph-cache-tag.graphql")
+            .unwrap()
+            .replace(
+                "top-products-{$args.first}",
+                "top-products-{$args { first }}",
+            );
+        let file = tempfile::Builder::new()
+            .suffix(".graphql")
+            .tempfile()
+            .unwrap();
+        std::fs::write(file.path(), supergraph).unwrap();
+        let config = config("  cdn:\n    cache_tags:\n      enabled: true", "").replace(
+            "path: supergraph.graphql",
+            &format!("path: {}", file.path().display()),
+        );
+        let router = router(&subgraphs, &config).build().start().await;
+        let query = r#"{ topProducts(first: 2) { upc } }"#;
+
+        let res = router.send_graphql_request(query, None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(requests(&subgraphs, "products"), 1);
+        // a purge by the missing tag couldn't reach a CDN copy, so there's none
+        assert!(res.header("cache-tag").is_none());
+        assert_eq!(
+            res.header("cache-control").unwrap().to_str().unwrap(),
+            "private, max-age=60"
+        );
+        // and the router doesn't store it either
+        settle(&router).await;
+        router.send_graphql_request(query, None, None).await;
+        assert_eq!(requests(&subgraphs, "products"), 2);
+    }
+
     #[ntex::test]
     async fn cdn_headers_are_the_same_on_hits_and_misses() {
         let subgraphs = subgraphs_with("public, max-age=60").await;
