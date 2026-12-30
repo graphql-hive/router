@@ -35,12 +35,14 @@ pub fn apply_subgraph_response_headers(
         client_request: client_request_details,
     };
 
+    accumulator.wrote_cache_control = false;
     for action in global_actions
         .iter()
         .chain(subgraph_actions.into_iter().flatten())
     {
         action.apply_response_headers(&ctx, accumulator)?;
     }
+    accumulator.silent_response |= !accumulator.wrote_cache_control;
 
     Ok(())
 }
@@ -313,6 +315,11 @@ type AggregatedHeader = (HeaderAggregationStrategy, Vec<HeaderValue>);
 #[derive(Default, Debug)]
 pub struct ResponseHeaderAggregator {
     pub entries: HashMap<HeaderName, AggregatedHeader>,
+    /// The response being applied gave a `Cache-Control`.
+    wrote_cache_control: bool,
+    /// Some subgraph response gave none. Counting values can't tell: one response can give
+    /// several.
+    pub(crate) silent_response: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -349,6 +356,10 @@ impl ResponseHeaderAggregator {
         value: &HeaderValue,
         strategy: HeaderAggregationStrategy,
     ) {
+        // an empty value says nothing
+        if name == http::header::CACHE_CONTROL && !value.as_bytes().trim_ascii().is_empty() {
+            self.wrote_cache_control = true;
+        }
         let strategy = if is_never_join_header(name) {
             HeaderAggregationStrategy::Append
         } else {

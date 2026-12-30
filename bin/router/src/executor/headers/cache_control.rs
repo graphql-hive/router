@@ -362,9 +362,10 @@ pub fn forbid(aggregator: &mut ResponseHeaderAggregator) {
 ///    the minimum of all present values is kept. Because shared caches prefer `s-maxage`
 ///    over `max-age`, mixed inputs are capped by their minimum effective shared lifetime.
 /// 4. Grants (`public`, `immutable`) - preserved only when every subgraph sent them.
-///    A subgraph that returned bytes but omitted `Cache-Control` entirely is counted
-///    through `total_responses` (the number of all subgraphs whose response counts)
-///    and makes the whole result `no-store, no-cache, must-revalidate`, because
+///    A subgraph that returned bytes but omitted `Cache-Control` entirely is noted as
+///    the propagation rules run over its response (`silent_response`), with
+///    `total_responses` (the number of all subgraphs whose response counts) as a
+///    backstop, and makes the whole result `no-store, no-cache, must-revalidate`, because
 ///    silence is not consent. A `default` on the propagate rule, or an `insert` rule,
 ///    gives a subgraph a value when it sends none.
 /// 5. Restrictions (`must-revalidate`, `proxy-revalidate`, `must-understand`,
@@ -385,6 +386,7 @@ pub fn finalize(
     force_no_store: bool,
     total_responses: usize,
 ) {
+    let silent_response = aggregator.silent_response;
     let Some((_, values)) = aggregator.entries.get(&http::header::CACHE_CONTROL) else {
         // there's no cache-control headers anywhere, so nothing to merge or poison - just leave it absent
         return;
@@ -392,7 +394,8 @@ pub fn finalize(
 
     // a subgraph that returned bytes without any `Cache-Control` didn't allow caching its
     // data, and silence is not consent
-    if force_no_store || total_responses > values.len() {
+    // the count covers responses that never reached the propagation rules
+    if force_no_store || silent_response || total_responses > values.len() {
         let value = NO_STORE_HEADER_VALUE.clone();
         aggregator.entries.insert(
             http::header::CACHE_CONTROL,

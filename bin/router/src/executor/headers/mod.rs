@@ -15,6 +15,7 @@ mod tests {
             ClientRequestDetails, JwtRequestDetails, OperationDetails,
         },
         headers::{
+            cache_control::finalize,
             compile::compile_headers_plan,
             request::modify_subgraph_request_headers,
             response::{apply_subgraph_response_headers, ResponseHeaderAggregator},
@@ -674,5 +675,72 @@ mod tests {
         insta::assert_snapshot!(out.to_string(), @r#"
           x-keep: hi
         "#);
+    }
+
+    // the merge counts which responses gave a policy, not how many lines came in
+    #[test]
+    fn a_silent_response_isnt_hidden_by_another_ones_lines() {
+        let regex = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    matching: "^cache-.*"
+                    algorithm: append
+        "#;
+        let twice = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        let public = "public, max-age=60";
+        for (yaml, first, second, expected) in [
+            (regex, &[public, public][..], &[][..], "no-store"),
+            (twice, &[public], &[], "no-store"),
+            // an empty header says nothing either
+            (regex, &[public, public], &[""], "no-store"),
+            (regex, &[public, public], &[public], "public, max-age=60"),
+        ] {
+            let config = parse_yaml_config(String::from(yaml)).unwrap();
+            let plan = compile_headers_plan(&config.headers).unwrap();
+            let mut accumulator = ResponseHeaderAggregator::default();
+            for lines in [first, second] {
+                let mut headers = HeaderMap::new();
+                for line in lines {
+                    headers.append(http::header::CACHE_CONTROL, header_value_owned(line));
+                }
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+            }
+            finalize(&mut accumulator, false, 2);
+            let value = accumulator.entries[&http::header::CACHE_CONTROL].1[0]
+                .to_str()
+                .unwrap();
+            assert!(value.starts_with(expected), "{first:?} {second:?}: {value}");
+        }
     }
 }
