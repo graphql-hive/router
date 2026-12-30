@@ -2042,4 +2042,75 @@ response_cache:
             assert_eq!(cache_control, Some(expected), "{second}");
         }
     }
+
+    /// A subgraph without a `Cache-Control`, whose hint says `maxAge: 0` or `PRIVATE`: a
+    /// public `default` on the propagate rule doesn't win over the hint.
+    #[ntex::test]
+    async fn hints_beat_the_propagation_default() {
+        let default = "\n          default: \"public, max-age=60\"";
+        for (args, default, expected) in [
+            ("{maxAge: 0, scope: PUBLIC}", default, "no-store, no-cache"),
+            (
+                "{maxAge: 300, scope: PRIVATE}",
+                default,
+                "private, max-age=300",
+            ),
+            ("{maxAge: 0, scope: PUBLIC}", "", "no-store, no-cache"),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/a")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(r#"{"data":{"shared":{"name":"x"}}}"#)
+                .create_async()
+                .await;
+            let supergraph = std::fs::read_to_string(
+                "../bin/router/fixture/tests/cache-control-private.supergraph.graphql",
+            )
+            .unwrap()
+            .replace(
+                r#"shared: Item @join__field(graph: A) @join__directive(graphs: [A], name: "hive__cacheControl", args: {maxAge: 300, scope: PUBLIC})"#,
+                &format!(
+                    r#"shared: Item @join__field(graph: A) @join__directive(graphs: [A], name: "hive__cacheControl", args: {args})"#
+                ),
+            );
+            let file = tempfile::Builder::new()
+                .suffix(".graphql")
+                .tempfile()
+                .unwrap();
+            std::fs::write(file.path(), supergraph).unwrap();
+            let router = TestRouter::builder()
+                .inline_config(format!(
+                    r#"
+supergraph:
+  source: file
+  path: {path}
+override_subgraph_urls:
+  subgraphs:
+    a:
+      url: "http://{host}/a"
+headers:
+  all:
+    response:
+      - propagate:
+          named: cache-control
+          algorithm: append{default}
+response_cache:
+  enabled: true
+"#,
+                    path = file.path().display(),
+                    host = server.host_with_port(),
+                ))
+                .build()
+                .start()
+                .await;
+            let res = router
+                .send_graphql_request("{ shared { name } }", None, None)
+                .await;
+            assert_eq!(res.status(), 200);
+            let cache_control = res.header("cache-control").map(|v| v.to_str().unwrap());
+            assert_eq!(cache_control, Some(expected), "{args} {default}");
+        }
+    }
 }

@@ -146,6 +146,7 @@ pub fn decide(input: &StoreInput) -> StoreDecision {
         .as_ref()
         .and_then(|store| store.client_lifetime(input.hints));
     let max_age = input.hints.and_then(|hints| hints.hint.max_age);
+    let hinted = input.hints.is_some();
     let lowered = |lifetime: &Lifetime| {
         decision
             .store
@@ -167,8 +168,9 @@ pub fn decide(input: &StoreInput) -> StoreDecision {
         }
         // not stored, but the client still can't keep it longer than the hints say, or than
         // what's left of it
+        // with a `Cache-Control` or without: a propagation `default` mustn't win over a hint
+        None if max_age == Some(0) => Some(header_value(&poison())),
         None => match (cc, input.response_headers.and_then(response_age)) {
-            (Some(_), _) if max_age == Some(0) => Some(header_value(&poison())),
             (Some(cc), Some(age)) if cc.max_age.is_some() || cc.s_maxage.is_some() => {
                 let mut capped = cc;
                 cap_durations(&mut capped, max_age);
@@ -181,16 +183,16 @@ pub fn decide(input: &StoreInput) -> StoreDecision {
                         decision.private,
                     )))
                 } else if decision.private {
-                    privatized_header(Some(cc))
+                    privatized_header(Some(cc), hinted)
                 } else {
                     None
                 }
             }
-            _ if decision.private => privatized_header(cc),
+            _ if decision.private => privatized_header(cc, hinted),
             _ => None,
         },
         // a private fetch always says `private` to the client
-        _ if decision.private => privatized_header(cc),
+        _ if decision.private => privatized_header(cc, hinted),
         _ => None,
     };
     decision
@@ -401,10 +403,21 @@ pub(crate) fn header_value(cc: &CacheControl) -> HeaderValue {
 }
 
 /// `Cache-Control` for a private miss whose subgraph didn't say `private` itself, so the
-/// client header merge sees it. `None` when nothing needs to change, including when the
-/// subgraph sent no header: that silence already makes the client response `no-store`.
-fn privatized_header(cc: Option<CacheControl>) -> Option<HeaderValue> {
-    let mut cc = cc?;
+/// client header merge sees it. `None` when nothing needs to change.
+///
+/// Without a header the silence already makes the client response `no-store`, but a
+/// propagation `default` would fill it. So a `hinted` fetch still says `private`, without a
+/// lifetime.
+fn privatized_header(cc: Option<CacheControl>, hinted: bool) -> Option<HeaderValue> {
+    let Some(mut cc) = cc else {
+        return hinted.then(|| {
+            header_value(&CacheControl {
+                is_private: true,
+                max_age: Some(0),
+                ..Default::default()
+            })
+        });
+    };
     if cc.is_private || cc.no_store || cc.no_cache {
         return None;
     }
@@ -789,6 +802,23 @@ mod store_decision_tests {
             (Some("private, max-age=60"), None, false, None, None, true),
             // the merge turns the silence into no-store, a made-up `private` would hide it
             (None, None, true, None, None, true),
+            // with hints, it's said all the same, so a `default` can't fill the silence
+            (
+                None,
+                None,
+                false,
+                partial(Some(30), Scope::Private),
+                Some("private, max-age=0"),
+                true,
+            ),
+            (
+                None,
+                None,
+                false,
+                hint(0, Scope::Unscoped),
+                Some("no-store, no-cache"),
+                false,
+            ),
             // anything else keeps the subgraph's header
             (Some("public, max-age=60"), None, false, None, None, false),
             // net of `Age`

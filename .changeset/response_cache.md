@@ -27,7 +27,7 @@ response_cache:
 
 When the supergraph links `https://specs.graphql-hive.com/cache/v0.1`, the router reads each subgraph's `@cacheControl(maxAge:, scope:, inheritMaxAge:)` hints from `@join__directive(name: "hive__cacheControl")`, per type and field. Each hint applies only to fetches sent to the subgraph that wrote it, and subgraphs without any go by their `Cache-Control` header alone. A supergraph linking a version the router doesn't know is refused. Plain `@cacheControl` in the supergraph is ignored.
 
-A hint alone is enough to cache. Next to a header, the lower lifetime wins, and the header's `no-store` still does. Each entity of a batch gets the lifetime of its own `__typename`. Clients never get a longer `max-age` than the hints or the subgraph's header give, and `maxAge: 0` sends them `no-store`.
+A hint alone is enough to cache. Next to a header, the lower lifetime wins, and the header's `no-store` still does. Each entity of a batch gets the lifetime of its own `__typename`. Clients never get a longer `max-age` than the hints or the subgraph's header give, and `maxAge: 0` sends them `no-store`. A `PRIVATE` or `maxAge: 0` hint reaches them when the subgraph sends no `Cache-Control` at all, so a `default` on the propagate rule never overrides it.
 
 How long:
 
