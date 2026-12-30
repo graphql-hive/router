@@ -834,4 +834,70 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_inserted_public_value_cant_override_a_subgraph() {
+        let insert_first = r#"
+          headers:
+            all:
+              response:
+                - insert:
+                    name: cache-control
+                    value: "public, max-age=60"
+                    algorithm: append
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let insert_last = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+                - insert:
+                    name: cache-control
+                    expression: '"public, max-age=60"'
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        for yaml in [insert_first, insert_last] {
+            let config = parse_yaml_config(String::from(yaml)).unwrap();
+            let plan = compile_headers_plan(&config.headers).unwrap();
+            for (subgraph, expected) in [
+                ("private, max-age=5", "private, max-age=5"),
+                ("no-store", "no-store, no-cache"),
+            ] {
+                let mut accumulator = ResponseHeaderAggregator::default();
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::CACHE_CONTROL, header_value_owned(subgraph));
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+                finalize(&mut accumulator, false, 1);
+                assert_eq!(
+                    accumulator.entries[&http::header::CACHE_CONTROL].1,
+                    [header_value_owned(expected)],
+                    "{subgraph}"
+                );
+            }
+        }
+    }
 }

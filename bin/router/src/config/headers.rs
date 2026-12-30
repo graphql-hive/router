@@ -233,6 +233,10 @@ pub struct ResponseInsertRule {
     pub source: InsertSource,
     /// How to merge values across multiple subgraph responses.
     /// Default: `Last` (overwrite).
+    ///
+    /// For `cache-control` this must be set to `append`, so the default is a compile-time
+    /// error. The inserted value is then merged with the subgraphs' values and can't
+    /// override a `private` or `no-store`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<AggregationAlgo>,
 }

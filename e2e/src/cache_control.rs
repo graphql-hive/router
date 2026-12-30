@@ -431,6 +431,7 @@ mod cache_control_e2e_tests {
                             - insert:
                                 name: cache-control
                                 value: "public, max-age=180"
+                                algorithm: append
                 "#,
             )
             .build()
@@ -616,7 +617,7 @@ mod cache_control_e2e_tests {
         assert_eq!(cache_control(&res).as_deref(), Some("public, max-age=60"));
     }
 
-    // scenario 9: subgraph-level insert rule overrides what the subgraph sends
+    // scenario 9: subgraph-level insert rule replaces what the subgraph sends
     // by not propagating the subgraph header and inserting a fixed value instead
     #[ntex::test]
     async fn subgraph_pinned_cache_control_from_config() {
@@ -653,6 +654,7 @@ mod cache_control_e2e_tests {
                                 - insert:
                                     name: cache-control
                                     value: "public, max-age=120"
+                                    algorithm: append
                 "#,
             )
             .build()
@@ -706,6 +708,7 @@ mod cache_control_e2e_tests {
                             - insert:
                                 name: cache-control
                                 value: "public, max-age=300"
+                                algorithm: append
                 "#,
             )
             .build()
@@ -729,8 +732,8 @@ mod cache_control_e2e_tests {
     //
     // - accounts sends no cache-control -> global default "public, max-age=180"
     //   is used
-    // - products sends "public, max-age=300" but the subgraph insert rule pins
-    //   it to "no-cache"
+    // - products sends "public, max-age=300" and the subgraph insert rule adds
+    //   "no-cache"
     // - "no-cache" poisons the merge, so the result is "no-store, no-cache"
     //   regardless of the default
     #[ntex::test]
@@ -742,7 +745,7 @@ mod cache_control_e2e_tests {
                         StatusCode::OK,
                         None,
                         some_header_map! {
-                            // products sends its own value; the insert rule replaces it
+                            // products sends its own value; the insert rule's is merged with it
                             http::header::CACHE_CONTROL => "public, max-age=300"
                         },
                     ))
@@ -775,6 +778,7 @@ mod cache_control_e2e_tests {
                                 - insert:
                                     name: cache-control
                                     value: "no-cache"
+                                    algorithm: append
                 "#,
             )
             .build()
@@ -795,7 +799,7 @@ mod cache_control_e2e_tests {
 
         let cc = cache_control(&res).expect("expected cache-control header");
 
-        // products insert rule pins to no-cache, which poisons the merge
+        // products insert rule adds no-cache, which poisons the merge
         // no-cache short-circuits the entire result regardless of the accounts default
         assert!(
             cc.contains("no-store") && cc.contains("no-cache"),
