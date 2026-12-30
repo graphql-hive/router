@@ -106,7 +106,7 @@ lazy_static = { workspace = true }
 async-trait = { workspace = true }
 xxhash-rust = { workspace = true }
 blake3 = "1"
-smallvec = "1"
+smallvec = "2"
 rand = { workspace = true }
 ntex = { workspace = true }
 ntex-http = { workspace = true }
