@@ -718,6 +718,25 @@ mod tests {
             // an empty header says nothing either
             (regex, &[public, public], &[""], "no-store"),
             (regex, &[public, public], &[public], "public, max-age=60"),
+            // one response's lines are one policy, as if sent on one line
+            (
+                regex,
+                &["public", "max-age=60"],
+                &[public],
+                "public, max-age=60",
+            ),
+            (
+                twice,
+                &["public", "max-age=60"],
+                &[public],
+                "public, max-age=60",
+            ),
+            (
+                twice,
+                &[public, "private"],
+                &[public],
+                "private, max-age=60",
+            ),
         ] {
             let config = parse_yaml_config(String::from(yaml)).unwrap();
             let plan = compile_headers_plan(&config.headers).unwrap();

@@ -84,6 +84,26 @@ impl ApplyResponseHeader for ResponseHeaderRule {
     }
 }
 
+/// Every line of `name` in one response, joined with `, ` the way HTTP reads a list header
+/// sent on several lines (RFC 9110 5.3), so the `Cache-Control` merge sees one policy per
+/// response. Empty lines are left out. `None` when there's no line.
+fn joined_lines(headers: &http::HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+    let mut lines = headers
+        .get_all(name)
+        .iter()
+        .filter(|value| !value.as_bytes().trim_ascii().is_empty());
+    let first = lines.next()?;
+    let Some(second) = lines.next() else {
+        return Some(first.clone());
+    };
+    let mut joined = first.as_bytes().to_vec();
+    for value in std::iter::once(second).chain(lines) {
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(value.as_bytes());
+    }
+    HeaderValue::from_bytes(&joined).ok()
+}
+
 impl ApplyResponseHeader for ResponsePropagateNamed {
     fn apply_response_headers(
         &self,
@@ -99,11 +119,15 @@ impl ApplyResponseHeader for ResponsePropagateNamed {
 
             let destination_name = self.rename.as_ref().unwrap_or(header_name);
 
-            if is_never_join_header(header_name) || destination_name == http::header::CACHE_CONTROL
-            {
+            if destination_name == http::header::CACHE_CONTROL {
+                // every line counts, a later one may say `private`
+                if let Some(header_value) = joined_lines(ctx.subgraph_headers, header_name) {
+                    matched = true;
+                    accumulator.write(destination_name, &header_value, self.strategy);
+                }
+            } else if is_never_join_header(header_name) {
                 // Never-join-headers (like `set-cookie`) can appear multiple
-                // times in a single subgraph response, so we need to propagate them all.
-                // Every `cache-control` line counts too: a later one may say `private`
+                // times in a single subgraph response, so we need to propagate them all
                 for header_value in ctx.subgraph_headers.get_all(header_name) {
                     matched = true;
                     accumulator.write(destination_name, header_value, self.strategy);
@@ -136,6 +160,7 @@ impl ApplyResponseHeader for ResponsePropagateRegex {
         ctx: &ResponseExpressionContext,
         accumulator: &mut ResponseHeaderAggregator,
     ) -> Result<(), HeaderRuleRuntimeError> {
+        let mut cache_control = false;
         for (header_name, header_value) in ctx.subgraph_headers {
             if is_denied_response_header(header_name) {
                 continue;
@@ -159,7 +184,16 @@ impl ApplyResponseHeader for ResponsePropagateRegex {
                 continue;
             }
 
+            if header_name == http::header::CACHE_CONTROL {
+                cache_control = true;
+                continue;
+            }
             accumulator.write(header_name, header_value, self.strategy);
+        }
+        if cache_control {
+            if let Some(value) = joined_lines(ctx.subgraph_headers, &http::header::CACHE_CONTROL) {
+                accumulator.write(&http::header::CACHE_CONTROL, &value, self.strategy);
+            }
         }
 
         Ok(())
