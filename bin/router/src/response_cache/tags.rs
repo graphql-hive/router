@@ -121,6 +121,7 @@ pub trait KeySource {
     fn field(&self, name: &str) -> Option<&Self>;
     fn items(&self) -> Option<impl Iterator<Item = &Self>>;
     fn is_object(&self) -> bool;
+    fn holds_null(&self) -> bool;
     /// A value taken whole, as `write_canonical` writes it.
     fn write_whole(&self, out: &mut Vec<u8>);
 }
@@ -134,6 +135,9 @@ impl KeySource for Json {
     }
     fn is_object(&self) -> bool {
         JsonValueTrait::is_object(self)
+    }
+    fn holds_null(&self) -> bool {
+        JsonValueTrait::is_null(self)
     }
     fn write_whole(&self, out: &mut Vec<u8>) {
         write_canonical(self, out);
@@ -155,6 +159,9 @@ impl KeySource for Value<'_> {
     }
     fn is_object(&self) -> bool {
         matches!(self, Value::Object(_))
+    }
+    fn holds_null(&self) -> bool {
+        matches!(self, Value::Null)
     }
     fn write_whole(&self, out: &mut Vec<u8>) {
         match self {
@@ -217,7 +224,8 @@ fn write_key(object: &impl KeySource, fields: &[KeyField], out: &mut Vec<u8>) ->
 }
 
 /// A nested key value cut down to `fields`: objects keep only those, lists keep each item cut
-/// down, anything else is written whole. `None` when an object is missing one of them.
+/// down, `null` stays. `None` when an object is missing one of them, or a plain value is where
+/// an object should be.
 fn write_projected<S: KeySource>(
     value: &S,
     fields: Option<&[KeyField]>,
@@ -238,8 +246,10 @@ fn write_projected<S: KeySource>(
         out.push(b']');
     } else if value.is_object() {
         write_key(value, fields, out)?;
-    } else {
+    } else if value.holds_null() {
         value.write_whole(out);
+    } else {
+        return None;
     }
     Some(())
 }
@@ -1850,11 +1860,21 @@ mod tests {
             tags(r#"{"items":[{"id":1},{}],"location":{"lat":1,"lon":2}}"#),
             0
         );
+        // a plain value where the key needs an object
+        assert_eq!(tags(r#"{"items":[],"location":"bad"}"#), 0);
+        assert_eq!(tags(r#"{"items":[],"location":1}"#), 0);
+        assert_eq!(tags(r#"{"items":true,"location":null}"#), 0);
+        assert_eq!(tags(r#"{"items":[{"id":1},"bad"],"location":null}"#), 0);
+        assert_eq!(tags(r#"{"items":[[null]],"location":null}"#), 1);
         // the same from response data
-        let data: Value =
-            sonic_rs::from_str(r#"{"items":[{"id":1}],"location":{"lat":1}}"#).unwrap();
-        let mut out = Vec::new();
-        entity_tags_of("Place", &data, Some(&shapes), &mut out);
-        assert_eq!(out, vec![]);
+        for data in [
+            r#"{"items":[{"id":1}],"location":{"lat":1}}"#,
+            r#"{"items":[{"id":1}],"location":"bad"}"#,
+        ] {
+            let data: Value = sonic_rs::from_str(data).unwrap();
+            let mut out = Vec::new();
+            entity_tags_of("Place", &data, Some(&shapes), &mut out);
+            assert_eq!(out, vec![]);
+        }
     }
 }
