@@ -2011,4 +2011,35 @@ response_cache:
         .await;
         assert!(requests(&globex, "products") > 0);
     }
+
+    /// A subgraph that sends `Cache-Control` on two lines: the client gets both, not only the
+    /// first.
+    #[ntex::test]
+    async fn every_cache_control_line_reaches_the_client() {
+        for (second, expected) in [
+            ("private", "private, max-age=600"),
+            ("no-store", "no-store, no-cache"),
+        ] {
+            let subgraphs = TestSubgraphs::builder()
+                .with_on_request(move |_| {
+                    let mut headers = ::http::HeaderMap::new();
+                    for line in ["public, max-age=600", second] {
+                        headers.append(
+                            ::http::header::CACHE_CONTROL,
+                            ::http::HeaderValue::from_static(line),
+                        );
+                    }
+                    Some(ResponseLike::new(StatusCode::OK, None, Some(headers)))
+                })
+                .build()
+                .start()
+                .await;
+            let router = router(&subgraphs, &config("", "")).build().start().await;
+            let res = router
+                .send_graphql_request(r#"{ topProducts(first: 1) { upc } }"#, None, None)
+                .await;
+            let cache_control = res.header("cache-control").map(|v| v.to_str().unwrap());
+            assert_eq!(cache_control, Some(expected), "{second}");
+        }
+    }
 }
