@@ -778,13 +778,27 @@ impl RootTagPlan {
                 .or(object_type);
         }
         object_type.or_else(|| {
-            let mut found = SmallVec::new();
+            let mut candidates = FoundFields::new();
             for span in selections {
-                self.fields_named(*span, None, "__typename", metadata, &mut found);
+                self.fields_named(*span, None, "__typename", metadata, &mut candidates);
             }
-            found
-                .iter()
-                .find_map(|(key, _)| Value::object_get(data, self.name(*key))?.as_str())
+            candidates.iter().find_map(|(key, _)| {
+                let response_key = self.name(*key);
+                let value = Value::object_get(data, response_key)?.as_str()?;
+                if !applies(Some(type_name), value, metadata) {
+                    return None;
+                }
+                // another type's fragment may use this response key for `__typename`, while
+                // this object's own has some other field under it
+                let mut found = FoundFields::new();
+                for span in selections {
+                    self.fields_named(*span, Some(value), "__typename", metadata, &mut found);
+                }
+                found
+                    .iter()
+                    .any(|(key, _)| self.name(*key) == response_key)
+                    .then_some(value)
+            })
         })
     }
 
@@ -1726,6 +1740,38 @@ mod tests {
         ] {
             assert_eq!(tags(operation, data), vec![], "{operation}");
         }
+    }
+
+    // another type's fragment can use a response key this type has its own field under
+    #[test]
+    fn root_tags_take_typename_only_from_a_fragment_on_that_type() {
+        let sdl = include_str!("../../../../e2e/supergraph.graphql").replace(
+            "users: [User] @join__field(graph: ACCOUNTS)",
+            "users: [User] @join__field(graph: ACCOUNTS)\n  search: [SearchResult] @join__field(graph: PRODUCTS)",
+        ) + r#"
+            union SearchResult
+              @join__type(graph: PRODUCTS)
+              @join__unionMember(graph: PRODUCTS, member: "Review")
+              @join__unionMember(graph: PRODUCTS, member: "Product")
+              = Review | Product
+        "#;
+        let supergraph =
+            Supergraph::from_sdl("test", &sdl, SupergraphOptions::with_response_cache()).unwrap();
+        let metadata = &supergraph.metadata;
+        let keys = metadata.entity_keys.shapes_of_subgraph("products");
+        let plan = RootTagPlan::compile(
+            "{ search { ... on Review { x: __typename } ... on Product { x: upc t: __typename } } }",
+            metadata,
+            keys,
+            "products",
+        )
+        .unwrap();
+        let data: Value =
+            sonic_rs::from_str(r#"{"search":[{"x":"Review"},{"t":"Product","x":"1"}]}"#).unwrap();
+        assert_eq!(
+            plan.entity_tags(&data, metadata, keys),
+            vec![Tag::entity("Product", &json(r#"{"upc":"1"}"#))]
+        );
     }
 
     #[test]
