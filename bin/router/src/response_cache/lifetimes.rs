@@ -13,6 +13,8 @@
 //! - In an entity fetch there's no field returning the entity, so its type's `maxAge` is what its
 //!   fields without their own count as. `PRIVATE` on the type covers all of them.
 
+use std::sync::Arc;
+
 use ahash::{HashMap as AHashMap, HashSet as AHashSet};
 use graphql_tools::{
     parser::query::{self, Selection},
@@ -21,18 +23,20 @@ use graphql_tools::{
 use hive_federation_composition::cache::{
     CacheControl, CacheControlScope, CacheVersion, CACHE_CONTROL_JOIN_DIRECTIVE,
 };
-use smallvec::SmallVec;
+use smallvec::{smallvec, SmallVec};
 
 use crate::{
     config::response_cache::{MissingMaxAge, MissingScope},
-    executor::introspection::schema::SchemaMetadata,
-    query_planner::state::entity_keys::{EntityKeys, KeysByType},
+    query_planner::state::{
+        entity_keys::KeysByType,
+        supergraph_state::{SupergraphDefinition, SupergraphState},
+    },
 };
 
 use super::{
     key::{CacheKeyPair, FetchKind},
     operation::{Fragments, Operation, Selected, Set},
-    supergraph::{argument, join_directives, join_graphs, JoinGraphs},
+    supergraph::{argument, join_directives},
     ENTITIES,
 };
 
@@ -193,28 +197,65 @@ impl Annotation {
 }
 
 /// Every subgraph's hints. A subgraph missing here doesn't use the spec, and its fetches go
-/// by their `Cache-Control` header alone.
-#[derive(Debug, Default)]
+/// by their `Cache-Control` header alone. What a type can be, and what a field returns, in a
+/// subgraph is the planner's [`SupergraphState`]'s.
+#[derive(Debug)]
 pub struct CacheControlHints {
+    supergraph: Arc<SupergraphState>,
     subgraphs: AHashMap<Box<str>, SubgraphCacheSchema>,
 }
 
-/// What hints need of one subgraph's schema: the types and fields with a `@cacheControl`
-/// (the rest aren't kept), what abstract types can be, return types and key fields.
+/// One subgraph's annotations: the types and fields with a `@cacheControl` (the rest aren't
+/// kept), and key fields.
 #[derive(Debug, Default)]
-pub struct SubgraphCacheSchema {
+struct SubgraphCacheSchema {
+    /// The subgraph's `join__Graph` value.
+    graph_id: Box<str>,
     types: AHashMap<Box<str>, Annotation>,
     /// Parent type -> field -> annotation.
     fields: AHashMap<Box<str>, AHashMap<Box<str>, Annotation>>,
-    /// Interface or union -> the object types it can be in this subgraph, sorted. An
-    /// `@interfaceObject` is only itself.
-    possible_types: AHashMap<Box<str>, Vec<Box<str>>>,
-    /// Parent type -> field -> return type, where this subgraph's differs from the
-    /// supergraph's: `@join__field(type:)`.
-    return_types: AHashMap<Box<str>, AHashMap<Box<str>, Box<str>>>,
     /// Entity type -> the top-level fields that are in every resolvable `@key` it's looked up
     /// by. Which key a lookup used isn't known here, so a field only some have isn't in it.
     key_fields: AHashMap<Box<str>, Vec<Box<str>>>,
+}
+
+/// One subgraph's hints, with the supergraph they're read against.
+#[derive(Clone, Copy)]
+pub struct SubgraphHints<'a> {
+    supergraph: &'a SupergraphState,
+    schema: &'a SubgraphCacheSchema,
+}
+
+/// The object types `type_name` can be in the subgraph `graph_id`, sorted: an interface's or a
+/// union's there, an object type itself. An `@interfaceObject` is only itself. Empty for a type
+/// that isn't known.
+fn possible_types<'s>(
+    supergraph: &'s SupergraphState,
+    graph_id: &str,
+    type_name: &str,
+) -> TypeSet<'s> {
+    let Some((name, definition)) = supergraph.definitions.get_key_value(type_name) else {
+        return TypeSet::new();
+    };
+    match definition {
+        SupergraphDefinition::Object(_) => smallvec![name.as_str()],
+        SupergraphDefinition::Interface(_)
+            if supergraph.is_interface_object_in_subgraph(name, graph_id) =>
+        {
+            smallvec![name.as_str()]
+        }
+        SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_) => {
+            let mut types: TypeSet = supergraph
+                .possible_types_in_subgraph(name, graph_id)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            types.sort_unstable();
+            types
+        }
+        _ => TypeSet::new(),
+    }
 }
 
 /// Each entity type's fields that are in all of its keys.
@@ -238,42 +279,39 @@ impl CacheControlHints {
     /// router doesn't know, since the link is `for: EXECUTION`.
     pub fn from_supergraph(
         document: &SchemaDocument,
-        entity_keys: &EntityKeys,
+        supergraph: &Arc<SupergraphState>,
     ) -> Result<Option<Self>, String> {
         if !links_spec(document)? {
             return Ok(None);
         }
-        let graphs = join_graphs(document);
-        let types = || {
-            document
-                .definitions
-                .iter()
-                .filter_map(|definition| match definition {
-                    schema::Definition::TypeDefinition(definition) => Some(definition),
-                    _ => None,
-                })
-        };
-        let mut hints = Self::default();
-        for definition in types() {
+        let graphs = &supergraph.known_subgraphs;
+        let mut subgraphs: AHashMap<Box<str>, SubgraphCacheSchema> = AHashMap::default();
+        for definition in &document.definitions {
             let (type_name, directives, fields) = match definition {
-                TypeDefinition::Object(t) => (&t.name, &t.directives, &t.fields),
-                TypeDefinition::Interface(t) => (&t.name, &t.directives, &t.fields),
+                schema::Definition::TypeDefinition(TypeDefinition::Object(t)) => {
+                    (&t.name, &t.directives, &t.fields)
+                }
+                schema::Definition::TypeDefinition(TypeDefinition::Interface(t)) => {
+                    (&t.name, &t.directives, &t.fields)
+                }
                 _ => continue,
             };
             for (subgraph, args) in
-                join_directives(directives, &graphs, &[CACHE_CONTROL_JOIN_DIRECTIVE])
+                join_directives(directives, graphs, &[CACHE_CONTROL_JOIN_DIRECTIVE])
             {
-                hints
-                    .subgraph_mut(subgraph)
+                subgraphs
+                    .entry(subgraph.into())
+                    .or_default()
                     .types
                     .insert(type_name.as_str().into(), read_annotation(args));
             }
             for field in fields {
                 for (subgraph, args) in
-                    join_directives(&field.directives, &graphs, &[CACHE_CONTROL_JOIN_DIRECTIVE])
+                    join_directives(&field.directives, graphs, &[CACHE_CONTROL_JOIN_DIRECTIVE])
                 {
-                    hints
-                        .subgraph_mut(subgraph)
+                    subgraphs
+                        .entry(subgraph.into())
+                        .or_default()
                         .fields
                         .entry(type_name.as_str().into())
                         .or_default()
@@ -281,152 +319,100 @@ impl CacheControlHints {
                 }
             }
         }
-        // only the subgraphs that use the spec need their types
-        for definition in types() {
-            hints.add_type(definition, &graphs);
-        }
-        for (name, subgraph) in &mut hints.subgraphs {
-            subgraph.resolve_abstract_types();
-            subgraph.key_fields = key_fields_in_every_key(entity_keys.of_subgraph(name));
-        }
-        Ok(Some(hints))
-    }
-
-    /// Records what `definition` can be, and return, in each subgraph.
-    fn add_type(&mut self, definition: &TypeDefinition, graphs: &JoinGraphs) {
-        let possible = |hints: &mut Self, graph: &str, abstract_type: &str, member: &str| {
-            if let Some(hints) = graphs
-                .get(graph)
-                .and_then(|name| hints.subgraphs.get_mut(name.as_str()))
-            {
-                hints
-                    .possible_types
-                    .entry(abstract_type.into())
-                    .or_default()
-                    .push(member.into());
-            }
-        };
-        let (name, fields) = match definition {
-            TypeDefinition::Object(object) => {
-                for directive in object
-                    .directives
-                    .iter()
-                    .filter(|d| d.name == "join__implements")
-                {
-                    if let (
-                        Some(schema::Value::Enum(graph)),
-                        Some(schema::Value::String(interface)),
-                    ) = (
-                        argument(directive, "graph"),
-                        argument(directive, "interface"),
-                    ) {
-                        possible(self, graph, interface, &object.name);
-                    }
-                }
-                (&object.name, &object.fields)
-            }
-            TypeDefinition::Interface(interface) => {
-                for directive in interface
-                    .directives
-                    .iter()
-                    .filter(|d| d.name == "join__type")
-                {
-                    if let (Some(schema::Value::Enum(graph)), Some(schema::Value::Boolean(true))) = (
-                        argument(directive, "graph"),
-                        argument(directive, "isInterfaceObject"),
-                    ) {
-                        possible(self, graph, &interface.name, &interface.name);
-                    }
-                }
-                (&interface.name, &interface.fields)
-            }
-            TypeDefinition::Union(union) => {
-                for directive in union
-                    .directives
-                    .iter()
-                    .filter(|d| d.name == "join__unionMember")
-                {
-                    if let (Some(schema::Value::Enum(graph)), Some(schema::Value::String(member))) =
-                        (argument(directive, "graph"), argument(directive, "member"))
-                    {
-                        possible(self, graph, &union.name, member);
-                    }
-                }
-                return;
-            }
-            _ => return,
-        };
-        for field in fields {
-            for directive in field.directives.iter().filter(|d| d.name == "join__field") {
-                let (Some(schema::Value::Enum(graph)), Some(schema::Value::String(return_type))) =
-                    (argument(directive, "graph"), argument(directive, "type"))
-                else {
-                    continue;
-                };
-                let Some(hints) = graphs
-                    .get(graph)
-                    .and_then(|name| self.subgraphs.get_mut(name.as_str()))
-                else {
-                    continue;
-                };
-                hints
-                    .return_types
-                    .entry(name.as_str().into())
-                    .or_default()
-                    .insert(
-                        field.name.as_str().into(),
-                        return_type
-                            .trim_matches(|c: char| "[]! ".contains(c))
-                            .into(),
-                    );
+        for (graph_id, name) in graphs {
+            if let Some(subgraph) = subgraphs.get_mut(name.as_str()) {
+                subgraph.graph_id = graph_id.as_str().into();
+                subgraph.resolve_abstract_types(supergraph);
+                subgraph.key_fields =
+                    key_fields_in_every_key(supergraph.entity_keys.of_subgraph(name));
             }
         }
-    }
-
-    fn subgraph_mut(&mut self, subgraph: String) -> &mut SubgraphCacheSchema {
-        self.subgraphs.entry(subgraph.into()).or_default()
+        Ok(Some(Self {
+            supergraph: Arc::clone(supergraph),
+            subgraphs,
+        }))
     }
 
     /// `None` when the subgraph doesn't use the spec.
-    pub fn subgraph(&self, subgraph: &str) -> Option<&SubgraphCacheSchema> {
-        self.subgraphs.get(subgraph)
+    pub fn subgraph(&self, subgraph: &str) -> Option<SubgraphHints<'_>> {
+        Some(SubgraphHints {
+            supergraph: &self.supergraph,
+            schema: self.subgraphs.get(subgraph)?,
+        })
     }
 }
 
 impl SubgraphCacheSchema {
-    /// Gives each interface and union what [`Annotation::of_abstract`] says.
-    fn resolve_abstract_types(&mut self) {
-        for (name, members) in &mut self.possible_types {
-            members.sort_unstable();
-            members.dedup();
+    /// Gives each interface and union what [`Annotation::of_abstract`] says, from the object
+    /// types it can be in this subgraph. One that can't be any keeps its own.
+    fn resolve_abstract_types(&mut self, supergraph: &SupergraphState) {
+        for (name, definition) in &supergraph.definitions {
+            if !matches!(
+                definition,
+                SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_)
+            ) {
+                continue;
+            }
+            let members = possible_types(supergraph, &self.graph_id, name);
             // an `@interfaceObject` is like an object type here
-            if members.len() == 1 && members[0] == *name {
+            if members.is_empty() || members.as_slice() == [name.as_str()] {
                 continue;
             }
             // members are object types, never one of the abstract types replaced here
             let of = |name: &str| self.types.get(name).copied().unwrap_or_default();
             let annotation =
                 Annotation::of_abstract(of(name), members.iter().map(|member| of(member)));
-            self.types.insert(name.clone(), annotation);
+            self.types.insert(name.as_str().into(), annotation);
         }
     }
+}
 
+impl<'a> SubgraphHints<'a> {
     fn type_annotation(&self, type_name: &str) -> Annotation {
-        self.types.get(type_name).copied().unwrap_or_default()
+        self.schema
+            .types
+            .get(type_name)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn is_key_field(&self, type_name: &str, field: &str) -> bool {
-        self.key_fields
+        self.schema
+            .key_fields
             .get(type_name)
             .is_some_and(|fields| fields.iter().any(|name| **name == *field))
     }
 
     fn field_annotation(&self, type_name: &str, field: &str) -> Annotation {
-        self.fields
+        self.schema
+            .fields
             .get(type_name)
             .and_then(|fields| fields.get(field))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// See [`possible_types`].
+    fn possible_types(&self, type_name: &str) -> TypeSet<'a> {
+        possible_types(self.supergraph, &self.schema.graph_id, type_name)
+    }
+
+    /// The return type of `parent.field` in this subgraph: its `@join__field(type:)` there, or
+    /// the supergraph's.
+    fn return_type(&self, parent: &str, field: &str) -> Option<&'a str> {
+        let field = self
+            .supergraph
+            .definitions
+            .get(parent)?
+            .fields()
+            .get(field)?;
+        let in_graph = field
+            .join_field
+            .iter()
+            .filter(|join| join.graph_id.as_deref() == Some(&*self.schema.graph_id))
+            .rev()
+            .find_map(|join| join.type_in_graph.as_ref());
+        Some(in_graph.unwrap_or(&field.field_type).inner_type())
     }
 }
 
@@ -511,24 +497,21 @@ pub struct EntityHints {
 }
 
 impl FetchHints {
-    /// `metadata` is the client's schema or the whole one, [`SchemaMetadata::whole`] is read. An
-    /// operation that doesn't parse is uncacheable: whatever it selects could be `PRIVATE`.
+    /// An operation that doesn't parse is uncacheable: whatever it selects could be `PRIVATE`.
     pub fn compile(
         operation: &str,
-        metadata: &SchemaMetadata,
-        hints: &SubgraphCacheSchema,
+        hints: SubgraphHints,
         missing_max_age: MissingMaxAge,
         missing_scope: MissingScope,
     ) -> Self {
-        let mut fetch = Self::try_compile(operation, metadata.whole(), hints, missing_max_age)
-            .unwrap_or_else(|| {
-                let unread: Box<str> = "the router can't read the fetch's operation".into();
-                let reasons = Reasons {
-                    max_age: unread.clone(),
-                    scope: unread,
-                };
-                FetchHints::Root(Hint::UNCACHEABLE, reasons)
-            });
+        let mut fetch = Self::try_compile(operation, hints, missing_max_age).unwrap_or_else(|| {
+            let unread: Box<str> = "the router can't read the fetch's operation".into();
+            let reasons = Reasons {
+                max_age: unread.clone(),
+                scope: unread,
+            };
+            FetchHints::Root(Hint::UNCACHEABLE, reasons)
+        });
         match &mut fetch {
             FetchHints::Root(hint, _) => hint.settle(missing_scope),
             FetchHints::Entities(fields) => {
@@ -542,8 +525,7 @@ impl FetchHints {
 
     fn try_compile(
         operation: &str,
-        metadata: &SchemaMetadata,
-        hints: &SubgraphCacheSchema,
+        hints: SubgraphHints,
         missing_max_age: MissingMaxAge,
     ) -> Option<Self> {
         let document = query::parse_query::<&str>(operation).ok()?;
@@ -552,7 +534,6 @@ impl FetchHints {
             fragments,
         } = Operation::of(&document);
         let mut walker = Walker {
-            metadata,
             hints,
             missing_max_age,
             fragments: &fragments,
@@ -571,7 +552,7 @@ impl FetchHints {
             })
             .collect();
         if entities.is_empty() {
-            let query_type = metadata.query_type();
+            let query_type = hints.supergraph.query_type.as_str();
             // a hint on the root type is a cap on each of its fetches
             let hint = hints.type_annotation(query_type).hint;
             let parents = SmallVec::from_slice(&[query_type]);
@@ -598,7 +579,7 @@ impl FetchHints {
                     | Selected::Field(_)
                     | Selected::Unknown(_) => continue,
                 };
-                let possible = walker.possible_types(condition);
+                let possible = walker.hints.possible_types(condition);
                 // an entity's `__typename` is its object type, so each one is walked as itself,
                 // with its own hints. The router can also send the interface's name, when it got
                 // the entity from an `@interfaceObject`: then it's any of its types.
@@ -690,9 +671,7 @@ impl FetchHints {
 type TypeSet<'a> = SmallVec<[&'a str; 4]>;
 
 struct Walker<'a, 'd> {
-    /// The whole supergraph's.
-    metadata: &'a SchemaMetadata,
-    hints: &'a SubgraphCacheSchema,
+    hints: SubgraphHints<'a>,
     missing_max_age: MissingMaxAge,
     fragments: &'a Fragments<'d>,
     /// Fragments walked, and the types they were walked for: the same again adds nothing, and a
@@ -790,33 +769,6 @@ impl<'a, 'd> Walker<'a, 'd> {
         self.found(Hint::UNCACHEABLE, reason, reason);
     }
 
-    /// The object types of an interface or union in this subgraph, or the object type itself.
-    /// Empty for a type that isn't known.
-    fn possible_types(&self, type_name: &str) -> TypeSet<'a> {
-        if let Some(types) = self.hints.possible_types.get(type_name) {
-            return types.iter().map(|name| &**name).collect();
-        }
-        self.metadata
-            .object_types
-            .get(type_name)
-            .into_iter()
-            .map(String::as_str)
-            .collect()
-    }
-
-    /// The return type of `parent.field` in this subgraph.
-    fn return_type(&self, parent: &str, field: &str) -> Option<&'a str> {
-        self.hints
-            .return_types
-            .get(parent)
-            .and_then(|fields| fields.get(field))
-            .map(|name| &**name)
-            .or_else(|| {
-                let fields = self.metadata.get_type_fields(parent)?;
-                Some(fields.get(field)?.output_type_name.as_str())
-            })
-    }
-
     /// Merges the hints of every field selected on an object that's one of `parents`. The object
     /// can be any of them, so each one's own field counts.
     ///
@@ -844,11 +796,12 @@ impl<'a, 'd> Walker<'a, 'd> {
                     }
                     for parent in parents {
                         let (return_type, returned) = if composite {
-                            let Some(return_type) = self.return_type(parent, field.name) else {
+                            let Some(return_type) = self.hints.return_type(parent, field.name)
+                            else {
                                 self.found_unknown(&format!("{parent}.{}", field.name));
                                 continue;
                             };
-                            children.extend(self.possible_types(return_type));
+                            children.extend(self.hints.possible_types(return_type));
                             (Some(return_type), self.hints.type_annotation(return_type))
                         } else {
                             (None, Annotation::default())
@@ -968,7 +921,7 @@ impl<'a, 'd> Walker<'a, 'd> {
     /// `parents` that match a type condition. When none do, all the condition's types: the
     /// subgraph wouldn't return anything for it, so it's only not to miss a hint.
     fn narrow(&self, parents: &TypeSet<'a>, condition: &str) -> TypeSet<'a> {
-        let possible = self.possible_types(condition);
+        let possible = self.hints.possible_types(condition);
         let narrowed: TypeSet = parents
             .iter()
             .filter(|parent| possible.contains(parent))
@@ -984,21 +937,18 @@ impl<'a, 'd> Walker<'a, 'd> {
 
 /// The first type `name` can be that `matches`, or `name` itself.
 fn member_with<'a>(
-    hints: &'a SubgraphCacheSchema,
+    hints: SubgraphHints<'a>,
     name: &'a str,
     matches: impl Fn(Annotation) -> bool,
 ) -> &'a str {
     hints
-        .possible_types
-        .get(name)
+        .possible_types(name)
         .into_iter()
-        .flatten()
-        .map(|member| &**member)
         .find(|member| matches(hints.type_annotation(member)))
         .unwrap_or(name)
 }
 
-fn type_max_age(hints: &SubgraphCacheSchema, name: &str, annotation: Annotation) -> Box<str> {
+fn type_max_age(hints: SubgraphHints, name: &str, annotation: Annotation) -> Box<str> {
     let max_age = annotation.hint.max_age;
     let from = match annotation.members_max_age {
         true => member_with(hints, name, |member| member.hint.max_age == max_age),
@@ -1009,12 +959,7 @@ fn type_max_age(hints: &SubgraphCacheSchema, name: &str, annotation: Annotation)
 
 /// Like [`type_max_age`], for a type nothing returns: the root type, or an entity's. `hint` is
 /// what its annotation counts as.
-fn self_max_age(
-    hints: &SubgraphCacheSchema,
-    name: &str,
-    annotation: Annotation,
-    hint: Hint,
-) -> Box<str> {
+fn self_max_age(hints: SubgraphHints, name: &str, annotation: Annotation, hint: Hint) -> Box<str> {
     if annotation.hint.max_age == hint.max_age {
         return type_max_age(hints, name, annotation);
     }
@@ -1025,7 +970,7 @@ fn self_max_age(
     format!("no `maxAge` on `{from}` (`missing_max_age: zero`)").into()
 }
 
-fn type_scope(hints: &SubgraphCacheSchema, name: &str, annotation: Annotation) -> Box<str> {
+fn type_scope(hints: SubgraphHints, name: &str, annotation: Annotation) -> Box<str> {
     let scope = annotation.hint.scope;
     let wanted = match scope {
         Scope::Unhinted => Scope::Silent,
@@ -1174,7 +1119,7 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
                 .unwrap();
         let hints = CacheControlHints::from_supergraph(
             &supergraph.supergraph_schema,
-            &supergraph.metadata.entity_keys,
+            supergraph.planner.supergraph(),
         )
         .unwrap()
         .unwrap();
@@ -1199,7 +1144,6 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
     };
 
     fn compile(
-        supergraph: &Supergraph,
         hints: &CacheControlHints,
         subgraph: &str,
         missing_max_age: MissingMaxAge,
@@ -1207,37 +1151,21 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
     ) -> FetchHints {
         FetchHints::compile(
             operation,
-            &supergraph.metadata,
             hints.subgraph(subgraph).unwrap(),
             missing_max_age,
             MissingScope::Private,
         )
     }
 
-    fn root(supergraph: &Supergraph, hints: &CacheControlHints, operation: &str) -> Hint {
-        compile(
-            supergraph,
-            hints,
-            "products",
-            MissingMaxAge::Zero,
-            operation,
-        )
-        .root()
+    fn root(hints: &CacheControlHints, operation: &str) -> Hint {
+        compile(hints, "products", MissingMaxAge::Zero, operation).root()
     }
 
     #[test]
     fn missing_max_age_unlimited_never_limits() {
-        let (supergraph, hints) = setup();
-        let root = |operation| {
-            compile(
-                &supergraph,
-                &hints,
-                "products",
-                MissingMaxAge::Unlimited,
-                operation,
-            )
-            .root()
-        };
+        let (_, hints) = setup();
+        let root =
+            |operation| compile(&hints, "products", MissingMaxAge::Unlimited, operation).root();
         assert_eq!(
             root("{ storeHours { openingTimes { day } } }"),
             hint(3600, false)
@@ -1250,7 +1178,6 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
         assert_eq!(root("{ shops { id } }"), NO_LIMIT);
         // and so do entity types without one
         let fetch = compile(
-            &supergraph,
             &hints,
             "products",
             MissingMaxAge::Unlimited,
@@ -1264,22 +1191,10 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
 
     #[test]
     fn each_subgraph_reads_only_its_own_hints() {
-        let (supergraph, hints) = setup();
+        let (_, hints) = setup();
         let operation = "query($r:[_Any!]!){_entities(representations:$r){...on Product{upc}}}";
-        let products = compile(
-            &supergraph,
-            &hints,
-            "products",
-            MissingMaxAge::Zero,
-            operation,
-        );
-        let reviews = compile(
-            &supergraph,
-            &hints,
-            "reviews",
-            MissingMaxAge::Zero,
-            operation,
-        );
+        let products = compile(&hints, "products", MissingMaxAge::Zero, operation);
+        let reviews = compile(&hints, "reviews", MissingMaxAge::Zero, operation);
         assert_eq!(products.entity(ENTITIES, "Product"), hint(30, false));
         assert_eq!(reviews.entity(ENTITIES, "Product"), hint(5, false));
         // a subgraph with no hints doesn't use the spec, its header decides
@@ -1294,7 +1209,7 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
                     .unwrap();
             CacheControlHints::from_supergraph(
                 &supergraph.supergraph_schema,
-                &supergraph.metadata.entity_keys,
+                supergraph.planner.supergraph(),
             )
         };
         let unlinked = SUPERGRAPH.replace(
@@ -1345,7 +1260,7 @@ enum join__Graph {
             Supergraph::from_sdl("test", &sdl, SupergraphOptions::with_response_cache()).unwrap();
         let hints = CacheControlHints::from_supergraph(
             &supergraph.supergraph_schema,
-            &supergraph.metadata.entity_keys,
+            supergraph.planner.supergraph(),
         )
         .unwrap()
         .unwrap();
@@ -1353,8 +1268,8 @@ enum join__Graph {
     }
 
     fn small_root(types: &str, operation: &str) -> Hint {
-        let (supergraph, hints) = small(types);
-        compile(&supergraph, &hints, "a", MissingMaxAge::Zero, operation).root()
+        let (_, hints) = small(types);
+        compile(&hints, "a", MissingMaxAge::Zero, operation).root()
     }
 
     #[test]
@@ -1380,7 +1295,6 @@ type Secret @join__type(graph: A, key: "id") @inaccessible @cc(maxAge: 10, scope
         let (supergraph, hints) = small(types);
         assert!(!supergraph.metadata.type_fields.contains_key("Secret"));
         let fetch = compile(
-            &supergraph,
             &hints,
             "a",
             MissingMaxAge::Zero,
@@ -1447,7 +1361,7 @@ type Query @join__type(graph: A) {
 
     #[test]
     fn an_interface_object_is_only_itself() {
-        let (supergraph, hints) = small(
+        let (_, hints) = small(
             r#"
 interface Media @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) @ccB(maxAge: 30) {
   id: ID!
@@ -1464,13 +1378,7 @@ type Query @join__type(graph: A) @join__type(graph: B) {
 "#,
         );
         let compile = |subgraph: &str, operation: &str| {
-            compile(
-                &supergraph,
-                &hints,
-                subgraph,
-                MissingMaxAge::Zero,
-                operation,
-            )
+            compile(&hints, subgraph, MissingMaxAge::Zero, operation)
         };
         let entities = |fields: &str| {
             format!(
@@ -1491,9 +1399,8 @@ type Query @join__type(graph: A) @join__type(graph: B) {
 
         // an entity sent by a real interface's name can be any of its types: Movie's 60,
         // private, though a Book alone gets 300
-        let (supergraph, hints) = setup();
+        let (_, hints) = setup();
         let fetch = self::compile(
-            &supergraph,
             &hints,
             "products",
             MissingMaxAge::Zero,
@@ -1539,17 +1446,11 @@ type Query @join__type(graph: A) {
   bare: Bare
 }
 "#;
-        let (supergraph, hints) = small(types);
+        let (_, hints) = small(types);
         let scope = |operation| {
-            compile(
-                &supergraph,
-                &hints,
-                "a",
-                MissingMaxAge::Unlimited,
-                operation,
-            )
-            .root()
-            .scope
+            compile(&hints, "a", MissingMaxAge::Unlimited, operation)
+                .root()
+                .scope
         };
         // nothing under it needs a hint of its own
         assert_eq!(scope("{ item { id } }"), Scope::Public);
@@ -1565,7 +1466,6 @@ type Query @join__type(graph: A) {
         assert_eq!(scope("{ owner { id } }"), Scope::Private);
 
         let entities = compile(
-            &supergraph,
             &hints,
             "a",
             MissingMaxAge::Zero,
@@ -1579,7 +1479,6 @@ type Query @join__type(graph: A) {
         let compile = |operation| {
             FetchHints::compile(
                 operation,
-                &supergraph.metadata,
                 hints.subgraph("a").unwrap(),
                 MissingMaxAge::Unlimited,
                 MissingScope::Public,
@@ -1604,7 +1503,7 @@ type Query @join__type(graph: A) {
 
     #[test]
     fn each_alias_of_a_batch_has_its_own_hints() {
-        let (supergraph, hints) = small(
+        let (_, hints) = small(
             r#"
 type Query @join__type(graph: A) { item: Item }
 type Item @join__type(graph: A, key: "id") @cc(maxAge: 60, scope: PUBLIC) {
@@ -1615,7 +1514,6 @@ type Item @join__type(graph: A, key: "id") @cc(maxAge: 60, scope: PUBLIC) {
 "#,
         );
         let fetch = compile(
-            &supergraph,
             &hints,
             "a",
             MissingMaxAge::Zero,
@@ -1658,12 +1556,11 @@ type Org @join__type(graph: A) { id: ID! }
 
     #[test]
     fn an_entitys_fields_can_live_longer_than_its_type_says() {
-        let (supergraph, hints) = small(LIFETIMES);
+        let (_, hints) = small(LIFETIMES);
         let entity_with = |type_name: &str, fragments: &str| {
             let operation =
                 format!("query($r:[_Any!]!){{_entities(representations:$r){{{fragments}}}}}");
-            compile(&supergraph, &hints, "a", MissingMaxAge::Zero, &operation)
-                .entity(ENTITIES, type_name)
+            compile(&hints, "a", MissingMaxAge::Zero, &operation).entity(ENTITIES, type_name)
         };
         let entity = |type_name: &str, fields: &str| {
             entity_with(type_name, &format!("...on {type_name}{{{fields}}}"))
@@ -1681,13 +1578,9 @@ type Org @join__type(graph: A) { id: ID! }
             hint(3600, false)
         );
         // a field's inheritMaxAge doesn't count when its type has a maxAge: still Seller's
-        let (supergraph, hints) = setup();
+        let (_, hints) = setup();
         assert_eq!(
-            root(
-                &supergraph,
-                &hints,
-                "{ products { inheritedSeller { id } } }"
-            ),
+            root(&hints, "{ products { inheritedSeller { id } } }"),
             hint(20, true)
         );
     }
@@ -1768,9 +1661,8 @@ type Org @join__type(graph: A) { id: ID! }
             let private = expected[digits..].starts_with(", private");
             let expected = (expected[..digits].parse::<u32>().unwrap(), private);
 
-            let (supergraph, hints) = schema.as_ref().expect("a schema before the first row");
-            let compile =
-                |operation: &str| compile(supergraph, hints, "a", MissingMaxAge::Zero, operation);
+            let (_, hints) = schema.as_ref().expect("a schema before the first row");
+            let compile = |operation: &str| compile(hints, "a", MissingMaxAge::Zero, operation);
             let hint = if fetch.starts_with('{') {
                 compile(fetch).root()
             } else {
@@ -1795,8 +1687,8 @@ type Org @join__type(graph: A) { id: ID! }
     #[test]
     fn reasons_name_what_decided() {
         let reasons = |types: &str, operation: &str| {
-            let (supergraph, hints) = small(types);
-            match compile(&supergraph, &hints, "a", MissingMaxAge::Zero, operation) {
+            let (_, hints) = small(types);
+            match compile(&hints, "a", MissingMaxAge::Zero, operation) {
                 FetchHints::Root(_, reasons) => (reasons.max_age, reasons.scope),
                 FetchHints::Entities(fields) => {
                     let (_, _, reasons) = &fields[0].types[0];
@@ -1863,22 +1755,16 @@ type Item @join__type(graph: A, key: "id") @cc(maxAge: 0) { id: ID! }
 
     #[test]
     fn whats_not_understood_is_uncacheable() {
-        let (supergraph, hints) = setup();
+        let (_, hints) = setup();
         for operation in [
             "{ products {",
             "{ products { nope { id } } }",
             "{ products { ...Missing } }",
         ] {
             assert_eq!(
-                compile(
-                    &supergraph,
-                    &hints,
-                    "products",
-                    MissingMaxAge::Unlimited,
-                    operation
-                )
-                .root()
-                .max_age,
+                compile(&hints, "products", MissingMaxAge::Unlimited, operation)
+                    .root()
+                    .max_age,
                 Some(0),
                 "{operation}"
             );

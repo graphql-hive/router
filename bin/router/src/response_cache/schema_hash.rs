@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
-use super::supergraph::{argument, join_graphs};
+use super::supergraph::argument;
+use crate::query_planner::state::supergraph_state::SupergraphState;
 use ahash::HashMap;
 use graphql_tools::static_graphql::schema::{
     Definition, Directive, Document, Field, TypeDefinition, Value,
@@ -12,16 +13,15 @@ use graphql_tools::static_graphql::schema::{
 pub struct SubgraphSchemaHashes(HashMap<String, [u8; 32]>);
 
 impl SubgraphSchemaHashes {
-    pub fn from_supergraph(document: &Document) -> Self {
-        let graphs = join_graphs(document);
+    pub fn from_supergraph(document: &Document, supergraph: &SupergraphState) -> Self {
         let mut hashes = HashMap::default();
-        for (graph_id, name) in graphs {
+        for (graph_id, name) in &supergraph.known_subgraphs {
             let mut types: Vec<String> = document
                 .definitions
                 .iter()
                 .filter_map(|definition| match definition {
                     Definition::TypeDefinition(type_definition) => {
-                        print_type(type_definition, &graph_id)
+                        print_type(type_definition, graph_id)
                     }
                     _ => None,
                 })
@@ -31,7 +31,7 @@ impl SubgraphSchemaHashes {
             for printed in &types {
                 super::key::part(&mut hasher, printed.as_bytes());
             }
-            hashes.insert(name, *hasher.finalize().as_bytes());
+            hashes.insert(name.clone(), *hasher.finalize().as_bytes());
         }
         Self(hashes)
     }
@@ -290,7 +290,8 @@ type Product @join__type(graph: PRODUCTS, key: "upc") @join__type(graph: REVIEWS
     }
 
     fn hashes(sdl: &str) -> SubgraphSchemaHashes {
-        SubgraphSchemaHashes::from_supergraph(&parse_schema(sdl))
+        let document = parse_schema(sdl);
+        SubgraphSchemaHashes::from_supergraph(&document, &SupergraphState::new(&document))
     }
 
     /// A change to the supergraph gives only the subgraph it's about a new hash.

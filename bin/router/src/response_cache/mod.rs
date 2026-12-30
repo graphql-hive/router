@@ -35,7 +35,6 @@ use crate::{
     executor::{
         execution::client_request_details::ClientRequestDetails,
         headers::plan::HeaderAggregationStrategy,
-        introspection::schema::SchemaMetadata,
         response::{
             graphql_error::GraphQLError, subgraph_response::SubgraphResponse, value::Value,
         },
@@ -714,13 +713,11 @@ impl<'r> RequestCache<'r> {
         subgraph_name: &str,
         policy: &SubgraphPolicy,
         operation: &SubgraphFetchOperation,
-        metadata: &SchemaMetadata,
     ) -> Option<&'o FetchHints> {
         let hints = self.hints?.subgraph(subgraph_name)?;
         let fetch = plans.hints.get_or_init(|| {
             FetchHints::compile(
                 &operation.document_str,
-                metadata,
                 hints,
                 policy.missing_max_age,
                 policy.missing_scope,

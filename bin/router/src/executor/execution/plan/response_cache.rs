@@ -15,7 +15,6 @@ use super::{
 };
 use crate::executor::execution::context::{ContextGroup, EntityRef, TargetEntities};
 use crate::executor::execution::error::PlanExecutionError;
-use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::{
     graphql_error::GraphQLError, subgraph_response::SubgraphResponse, value::Value,
 };
@@ -395,13 +394,12 @@ pub(super) struct MissDecision<'exec> {
 }
 
 impl MissDecision<'_> {
-    fn hints(&self, metadata: &SchemaMetadata) -> Option<&FetchHints> {
+    fn hints(&self) -> Option<&FetchHints> {
         self.cache.request.fetch_hints(
             &self.plans,
             self.subgraph_name,
             self.cache.policy,
             self.operation,
-            metadata,
         )
     }
 }
@@ -513,13 +511,9 @@ impl<'exec> Executor<'exec> {
                     subgraph_name,
                     operation: &operation.document_str,
                     alias: alias.name,
-                    hints: cache.request.fetch_hints(
-                        plans,
-                        subgraph_name,
-                        cache.policy,
-                        operation,
-                        self.schema_metadata,
-                    ),
+                    hints: cache
+                        .request
+                        .fetch_hints(plans, subgraph_name, cache.policy, operation),
                     key_headers: &cache.policy.key_headers,
                 },
                 entries,
@@ -538,13 +532,7 @@ impl<'exec> Executor<'exec> {
         let fetch_cache = self.cache_for(subgraph_name)?;
         let (cache, policy) = (fetch_cache.request, fetch_cache.policy);
         let operation = job.operation();
-        let fetch_hints = cache.fetch_hints(
-            &plans,
-            subgraph_name,
-            policy,
-            operation,
-            self.schema_metadata,
-        );
+        let fetch_hints = cache.fetch_hints(&plans, subgraph_name, policy, operation);
         let entries = job.missed_entries();
         let hints = fetch_hints.map(|fetch| {
             HintSummary::of(entries.iter().map(|(alias, pair)| match pair.kind {
@@ -612,7 +600,7 @@ impl<'exec> Executor<'exec> {
             policy,
             miss,
             &decided.decision,
-            decided.hints(self.schema_metadata),
+            decided.hints(),
             response,
             tags,
         );
@@ -634,7 +622,7 @@ impl<'exec> Executor<'exec> {
             decided.subgraph_name,
             decided.cache.policy,
             &decided.decision,
-            decided.hints(self.schema_metadata),
+            decided.hints(),
             EntitiesResponse {
                 alias: ENTITIES,
                 keys: &miss.keys,
@@ -679,7 +667,7 @@ impl<'exec> Executor<'exec> {
                     decided.subgraph_name,
                     decided.cache.policy,
                     &decided.decision,
-                    decided.hints(self.schema_metadata),
+                    decided.hints(),
                     EntitiesResponse {
                         alias: &alias_state.alias_spec.alias,
                         keys: alias_keys,
@@ -867,7 +855,6 @@ impl<'exec> Executor<'exec> {
                         subgraph_name,
                         cache.policy,
                         opts.operation,
-                        self.schema_metadata,
                     ),
                     key_headers: &cache.policy.key_headers,
                 },

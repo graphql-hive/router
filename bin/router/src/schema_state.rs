@@ -311,7 +311,7 @@ impl RouterSupergraphRuntime {
         let response_cache_hints = if context.response_cache.is_some() {
             CacheControlHints::from_supergraph(
                 &snapshot.supergraph_schema,
-                &snapshot.planner.supergraph().entity_keys,
+                snapshot.planner.supergraph(),
             )
             .map_err(RouterSupergraphRuntimeError::ResponseCacheControl)?
             .map(Arc::new)

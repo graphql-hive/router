@@ -1,41 +1,11 @@
-//! Reading what composition wrote in a supergraph: its subgraphs and their `@join__*`
-//! directives.
+//! Reading what composition wrote in a supergraph: its `@join__*` directives.
 
 use ahash::HashMap as AHashMap;
-use graphql_tools::static_graphql::schema::{
-    Definition, Directive, Document, TypeDefinition, Value,
-};
+use graphql_tools::static_graphql::schema::{Directive, Value};
 
-/// `enum join__Graph`: each value's subgraph name.
+/// `join__Graph` value -> subgraph name: the planner's
+/// [`SupergraphState::known_subgraphs`](crate::query_planner::state::supergraph_state::SupergraphState::known_subgraphs).
 pub type JoinGraphs = AHashMap<String, String>;
-
-/// The supergraph's [`JoinGraphs`].
-pub fn join_graphs(document: &Document) -> JoinGraphs {
-    document
-        .definitions
-        .iter()
-        .find_map(|definition| match definition {
-            Definition::TypeDefinition(TypeDefinition::Enum(e)) if e.name == "join__Graph" => {
-                Some(e)
-            }
-            _ => None,
-        })
-        .map(|join_graph| {
-            join_graph
-                .values
-                .iter()
-                .filter_map(|value| {
-                    let directive = value.directives.iter().find(|d| d.name == "join__graph")?;
-                    let name = argument(directive, "name")?;
-                    let Value::String(name) = name else {
-                        return None;
-                    };
-                    Some((value.name.clone(), name.clone()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 pub fn argument<'a>(directive: &'a Directive, name: &str) -> Option<&'a Value> {
     directive

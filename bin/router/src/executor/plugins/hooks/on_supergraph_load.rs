@@ -241,18 +241,17 @@ impl Supergraph {
         let metadata = Arc::new(SchemaMetadata {
             entity_keys: Arc::clone(&planner.supergraph().entity_keys),
             subgraph_schema_hashes: if response_cache {
-                crate::response_cache::schema_hash::SubgraphSchemaHashes::from_supergraph(&document)
+                crate::response_cache::schema_hash::SubgraphSchemaHashes::from_supergraph(
+                    &document,
+                    planner.supergraph(),
+                )
             } else {
                 Default::default()
             },
             cache_tag_formats: if response_cache {
                 crate::response_cache::tags::CacheTagFormats::from_supergraph(
                     &document,
-                    planner
-                        .consumer_schema
-                        .document
-                        .query_type_name()
-                        .map_or("Query", |name| name.as_str()),
+                    planner.supergraph(),
                 )
             } else {
                 Default::default()

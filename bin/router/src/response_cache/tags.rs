@@ -17,13 +17,16 @@ use crate::{
         execution::plan::VariablesMap, introspection::schema::SchemaMetadata,
         response::value::Value,
     },
-    query_planner::state::entity_keys::{KeyField, KeyShapesByType},
+    query_planner::state::{
+        entity_keys::{KeyField, KeyShapesByType},
+        supergraph_state::SupergraphState,
+    },
     telemetry::logging::targets,
 };
 
 use super::{
     operation::{Fragments, Operation, Selected, Set},
-    supergraph::{join_directives, join_graphs, JoinGraphs},
+    supergraph::{join_directives, JoinGraphs},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -900,10 +903,10 @@ impl TagFormat {
 
 impl CacheTagFormats {
     /// Reads every `@join__directive(name: "federation__cacheTag")`. A format the router can't
-    /// read logs a warning, and what it would tag isn't cached. `query_type` is the schema's
-    /// query root type.
-    pub fn from_supergraph(document: &SchemaDocument, query_type: &str) -> Self {
-        let graphs = join_graphs(document);
+    /// read logs a warning, and what it would tag isn't cached.
+    pub fn from_supergraph(document: &SchemaDocument, supergraph: &SupergraphState) -> Self {
+        let graphs = &supergraph.known_subgraphs;
+        let query_type = supergraph.query_type.as_str();
         let mut formats = Self::default();
         for definition in &document.definitions {
             let schema::Definition::TypeDefinition(type_definition) = definition else {
@@ -914,7 +917,7 @@ impl CacheTagFormats {
                 TypeDefinition::Interface(t) => (&t.name, &t.directives, Some(&t.fields)),
                 _ => continue,
             };
-            for (subgraph, format) in cache_tag_directives(directives, &graphs) {
+            for (subgraph, format) in cache_tag_directives(directives, graphs) {
                 warn_reserved(&subgraph, type_name, &format);
                 let parsed = TagFormat::parse(&format, "$key");
                 let entry = formats
@@ -937,7 +940,7 @@ impl CacheTagFormats {
                 continue;
             }
             for field in fields.into_iter().flatten() {
-                for (subgraph, format) in cache_tag_directives(&field.directives, &graphs) {
+                for (subgraph, format) in cache_tag_directives(&field.directives, graphs) {
                     warn_reserved(&subgraph, &field.name, &format);
                     let parsed = TagFormat::parse(&format, "$args");
                     let defaults = field

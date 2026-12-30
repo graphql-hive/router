@@ -1429,11 +1429,12 @@ mod tests {
         }
         // the router still finds the spec
         let document = safe_parse_schema(&anonymized).unwrap();
-        assert!(
-            CacheControlHints::from_supergraph(&document, &Default::default())
-                .unwrap()
-                .is_some()
-        );
+        assert!(CacheControlHints::from_supergraph(
+            &document,
+            &std::sync::Arc::new(SupergraphState::new(&document))
+        )
+        .unwrap()
+        .is_some());
 
         // another directive's arguments could hold anything
         let other = sdl.replace("hive__cacheControl", "connect__source");
