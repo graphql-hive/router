@@ -54,7 +54,7 @@ Hints on `@inaccessible` types and fields count too, since `@requires` and `@key
 
 **Invalidation**
 
-An endpoint on its own address removes entries by subgraph, type, `@cacheTag` tag, entity key, or scope id. It's off by default and needs a `shared_key` of at least 32 characters. An entity key must hold one of the type's full `@key`s.
+An endpoint on its own address removes entries by subgraph, type, `@cacheTag` tag, entity key, or scope id. It's off by default and needs a `shared_key` of at least 32 characters. An entity key must hold one of the type's full `@key`s, nested fields included.
 
 A `@cacheTag` value from a null or missing argument is written as nothing, so `p-{$args.id}` gives `p-`. Data whose `@cacheTag` can't be built isn't stored, even with tag invalidation and the CDN tag header off: once tag invalidation is turned on, an entry stored without its tags would still be served, and no purge by tag would reach it.
 

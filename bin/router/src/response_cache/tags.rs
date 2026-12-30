@@ -200,7 +200,7 @@ pub fn entity_tags_of(
     }
 }
 
-/// `object` with only `fields`, recursively. `None` when a top-level field is missing.
+/// `object` with only `fields`, recursively. `None` when a field is missing, at any depth.
 fn write_key(object: &impl KeySource, fields: &[KeyField], out: &mut Vec<u8>) -> Option<()> {
     out.push(b'{');
     for (index, field) in fields.iter().enumerate() {
@@ -209,17 +209,22 @@ fn write_key(object: &impl KeySource, fields: &[KeyField], out: &mut Vec<u8>) ->
             out.push(b',');
         }
         write_name(&field.name, out);
-        write_projected(value, field.fields.as_deref(), out);
+        write_projected(value, field.fields.as_deref(), out)?;
     }
     out.push(b'}');
     Some(())
 }
 
 /// A nested key value cut down to `fields`: objects keep only those, lists keep each item cut
-/// down, anything else is written whole.
-fn write_projected<S: KeySource>(value: &S, fields: Option<&[KeyField]>, out: &mut Vec<u8>) {
+/// down, anything else is written whole. `None` when an object is missing one of them.
+fn write_projected<S: KeySource>(
+    value: &S,
+    fields: Option<&[KeyField]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let Some(fields) = fields else {
-        return value.write_whole(out);
+        value.write_whole(out);
+        return Some(());
     };
     if let Some(items) = value.items() {
         out.push(b'[');
@@ -227,26 +232,15 @@ fn write_projected<S: KeySource>(value: &S, fields: Option<&[KeyField]>, out: &m
             if index > 0 {
                 out.push(b',');
             }
-            write_projected(item, Some(fields), out);
+            write_projected(item, Some(fields), out)?;
         }
         out.push(b']');
     } else if value.is_object() {
-        out.push(b'{');
-        let mut first = true;
-        for field in fields {
-            if let Some(inner) = value.field(&field.name) {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                write_name(&field.name, out);
-                write_projected(inner, field.fields.as_deref(), out);
-            }
-        }
-        out.push(b'}');
+        write_key(value, fields, out)?;
     } else {
         value.write_whole(out);
     }
+    Some(())
 }
 
 /// GraphQL names never need escaping.
@@ -1505,5 +1499,41 @@ mod tests {
         // a missing top-level field means no tag
         let partial: Json = sonic_rs::from_str(r#"{"id":"1"}"#).unwrap();
         assert_eq!(written(&|out| write_key(&partial, &key, out)), None);
+    }
+
+    #[test]
+    fn a_missing_nested_key_field_means_no_tag() {
+        let leaf = |name: &str| KeyField {
+            name: name.into(),
+            fields: None,
+        };
+        let nested = |name: &str, fields| KeyField {
+            name: name.into(),
+            fields: Some(fields),
+        };
+        // `items { id } location { lat lon }`
+        let key = vec![
+            nested("items", vec![leaf("id")]),
+            nested("location", vec![leaf("lat"), leaf("lon")]),
+        ];
+        let shapes = KeyShapesByType::from_iter([("Place".to_string(), vec![key])]);
+        let tags = |key: &str| key_entity_tags("Place", &json(key), [&shapes]).len();
+        assert_eq!(
+            tags(r#"{"items":[{"id":1}],"location":{"lat":1,"lon":2}}"#),
+            1
+        );
+        // a null is a value, a field left out isn't
+        assert_eq!(tags(r#"{"items":[],"location":null}"#), 1);
+        assert_eq!(tags(r#"{"items":[{"id":1}],"location":{"lat":1}}"#), 0);
+        assert_eq!(
+            tags(r#"{"items":[{"id":1},{}],"location":{"lat":1,"lon":2}}"#),
+            0
+        );
+        // the same from response data
+        let data: Value =
+            sonic_rs::from_str(r#"{"items":[{"id":1}],"location":{"lat":1}}"#).unwrap();
+        let mut out = Vec::new();
+        entity_tags_of("Place", &data, Some(&shapes), &mut out);
+        assert_eq!(out, vec![]);
     }
 }
