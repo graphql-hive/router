@@ -815,6 +815,7 @@ impl<'exec> Executor<'exec> {
             .collect();
         let pair = KeyBuilder::new(KeyParts {
             subgraph_name,
+            config: &cache.policy.fingerprint,
             endpoint: &endpoint,
             schema_hash: cache.schema_hash,
             operation: &plans.digest.0,
@@ -1232,6 +1233,7 @@ impl<'exec> Executor<'exec> {
                 variables.sort_unstable_by_key(|(name, _)| *name);
                 let mut builder = KeyBuilder::new(KeyParts {
                     subgraph_name,
+                    config: &cache.policy.fingerprint,
                     endpoint: &endpoint,
                     schema_hash: cache.schema_hash,
                     operation: &alias.operation_digest.0,

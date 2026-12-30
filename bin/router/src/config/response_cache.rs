@@ -131,6 +131,9 @@ pub struct ResponseCacheSubgraphsConfig {
 }
 
 /// Every field is optional, so an override only replaces what it sets.
+///
+/// Changing `scope`, `key_headers`, `cache_control` or which `indexes` are on starts the
+/// subgraph from an empty cache.
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]

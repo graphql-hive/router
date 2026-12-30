@@ -4,12 +4,12 @@ use http::HeaderName;
 
 use crate::{
     config::response_cache::{
-        MissingMaxAge, MissingScope, ResponseCacheSubgraphsConfig, SubgraphCacheConfig,
+        MissingMaxAge, MissingScope, ResponseCacheSubgraphsConfig, ScopeConfig, SubgraphCacheConfig,
     },
     vrl::expressions::{CompileExpression, VrlProgram},
 };
 
-use super::ResponseCacheError;
+use super::{key::part, ResponseCacheError};
 
 /// The key headers without `key_headers` in the config. `Authorization`, `Proxy-Authorization`
 /// and `Cookie` aren't needed: they make a response private, unless it's explicitly shareable.
@@ -33,6 +33,9 @@ pub struct SubgraphPolicy {
     pub indexes: IndexSet,
     pub missing_max_age: MissingMaxAge,
     pub missing_scope: MissingScope,
+    /// Part of every key: a digest of the settings that decide who an entry is shared with and
+    /// how it can be purged, so changing one starts from an empty cache.
+    pub fingerprint: [u8; 32],
 }
 
 /// The invalidation indexes a subgraph's writes update. All on unless turned off.
@@ -201,7 +204,43 @@ fn resolve(
         indexes,
         missing_max_age,
         missing_scope,
+        fingerprint: fingerprint(
+            overrides
+                .and_then(|o| o.scope.as_ref())
+                .or(all.scope.as_ref()),
+            missing_max_age,
+            missing_scope,
+            indexes,
+        ),
     })
+}
+
+/// What an entry stored under other settings could get wrong: shared when it's now private, or
+/// out of reach of an invalidation index that was off. Lifetimes are left out, and `key_headers`
+/// are part of the key as they are.
+fn fingerprint(
+    scope: Option<&ScopeConfig>,
+    missing_max_age: MissingMaxAge,
+    missing_scope: MissingScope,
+    indexes: IndexSet,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    part(&mut hasher, &[missing_max_age as u8, missing_scope as u8]);
+    let IndexSet {
+        subgraph,
+        type_,
+        cache_tag,
+        entity,
+        scope: scope_index,
+    } = indexes;
+    part(
+        &mut hasher,
+        &[subgraph, type_, cache_tag, entity, scope_index].map(u8::from),
+    );
+    if let Some(scope) = scope {
+        part(&mut hasher, scope.expression.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 #[cfg(test)]
@@ -261,5 +300,48 @@ mod tests {
         let inventory = policies.get("inventory");
         assert!(inventory.key_headers.is_empty());
         assert!(matches!(inventory.scope, PolicyScope::Own(_)));
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_what_is_stored_and_how_its_purged() {
+        let fingerprint = |all: serde_json::Value, invalidation: bool| {
+            let config: ResponseCacheSubgraphsConfig =
+                serde_json::from_value(serde_json::json!({ "all": all })).unwrap();
+            let (policies, _) = SubgraphPolicies::from_config(&config, invalidation).unwrap();
+            policies.get("products").fingerprint
+        };
+        let base = fingerprint(serde_json::json!({}), false);
+        for all in [
+            serde_json::json!({ "cache_control": { "missing_scope": "public" } }),
+            serde_json::json!({ "cache_control": { "missing_max_age": "unlimited" } }),
+            serde_json::json!({ "scope": { "expression": "\"a\"" } }),
+        ] {
+            assert_ne!(base, fingerprint(all.clone(), false), "{all}");
+        }
+        assert_ne!(
+            fingerprint(
+                serde_json::json!({ "scope": { "expression": "\"a\"" } }),
+                false
+            ),
+            fingerprint(
+                serde_json::json!({ "scope": { "expression": "\"b\"" } }),
+                false
+            ),
+        );
+        // the invalidation indexes: all of them, then one
+        let indexed = fingerprint(serde_json::json!({}), true);
+        assert_ne!(base, indexed);
+        for index in ["subgraph", "type", "cache_tag", "entity"] {
+            let off = serde_json::json!({ "indexes": { index: false } });
+            assert_ne!(indexed, fingerprint(off, true), "{index}");
+        }
+        // lifetimes and settings at their defaults don't flush anything
+        for all in [
+            serde_json::json!({ "fallback_ttl": "5s" }),
+            serde_json::json!({ "enabled": true }),
+            serde_json::json!({ "cache_control": { "missing_scope": "private" } }),
+        ] {
+            assert_eq!(base, fingerprint(all.clone(), false), "{all}");
+        }
     }
 }

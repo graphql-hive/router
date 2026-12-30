@@ -77,6 +77,8 @@ pub(super) fn part(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 /// What a fetch's cache keys are made of.
 pub struct KeyParts<'a> {
     pub subgraph_name: &'a str,
+    /// [`SubgraphPolicy::fingerprint`](super::policy::SubgraphPolicy).
+    pub config: &'a [u8; 32],
     /// The URL the request goes to, after `override_subgraph_urls`: two backends behind one
     /// subgraph name never share entries.
     pub endpoint: &'a str,
@@ -96,6 +98,7 @@ impl KeyBuilder {
     pub fn new(parts: KeyParts<'_>) -> Self {
         let KeyParts {
             subgraph_name,
+            config,
             endpoint,
             schema_hash,
             operation,
@@ -107,6 +110,7 @@ impl KeyBuilder {
         let mut base = blake3::Hasher::new();
         part(&mut base, &[KEY_FORMAT_VERSION]);
         part(&mut base, schema_hash);
+        part(&mut base, config);
         part(&mut base, subgraph_name.as_bytes());
         part(&mut base, endpoint.as_bytes());
         part(&mut base, operation);
@@ -198,6 +202,7 @@ mod tests {
     ) -> KeyBuilder {
         KeyBuilder::new(KeyParts {
             subgraph_name: "products",
+            config: &[3; 32],
             endpoint: "http://products",
             schema_hash: &[7; 32],
             operation: &[1; 32],
@@ -245,6 +250,7 @@ mod tests {
         // another backend behind the same subgraph name, like a per-tenant URL override
         let other_endpoint = KeyBuilder::new(KeyParts {
             subgraph_name: "products",
+            config: &[3; 32],
             endpoint: "http://products-tenant-b",
             schema_hash: &[7; 32],
             operation: &[1; 32],
@@ -254,6 +260,20 @@ mod tests {
             scope: None,
         });
         assert_ne!(base.shared, other_endpoint.root("Query").shared);
+
+        // other settings on the subgraph
+        let other_config = KeyBuilder::new(KeyParts {
+            subgraph_name: "products",
+            config: &[4; 32],
+            endpoint: "http://products",
+            schema_hash: &[7; 32],
+            operation: &[1; 32],
+            variables: &[("a", Some(b"1"))],
+            request_headers: &headers,
+            key_headers: &[HeaderName::from_static("accept-language")],
+            scope: None,
+        });
+        assert_ne!(base.shared, other_config.root("Query").shared);
     }
 
     #[test]
