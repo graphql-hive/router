@@ -338,8 +338,12 @@ pub(crate) async fn execute_operation<'exec>(
         )
     });
 
-    // no dedupe for `@defer`, clients with different `Accept` headers want different bytes
+    // no dedupe for `@defer`, clients with different `Accept` headers want different bytes, or
+    // for an explained request, whose response has an extension only its client asked for
+    let explained = shared_state.router_config.response_cache.allow_explain
+        && crate::response_cache::explain::requested(&headers);
     let fingerprint = if request_dedupe_enabled
+        && !explained
         && normalize_payload.defer_plans.is_none()
         && matches!(
             normalize_payload.operation_for_plan.operation_kind,

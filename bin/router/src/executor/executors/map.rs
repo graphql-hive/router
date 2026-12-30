@@ -781,7 +781,7 @@ impl SubgraphExecutorMap {
             .transpose()
     }
 
-    fn resolve_endpoint(
+    pub(crate) fn resolve_endpoint(
         &self,
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,

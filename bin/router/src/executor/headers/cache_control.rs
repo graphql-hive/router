@@ -2,7 +2,8 @@ use crate::executor::headers::{
     plan::HeaderAggregationStrategy, response::ResponseHeaderAggregator,
 };
 use crate::telemetry::logging::targets;
-use http::HeaderValue;
+use http::{HeaderMap, HeaderValue};
+use std::fmt::Write as _;
 use tracing::{debug, warn};
 
 lazy_static::lazy_static! {
@@ -10,24 +11,35 @@ lazy_static::lazy_static! {
         HeaderValue::from_static("no-store, no-cache, must-revalidate");
 }
 
-#[derive(Clone, Default)]
-struct CacheControl {
-    no_store: bool,
-    no_cache: bool,
-    must_revalidate: bool,
-    proxy_revalidate: bool,
-    must_understand: bool,
-    no_transform: bool,
-    immutable: bool,
-    is_private: bool,
-    is_public: bool,
-    max_age: Option<u32>,
-    s_maxage: Option<u32>,
-    stale_while_revalidate: Option<u32>,
-    stale_if_error: Option<u32>,
+/// A parsed `Cache-Control` header. Public only for the response cache's benchmarks and
+/// memory test, not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheControl {
+    pub no_store: bool,
+    pub no_cache: bool,
+    pub must_revalidate: bool,
+    pub proxy_revalidate: bool,
+    pub must_understand: bool,
+    pub no_transform: bool,
+    pub immutable: bool,
+    pub is_private: bool,
+    pub is_public: bool,
+    pub max_age: Option<u32>,
+    pub s_maxage: Option<u32>,
+    pub stale_while_revalidate: Option<u32>,
+    pub stale_if_error: Option<u32>,
 }
 
-fn poison() -> CacheControl {
+impl CacheControl {
+    /// Only the browser may keep it.
+    pub(crate) fn make_private(&mut self) {
+        self.is_private = true;
+        self.is_public = false;
+    }
+}
+
+pub(crate) fn poison() -> CacheControl {
     CacheControl {
         no_store: true,
         no_cache: true,
@@ -38,6 +50,12 @@ fn poison() -> CacheControl {
 // directives like max-age require a numeric value; anything else
 // (missing or non-numeric) makes the whole header untrustworthy
 fn parse_u32(token: &str, value: Option<&str>) -> Result<u32, ()> {
+    // RFC 9111 5.2 asks recipients to take the quoted form too: max-age="60"
+    let value = value.map(|v| {
+        v.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(v)
+    });
     match value {
         Some(v) => v.parse::<u32>().map_err(|_| {
             warn!(
@@ -58,13 +76,14 @@ fn parse_u32(token: &str, value: Option<&str>) -> Result<u32, ()> {
     }
 }
 
-fn parse(header: &str) -> Option<CacheControl> {
+pub(crate) fn parse(header: &str) -> Option<CacheControl> {
     let trimmed = header.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     let mut p = CacheControl::default();
+    let mut known = false;
 
     for part in trimmed.split(',') {
         let part = part.trim();
@@ -75,13 +94,18 @@ fn parse(header: &str) -> Option<CacheControl> {
             Some((t, v)) => (t.trim(), Some(v.trim())),
             None => (part, None),
         };
-        let token_lower = token.to_ascii_lowercase();
-        match token_lower.as_str() {
+        // headers are nearly always lowercase already
+        let token_lower: std::borrow::Cow<str> = if token.bytes().any(|b| b.is_ascii_uppercase()) {
+            token.to_ascii_lowercase().into()
+        } else {
+            token.into()
+        };
+        match &*token_lower {
             "no-store" => p.no_store = true,
             // note: no-cache may carry a field list (no-cache="set-cookie"); we treat the
             // qualified form as the unqualified, more restrictive one. same for private below.
-            // a quoted list containing a comma splits into garbage parts which then hit the
-            // unknown-directive arm and poison - still safe, just noisier than necessary.
+            // a quoted list containing a comma splits into garbage parts, which are skipped
+            // like any unknown directive.
             "no-cache" => p.no_cache = true,
             "private" => p.is_private = true,
             "public" => p.is_public = true,
@@ -94,26 +118,35 @@ fn parse(header: &str) -> Option<CacheControl> {
                 let Ok(n) = parse_u32(&token_lower, value) else {
                     return Some(poison());
                 };
-                match token_lower.as_str() {
-                    "max-age" => p.max_age = Some(n),
-                    "s-maxage" => p.s_maxage = Some(n),
-                    "stale-while-revalidate" => p.stale_while_revalidate = Some(n),
-                    _ => p.stale_if_error = Some(n),
-                }
+                // a repeated directive keeps its lowest value, like the merge. a proxy that adds
+                // its own header line can't stretch the lifetime
+                let slot = match &*token_lower {
+                    "max-age" => &mut p.max_age,
+                    "s-maxage" => &mut p.s_maxage,
+                    "stale-while-revalidate" => &mut p.stale_while_revalidate,
+                    _ => &mut p.stale_if_error,
+                };
+                *slot = min_opt(*slot, Some(n));
             }
             v => {
-                // a directive we don't model may be restrictive, so dropping the
-                // value would be unsecure - poison the merge instead
-                warn!(target: targets::CACHE_CONTROL, directive = v, "cache-control has unrecognized directive");
-                return Some(poison());
+                // vendor extensions are common, so an unknown directive is skipped, as RFC 9111
+                // 5.2.3 says. a header with nothing else in it is refused below
+                debug!(target: targets::CACHE_CONTROL, directive = v, "skipping unrecognized cache-control directive");
+                continue;
             }
         }
+        known = true;
     }
 
+    if !known {
+        // nothing we understand, so nothing tells us it's safe to cache
+        warn!(target: targets::CACHE_CONTROL, "cache-control has no recognized directive");
+        return Some(poison());
+    }
     Some(p)
 }
 
-fn merge_into(acc: &mut Option<CacheControl>, incoming: CacheControl) {
+pub(crate) fn merge_into(acc: &mut Option<CacheControl>, incoming: CacheControl) {
     let Some(existing) = acc else {
         *acc = Some(incoming);
         return;
@@ -139,16 +172,15 @@ fn merge_into(acc: &mut Option<CacheControl>, incoming: CacheControl) {
     existing.must_understand = existing.must_understand || incoming.must_understand;
     existing.no_transform = existing.no_transform || incoming.no_transform;
 
+    // shared caches read s-maxage, else max-age (RFC 9111 5.2.2.10), so a part without
+    // s-maxage still limits how long a CDN keeps the whole. browsers only read max-age.
+    // s-maxage is sent only when it says something max-age doesn't
     let shared_max_age = min_opt(
         existing.s_maxage.or(existing.max_age),
         incoming.s_maxage.or(incoming.max_age),
     );
-    let all_have_s_maxage = existing.s_maxage.is_some() && incoming.s_maxage.is_some();
     existing.max_age = min_opt(existing.max_age, incoming.max_age);
-    existing.s_maxage = all_have_s_maxage.then_some(shared_max_age).flatten();
-    if !all_have_s_maxage {
-        existing.max_age = min_opt(existing.max_age, shared_max_age);
-    }
+    existing.s_maxage = shared_max_age.filter(|_| shared_max_age != existing.max_age);
     existing.stale_while_revalidate = min_opt(
         existing.stale_while_revalidate,
         incoming.stale_while_revalidate,
@@ -165,56 +197,76 @@ fn min_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
-fn to_header_value(p: &CacheControl) -> String {
+pub(crate) fn to_header_value(p: &CacheControl) -> String {
     if p.no_store || p.no_cache {
         return "no-store, no-cache".to_string();
     }
-
-    let mut parts: Vec<String> = Vec::new();
-
+    let mut out = String::with_capacity(64);
+    let mut add = |directive: &str, value: Option<u32>| {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(directive);
+        if let Some(value) = value {
+            let _ = write!(out, "={value}");
+        }
+    };
     if p.is_private {
-        parts.push("private".to_string());
+        add("private", None);
     } else if p.is_public {
-        parts.push("public".to_string());
+        add("public", None);
     }
-
-    if let Some(age) = p.max_age {
-        parts.push(format!("max-age={age}"));
+    for (directive, value) in [
+        ("max-age", p.max_age),
+        ("s-maxage", p.s_maxage),
+        ("stale-while-revalidate", p.stale_while_revalidate),
+        ("stale-if-error", p.stale_if_error),
+    ] {
+        if value.is_some() {
+            add(directive, value);
+        }
     }
-
-    if let Some(age) = p.s_maxage {
-        parts.push(format!("s-maxage={age}"));
+    for (directive, set) in [
+        ("must-revalidate", p.must_revalidate),
+        ("proxy-revalidate", p.proxy_revalidate),
+        ("must-understand", p.must_understand),
+        ("no-transform", p.no_transform),
+        ("immutable", p.immutable),
+    ] {
+        if set {
+            add(directive, None);
+        }
     }
+    out
+}
 
-    if let Some(age) = p.stale_while_revalidate {
-        parts.push(format!("stale-while-revalidate={age}"));
+/// The parsed `Cache-Control` of a response, every value joined. `None` when it's missing or
+/// empty.
+pub(crate) fn parse_response_header(headers: &HeaderMap) -> Option<CacheControl> {
+    parse_values(headers.get_all(http::header::CACHE_CONTROL))
+}
+
+/// Several `Cache-Control` values read as one header.
+pub(crate) fn parse_values<'a>(
+    values: impl IntoIterator<Item = &'a HeaderValue>,
+) -> Option<CacheControl> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    // nearly always one value, read without a copy
+    let Some(second) = values.next() else {
+        return first.to_str().map_or(Some(poison()), parse);
+    };
+    let mut joined = String::new();
+    for value in [first, second].into_iter().chain(values) {
+        let Ok(value) = value.to_str() else {
+            return Some(poison());
+        };
+        if !joined.is_empty() {
+            joined.push(',');
+        }
+        joined.push_str(value);
     }
-
-    if let Some(age) = p.stale_if_error {
-        parts.push(format!("stale-if-error={age}"));
-    }
-
-    if p.must_revalidate {
-        parts.push("must-revalidate".to_string());
-    }
-
-    if p.proxy_revalidate {
-        parts.push("proxy-revalidate".to_string());
-    }
-
-    if p.must_understand {
-        parts.push("must-understand".to_string());
-    }
-
-    if p.no_transform {
-        parts.push("no-transform".to_string());
-    }
-
-    if p.immutable {
-        parts.push("immutable".to_string());
-    }
-
-    parts.join(", ")
+    parse(&joined)
 }
 
 /// Sets `no-store, no-cache, must-revalidate`, whether a subgraph sent `Cache-Control` or
@@ -262,15 +314,17 @@ pub fn forbid(aggregator: &mut ResponseHeaderAggregator) {
 /// 3. Durations (`max-age`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`) -
 ///    the minimum of all present values is kept. Because shared caches prefer `s-maxage`
 ///    over `max-age`, mixed inputs are capped by their minimum effective shared lifetime.
-/// 4. Grants (`public`, `immutable`) - preserved only when every subgraph that
-///    returned a response also sent them. A subgraph that returned bytes but omitted
-///    `Cache-Control` entirely is counted through `total_responses` (the number of
-///    all subgraphs whose response counts) and is enough to strip the grant from the
-///    result, because silence is not consent.
+/// 4. Grants (`public`, `immutable`) - preserved only when every subgraph sent them.
+///    A subgraph that returned bytes but omitted `Cache-Control` entirely is counted
+///    through `total_responses` (the number of all subgraphs whose response counts)
+///    and makes the whole result `no-store, no-cache, must-revalidate`, because
+///    silence is not consent. A `default` on the propagate rule, or an `insert` rule,
+///    gives a subgraph a value when it sends none.
 /// 5. Restrictions (`must-revalidate`, `proxy-revalidate`, `must-understand`,
 ///    `no-transform`) - set if any subgraph sets them (logical OR). Cleared on poison.
-/// 6. A value with a malformed directive, or a directive the router does not model,
-///    is treated like poison (rule 1), since it may have been restrictive.
+/// 6. A value with an invalid duration, or with no directive the router knows, is treated
+///    like poison (rule 1). Unknown directives next to known ones are skipped (RFC 9111
+///    5.2.3).
 ///
 /// The merged result is serialised back to a `HeaderValue` and re-inserted into the
 /// aggregator under `Last` strategy so that any subsequent header-flush loop sees
@@ -289,7 +343,9 @@ pub fn finalize(
         return;
     };
 
-    if force_no_store {
+    // a subgraph that returned bytes without any `Cache-Control` didn't allow caching its
+    // data, and silence is not consent
+    if force_no_store || total_responses > values.len() {
         let value = NO_STORE_HEADER_VALUE.clone();
         aggregator.entries.insert(
             http::header::CACHE_CONTROL,
@@ -307,14 +363,7 @@ pub fn finalize(
         }
     }
 
-    if let Some(mut merged) = acc {
-        // a silent subgraph (no cache-control header at all) did not assert public
-        // or immutable, so these grants cannot hold when not every contacted subgraph
-        // sent them
-        if total_responses > values.len() {
-            merged.is_public = false;
-            merged.immutable = false;
-        }
+    if let Some(merged) = acc {
         let serialized = to_header_value(&merged);
         // SAFETY: to_header_value only produces ASCII
         let value = HeaderValue::from_str(&serialized).expect("to_header_value produced non-ASCII");
@@ -479,535 +528,434 @@ mod tests {
         assert!(result.no_cache);
     }
 
-    // max_age: both present, take the min
+    // merges of parsed headers, by the header they serialize to. "" stands for a part
+    // without any directive
     #[test]
-    fn max_age_takes_min() {
-        let result = merge(
-            Some(CacheControl {
-                max_age: Some(500),
-                ..Default::default()
-            }),
-            CacheControl {
-                max_age: Some(300),
-                ..Default::default()
+    fn merge_examples() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            // max-age takes the shortest present value
+            (
+                "max_age_takes_min",
+                &["max-age=500", "max-age=300"],
+                "max-age=300",
+            ),
+            (
+                "max_age_takes_min_other_direction",
+                &["max-age=100", "max-age=999"],
+                "max-age=100",
+            ),
+            ("max_age_existing_only", &["max-age=200", ""], "max-age=200"),
+            ("max_age_incoming_only", &["", "max-age=60"], "max-age=60"),
+            ("max_age_neither", &["", ""], ""),
+            // public is a grant: every part must send it
+            ("public_both_public", &["public", "public"], "public"),
+            (
+                "public_stripped_when_incoming_not_public",
+                &["public", ""],
+                "",
+            ),
+            ("public_neither", &["", ""], ""),
+            // must-revalidate is a restriction: one part is enough
+            (
+                "must_revalidate_from_incoming",
+                &["", "must-revalidate"],
+                "must-revalidate",
+            ),
+            (
+                "must_revalidate_from_existing",
+                &["must-revalidate", ""],
+                "must-revalidate",
+            ),
+            ("must_revalidate_neither", &["", ""], ""),
+            (
+                "must_revalidate_cleared_on_poison",
+                &["must-revalidate", "no-store"],
+                "no-store, no-cache",
+            ),
+            (
+                "three_way_all_public",
+                &[
+                    "public, max-age=300",
+                    "public, max-age=200",
+                    "public, max-age=500",
+                ],
+                "public, max-age=200",
+            ),
+            (
+                "three_way_one_not_public",
+                &["public, max-age=300", "max-age=100", "public, max-age=200"],
+                "max-age=100",
+            ),
+            (
+                "three_way_third_poisons",
+                &["public, max-age=300", "public, max-age=200", "no-store"],
+                "no-store, no-cache",
+            ),
+            (
+                "three_way_first_poisons_no_recovery",
+                &["no-cache", "public, max-age=300", "public, max-age=200"],
+                "no-store, no-cache",
+            ),
+        ];
+        for (name, parts, expected) in cases {
+            let mut acc = None;
+            for part in *parts {
+                let cc = if part.is_empty() {
+                    CacheControl::default()
+                } else {
+                    parse(part).unwrap()
+                };
+                merge_into(&mut acc, cc);
+            }
+            assert_eq!(to_header_value(&acc.unwrap()), *expected, "{name}");
+        }
+    }
+
+    const FORBIDDEN: Option<&str> = Some("no-store, no-cache, must-revalidate");
+    const POISONED: Option<&str> = Some("no-store, no-cache");
+
+    struct Finalize {
+        name: &'static str,
+        values: &'static [&'static [u8]],
+        force_no_store: bool,
+        total: usize,
+        expected: Option<&'static str>,
+    }
+
+    // `finalize` over the values the subgraphs sent, `None` when the header ends up absent
+    #[test]
+    fn finalize_examples() {
+        let case = |name: &'static str,
+                    values: &'static [&'static [u8]],
+                    total: usize,
+                    expected: Option<&'static str>| Finalize {
+            name,
+            values,
+            force_no_store: false,
+            total,
+            expected,
+        };
+        let cases = [
+            Finalize {
+                force_no_store: true,
+                ..case(
+                    "force_no_store_forces_no_store",
+                    &[b"public, max-age=300"],
+                    1,
+                    FORBIDDEN,
+                )
             },
-        );
-        assert_eq!(result.max_age, Some(300));
-    }
-
-    // max_age: both present, other direction
-    #[test]
-    fn max_age_takes_min_other_direction() {
-        let result = merge(
-            Some(CacheControl {
-                max_age: Some(100),
-                ..Default::default()
-            }),
-            CacheControl {
-                max_age: Some(999),
-                ..Default::default()
+            case(
+                "merges_two_appended_values",
+                &[b"public, max-age=300", b"public, max-age=60"],
+                2,
+                Some("public, max-age=60"),
+            ),
+            case("private_is_preserved", &[b"private"], 1, Some("private")),
+            case(
+                "user_requirement_private_overrides_public_and_keeps_min_age",
+                &[b"public, max-age=100", b"private, max-age=50"],
+                2,
+                Some("private, max-age=50"),
+            ),
+            case("absent_entry_no_error_leaves_absent", &[], 0, None),
+            Finalize {
+                force_no_store: true,
+                ..case("absent_entry_with_force_no_store_absent", &[], 0, None)
             },
-        );
-        assert_eq!(result.max_age, Some(100));
+            // parse() returns None, nothing merges, the header is removed
+            case("empty_string_removes_header", &[b""], 1, None),
+            // to_str() fails, nothing merges, the header is removed
+            case("invalid_utf8_removes_header", &[&[0xFF, 0xFE]], 1, None),
+            case("unrecognized_value_poisons", &[b"bogus-directive"], 1, POISONED),
+            case(
+                "skips_an_unrecognized_directive",
+                &[b"public, max-age=300, huh"],
+                1,
+                Some("public, max-age=300"),
+            ),
+            // a quoted list splits into parts, the leftovers are skipped
+            case(
+                "skips_the_leftovers_of_a_quoted_list",
+                &[br#"no-cache="set-cookie, x-a", max-age=60"#],
+                1,
+                POISONED,
+            ),
+            case("malformed_max_age_poisons", &[b"public, max-age=woof"], 1, POISONED),
+            case("malformed_s_maxage_poisons", &[b"public, s-maxage=woof"], 1, POISONED),
+            // qualified no-cache is treated as the unqualified restrictive form
+            case(
+                "qualified_no_cache_poisons",
+                &[b"no-cache=\"set-cookie\", max-age=300"],
+                1,
+                POISONED,
+            ),
+            // the exact #1172 scenario: no-store next to s-maxage, sibling says public
+            case(
+                "no_store_with_s_maxage_not_dropped",
+                &[b"no-store, s-maxage=0", b"public, max-age=300"],
+                2,
+                POISONED,
+            ),
+            case(
+                "poison_clears_new_fields",
+                &[
+                    b"s-maxage=600, stale-while-revalidate=30, no-transform, immutable",
+                    b"no-store",
+                ],
+                2,
+                POISONED,
+            ),
+            // one subgraph sent a lifetime, one sent nothing - nothing may be cached
+            case(
+                "no_store_when_silent_subgraph",
+                &[b"public, max-age=200"],
+                2,
+                FORBIDDEN,
+            ),
+            case(
+                "standard_directives_pass_through",
+                &[b"public, max-age=300, s-maxage=600, stale-while-revalidate=30, stale-if-error=60, no-transform, immutable"],
+                1,
+                Some("public, max-age=300, s-maxage=600, stale-while-revalidate=30, stale-if-error=60, no-transform, immutable"),
+            ),
+            case(
+                "user_requirement_s_maxage_takes_min",
+                &[b"public, s-maxage=100", b"public, s-maxage=20"],
+                2,
+                Some("public, s-maxage=20"),
+            ),
+            // durations take the min across subgraphs, independently per directive
+            case(
+                "durations_take_min",
+                &[
+                    b"s-maxage=600, stale-while-revalidate=10, stale-if-error=120",
+                    b"s-maxage=60, stale-while-revalidate=30, stale-if-error=15",
+                ],
+                2,
+                Some("s-maxage=60, stale-while-revalidate=10, stale-if-error=15"),
+            ),
+            // shared caches prefer s-maxage, so mixed inputs use the lower effective lifetime
+            case(
+                "mixed_max_age_and_s_maxage_take_shared_min",
+                &[b"s-maxage=600", b"max-age=100"],
+                2,
+                Some("max-age=100"),
+            ),
+            // a shorter shared lifetime than max-age has to be said with s-maxage
+            case(
+                "s_maxage_kept_when_below_max_age",
+                &[b"max-age=300", b"s-maxage=60"],
+                2,
+                Some("max-age=300, s-maxage=60"),
+            ),
+            // restrictions are OR: one subgraph asking is enough
+            case(
+                "restrictions_are_or",
+                &[
+                    b"max-age=100, no-transform",
+                    b"max-age=200, proxy-revalidate, must-understand",
+                ],
+                2,
+                Some("max-age=100, proxy-revalidate, must-understand, no-transform"),
+            ),
+            // immutable is a grant: dropped unless every subgraph sends it
+            case(
+                "immutable_requires_all",
+                &[b"max-age=100, immutable", b"max-age=100"],
+                2,
+                Some("max-age=100"),
+            ),
+            case(
+                "immutable_kept_when_all_send_it",
+                &[b"max-age=100, immutable", b"max-age=100, immutable"],
+                2,
+                Some("max-age=100, immutable"),
+            ),
+        ];
+        for c in cases {
+            let mut agg = ResponseHeaderAggregator::default();
+            for v in c.values {
+                agg.write(
+                    &http::header::CACHE_CONTROL,
+                    &http::HeaderValue::from_bytes(v).unwrap(),
+                    HeaderAggregationStrategy::Append,
+                );
+            }
+            finalize(&mut agg, c.force_no_store, c.total);
+            let got = agg
+                .entries
+                .get(&http::header::CACHE_CONTROL)
+                .map(|(_, vs)| {
+                    assert_eq!(vs.len(), 1, "{}: more than one value", c.name);
+                    vs[0].to_str().unwrap()
+                });
+            assert_eq!(got, c.expected, "{}", c.name);
+        }
+    }
+}
+
+// the merge's rules checked on random headers instead of picked examples: the order of
+// the parts never matters, and the result is never more cacheable than any part
+#[cfg(test)]
+mod merge_properties {
+    use super::*;
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+    const ROUNDS: usize = 3_000;
+
+    // few distinct values, so ties and zeros come up often
+    fn duration(rng: &mut StdRng) -> Option<u32> {
+        [None, None, Some(0), Some(1), Some(30), Some(60)][rng.random_range(0..6)]
     }
 
-    // max_age: existing has it, incoming does not - keep existing
-    #[test]
-    fn max_age_existing_only() {
-        let result = merge(
-            Some(CacheControl {
-                max_age: Some(200),
-                ..Default::default()
-            }),
-            CacheControl {
-                max_age: None,
-                ..Default::default()
-            },
-        );
-        assert_eq!(result.max_age, Some(200));
+    fn random(rng: &mut StdRng) -> CacheControl {
+        // no-store and no-cache rarely, or nearly every merge is poisoned
+        CacheControl {
+            no_store: rng.random_ratio(1, 12),
+            no_cache: rng.random_ratio(1, 12),
+            must_revalidate: rng.random(),
+            proxy_revalidate: rng.random(),
+            must_understand: rng.random(),
+            no_transform: rng.random(),
+            immutable: rng.random(),
+            is_private: rng.random_ratio(1, 4),
+            is_public: rng.random(),
+            max_age: duration(rng),
+            s_maxage: duration(rng),
+            stale_while_revalidate: duration(rng),
+            stale_if_error: duration(rng),
+        }
     }
 
-    // max_age: incoming has it, existing does not - adopt incoming
-    #[test]
-    fn max_age_incoming_only() {
-        let result = merge(
-            Some(CacheControl {
-                max_age: None,
-                ..Default::default()
-            }),
-            CacheControl {
-                max_age: Some(60),
-                ..Default::default()
-            },
-        );
-        assert_eq!(result.max_age, Some(60));
-    }
-
-    // max_age: neither has it
-    #[test]
-    fn max_age_neither() {
-        let result = merge(Some(CacheControl::default()), CacheControl::default());
-        assert_eq!(result.max_age, None);
-    }
-
-    // public: both public -> stays public
-    #[test]
-    fn public_both_public() {
-        let result = merge(
-            Some(CacheControl {
-                is_public: true,
-                ..Default::default()
-            }),
-            CacheControl {
-                is_public: true,
-                ..Default::default()
-            },
-        );
-        assert!(result.is_public);
-    }
-
-    // public: existing public, incoming not -> stripped
-    #[test]
-    fn public_stripped_when_incoming_not_public() {
-        let result = merge(
-            Some(CacheControl {
-                is_public: true,
-                ..Default::default()
-            }),
-            CacheControl {
-                is_public: false,
-                ..Default::default()
-            },
-        );
-        assert!(!result.is_public);
-    }
-
-    // public: neither public -> stays false
-    #[test]
-    fn public_neither() {
-        let result = merge(Some(CacheControl::default()), CacheControl::default());
-        assert!(!result.is_public);
-    }
-
-    // must_revalidate: either side sets it -> propagated
-    #[test]
-    fn must_revalidate_from_incoming() {
-        let result = merge(
-            Some(CacheControl {
-                must_revalidate: false,
-                ..Default::default()
-            }),
-            CacheControl {
-                must_revalidate: true,
-                ..Default::default()
-            },
-        );
-        assert!(result.must_revalidate);
-    }
-
-    #[test]
-    fn must_revalidate_from_existing() {
-        let result = merge(
-            Some(CacheControl {
-                must_revalidate: true,
-                ..Default::default()
-            }),
-            CacheControl {
-                must_revalidate: false,
-                ..Default::default()
-            },
-        );
-        assert!(result.must_revalidate);
-    }
-
-    // must_revalidate: neither sets it
-    #[test]
-    fn must_revalidate_neither() {
-        let result = merge(Some(CacheControl::default()), CacheControl::default());
-        assert!(!result.must_revalidate);
-    }
-
-    // must_revalidate is cleared when poison is triggered
-    #[test]
-    fn must_revalidate_cleared_on_poison() {
-        let result = merge(
-            Some(CacheControl {
-                must_revalidate: true,
-                ..Default::default()
-            }),
-            CacheControl {
-                no_store: true,
-                ..Default::default()
-            },
-        );
-        assert!(result.no_store);
-        assert!(result.no_cache);
-        assert!(!result.must_revalidate);
-    }
-
-    // three-way merge: public survives only if all three agree
-    #[test]
-    fn three_way_all_public() {
+    fn merged(parts: &[CacheControl]) -> CacheControl {
         let mut acc = None;
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(300),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(200),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(500),
-                ..Default::default()
-            },
-        );
-        let result = acc.unwrap();
-        assert!(result.is_public);
-        assert_eq!(result.max_age, Some(200));
+        for part in parts {
+            merge_into(&mut acc, *part);
+        }
+        acc.unwrap()
     }
 
-    // three-way merge: one non-public kills public
+    fn poisoned(cc: &CacheControl) -> bool {
+        cc.no_store || cc.no_cache
+    }
+
+    // how long a shared cache (a CDN) may keep it, by RFC 9111: s-maxage over max-age
+    fn shared(cc: &CacheControl) -> Option<u32> {
+        cc.s_maxage.or(cc.max_age)
+    }
+
+    fn check(seed: u64, ok: bool, what: &str, parts: &[CacheControl], got: &CacheControl) {
+        assert!(
+            ok,
+            "{what} (seed {seed})\nparts: {parts:#?}\nmerged: {got:#?}"
+        );
+    }
+
     #[test]
-    fn three_way_one_not_public() {
-        let mut acc = None;
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(300),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: false,
-                max_age: Some(100),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(200),
-                ..Default::default()
-            },
-        );
-        let result = acc.unwrap();
-        assert!(!result.is_public);
-        assert_eq!(result.max_age, Some(100));
+    fn order_does_not_matter() {
+        let mut rng = StdRng::seed_from_u64(1);
+        for seed in 0..ROUNDS as u64 {
+            let (a, b, c) = (random(&mut rng), random(&mut rng), random(&mut rng));
+            let parts = [a, b, c];
+            let abc = merged(&parts);
+            let twice = merged(&[abc, abc]);
+            for (ok, what) in [
+                (merged(&[a, b]) == merged(&[b, a]), "a+b != b+a"),
+                (abc == merged(&[c, b, a]), "a+b+c != c+b+a"),
+                (abc == merged(&[a, merged(&[b, c])]), "(a+b)+c != a+(b+c)"),
+                (
+                    twice == merged(&[twice, abc]),
+                    "merging the result again changed it",
+                ),
+            ] {
+                check(seed, ok, what, &parts, &abc);
+            }
+        }
     }
 
-    // three-way merge: third is poisonous, earlier max-age/public are discarded
     #[test]
-    fn three_way_third_poisons() {
-        let mut acc = None;
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(300),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(200),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                no_store: true,
-                ..Default::default()
-            },
-        );
-        let result = acc.unwrap();
-        assert!(result.no_store);
-        assert!(result.no_cache);
-        assert!(!result.is_public);
-        assert_eq!(result.max_age, None);
-    }
-
-    // three-way merge: first is poisonous, subsequent clean values don't un-poison
-    #[test]
-    fn three_way_first_poisons_no_recovery() {
-        let mut acc = None;
-        merge_into(
-            &mut acc,
-            CacheControl {
-                no_cache: true,
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(300),
-                ..Default::default()
-            },
-        );
-        merge_into(
-            &mut acc,
-            CacheControl {
-                is_public: true,
-                max_age: Some(200),
-                ..Default::default()
-            },
-        );
-        let result = acc.unwrap();
-        assert!(result.no_store);
-        assert!(result.no_cache);
-        assert!(!result.is_public);
-    }
-
-    fn make_aggregator(values: &[&str]) -> ResponseHeaderAggregator {
-        let mut agg = ResponseHeaderAggregator::default();
-        for v in values {
-            agg.write(
-                &http::header::CACHE_CONTROL,
-                &http::HeaderValue::from_str(v).unwrap(),
-                HeaderAggregationStrategy::Append,
+    fn never_more_cacheable_than_a_part() {
+        let mut rng = StdRng::seed_from_u64(2);
+        for seed in 0..ROUNDS as u64 {
+            let parts: Vec<_> = (0..rng.random_range(2..5))
+                .map(|_| random(&mut rng))
+                .collect();
+            let m = merged(&parts);
+            if parts.iter().any(poisoned) {
+                check(
+                    seed,
+                    poisoned(&m),
+                    "a no-store part didn't make it no-store",
+                    &parts,
+                    &m,
+                );
+                continue;
+            }
+            check(seed, !poisoned(&m), "no-store out of nowhere", &parts, &m);
+            let within = |merged: Option<u32>, part: Option<u32>| {
+                part.is_none_or(|part| merged.is_some_and(|m| m <= part))
+            };
+            for p in &parts {
+                for (ok, what) in [
+                    (
+                        !p.is_private || m.is_private,
+                        "a private part, but not private",
+                    ),
+                    (!m.is_public || p.is_public, "public, but a part wasn't"),
+                    (!m.immutable || p.immutable, "immutable, but a part wasn't"),
+                    (
+                        !p.must_revalidate || m.must_revalidate,
+                        "lost must-revalidate",
+                    ),
+                    (!p.no_transform || m.no_transform, "lost no-transform"),
+                    (within(m.max_age, p.max_age), "max-age longer than a part's"),
+                    (
+                        within(shared(&m), shared(p)),
+                        "a CDN may keep it longer than a part allows",
+                    ),
+                    (
+                        within(m.stale_while_revalidate, p.stale_while_revalidate),
+                        "stale-while-revalidate longer than a part's",
+                    ),
+                    (
+                        within(m.stale_if_error, p.stale_if_error),
+                        "stale-if-error longer than a part's",
+                    ),
+                ] {
+                    check(seed, ok, what, &parts, &m);
+                }
+            }
+            // the shared lifetime is the shortest part's, not shorter either
+            let shortest = parts.iter().filter_map(shared).min();
+            check(
+                seed,
+                shared(&m) == shortest,
+                "shared lifetime isn't the shortest part's",
+                &parts,
+                &m,
             );
         }
-        agg
-    }
-
-    fn cc_value(agg: &ResponseHeaderAggregator) -> Option<String> {
-        agg.entries
-            .get(&http::header::CACHE_CONTROL)
-            .and_then(|(_, vs)| vs.first())
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
     }
 
     #[test]
-    fn finalize_force_no_store_forces_no_store() {
-        let mut agg = make_aggregator(&["public, max-age=300"]);
-        finalize(&mut agg, true, 1);
-        assert_eq!(
-            cc_value(&agg).as_deref(),
-            Some("no-store, no-cache, must-revalidate")
-        );
-    }
-
-    #[test]
-    fn finalize_merges_two_appended_values() {
-        let mut agg = make_aggregator(&["public, max-age=300", "public, max-age=60"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("public, max-age=60"));
-    }
-
-    #[test]
-    fn finalize_private_is_preserved() {
-        let mut agg = make_aggregator(&["private"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("private"));
-    }
-
-    #[test]
-    fn finalize_user_requirement_private_overrides_public_and_keeps_min_age() {
-        let mut agg = make_aggregator(&["public, max-age=100", "private, max-age=50"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("private, max-age=50"));
-    }
-
-    #[test]
-    fn finalize_absent_entry_no_error_leaves_absent() {
-        let mut agg = ResponseHeaderAggregator::default();
-        finalize(&mut agg, false, 0);
-        assert!(agg.entries.get(&http::header::CACHE_CONTROL).is_none());
-    }
-
-    // empty string: parse() returns None, acc stays None, entry left unchanged
-    #[test]
-    fn finalize_empty_string_removes_header() {
-        let mut agg = make_aggregator(&[""]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), None);
-    }
-
-    // non-UTF-8: to_str() fails, acc stays None, entry left unchanged
-    #[test]
-    fn finalize_invalid_utf8_removes_header() {
-        let mut agg = ResponseHeaderAggregator::default();
-        let invalid = http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap();
-        agg.write(
-            &http::header::CACHE_CONTROL,
-            &invalid,
-            HeaderAggregationStrategy::Append,
-        );
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), None);
-    }
-
-    #[test]
-    fn finalize_unrecognized_value_poisons() {
-        let mut agg = make_aggregator(&["bogus-directive"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    #[test]
-    fn finalize_single_unrecognized_directive_poisons() {
-        let mut agg = make_aggregator(&["public, max-age=300, huh"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    #[test]
-    fn finalize_malformed_max_age_poisons() {
-        let mut agg = make_aggregator(&["public, max-age=woof"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    // the exact #1172 scenario: no-store next to s-maxage, sibling says public -
-    // result must not be cacheable
-    #[test]
-    fn finalize_no_store_with_s_maxage_not_dropped() {
-        let mut agg = make_aggregator(&["no-store, s-maxage=0", "public, max-age=300"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    // standard directives are modeled and no longer poison a clean merge
-    #[test]
-    fn finalize_standard_directives_pass_through() {
-        let mut agg = make_aggregator(&[
-            "public, max-age=300, s-maxage=600, stale-while-revalidate=30, stale-if-error=60, no-transform, immutable",
-        ]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(
-            cc_value(&agg).as_deref(),
-            Some("public, max-age=300, s-maxage=600, stale-while-revalidate=30, stale-if-error=60, no-transform, immutable")
-        );
-    }
-
-    #[test]
-    fn finalize_user_requirement_s_maxage_takes_min() {
-        let mut agg = make_aggregator(&["public, s-maxage=100", "public, s-maxage=20"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("public, s-maxage=20"));
-    }
-
-    // durations take the min across subgraphs, independently per directive
-    #[test]
-    fn finalize_durations_take_min() {
-        let mut agg = make_aggregator(&[
-            "s-maxage=600, stale-while-revalidate=10, stale-if-error=120",
-            "s-maxage=60, stale-while-revalidate=30, stale-if-error=15",
-        ]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(
-            cc_value(&agg).as_deref(),
-            Some("s-maxage=60, stale-while-revalidate=10, stale-if-error=15")
-        );
-    }
-
-    // shared caches prefer s-maxage, so mixed inputs use the lower effective lifetime
-    #[test]
-    fn finalize_mixed_max_age_and_s_maxage_take_shared_min() {
-        let mut agg = make_aggregator(&["s-maxage=600", "max-age=100"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("max-age=100"));
-    }
-
-    // restrictions are OR: one subgraph asking is enough
-    #[test]
-    fn finalize_restrictions_are_or() {
-        let mut agg = make_aggregator(&[
-            "max-age=100, no-transform",
-            "max-age=200, proxy-revalidate, must-understand",
-        ]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(
-            cc_value(&agg).as_deref(),
-            Some("max-age=100, proxy-revalidate, must-understand, no-transform")
-        );
-    }
-
-    // immutable is a grant: dropped unless every subgraph sends it
-    #[test]
-    fn finalize_immutable_requires_all() {
-        let mut agg = make_aggregator(&["max-age=100, immutable", "max-age=100"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("max-age=100"));
-
-        let mut agg = make_aggregator(&["max-age=100, immutable", "max-age=100, immutable"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("max-age=100, immutable"));
-    }
-
-    // a silent subgraph strips immutable, same as public
-    #[test]
-    fn finalize_immutable_stripped_when_silent_subgraph() {
-        let mut agg = make_aggregator(&["public, max-age=100, immutable"]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("max-age=100"));
-    }
-
-    // poison clears the new fields too
-    #[test]
-    fn finalize_poison_clears_new_fields() {
-        let mut agg = make_aggregator(&[
-            "s-maxage=600, stale-while-revalidate=30, no-transform, immutable",
-            "no-store",
-        ]);
-        finalize(&mut agg, false, 2);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    // malformed duration values on the new directives still poison
-    #[test]
-    fn finalize_malformed_s_maxage_poisons() {
-        let mut agg = make_aggregator(&["public, s-maxage=woof"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    // qualified no-cache/private forms are treated as the unqualified restrictive form
-    #[test]
-    fn finalize_qualified_no_cache_poisons() {
-        let mut agg = make_aggregator(&["no-cache=\"set-cookie\", max-age=300"]);
-        finalize(&mut agg, false, 1);
-        assert_eq!(cc_value(&agg).as_deref(), Some("no-store, no-cache"));
-    }
-
-    #[test]
-    fn finalize_absent_entry_with_force_no_store_absent() {
-        let mut agg = ResponseHeaderAggregator::default();
-        finalize(&mut agg, true, 0);
-        assert!(agg.entries.get(&http::header::CACHE_CONTROL).is_none());
-    }
-
-    #[test]
-    fn finalize_public_stripped_when_silent_subgraph() {
-        // one subgraph sent public, one sent nothing - public must not survive
-        let mut agg = make_aggregator(&["public, max-age=200"]);
-        finalize(&mut agg, false, 2);
-        let cc = cc_value(&agg).unwrap_or_default();
-        assert!(!cc.contains("public"), "expected no public, got: {cc}");
-        assert!(
-            cc.contains("max-age=200"),
-            "expected max-age=200, got: {cc}"
-        );
+    fn header_reads_back_the_same() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for seed in 0..ROUNDS as u64 {
+            let parts = [random(&mut rng), random(&mut rng)];
+            let m = merged(&parts);
+            let header = to_header_value(&m);
+            if header.is_empty() {
+                continue;
+            }
+            let back = parse(&header).unwrap();
+            check(
+                seed,
+                merged(&[back, back]) == merged(&[m, m]),
+                &format!("'{header}' reads back differently"),
+                &parts,
+                &m,
+            );
+        }
     }
 }

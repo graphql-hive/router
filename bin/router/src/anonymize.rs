@@ -23,6 +23,7 @@ use graphql_tools::parser::schema::{
     parse_schema_definitions, Definition, Field, InputValue, TypeDefinition,
 };
 use graphql_tools::parser::{parse_query, Style};
+use hive_federation_composition::cache::{CacheVersion, CACHE_CONTROL_JOIN_DIRECTIVE};
 use rand::TryRng;
 
 const KEY_ENV: &str = "HIVE_ANON_KEY";
@@ -499,12 +500,22 @@ impl<'a> Run<'a> {
 
     fn directives(&self, directives: &mut [Directive<'a, &'a str>]) {
         for directive in directives {
-            // join v0.5 defines it, but only Apollo Connectors and the like use it, and those
-            // aren't supported by our composition or router
+            // join v0.5's way to carry any subgraph directive. Its arguments can hold names, so
+            // only the ones known not to are let through
             if directive.name == "join__directive" {
-                self.unsupported.replace(Some(
-                    "the supergraph uses @join__directive, which Hive's composition and router don't support".into(),
-                ));
+                let name = directive
+                    .arguments
+                    .iter()
+                    .find_map(|(arg, value)| match value {
+                        Value::String(name) if *arg == "name" => Some(name.as_str()),
+                        _ => None,
+                    });
+                if name != Some(CACHE_CONTROL_JOIN_DIRECTIVE) {
+                    self.unsupported.replace(Some(format!(
+                        "the supergraph uses @join__directive for {}, which can't be anonymized",
+                        name.map_or("an unknown directive".into(), |name| format!("@{name}"))
+                    )));
+                }
             }
             if let Some(spec) = self.aliases.get(directive.name).copied() {
                 // the spec's rules for the arguments, but the name is the subgraphs' own
@@ -524,7 +535,7 @@ impl<'a> Run<'a> {
     fn spec_directive(&self, name: &'a str, directive: &mut Directive<'a, &'a str>) {
         let spec_link = name == "link"
             && directive.arguments.iter().any(|(arg, value)| {
-                *arg == "url" && matches!(value, Value::String(url) if url.starts_with(SPEC_URL))
+                *arg == "url" && matches!(value, Value::String(url) if url.starts_with(SPEC_URL) || CacheVersion::of_url(url).is_some())
             });
         for (arg, value) in &mut directive.arguments {
             match (name, *arg, value) {
@@ -570,6 +581,8 @@ impl<'a> Run<'a> {
                     }
                 }
                 ("link", "for", _) => {}
+                // `hive__cacheControl`, with only numbers, booleans and PUBLIC or PRIVATE
+                ("join__directive", "name" | "args", _) => {}
                 ("core", _, _) => {}
                 ("cost", "weight", _) => {}
                 ("listSize", "assumedSize" | "requireOneSlicingArgument", _) => {}
@@ -1399,5 +1412,32 @@ mod tests {
         assert_eq!(key.len(), 64);
         assert!(Anonymizer::from_hex(&key).is_ok());
         assert!(Anonymizer::from_hex("abc").is_err());
+    }
+
+    #[test]
+    fn cache_control_hints_survive() {
+        use crate::response_cache::lifetimes::CacheControlHints;
+
+        let path = manifest_dir().join("fixture/tests/cache-control-private.supergraph.graphql");
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let anonymized = anonymizer(1).anonymize_supergraph(&sdl).unwrap();
+        for hint in [
+            r#"name: "hive__cacheControl", args: {maxAge: 300, scope: PRIVATE}"#,
+            r#"name: "hive__cacheControl", args: {maxAge: 300, scope: PUBLIC}"#,
+        ] {
+            assert!(anonymized.contains(hint), "{hint} in {anonymized}");
+        }
+        // the router still finds the spec
+        let document = safe_parse_schema(&anonymized).unwrap();
+        assert!(
+            CacheControlHints::from_supergraph(&document, &Default::default())
+                .unwrap()
+                .is_some()
+        );
+
+        // another directive's arguments could hold anything
+        let other = sdl.replace("hive__cacheControl", "connect__source");
+        let error = anonymizer(1).anonymize_supergraph(&other).unwrap_err();
+        assert!(error.contains("@connect__source"), "{error}");
     }
 }

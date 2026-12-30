@@ -53,3 +53,22 @@ impl HookMarker for OnSubgraphExecute {}
 impl HookMarker for OnSubgraphHttp {}
 impl HookMarker for OnGraphqlError {}
 impl HookMarker for OnWebSocketConnectionInit {}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+
+    /// Plugins can hold these across `catch_unwind`, so losing either trait breaks them (and
+    /// `cargo-semver-checks` reports it). A field that isn't unwind safe can't be added here.
+    #[test]
+    fn plugin_payloads_stay_unwind_safe() {
+        unwind_safe::<crate::executor::introspection::schema::SchemaMetadata>();
+        unwind_safe::<super::on_supergraph_load::SupergraphData>();
+        unwind_safe::<super::on_supergraph_load::SupergraphSnapshot>();
+        unwind_safe::<super::on_supergraph_load::OnSupergraphLoadStartHookPayload>();
+        unwind_safe::<super::on_supergraph_load::OnSupergraphLoadEndHookPayload>();
+        unwind_safe::<super::on_query_plan::OnQueryPlanEndHookPayload>();
+    }
+}

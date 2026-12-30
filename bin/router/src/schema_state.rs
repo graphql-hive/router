@@ -2,8 +2,9 @@ use crate::background_tasks::{BackgroundTask, BackgroundTasksManager};
 use crate::cache_state::build_cache;
 use crate::config::telemetry::hive::{is_slug_target_ref, is_uuid_target_ref, HiveTelemetryConfig};
 use crate::config::{
-    cache::SupergraphCacheConfig, subscriptions::SubscriptionProtocol,
-    supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
+    cache::SupergraphCacheConfig, response_cache::ResponseCacheConfig,
+    subscriptions::SubscriptionProtocol, supergraph::SupergraphSource,
+    traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackFailure, CallbackSubscriptionsMap};
@@ -21,6 +22,7 @@ use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
 use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::response_cache::lifetimes::CacheControlHints;
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -85,6 +87,8 @@ pub enum RouterSupergraphRuntimeError {
     PersistedDocumentsEndpoint(String),
     #[error("Hive tracing is enabled but no target was provided")]
     HiveTargetMissing,
+    #[error("response_cache: {0}")]
+    ResponseCacheControl(String),
     #[error("Invalid Hive Tracing target format: '{0}'. It must be either in slug format '$organizationSlug/$projectSlug/$targetSlug' or UUID format 'a0f4c605-6541-4350-8cfe-b31f21a4bf80'")]
     InvalidHiveTargetFormat(String),
     #[error("Queries and mutations to these subgraphs go over WebSocket (`traffic_shaping` `websocket.execute_mode: websocket`), which a router that runs in-process doesn't support yet: {0}")]
@@ -118,6 +122,11 @@ pub struct RouterSupergraphRuntime {
     pub normalize_cache: Cache<u64, Arc<GraphQLNormalizationPayload>>,
     pub plan_cache: Cache<u128, PlannedQuery>,
     pub demand_control_runtime: Option<DemandControlRuntime>,
+    /// The supergraph's `@cacheControl` hints, when the response cache reads the directive.
+    pub response_cache_hints: Option<Arc<CacheControlHints>>,
+    /// The supergraph's metadata, so the invalidation endpoint knows every loaded supergraph's
+    /// subgraphs, types and keys.
+    pub schema_metadata: Arc<crate::executor::introspection::schema::SchemaMetadata>,
     /// Controls background work belonging to this selected supergraph runtime.
     ///
     /// Persisted-document reloaders and the Hive usage-reporting agent receive clones of this
@@ -229,6 +238,22 @@ impl RouterSupergraphRuntime {
             &known_subgraphs,
             snapshot.options.override_subgraph_urls.subgraphs.keys(),
         );
+        warn_unknown_subgraphs(
+            "response_cache.subgraphs",
+            &known_subgraphs,
+            context
+                .response_cache
+                .into_iter()
+                .flat_map(|cache| cache.subgraphs.subgraphs.keys()),
+        );
+        // the cache needs metadata only a planner with `response_cache` builds
+        if context.response_cache.is_some() && !snapshot.options.query_planner.response_cache {
+            warn!(
+                "response_cache is enabled, but this supergraph was loaded with \
+                 query_planner.response_cache off, so its responses aren't cached. \
+                 Build its options with SupergraphOptions::try_from(router_config)"
+            );
+        }
         if let Some(headers) = snapshot.options.headers.subgraphs.as_ref() {
             warn_unknown_subgraphs("headers.subgraphs", &known_subgraphs, headers.keys());
         }
@@ -283,6 +308,16 @@ impl RouterSupergraphRuntime {
         ));
         let authorization =
             AuthorizationMetadata::build(snapshot.planner.supergraph(), &snapshot.metadata)?;
+        let response_cache_hints = if context.response_cache.is_some() {
+            CacheControlHints::from_supergraph(
+                &snapshot.supergraph_schema,
+                &snapshot.planner.supergraph().entity_keys,
+            )
+            .map_err(RouterSupergraphRuntimeError::ResponseCacheControl)?
+            .map(Arc::new)
+        } else {
+            None
+        };
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),
@@ -363,6 +398,8 @@ impl RouterSupergraphRuntime {
                         .resolve(&context.cache.query_plans),
                 ),
                 demand_control_runtime,
+                response_cache_hints,
+                schema_metadata: Arc::clone(&snapshot.metadata),
                 supergraph_lifetime: supergraph_lifetime.clone(),
             })
         }
@@ -394,6 +431,9 @@ pub struct RouterSupergraphRuntimeContext {
     hive: Option<HiveTelemetryConfig>,
     storage_manager: Arc<StorageManager>,
     graphql_endpoint: String,
+    /// `response_cache` when enabled, checked against each supergraph's planner options and
+    /// subgraphs.
+    response_cache: Option<&'static ResponseCacheConfig>,
     /// The router is embedded in an application, and operations run on the application's
     /// runtime, not on ntex's. A supergraph that needs the ntex runtime to run an operation
     /// is refused when its runtime is built.
@@ -648,6 +688,16 @@ impl SchemaState {
         Ok(selected)
     }
 
+    /// The metadata of every supergraph loaded now: the configured one and those plugins
+    /// picked.
+    pub(crate) fn loaded_metadata(
+        &self,
+    ) -> Vec<Arc<crate::executor::introspection::schema::SchemaMetadata>> {
+        let mut metadata = Vec::new();
+        self.for_each_runtime(|runtime| metadata.push(Arc::clone(&runtime.schema_metadata)));
+        metadata
+    }
+
     /// Returns the router's currently configured default runtime, if any (`None` for
     /// `supergraph.source: plugin`, or before the first supergraph has loaded).
     pub fn configured_runtime(&self) -> Option<Arc<RouterSupergraphRuntime>> {
@@ -796,6 +846,7 @@ impl SchemaState {
             hive: router_config.telemetry.hive.clone(),
             storage_manager: storage_manager.clone(),
             graphql_endpoint: router_config.http.graphql_endpoint.clone(),
+            response_cache: Some(&router_config.response_cache).filter(|cache| cache.enabled),
             in_process,
         });
 
@@ -1167,6 +1218,7 @@ mod plugin_runtime_cache_tests {
             hive: None,
             storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
             graphql_endpoint: "/graphql".to_string(),
+            response_cache: None,
             in_process: false,
         });
         SchemaState {
@@ -1214,6 +1266,7 @@ mod plugin_runtime_cache_tests {
             }),
             storage_manager: state.runtime_context.storage_manager.clone(),
             graphql_endpoint: state.runtime_context.graphql_endpoint.clone(),
+            response_cache: None,
             in_process: false,
         });
         state
@@ -1249,6 +1302,7 @@ mod plugin_runtime_cache_tests {
             hive: context.hive.clone(),
             storage_manager: context.storage_manager.clone(),
             graphql_endpoint: context.graphql_endpoint.clone(),
+            response_cache: None,
             in_process: false,
         });
         state
@@ -1685,6 +1739,7 @@ mod plugin_runtime_cache_tests {
                     storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
                     graphql_endpoint: "/graphql".to_string(),
                     in_process: false,
+                    response_cache: None,
                 },
             )
             .await

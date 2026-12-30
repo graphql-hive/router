@@ -35,6 +35,7 @@ aws-lc-rs = [
     "object_store/aws",
     "opentelemetry-otlp/reqwest-rustls",
     "opentelemetry-zipkin/reqwest-rustls",
+    "fred/enable-rustls",
 ]
 ring = [
     "dep:ring",
@@ -42,6 +43,7 @@ ring = [
     "hyper-rustls/ring",
     "tonic/tls-ring",
     "object_store/ring",
+    "fred/enable-rustls-ring",
 ]
 noop_otlp_exporter = []
 testing = []
@@ -82,11 +84,18 @@ harness = false
 name = "coprocessor_benches"
 harness = false
 
+[[bench]]
+name = "response_cache_benches"
+harness = false
+
 
 [dependencies]
 # without its `ring` feature: the SDK's clients use the crypto provider the process installed
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.25", default-features = false }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
+# The response cache directives, shared with composition (`hive_federation_composition::cache`).
+# Pinned to a commit until a release has the module.
+hive-federation-composition = { git = "https://github.com/graphql-hive/federation-composition-rs", rev = "e90b16669e65ad51a784fd1fdfc285a8cf1b6957", version = "0.1.11" }
 
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -148,6 +157,7 @@ percent-encoding = "2.3.2"
 matchit = "0.9.2"
 
 moka = { workspace = true }
+fred = { version = "10.1.0", default-features = false, features = ["i-keys", "i-scripts", "i-sorted-sets"] }
 ulid = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7", "fast-rng"] }
 tokio-util = { workspace = true }

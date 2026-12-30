@@ -35,6 +35,10 @@ pub enum HiveSpanKind {
     GraphQLSubgraphOperation,
     #[strum(serialize = "coprocessor")]
     Coprocessor,
+    #[strum(serialize = "response_cache.lookup")]
+    ResponseCacheLookup,
+    #[strum(serialize = "response_cache.invalidation")]
+    ResponseCacheInvalidation,
 }
 
 impl HiveSpanKind {

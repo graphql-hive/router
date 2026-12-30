@@ -20,6 +20,7 @@ mod jwt;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
+mod response_cache;
 mod router_runtime;
 mod schema_state;
 mod shared_state;
@@ -86,6 +87,16 @@ pub use crate::embedded::{
     ExecuteError, ExecutionRequest, ExecutionResponse, Router, RouterBuildError, RouterBuilder,
 };
 pub use crate::executor::execution::plan::PlanExecutionOutput;
+pub use crate::response_cache::{ResponseCache, ResponseCacheError};
+
+/// What this crate's response cache benchmarks and memory test reach into. Not a public API:
+/// anything here can change in any release.
+#[doc(hidden)]
+pub mod __response_cache {
+    pub use crate::response_cache::{
+        entity_hits_response, key, root_hit_response, store, tags, HitCdnTags,
+    };
+}
 pub use crate::executor::executors::http::SubgraphHttpResponse;
 use crate::executor::headers::response::ResponseHeaderSink;
 pub use crate::executor::response::graphql_error::GraphQLError;
@@ -934,6 +945,20 @@ pub(crate) async fn configure_app(
             config: max_aliases_config.clone(),
         }));
     }
+    let response_cache = crate::response_cache::ResponseCache::from_config(
+        &router_config.response_cache,
+        telemetry_context_arc.metrics.response_cache.clone(),
+    )
+    .await?;
+    if let Some(response_cache) = &response_cache {
+        start_invalidation_endpoint(
+            router_config,
+            response_cache,
+            &schema_state_arc,
+            bg_tasks_manager,
+        )
+        .await?;
+    }
     let metrics_enabled = router_config.telemetry.metrics.is_enabled();
     let shared_state = Arc::new(RouterSharedState::new(
         router_config,
@@ -944,6 +969,7 @@ pub(crate) async fn configure_app(
         plugins_arc,
         active_subscriptions.clone(),
         storage_manager,
+        response_cache,
     )?);
 
     if metrics_enabled {
@@ -955,6 +981,40 @@ pub(crate) async fn configure_app(
     }
 
     Ok((shared_state, schema_state_arc))
+}
+
+/// Binds the response cache invalidation endpoint, when it's on, and runs it in the
+/// background.
+async fn start_invalidation_endpoint(
+    router_config: &'static HiveRouterConfig,
+    response_cache: &Arc<crate::response_cache::ResponseCache>,
+    schema_state: &Arc<SchemaState>,
+    bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
+) -> Result<(), RouterInitError> {
+    use crate::response_cache::{invalidation::InvalidationServer, ResponseCacheError};
+
+    let config = &router_config.response_cache.invalidation;
+    if !config.enabled {
+        return Ok(());
+    }
+    let shared_key = config
+        .checked_shared_key()
+        .map_err(ResponseCacheError::Invalidation)?;
+    let schema_state = Arc::clone(schema_state);
+    let server = InvalidationServer::bind(
+        config.listen,
+        config.path.clone(),
+        shared_key,
+        Arc::clone(response_cache),
+        Arc::new(move || schema_state.loaded_metadata()),
+    )
+    .await
+    .map_err(|e| {
+        ResponseCacheError::Invalidation(format!("failed to bind {}: {e}", config.listen))
+    })?;
+    info!(target: targets::CORE, address = %config.listen, path = config.path, "response cache invalidation endpoint listening");
+    bg_tasks_manager.register_task(server);
+    Ok(())
 }
 
 /// The application state of the router's web servers.

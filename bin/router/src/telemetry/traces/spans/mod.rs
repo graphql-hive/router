@@ -19,6 +19,7 @@ pub mod graphql;
 pub mod http_request;
 pub mod kind;
 pub mod observed_error;
+pub mod response_cache;
 
 /// Converts a number into the `i64` a span field needs to be exported as an OpenTelemetry int.
 ///

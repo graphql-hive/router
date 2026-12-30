@@ -49,6 +49,15 @@ pub const HIVE_SUPERGRAPH_NAME: &str = "hive.supergraph.name";
 pub const HIVE_GRAPHQL_OPERATION_HASH: &str = "hive.graphql.operation.hash";
 pub const HIVE_GRAPHQL_SUBGRAPH_NAME: &str = "hive.graphql.subgraph.name";
 
+/// Hive-specific attributes for the response cache
+pub const HIVE_RESPONSE_CACHE_FETCH_KIND: &str = "hive.response_cache.fetch_kind";
+pub const HIVE_RESPONSE_CACHE_KEYS: &str = "hive.response_cache.keys";
+pub const HIVE_RESPONSE_CACHE_HITS: &str = "hive.response_cache.hits";
+pub const HIVE_RESPONSE_CACHE_RESULT: &str = "hive.response_cache.result";
+pub const HIVE_RESPONSE_CACHE_INVALIDATION_RESULT: &str = "hive.response_cache.invalidation.result";
+pub const HIVE_RESPONSE_CACHE_INVALIDATION_REMOVED: &str =
+    "hive.response_cache.invalidation.removed";
+
 /// Hive-specific attributes for errors
 pub const HIVE_ERROR_AFFECTED_PATH: &str = "hive.error.affected_path";
 pub const HIVE_ERROR_SUBGRAPH_NAME: &str = "hive.error.subgraph_name";

@@ -9,9 +9,12 @@ use crate::query_planner::{
         supergraph_state::{OperationKind, TypeNode},
     },
 };
-use graphql_tools::parser::{
-    query::Type,
-    schema::{Definition, TypeDefinition},
+use graphql_tools::{
+    parser::{
+        query::Type,
+        schema::{Definition, TypeDefinition},
+    },
+    static_graphql::schema::Document,
 };
 
 /// An input object type.
@@ -103,9 +106,22 @@ pub struct SchemaMetadata {
     /// Each subgraph's keys, from the supergraph: the consumer schema doesn't have them.
     /// The same `Arc` as the planner's `SupergraphState::entity_keys`, empty if not given.
     pub entity_keys: Arc<EntityKeys>,
+    /// A hash of each subgraph's part of the supergraph, for response cache keys.
+    pub subgraph_schema_hashes: crate::response_cache::schema_hash::SubgraphSchemaHashes,
+    /// `@cacheTag` formats, for response cache tags.
+    pub cache_tag_formats: crate::response_cache::tags::CacheTagFormats,
+    /// The metadata of the whole supergraph, `@inaccessible` types and fields included. Only
+    /// with the response cache on, and when the supergraph has any. See [`Self::whole`].
+    pub with_inaccessible: Option<Box<SchemaMetadata>>,
 }
 
 impl SchemaMetadata {
+    /// The types and fields subgraph fetches can select. Clients can't ask for `@inaccessible`
+    /// ones, but fetches do, for `@requires` and `@key`s. Never show it to a client.
+    pub fn whole(&self) -> &SchemaMetadata {
+        self.with_inaccessible.as_deref().unwrap_or(self)
+    }
+
     pub fn is_object_type(&self, name: &str) -> bool {
         self.object_types.contains(name)
     }
@@ -130,6 +146,11 @@ impl SchemaMetadata {
     /// Returns None if the type is not an interface or has no implementors.
     pub fn get_possible_types(&self, interface_name: &str) -> Option<&HashSet<String>> {
         self.possible_types.map.get(interface_name)
+    }
+
+    /// The query root type's name, `Query` unless the schema names another.
+    pub fn query_type(&self) -> &str {
+        self.query_type_name.as_deref().unwrap_or("Query")
     }
 
     /// panics if the root type is not found for the given operation kind.
@@ -184,6 +205,12 @@ pub trait SchemaWithMetadata {
 
 impl SchemaWithMetadata for ConsumerSchema {
     fn schema_metadata(&self) -> SchemaMetadata {
+        self.document.schema_metadata()
+    }
+}
+
+impl SchemaWithMetadata for Document {
+    fn schema_metadata(&self) -> SchemaMetadata {
         let mut first_possible_types: HashMap<String, Vec<String>> = HashMap::default();
         let mut type_fields: HashMap<String, HashMap<String, FieldTypeInfo>> = HashMap::default();
         let mut enum_values: HashMap<String, HashSet<String>> = HashMap::default();
@@ -199,7 +226,7 @@ impl SchemaWithMetadata for ConsumerSchema {
         let mut interface_types: HashSet<String> = HashSet::default();
         let mut input_objects: HashMap<String, InputObjectInfo> = HashMap::default();
 
-        for definition in &self.document.definitions {
+        for definition in &self.definitions {
             match definition {
                 Definition::TypeDefinition(TypeDefinition::Enum(enum_type)) => {
                     let name = enum_type.name.to_string();
@@ -289,9 +316,9 @@ impl SchemaWithMetadata for ConsumerSchema {
             }
         }
 
-        let query_type_name = self.document.query_type_name().cloned();
-        let mutation_type_name = self.document.mutation_type_name().cloned();
-        let subscription_type_name = self.document.subscription_type_name().cloned();
+        let query_type_name = self.query_type_name().cloned();
+        let mutation_type_name = self.mutation_type_name().cloned();
+        let subscription_type_name = self.subscription_type_name().cloned();
 
         let mut final_possible_types: HashMap<String, HashSet<String>> = HashMap::default();
         // Re-iterate over the possible_types
@@ -324,6 +351,9 @@ impl SchemaWithMetadata for ConsumerSchema {
             mutation_type_name,
             subscription_type_name,
             entity_keys: Arc::default(),
+            subgraph_schema_hashes: Default::default(),
+            cache_tag_formats: Default::default(),
+            with_inaccessible: None,
         }
     }
 }
