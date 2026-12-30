@@ -3,11 +3,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::config::{
-    cache::SupergraphCacheOverrides, demand_control::DemandControlConfig,
-    error_masking::ErrorMaskingConfig, headers::HeadersConfig,
-    override_labels::OverrideLabelsConfig, override_subgraph_urls::OverrideSubgraphUrlsConfig,
-    persisted_documents::PersistedDocumentsConfig, subscriptions::SupergraphSubscriptionsConfig,
-    traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
+    cache::SupergraphCacheOverrides,
+    connectors::{ConnectorLimitsConfig, ConnectorsConfig},
+    demand_control::DemandControlConfig,
+    error_masking::ErrorMaskingConfig,
+    headers::HeadersConfig,
+    override_labels::OverrideLabelsConfig,
+    override_subgraph_urls::OverrideSubgraphUrlsConfig,
+    persisted_documents::PersistedDocumentsConfig,
+    subscriptions::SupergraphSubscriptionsConfig,
+    traffic_shaping::SupergraphTrafficShapingConfig,
+    HiveRouterConfig,
 };
 use crate::query_planner::planner::{
     Planner, PlannerError, QueryPlannerOptions, MERGE_ACROSS_WAVES,
@@ -53,6 +59,8 @@ static NEXT_SUPERGRAPH_DATA_ID: AtomicU64 = AtomicU64::new(0);
 pub struct SupergraphOptions {
     pub query_planner: QueryPlannerOptions,
     pub traffic_shaping: SupergraphTrafficShapingConfig,
+    pub connectors: ConnectorsConfig,
+    pub connector_limits: ConnectorLimitsConfig,
     pub override_subgraph_urls: OverrideSubgraphUrlsConfig,
     pub headers: HeadersConfig,
     pub override_labels: OverrideLabelsConfig,
@@ -99,6 +107,8 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                     .collect(),
             },
             traffic_shaping: (&config.traffic_shaping).into(),
+            connectors: config.connectors.clone(),
+            connector_limits: config.limits.connector.clone(),
             override_subgraph_urls: config.override_subgraph_urls.clone(),
             headers: config.headers.clone(),
             override_labels: config.override_labels.clone(),

@@ -1,0 +1,110 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.4", for: EXECUTION)
+  @join__directive(graphs: [METRICS], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect", "@source"]})
+  @join__directive(graphs: [METRICS], name: "source", args: {name: "metrics", http: {baseURL: "https://metrics.example.com"}})
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  METRICS @join__graph(name: "metrics", url: "none")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: METRICS)
+{
+  stations: [Station!]! @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations"}, selection: "id"})
+}
+
+type Station
+  @join__type(graph: METRICS, key: "id")
+  @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {POST: "/summaries", body: "ids: $batch.id"}, selection: "id summary"})
+{
+  id: ID!
+  summary: String
+  metric01: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric01"}, selection: "$.value"})
+  metric02: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric02"}, selection: "$.value"})
+  metric03: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric03"}, selection: "$.value"})
+  metric04: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric04"}, selection: "$.value"})
+  metric05: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric05"}, selection: "$.value"})
+  metric06: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric06"}, selection: "$.value"})
+  metric07: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric07"}, selection: "$.value"})
+  metric08: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric08"}, selection: "$.value"})
+  metric09: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric09"}, selection: "$.value"})
+  metric10: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric10"}, selection: "$.value"})
+  metric11: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric11"}, selection: "$.value"})
+  metric12: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric12"}, selection: "$.value"})
+  metric13: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric13"}, selection: "$.value"})
+  metric14: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric14"}, selection: "$.value"})
+  metric15: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric15"}, selection: "$.value"})
+  metric16: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric16"}, selection: "$.value"})
+  metric17: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric17"}, selection: "$.value"})
+  metric18: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric18"}, selection: "$.value"})
+  metric19: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric19"}, selection: "$.value"})
+  metric20: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric20"}, selection: "$.value"})
+  metric21: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric21"}, selection: "$.value"})
+  metric22: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric22"}, selection: "$.value"})
+  metric23: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric23"}, selection: "$.value"})
+  metric24: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric24"}, selection: "$.value"})
+  metric25: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric25"}, selection: "$.value"})
+  metric26: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric26"}, selection: "$.value"})
+  metric27: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric27"}, selection: "$.value"})
+  metric28: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric28"}, selection: "$.value"})
+  metric29: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric29"}, selection: "$.value"})
+  metric30: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric30"}, selection: "$.value"})
+  metric31: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric31"}, selection: "$.value"})
+  metric32: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric32"}, selection: "$.value"})
+  metric33: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric33"}, selection: "$.value"})
+  metric34: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric34"}, selection: "$.value"})
+  metric35: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric35"}, selection: "$.value"})
+  metric36: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric36"}, selection: "$.value"})
+  metric37: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric37"}, selection: "$.value"})
+  metric38: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric38"}, selection: "$.value"})
+  metric39: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric39"}, selection: "$.value"})
+  metric40: Int @join__directive(graphs: [METRICS], name: "connect", args: {source: "metrics", http: {GET: "/stations/{$this.id}/metric40"}, selection: "$.value"})
+}

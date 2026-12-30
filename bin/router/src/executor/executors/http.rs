@@ -499,18 +499,15 @@ impl HTTPSubgraphExecutor {
 
         // Advertise the algorithms we can decompress, regardless of whether outbound request
         // compression is enabled - unless the user disabled or emptied out the list.
-        if let Some(value) = accept_encoding.header_value() {
-            if let Ok(value) = HeaderValue::from_str(&value) {
-                header_map.insert(http::header::ACCEPT_ENCODING, value);
-            }
+        if let Some(value) = accept_encoding_header(&accept_encoding) {
+            header_map.insert(http::header::ACCEPT_ENCODING, value);
         }
 
         let (host, port) = endpoint_host_port(&endpoint);
-        let slot_wait_metrics =
-            telemetry_context
-                .metrics
-                .connection_limit
-                .slot_wait(&subgraph_name, host, port);
+        let slot_wait_metrics = telemetry_context
+            .metrics
+            .connection_limit
+            .slot_wait(&subgraph_name, Some((host, port)));
 
         Self {
             subgraph_name,
@@ -572,7 +569,9 @@ async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Erro
     Ok(buf.freeze())
 }
 
-async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, hyper::Error> {
+pub(super) async fn next_chunk(
+    body: &mut hyper::body::Incoming,
+) -> Result<Option<Bytes>, hyper::Error> {
     while let Some(frame) = body.frame().await {
         // trailers aren't part of the body
         if let Ok(data) = frame?.into_data() {
@@ -585,7 +584,7 @@ async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, h
 }
 
 /// Awaits `fut`, giving up at `deadline` if there is one.
-async fn until<F: std::future::Future>(
+pub(super) async fn until<F: std::future::Future>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -618,7 +617,7 @@ fn max_idle_per_host(max_connections_per_host: usize) -> usize {
 /// Takes a slot under `max_connections_per_host`, counting the wait toward the timeout: all
 /// pods behind the URL share the slots, so a hung pod mustn't make requests queue forever.
 /// Returns the permit (`None` without a limit) and the time left for the request.
-async fn acquire_slot<'a>(
+pub(super) async fn acquire_slot<'a>(
     semaphore: Option<&'a Semaphore>,
     timeout: Option<Duration>,
     slot_wait_metrics: &SlotWaitMetrics,
@@ -655,14 +654,15 @@ async fn acquire_slot<'a>(
 /// Deduplicates under one per-request deadline. A joiner gives up at its own deadline, and if the
 /// leader fails, the joiner that takes over gets only its remaining time (passed to `init`),
 /// not a fresh timeout.
-async fn get_or_init_by<V, F, Fut>(
+async fn get_or_init_by<V, E, F, Fut>(
     claim: InFlightClaim<u128, V>,
     timeout: Option<Duration>,
+    timeout_error: fn(tokio::time::error::Elapsed) -> E,
     init: F,
-) -> Result<(Arc<V>, InFlightRole), SubgraphExecutorError>
+) -> Result<(Arc<V>, InFlightRole), E>
 where
     F: FnOnce(Option<Duration>) -> Fut,
-    Fut: std::future::Future<Output = Result<V, SubgraphExecutorError>>,
+    Fut: std::future::Future<Output = Result<V, E>>,
 {
     let Some(timeout) = timeout else {
         return claim.get_or_try_init(|| init(None)).await;
@@ -680,8 +680,32 @@ where
         // sending it ourselves: its own timeouts end it, and they poison a stuck connection
         Err(_) if initializing.load(Ordering::Relaxed) => joined.await,
         // still waiting on someone else's request
-        Err(elapsed) => Err(elapsed.into()),
+        Err(elapsed) => Err(timeout_error(elapsed)),
     }
+}
+
+pub(super) async fn deduplicate<V, E, F, Fut>(
+    claim: InFlightClaim<u128, (V, u64)>,
+    timeout: Option<Duration>,
+    span: &HttpInflightRequestSpan,
+    timeout_error: fn(tokio::time::error::Elapsed) -> E,
+    init: F,
+) -> Result<(Arc<(V, u64)>, InFlightRole), E>
+where
+    F: FnOnce(Option<Duration>) -> Fut,
+    Fut: std::future::Future<Output = Result<V, E>>,
+{
+    let external_wait_guard = external_wait::enter();
+    let (shared, role) = get_or_init_by(claim, timeout, timeout_error, |remaining| async move {
+        Ok((init(remaining).await?, unique_leader_fingerprint()))
+    })
+    .await?;
+    drop(external_wait_guard);
+    match role {
+        InFlightRole::Leader => span.record_as_leader(&shared.1),
+        InFlightRole::Joiner => span.record_as_joiner(&shared.1),
+    }
+    Ok((shared, role))
 }
 
 async fn send_request<'a>(
@@ -733,6 +757,8 @@ async fn send_request<'a>(
         &req,
         request_body_size,
         Some(subgraph_name),
+        None,
+        Some(endpoint_host_port(req.uri())),
     );
     let transport_started_at = Instant::now();
 
@@ -952,11 +978,12 @@ impl HTTPSubgraphExecutor {
                     let result: Result<_, SubgraphExecutorError> = async {
                         let claim = self.in_flight_requests.claim(fingerprint);
                         let mut leader_http_request_capture = None;
-                        let external_wait_guard = external_wait::enter();
                         let leader_capture = &mut leader_http_request_capture;
-                        let init_result = get_or_init_by(
+                        let (shared_response, role) = deduplicate(
                             claim,
                             send_request_opts.timeout,
+                            &inflight_span,
+                            SubgraphExecutorError::RequestTimeout,
                             |timeout| async move {
                                 let (_permit, timeout) = acquire_slot(
                                     self.semaphore.as_deref(),
@@ -976,23 +1003,15 @@ impl HTTPSubgraphExecutor {
                                             as u64,
                                         transport_duration: fetched_response.transport_duration,
                                     });
-                                    (fetched_response.response, unique_leader_fingerprint())
+                                    fetched_response.response
                                 })
                             },
                         )
-                        .await;
-                        drop(external_wait_guard);
-                        let (shared_response, role) = init_result?;
+                        .await?;
 
                         let (shared_response, leader_id) = shared_response.as_ref();
                         let shared_response = shared_response.clone();
                         let leader_id = *leader_id;
-
-                        if role == InFlightRole::Leader {
-                            inflight_span.record_as_leader(&leader_id);
-                        } else {
-                            inflight_span.record_as_joiner(&leader_id);
-                        }
 
                         inflight_span
                             .record_response(&shared_response.body, &shared_response.status);
@@ -1410,11 +1429,17 @@ const VALID_GRAPHQL_CONTENT_TYPES: [&str; 2] =
 const SUBGRAPH_ACCEPT_HEADER_VALUE: &str =
     "application/graphql-response+json, application/json;q=0.9";
 
+pub(super) fn accept_encoding_header(config: &AcceptEncodingConfig) -> Option<HeaderValue> {
+    config
+        .header_value()
+        .and_then(|value| HeaderValue::from_str(&value).ok())
+}
+
 /// Whether a `Content-Encoding` value means "no encoding" - either the explicit `identity`
 /// token (RFC 9110 §8.4.1) or an empty value - so the body can be used as-is without
 /// decompression
 #[inline]
-fn is_identity_or_empty_encoding(value: &HeaderValue) -> bool {
+pub(super) fn is_identity_or_empty_encoding(value: &HeaderValue) -> bool {
     match value.to_str() {
         Ok(token) => {
             let token = token.trim();
@@ -1509,7 +1534,7 @@ mod tests {
 
     use super::{acquire_slot, build_request_body, get_or_init_by, max_idle_per_host};
     use crate::executor::executors::common::SubgraphExecutionRequest;
-    use crate::executor::executors::error::SubgraphExecutorError;
+    use crate::executor::executors::error::SubgraphExecutorError::{self, RequestTimeout};
     use crate::executor::executors::inflight::{InFlightMap, InFlightRole};
     use crate::telemetry::metrics::catalog::names;
     use crate::telemetry::metrics::catalog::{labels, values::SlotWaitResult};
@@ -1527,13 +1552,19 @@ mod tests {
     #[tokio::test]
     async fn joiner_that_takes_over_gets_only_the_time_left() {
         let map = InFlightMap::<u128, Option<Duration>>::default();
-        let leader = get_or_init_by(map.claim(1), Some(200 * MS), |_| async {
+        let leader = get_or_init_by(map.claim(1), Some(200 * MS), RequestTimeout, |_| async {
             tokio::time::sleep(100 * MS).await;
             Err(SubgraphExecutorError::RequestSlotTimeout)
         });
         let joiner = async {
             tokio::time::sleep(10 * MS).await;
-            get_or_init_by(map.claim(1), Some(200 * MS), |left| async move { Ok(left) }).await
+            get_or_init_by(
+                map.claim(1),
+                Some(200 * MS),
+                RequestTimeout,
+                |left| async move { Ok(left) },
+            )
+            .await
         };
         let (leader, joiner) = tokio::join!(leader, joiner);
         assert!(leader.is_err());
@@ -1547,18 +1578,21 @@ mod tests {
     #[tokio::test]
     async fn joiner_gives_up_at_its_own_deadline() {
         let map = InFlightMap::<u128, ()>::default();
-        let leader = get_or_init_by(map.claim(1), None, |_| async {
+        let leader = get_or_init_by(map.claim(1), None, RequestTimeout, |_| async {
             tokio::time::sleep(500 * MS).await;
             Ok(())
         });
         let joiner = async {
             tokio::time::sleep(10 * MS).await;
             let started = std::time::Instant::now();
-            let res = get_or_init_by(map.claim(1), Some(100 * MS), |_| async { Ok(()) }).await;
+            let res = get_or_init_by(map.claim(1), Some(100 * MS), RequestTimeout, |_| async {
+                Ok(())
+            })
+            .await;
             (res, started.elapsed())
         };
         let (_, (res, waited)) = tokio::join!(leader, joiner);
-        assert!(matches!(res, Err(SubgraphExecutorError::RequestTimeout(_))));
+        assert!(matches!(res, Err(RequestTimeout(_))));
         assert!(waited < 300 * MS, "{waited:?}");
     }
 
@@ -1566,7 +1600,7 @@ mod tests {
     async fn deadline_does_not_cut_off_our_own_request() {
         // the request's own timeouts end it, so the outer deadline must not drop it early
         let map = InFlightMap::<u128, ()>::default();
-        let res = get_or_init_by(map.claim(1), Some(20 * MS), |_| async {
+        let res = get_or_init_by(map.claim(1), Some(20 * MS), RequestTimeout, |_| async {
             tokio::time::sleep(60 * MS).await;
             Ok(())
         })
@@ -1635,7 +1669,7 @@ mod tests {
                 .with_reader(PeriodicReader::builder(exporter.clone()).build())
                 .build();
             let metrics = ConnectionLimitMetrics::new(Some(&provider.meter("test")));
-            let metrics = metrics.slot_wait("accounts", "localhost", 4200);
+            let metrics = metrics.slot_wait("accounts", Some(("localhost", 4200)));
             Self {
                 provider,
                 exporter,

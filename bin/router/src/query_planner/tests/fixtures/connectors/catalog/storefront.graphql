@@ -1,0 +1,10 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@shareable"])
+  @link(url: "https://specs.apollo.dev/connect/v0.2", import: ["@connect"])
+
+type Query {
+  catalogStatus: String @shareable
+    @connect(http: {GET: "https://catalog.example.com/status"}, selection: "$")
+  shopName: String
+    @connect(http: {GET: "https://storefront.example.com/name"}, selection: "$")
+}

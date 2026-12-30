@@ -106,11 +106,20 @@ fn collect<'a, 's>(
     supergraph: &'s SupergraphState,
     fields: &mut Vec<Occurrence<'a, 's>>,
 ) {
+    let definition = type_name.and_then(|name| supergraph.definitions.get(name));
+    let mut needs_typename = matches!(
+        definition,
+        Some(SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_))
+    ) && !has_typename(set);
     for item in &mut set.items {
         match item {
+            SelectionItem::Field(field) if needs_typename && field.is_typename() => {
+                // projection reads the concrete type by name and applies the client's alias itself
+                field.alias = None;
+                needs_typename = !is_unconditional(&field.include_if, &field.skip_if);
+            }
             SelectionItem::Field(field) if !field.selections.items.is_empty() => {
-                let output_type = type_name
-                    .and_then(|name| supergraph.definitions.get(name))
+                let output_type = definition
                     .and_then(|definition| definition.fields().get(&field.name))
                     .map(|field| field.field_type.inner_type());
                 let always = always && is_unconditional(&field.include_if, &field.skip_if);

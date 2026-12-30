@@ -653,7 +653,7 @@ impl SupergraphState {
         set
     }
 
-    fn extract_subgraph_names_and_endpoints(
+    pub(in crate::query_planner) fn extract_subgraph_names_and_endpoints(
         schema: &SchemaDocument,
     ) -> (
         HashMap<String, String>,

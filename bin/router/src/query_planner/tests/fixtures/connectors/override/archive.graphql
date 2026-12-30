@@ -1,0 +1,10 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key", "@override"])
+  @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+type Document @key(fields: "id") {
+  id: ID!
+  title: String
+    @override(from: "documents", label: "archive")
+    @connect(http: {GET: "https://archive.example.com/documents/{$this.id}"}, selection: "$.title")
+}

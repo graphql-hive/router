@@ -1,0 +1,58 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.14")
+  @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect", "@source"])
+  @source(name: "search", http: {baseURL: "https://search.example.com"})
+
+union SearchResult = Collection | Librarian
+
+interface DirectoryEntry {
+  id: ID!
+}
+
+type Collection {
+  id: ID!
+  label: String!
+}
+
+type Librarian {
+  id: ID!
+  displayName: String!
+}
+
+type PublicEntry implements DirectoryEntry {
+  id: ID!
+  title: String!
+}
+
+type StaffEntry implements DirectoryEntry {
+  id: ID!
+  department: String!
+}
+
+type Query {
+  find(q: String!): [SearchResult!]!
+    @connect(
+      source: "search"
+      http: {GET: "/find", queryParams: "keyword: $args.q"}
+      selection: """
+        $.matches {
+          ... category->match(
+            ["collection", { __typename: "Collection", id, label: title }],
+            ["staff", { __typename: "Librarian", id, displayName: name }]
+          )
+        }
+      """
+    )
+  directoryEntries: [DirectoryEntry!]!
+    @connect(
+      source: "search"
+      http: {GET: "/entries"}
+      selection: """
+        id
+        ... category->match(
+          ["public", { __typename: "PublicEntry", title }],
+          ["staff", { __typename: "StaffEntry", department }]
+        )
+      """
+    )
+}

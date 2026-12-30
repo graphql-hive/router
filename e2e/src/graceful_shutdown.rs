@@ -14,7 +14,7 @@ mod graceful_shutdown_tests {
     use crate::testkit::{
         get_available_port, supergraph_temp_file_with_subgraphs,
         websocket::{RawClose, RawWebSocketClient},
-        ClientResponseExt, Started, TestRouter, TestSubgraphs,
+        ClientResponseExt, Started, TestRouter, TestSubgraphs, DEFAULT_SUBGRAPH_ORIGIN,
     };
 
     /// Graceful shutdown (`ntex`'s `Server::stop(true)`, triggered on `SIGTERM` in
@@ -411,8 +411,11 @@ mod graceful_shutdown_tests {
             .await;
 
         let supergraph_path = concat!(env!("CARGO_MANIFEST_DIR"), "/supergraph.graphql");
-        let supergraph_temp_path =
-            supergraph_temp_file_with_subgraphs(supergraph_path, &subgraphs.url());
+        let supergraph_temp_path = supergraph_temp_file_with_subgraphs(
+            supergraph_path,
+            &subgraphs.url(),
+            &[DEFAULT_SUBGRAPH_ORIGIN],
+        );
 
         let (mut child, port) = spawn_router_binary(&[(
             "SUPERGRAPH_FILE_PATH",
