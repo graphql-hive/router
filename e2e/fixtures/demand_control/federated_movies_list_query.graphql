@@ -1,0 +1,6 @@
+{
+    movies {
+        title
+        rating
+    }
+}

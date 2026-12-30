@@ -1,0 +1,6 @@
+{
+    recentMovies(first: 2) {
+        title
+        rating
+    }
+}

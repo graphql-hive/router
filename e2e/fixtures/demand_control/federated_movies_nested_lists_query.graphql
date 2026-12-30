@@ -1,0 +1,9 @@
+{
+    theaters {
+        name
+        movies {
+            title
+            rating
+        }
+    }
+}

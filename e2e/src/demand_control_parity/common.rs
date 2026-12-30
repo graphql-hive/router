@@ -129,6 +129,38 @@ pub(super) fn print_preview() -> Fixture {
     }
 }
 
+/// One movie, two movies in a list, or two theaters showing three movies between them,
+/// each movie with a rating in another subgraph. `query_file` picks which of those the
+/// entity fetch for `rating` extends.
+pub(super) fn federated_movies(query_file: &'static str) -> Fixture {
+    let movie = |id: &str| sjson!({"__typename": "Movie", "id": id, "title": format!("Movie{id}")});
+    Fixture {
+        schema_file: "federated_movies_schema.graphql",
+        query_file,
+        subgraphs: sjson!({
+            "movies": {
+                "query": {
+                    "movie": movie("1"),
+                    "movies": [movie("1"), movie("2")],
+                    "featuredMovies": [movie("1"), movie("2"), movie("3")],
+                    "recentMovies": [movie("1"), movie("2")],
+                    "theaters": [
+                        {"name": "Theater1", "movies": [movie("1"), movie("2")]},
+                        {"name": "Theater2", "movies": [movie("3")]},
+                    ]
+                }
+            },
+            "ratings": {
+                "entities": [
+                    {"__typename": "Movie", "id": "1", "rating": 4.5},
+                    {"__typename": "Movie", "id": "2", "rating": 3.0},
+                    {"__typename": "Movie", "id": "3", "rating": 5.0},
+                ]
+            }
+        }),
+    }
+}
+
 /// Expected subgraph call counts when the request is accepted and fully executed.
 pub(super) fn expected_call_counts(fixture: &Fixture) -> &'static [(&'static str, usize)] {
     match fixture.query_file {
@@ -136,6 +168,11 @@ pub(super) fn expected_call_counts(fixture: &Fixture) -> &'static [(&'static str
         "hike_effort.graphql" => &[("terrain", 1), ("trips", 2)],
         "trail_maps.graphql" => &[("terrain", 2), ("trips", 1)],
         "print_preview.graphql" => &[("press", 1), ("gallery", 1)],
+        "federated_movies_single_query.graphql"
+        | "federated_movies_list_query.graphql"
+        | "federated_movies_assumed_size_query.graphql"
+        | "federated_movies_slicing_argument_query.graphql"
+        | "federated_movies_nested_lists_query.graphql" => &[("movies", 1), ("ratings", 1)],
         other => panic!("expected_call_counts: unknown fixture {other}"),
     }
 }

@@ -1,0 +1,117 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@listSize"])
+{
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @listSize(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION
+
+scalar join__FieldSet
+
+enum join__Graph {
+  MOVIES @join__graph(name: "movies", url: "http://0.0.0.0:4200/movies")
+  RATINGS @join__graph(name: "ratings", url: "http://0.0.0.0:4200/ratings")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Documentary @join__type(graph: MOVIES) {
+  clips(first: Int): [Movie] @join__field(graph: MOVIES, type: "[Movie!]!") @listSize(slicingArguments: ["first"], requireOneSlicingArgument: false)
+  extra: DocumentaryExtra @join__field(graph: MOVIES, type: "DocumentaryExtra!")
+}
+
+type DocumentaryExtra @join__type(graph: MOVIES) {
+  sections: [Section] @listSize(assumedSize: 3)
+}
+
+union Feature
+  @join__type(graph: MOVIES)
+  @join__unionMember(graph: MOVIES, member: "Short")
+  @join__unionMember(graph: MOVIES, member: "Documentary")
+ = Short | Documentary
+
+type Interview @join__type(graph: MOVIES) {
+  clips: [Movie] @listSize(assumedSize: 2)
+}
+
+type Montage @join__type(graph: MOVIES) {
+  clips: [Movie] @join__field(graph: MOVIES, type: "[Movie!]!") @listSize(assumedSize: 9)
+}
+
+type Movie
+  @join__type(graph: MOVIES, key: "id")
+  @join__type(graph: RATINGS, key: "id")
+{
+  id: ID!
+  title: String! @join__field(graph: MOVIES)
+  rating: Float @join__field(graph: RATINGS)
+}
+
+type MoviePage @join__type(graph: MOVIES) {
+  items: [Movie!]!
+  total: Int!
+}
+
+type Mutation @join__type(graph: MOVIES) {
+  addMovies: [Movie!]! @listSize(assumedSize: 2)
+}
+
+type Query
+  @join__type(graph: MOVIES)
+  @join__type(graph: RATINGS)
+{
+  movie: Movie @join__field(graph: MOVIES)
+  movies: [Movie!]! @join__field(graph: MOVIES)
+  recentMovies(first: Int): [Movie!]! @join__field(graph: MOVIES) @listSize(slicingArguments: ["first"])
+  moviePage(first: Int): MoviePage! @join__field(graph: MOVIES) @listSize(slicingArguments: ["first"], sizedFields: ["items"])
+  grid: [[Movie!]!]! @join__field(graph: MOVIES) @listSize(assumedSize: 4)
+  features: [Feature!]! @join__field(graph: MOVIES)
+  theaters: [Theater!]! @join__field(graph: MOVIES)
+}
+
+union Section
+  @join__type(graph: MOVIES)
+  @join__unionMember(graph: MOVIES, member: "Interview")
+  @join__unionMember(graph: MOVIES, member: "Montage")
+ = Interview | Montage
+
+type Short @join__type(graph: MOVIES) {
+  clips: [Movie] @listSize(assumedSize: 2)
+  extra: ShortExtra
+}
+
+type ShortExtra @join__type(graph: MOVIES) {
+  note: String
+}
+
+type Subscription @join__type(graph: MOVIES) {
+  moviesAdded: [Movie!]! @listSize(assumedSize: 4)
+}
+
+type Theater @join__type(graph: MOVIES) {
+  name: String!
+  movies: [Movie!]!
+}

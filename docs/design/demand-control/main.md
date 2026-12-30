@@ -44,6 +44,8 @@ parse → validate → normalize → plan
 
 The estimate is computed against the **query plan**, not the raw operation. This is what makes it federation-aware: entity fetches, `@requires` round-trips, and work that only exists in the plan (not in the client-visible response) are all accounted for, and cost is attributed per subgraph.
 
+An entity fetch sends one entity for every object at the response path it extends (its `Flatten` path in the plan), so that is how it's sized: the product of the list sizes of the fields on that path, each list sized the way the fetch that returns it is costed (`@listSize`, then the default list size of that subgraph), and one when the path holds no list. A fetch that extends a single object counts one entity, a fetch below nested lists counts one for every item, and no fetch counts less than one. A batched entity fetch adds up the objects at each of its paths. When several fetches return the same list and size it differently, the largest size is used. A path no fetch of the plan selects counts the default list size.
+
 Because the estimate is produced before any subgraph is contacted, an over-budget operation is rejected with **zero** backend traffic — which is the whole point of doing this work up front, based on an estimate.
 
 ### Compile once, evaluate per request

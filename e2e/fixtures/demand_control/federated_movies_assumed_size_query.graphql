@@ -1,0 +1,6 @@
+{
+    featuredMovies {
+        title
+        rating
+    }
+}
