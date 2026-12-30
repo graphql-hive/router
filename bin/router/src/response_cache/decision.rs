@@ -204,6 +204,36 @@ fn response_age(headers: &HeaderMap) -> Option<u32> {
     }
 }
 
+/// Whether `Vary` names `*`, a header outside `key_headers` (`accept-encoding` aside), or
+/// can't be read. The key wouldn't tell such responses apart.
+fn varies_beyond_key(headers: &HeaderMap, key_headers: &[HeaderName]) -> bool {
+    for value in headers.get_all(http::header::VARY) {
+        let Ok(value) = value.to_str() else {
+            return true;
+        };
+        for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if name == "*" {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("accept-encoding") {
+                continue;
+            }
+            if !key_headers
+                .iter()
+                .any(|key| key.as_str().eq_ignore_ascii_case(name))
+            {
+                debug!(
+                    target: targets::CACHE_CONTROL,
+                    header = name,
+                    "response not cached: Vary names a header that isn't in key_headers"
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `cc` is the response's parsed `Cache-Control`.
 fn decide_store(input: &StoreInput, cc: Option<CacheControl>) -> StoreDecision {
     let hint = input.hints.map(|hints| hints.hint).unwrap_or_default();
@@ -233,15 +263,27 @@ fn decide_store(input: &StoreInput, cc: Option<CacheControl>) -> StoreDecision {
         if sets_cookie {
             return refuse(ResponseCacheWrite::SetCookie);
         }
-        if hint.max_age.is_none() {
+        let Some(max_age) = hint.max_age else {
             return refuse(ResponseCacheWrite::NoLifetime);
+        };
+        // `Age` and `Vary` count without a `Cache-Control` too: the hint's lifetime is net of
+        // the age, and a key that leaves out a varied header would share the response
+        let headers = input.response_headers;
+        let Some(age) = headers.map_or(Some(0), response_age) else {
+            return refuse(ResponseCacheWrite::Expired);
+        };
+        if max_age <= age {
+            return refuse(ResponseCacheWrite::Expired);
+        }
+        if headers.is_some_and(|headers| varies_beyond_key(headers, input.key_headers)) {
+            return refuse(ResponseCacheWrite::Vary);
         }
         return StoreDecision {
             store: Some(Storable {
                 header_ttl: None,
                 from_fallback: false,
                 cache_control: CacheControl::default(),
-                age: 0,
+                age,
             }),
             // without a header, a request with credentials is private, unless every hint says
             // PUBLIC
@@ -306,30 +348,8 @@ fn decide_store(input: &StoreInput, cc: Option<CacheControl>) -> StoreDecision {
         return refuse(ResponseCacheWrite::Expired);
     }
 
-    for value in headers.get_all(http::header::VARY) {
-        let Ok(value) = value.to_str() else {
-            return refuse(ResponseCacheWrite::Vary);
-        };
-        for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            if name == "*" {
-                return refuse(ResponseCacheWrite::Vary);
-            }
-            if name.eq_ignore_ascii_case("accept-encoding") {
-                continue;
-            }
-            if !input
-                .key_headers
-                .iter()
-                .any(|key| key.as_str().eq_ignore_ascii_case(name))
-            {
-                debug!(
-                    target: targets::CACHE_CONTROL,
-                    header = name,
-                    "response not cached: Vary names a header that isn't in key_headers"
-                );
-                return refuse(ResponseCacheWrite::Vary);
-            }
-        }
+    if varies_beyond_key(headers, input.key_headers) {
+        return refuse(ResponseCacheWrite::Vary);
     }
 
     let decision = decision();
@@ -493,6 +513,32 @@ mod store_decision_tests {
                 Some(SetCookie),
             ),
             (None, &[], partial(None, Scope::Unscoped), Some(NoLifetime)),
+            // without a header, `Age` and `Vary` count all the same
+            (
+                None,
+                &[("age", "60")],
+                hint(60, Scope::Public),
+                Some(Expired),
+            ),
+            (
+                None,
+                &[("age", "soon")],
+                hint(60, Scope::Public),
+                Some(Expired),
+            ),
+            (
+                None,
+                &[("vary", "x-tenant")],
+                hint(60, Scope::Public),
+                Some(Vary),
+            ),
+            (None, &[("vary", "*")], hint(60, Scope::Public), Some(Vary)),
+            (
+                None,
+                &[("vary", "Accept-Language, accept-encoding")],
+                hint(60, Scope::Public),
+                None,
+            ),
         ] {
             let row = format!("{cache_control:?} {extra:?} {hints:?}");
             let decision = decision(cache_control, extra, false, hints);
@@ -579,6 +625,15 @@ mod store_decision_tests {
                 hint(30, Scope::Unscoped),
                 Some(30),
                 Some("max-age=30"),
+                false,
+            ),
+            // and is net of the response's `Age`
+            (
+                None,
+                &[("age", "20")],
+                hint(60, Scope::Unscoped),
+                Some(40),
+                Some("max-age=40"),
                 false,
             ),
             // a header without a lifetime takes the directive's

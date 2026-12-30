@@ -1348,11 +1348,11 @@ response_cache:
     }
 
     /// A router over `cache-control-private.supergraph.graphql`. Subgraph `a` answers with the
-    /// `Authorization` it got, and `cache_control` if any. `b` greets by the token `a` gave.
+    /// `Authorization` it got, and the `headers`. `b` greets by the token `a` gave.
     /// `c`, whose products `b` answers for, writes who's asking into every field.
     /// The number of requests to `a` is counted.
     async fn hinted_router(
-        cache_control: Option<&'static str>,
+        headers: &[(&'static str, &'static str)],
         missing_scope: &str,
     ) -> (
         mockito::ServerGuard,
@@ -1366,8 +1366,8 @@ response_cache:
             .mock("POST", "/a")
             .with_status(200)
             .with_header("content-type", "application/json");
-        if let Some(value) = cache_control {
-            a = a.with_header("cache-control", value);
+        for (name, value) in headers {
+            a = a.with_header(*name, value);
         }
         a.with_body_from_request(move |request| {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1487,7 +1487,7 @@ response_cache:
         // `greeting` requires `internal { token }`: clients don't see either in the schema, so
         // the hint on Secret is only in the supergraph. The header says `public`.
         let (_server, router, requests) =
-            hinted_router(Some("public, max-age=600"), "public").await;
+            hinted_router(&[("cache-control", "public, max-age=600")], "public").await;
         for (sent, user) in ["alice", "bob"].into_iter().enumerate() {
             let res = router
                 .send_graphql_request(
@@ -1509,7 +1509,7 @@ response_cache:
 
     #[ntex::test]
     async fn missing_scope_public_shares_hints_without_a_scope() {
-        let (_server, router, requests) = hinted_router(None, "public").await;
+        let (_server, router, requests) = hinted_router(&[], "public").await;
         for user in ["alice", "bob"] {
             let res = router
                 .send_graphql_request(
@@ -1525,6 +1525,28 @@ response_cache:
             settle(&router).await;
         }
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Without a `Cache-Control`, the hints give the lifetime, and `Vary` still keeps a
+    /// response the key can't tell apart out of the cache.
+    #[ntex::test]
+    async fn hints_alone_dont_store_what_varies_beyond_the_key() {
+        for (vary, stored) in [("x-tenant", false), ("*", false), ("accept-language", true)] {
+            let (_server, router, requests) = hinted_router(&[("vary", vary)], "private").await;
+            for _ in 0..2 {
+                let res = router
+                    .send_graphql_request("{ shared { name } }", None, None)
+                    .await;
+                assert_eq!(res.status(), StatusCode::OK);
+                settle(&router).await;
+            }
+            let expected = if stored { 1 } else { 2 };
+            assert_eq!(
+                requests.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "Vary: {vary}"
+            );
+        }
     }
 
     /// `extensions.responseCache` for `query`, sent by `user`.
@@ -1553,7 +1575,7 @@ response_cache:
 
     #[ntex::test]
     async fn explains_each_fetch() {
-        let (_server, router, requests) = hinted_router(None, "private").await;
+        let (_server, router, requests) = hinted_router(&[], "private").await;
         assert_eq!(
             explain(&router, "{ unscoped { name } }", "alice").await,
             serde_json::json!({
@@ -1626,7 +1648,7 @@ response_cache:
 
     #[ntex::test]
     async fn explains_each_alias_of_a_batch() {
-        let (_server, router, _) = hinted_router(None, "private").await;
+        let (_server, router, _) = hinted_router(&[], "private").await;
         let query = "{ product { title } priced: product { price } }";
         let of = |report: &serde_json::Value, field: &str| {
             report["fetches"]
