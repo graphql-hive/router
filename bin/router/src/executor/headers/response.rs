@@ -16,7 +16,10 @@ use ntex::http::HeaderMap as NtexHeaderMap;
 use std::iter::once;
 use std::sync::{Arc, Mutex};
 
-use super::sanitizer::{is_denied_response_header, is_never_join_header};
+use super::{
+    cache_control::split_directives,
+    sanitizer::{is_denied_response_header, is_never_join_header},
+};
 use http::{header::InvalidHeaderValue, HeaderMap, HeaderName, HeaderValue};
 
 pub fn apply_subgraph_response_headers(
@@ -87,17 +90,31 @@ impl ApplyResponseHeader for ResponseHeaderRule {
 /// Every line of `name` in one response, joined with `, ` the way HTTP reads a list header
 /// sent on several lines (RFC 9110 5.3), so the `Cache-Control` merge sees one policy per
 /// response. Empty lines are left out. `None` when there's no line.
+///
+/// A line with broken quoting is returned alone, so the merge reads it as `no-store`: joined,
+/// it could close on a later line and hide that line's directives inside a quoted string.
 fn joined_lines(headers: &http::HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
-    let mut lines = headers
-        .get_all(name)
-        .iter()
-        .filter(|value| !value.as_bytes().trim_ascii().is_empty());
-    let first = lines.next()?;
-    let Some(second) = lines.next() else {
+    let lines = || {
+        headers
+            .get_all(name)
+            .iter()
+            .filter(|value| !value.as_bytes().trim_ascii().is_empty())
+    };
+    let mut rest = lines();
+    let first = rest.next()?;
+    let Some(second) = rest.next() else {
         return Some(first.clone());
     };
+    // a line that isn't ASCII poisons the merge joined too
+    let broken = lines().find(|line| {
+        line.to_str()
+            .is_ok_and(|line| split_directives(line).is_none())
+    });
+    if let Some(broken) = broken {
+        return Some(broken.clone());
+    }
     let mut joined = first.as_bytes().to_vec();
-    for value in std::iter::once(second).chain(lines) {
+    for value in std::iter::once(second).chain(rest) {
         joined.extend_from_slice(b", ");
         joined.extend_from_slice(value.as_bytes());
     }

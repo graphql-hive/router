@@ -80,7 +80,7 @@ fn parse_u32(token: &str, value: Option<&str>) -> Result<u32, ()> {
 /// Splits on the commas outside quoted strings (RFC 9110 5.6.4), so what's inside one is never
 /// read as a directive. `None` when the quoting is broken: a quoted string that isn't the whole
 /// value after `=`, or that never closes.
-fn split_directives(header: &str) -> Option<SmallVec<[&str; 8]>> {
+pub(crate) fn split_directives(header: &str) -> Option<SmallVec<[&str; 8]>> {
     let mut parts = SmallVec::new();
     let mut start = 0;
     let (mut quoted, mut escaped, mut closed) = (false, false, false);

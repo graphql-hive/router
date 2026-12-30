@@ -737,6 +737,21 @@ mod tests {
                 &[public],
                 "private, max-age=60",
             ),
+            // joined, these two would read as one quoted value hiding `private`
+            (
+                regex,
+                &["public, max-age=60, vendor=\"x", "private, y\""],
+                &[public],
+                "no-store",
+            ),
+            (
+                twice,
+                &["public, max-age=60, vendor=\"x", "private, y\""],
+                &[public],
+                "no-store",
+            ),
+            // a broken line after a good one
+            (twice, &[public, "vendor=\""], &[public], "no-store"),
         ] {
             let config = parse_yaml_config(String::from(yaml)).unwrap();
             let plan = compile_headers_plan(&config.headers).unwrap();
