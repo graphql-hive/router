@@ -163,7 +163,10 @@ pub struct SubgraphCacheConfig {
     /// header you propagate that changes what the subgraph returns, like a tenant or user id.
     /// Defaults to `[accept-language]`, and setting it replaces that. `Authorization`,
     /// `Proxy-Authorization` and `Cookie` aren't needed: responses to requests with them are
-    /// private, unless the subgraph says they can be shared.
+    /// private, unless the subgraph says they can be shared. Such a request can still be served
+    /// a shared entry stored from an anonymous one, so a subgraph that returns per-user data
+    /// must say so: `private`, `scope: PRIVATE`, or `Vary: Authorization`, which isn't stored
+    /// unless it's a key header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_headers: Option<Vec<String>>,
 
