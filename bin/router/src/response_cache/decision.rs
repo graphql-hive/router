@@ -9,7 +9,6 @@ use tracing::debug;
 use crate::executor::headers::cache_control::{
     merge_into, parse_response_header, poison, to_header_value, CacheControl,
 };
-use crate::response_cache::key::VaryNames;
 use crate::response_cache::lifetimes::{HintSummary, Scope};
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::catalog::values::ResponseCacheWrite;
@@ -32,15 +31,6 @@ pub struct StoreDecision {
     pub client_header: Option<HeaderValue>,
     /// Why `store` is `None`.
     pub refused: Option<ResponseCacheWrite>,
-    /// The request headers the response varies on, from its `Vary`, `key_headers` included.
-    /// Without `accept-encoding`: bodies are kept decoded.
-    pub vary: VaryNames,
-    /// `Vary` is `*` or can't be read: the response can depend on anything.
-    pub vary_any: bool,
-    /// The names of `vary` outside `key_headers`. The response is stored under a variant of
-    /// its key for their values, see [`crate::response_cache::key::variant_digest`]. Empty
-    /// when the key already covers `vary`, it's then stored as any other.
-    pub variant: VaryNames,
 }
 
 impl StoreDecision {
@@ -144,32 +134,13 @@ pub struct StoreInput<'a> {
     pub key_headers: &'a [HeaderName],
     /// The fetch's `@cacheControl` hints, `None` when the directive isn't read.
     pub hints: Option<HintSummary>,
-    /// A plugin can change the subgraph request's headers after the key is built from them.
-    pub plugins_change_headers: bool,
 }
-
-/// A response whose `Vary` names more headers than this isn't stored.
-pub const MAX_VARY_NAMES: usize = 16;
 
 /// Applies the store rules in order, then the `Age` and zero-lifetime checks, then `Vary`.
 /// Also sets the header the client merge gets for this fetch.
 pub fn decide(input: &StoreInput) -> StoreDecision {
     let cc = input.response_headers.and_then(parse_response_header);
-    let vary = input
-        .response_headers
-        .map_or(Some(VaryNames::default()), vary_names);
     let mut decision = decide_store(input, cc);
-    if decision.store.is_some() {
-        match variant(input, vary.as_ref()) {
-            Some(variant) => decision.variant = variant,
-            None => {
-                decision.store = None;
-                decision.refused = Some(ResponseCacheWrite::Vary);
-            }
-        }
-    }
-    decision.vary_any = vary.is_none();
-    decision.vary = vary.unwrap_or_default();
     let client = decision
         .store
         .as_ref()
@@ -223,67 +194,6 @@ pub fn decide(input: &StoreInput) -> StoreDecision {
         _ => None,
     };
     decision
-}
-
-/// Every name in every `Vary`, without `accept-encoding`. `None` for `*`, or a value that
-/// isn't a list of header names.
-fn vary_names(headers: &HeaderMap) -> Option<VaryNames> {
-    let mut names = Vec::new();
-    for value in headers.get_all(http::header::VARY) {
-        for name in value.to_str().ok()?.split(',').map(str::trim) {
-            if name.is_empty() {
-                continue;
-            }
-            // a valid header name, so it's checked before the parse
-            if name == "*" {
-                return None;
-            }
-            // lowercased by the parse
-            let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-            if name != http::header::ACCEPT_ENCODING {
-                names.push(name);
-            }
-        }
-    }
-    Some(VaryNames::new(names))
-}
-
-/// The names of `vary` outside `key_headers`. `None` when the response can't be stored for
-/// them: `Vary` is `*` or can't be read, names over [`MAX_VARY_NAMES`] headers, or a plugin
-/// could have changed what they were.
-fn variant(input: &StoreInput, vary: Option<&VaryNames>) -> Option<VaryNames> {
-    let Some(vary) = vary else {
-        debug!(
-            target: targets::CACHE_CONTROL,
-            "response not cached: Vary is `*`, or can't be read"
-        );
-        return None;
-    };
-    if vary.len() > MAX_VARY_NAMES {
-        debug!(
-            target: targets::CACHE_CONTROL,
-            count = vary.len(),
-            "response not cached: Vary names over {MAX_VARY_NAMES} headers"
-        );
-        return None;
-    }
-    let variant = VaryNames::new(
-        vary.iter()
-            .filter(|name| !input.key_headers.contains(name))
-            .cloned(),
-    );
-    // the variant is keyed on the headers after propagation, but `on_subgraph_execute` and
-    // `on_subgraph_http_request` can change them after that, and what they send never comes
-    // back here. A variant keyed on a value the subgraph didn't see would answer requests it
-    // isn't for, so with plugins, `Vary` must stay within `key_headers`
-    if !variant.is_empty() && input.plugins_change_headers {
-        debug!(
-            target: targets::CACHE_CONTROL,
-            "response not cached: Vary names a header outside key_headers, which a plugin could have changed"
-        );
-        return None;
-    }
-    Some(variant)
 }
 
 /// The `Age` header in seconds, `0` when it's missing. `None` when it can't be read.
@@ -396,6 +306,32 @@ fn decide_store(input: &StoreInput, cc: Option<CacheControl>) -> StoreDecision {
         return refuse(ResponseCacheWrite::Expired);
     }
 
+    for value in headers.get_all(http::header::VARY) {
+        let Ok(value) = value.to_str() else {
+            return refuse(ResponseCacheWrite::Vary);
+        };
+        for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if name == "*" {
+                return refuse(ResponseCacheWrite::Vary);
+            }
+            if name.eq_ignore_ascii_case("accept-encoding") {
+                continue;
+            }
+            if !input
+                .key_headers
+                .iter()
+                .any(|key| key.as_str().eq_ignore_ascii_case(name))
+            {
+                debug!(
+                    target: targets::CACHE_CONTROL,
+                    header = name,
+                    "response not cached: Vary names a header that isn't in key_headers"
+                );
+                return refuse(ResponseCacheWrite::Vary);
+            }
+        }
+    }
+
     let decision = decision();
     StoreDecision {
         store: Some(Storable {
@@ -483,7 +419,6 @@ mod store_decision_tests {
             fallback_ttl: Some(Duration::from_secs(30)),
             key_headers: &[HeaderName::from_static("accept-language")],
             hints,
-            plugins_change_headers: false,
         })
     }
 
@@ -529,35 +464,13 @@ mod store_decision_tests {
             ),
             (Some("max-age=60"), &[("age", "60")], None, Some(Expired)),
             (Some("max-age=60"), &[("age", "soon")], None, Some(Expired)),
-            // a header outside `key_headers` gets a variant
-            (Some("max-age=60"), &[("vary", "x-tenant")], None, None),
+            (
+                Some("max-age=60"),
+                &[("vary", "x-tenant")],
+                None,
+                Some(Vary),
+            ),
             (Some("max-age=60"), &[("vary", "*")], None, Some(Vary)),
-            (
-                Some("max-age=60"),
-                &[("vary", "x-tenant"), ("vary", "origin, *")],
-                None,
-                Some(Vary),
-            ),
-            (
-                Some("max-age=60"),
-                &[("vary", "bad header")],
-                None,
-                Some(Vary),
-            ),
-            // the cookie is checked first
-            (
-                Some("max-age=60"),
-                &[("vary", "*"), ("set-cookie", "a=b")],
-                None,
-                Some(SetCookie),
-            ),
-            // without a header too
-            (
-                None,
-                &[("vary", "*")],
-                hint(30, Scope::Unscoped),
-                Some(Vary),
-            ),
             (Some("x-vendor-only"), &[], None, Some(NoStore)),
             (
                 Some("max-age=60"),
@@ -593,88 +506,8 @@ mod store_decision_tests {
             fallback_ttl: None,
             key_headers: &[],
             hints: None,
-            plugins_change_headers: false,
         });
         assert_eq!(error.refused, Some(ErrorStatus));
-    }
-
-    /// The names `Vary` lists, and those of them the key doesn't cover, which make a variant.
-    /// `None` isn't stored. `key_headers` is `accept-language`.
-    #[test]
-    fn vary_names_and_variants() {
-        let many: &'static str =
-            "h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17";
-        for (values, plugins, vary, variant) in [
-            (&[][..], false, &[][..], Some(&[][..])),
-            // `accept-encoding` is left out, the key covers `accept-language`
-            (
-                &["Accept-Encoding, Accept-Language"],
-                false,
-                &["accept-language"],
-                Some(&[][..]),
-            ),
-            // every value, trimmed, lowercased, sorted and each once
-            (
-                &[" X-Tenant ,, accept-language", "x-region, x-tenant"],
-                false,
-                &["accept-language", "x-region", "x-tenant"],
-                Some(&["x-region", "x-tenant"]),
-            ),
-            (
-                &[
-                    "h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, accept-encoding",
-                ],
-                false,
-                &[
-                    "h1", "h10", "h11", "h12", "h13", "h14", "h15", "h16", "h2", "h3", "h4",
-                    "h5", "h6", "h7", "h8", "h9",
-                ],
-                Some(&[
-                    "h1", "h10", "h11", "h12", "h13", "h14", "h15", "h16", "h2", "h3", "h4",
-                    "h5", "h6", "h7", "h8", "h9",
-                ]),
-            ),
-            (&[many], false, &[], None),
-            // a plugin could change a header outside the key after it's keyed
-            (&["x-tenant"], true, &["x-tenant"], None),
-            (&["accept-language"], true, &["accept-language"], Some(&[])),
-        ] {
-            let row = format!("{values:?} plugins {plugins}");
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=60"),
-            );
-            for value in values {
-                headers.append(http::header::VARY, HeaderValue::from_static(value));
-            }
-            let decision = decide(&StoreInput {
-                status: Some(StatusCode::OK),
-                response_headers: Some(&headers),
-                had_credentials: false,
-                fallback_ttl: None,
-                key_headers: &[HeaderName::from_static("accept-language")],
-                hints: None,
-                plugins_change_headers: plugins,
-            });
-            let names = |names: &[&'static str]| {
-                VaryNames::new(names.iter().map(|name| HeaderName::from_static(name)))
-            };
-            if *values == [many] {
-                assert_eq!(decision.vary.len(), 17, "{row}");
-            } else {
-                assert_eq!(decision.vary, names(vary), "{row}");
-            }
-            assert!(!decision.vary_any, "{row}");
-            assert_eq!(decision.store.is_some(), variant.is_some(), "{row}");
-            match variant {
-                Some(variant) => assert_eq!(decision.variant, names(variant), "{row}"),
-                None => assert_eq!(decision.refused, Some(ResponseCacheWrite::Vary), "{row}"),
-            }
-        }
-        // `*` is about anything, stored or not
-        let any = decision(None, &[("vary", "*")], false, None);
-        assert!(any.vary_any && any.vary.is_empty());
     }
 
     /// The header's lifetime in seconds, and whether it's `fallback_ttl`. `None` isn't stored.
@@ -830,7 +663,7 @@ mod store_decision_tests {
             // a response that isn't stored still gets the hint's lifetime
             (
                 Some("max-age=600"),
-                &[("vary", "*")],
+                &[("vary", "x-tenant")],
                 hint(10, Scope::Unscoped),
                 None,
                 Some("max-age=10"),

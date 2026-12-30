@@ -18,7 +18,6 @@ use fred::{
     types::{sorted_sets::Ordering, Builder, ExpireOptions},
 };
 use futures::{future::join_all, StreamExt};
-use http::HeaderName;
 use tracing::{info, warn};
 
 use crate::{
@@ -26,10 +25,7 @@ use crate::{
         primitives::value_or_expression::ValueOrExpression, response_cache::RedisStorageConfig,
     },
     executor::headers::cache_control::CacheControl,
-    response_cache::{
-        key::{VaryNames, KEY_FORMAT_VERSION},
-        tags::Tag,
-    },
+    response_cache::{key::KEY_FORMAT_VERSION, tags::Tag},
     telemetry::{
         logging::targets, metrics::response_cache_metrics::ResponseCacheMetrics,
         utils::resolve_value_or_expression,
@@ -37,8 +33,8 @@ use crate::{
 };
 
 use super::{
-    now_millis, CacheTags, CachedEntry, EntryMeta, LookupKey, NewEntry, StoreError, Stored,
-    VaryRecord, MARKER_LIFETIME_MS, MARKER_SLACK_MS, MAX_VARY_SETS,
+    now_millis, CacheTags, CachedEntry, EntryMeta, LookupKey, NewEntry, StoreError,
+    MARKER_LIFETIME_MS, MARKER_SLACK_MS,
 };
 
 /// The entry's state byte. Reads only serve `Confirmed` entries.
@@ -245,7 +241,7 @@ impl RedisStore {
         &self,
         subgraph_name: &str,
         keys: &[LookupKey<'_>],
-    ) -> Result<Vec<Option<Stored>>, StoreError> {
+    ) -> Result<Vec<Option<Arc<CachedEntry>>>, StoreError> {
         let names: Vec<String> = keys.iter().map(|k| self.key(subgraph_name, k)).collect();
         let read = async {
             if self.cluster && !self.subgraph_hash_tag {
@@ -267,13 +263,12 @@ impl RedisStore {
             .await?;
         Ok(values
             .into_iter()
-            .map(|value| value.and_then(decode))
+            .map(|value| value.and_then(decode).map(Arc::new))
             .collect())
     }
 
-    /// Untagged entries and records are written `confirmed` in one `SET`. Tagged entries take
-    /// three round trips: index and store a `pending` entry, check the markers, then confirm
-    /// or drop it.
+    /// Untagged entries are written `confirmed` in one `SET`. Tagged ones take three round
+    /// trips: index and store a `pending` entry, check the markers, then confirm or drop it.
     pub async fn write(
         &self,
         subgraph_name: &str,
@@ -281,33 +276,23 @@ impl RedisStore {
         lookup_started: u64,
     ) -> Result<(), StoreError> {
         let now = now_millis();
-        // each key with its value and expiry
-        let mut plain: Vec<(String, Bytes, u64)> = Vec::new();
+        let mut plain = Vec::new();
         let mut tagged = Vec::new();
-        for mut new in entries {
+        for new in entries {
             if new.entry.meta.expires_at <= now {
                 continue;
             }
-            let record = new.record.take();
-            let key = |digest: &[u8; 32]| {
-                self.key(
-                    subgraph_name,
-                    &LookupKey {
-                        digest,
-                        kind: new.kind,
-                        type_name: &new.type_name,
-                        scoped: new.scoped,
-                    },
-                )
-            };
-            if let Some((digest, record)) = record {
-                plain.push((key(&digest), encode_record(&record), record.expires_at));
-            }
-            let key = key(&new.digest);
+            let key = self.key(
+                subgraph_name,
+                &LookupKey {
+                    digest: &new.digest,
+                    kind: new.kind,
+                    type_name: &new.type_name,
+                    scoped: new.scoped,
+                },
+            );
             if new.tags.is_empty() {
-                // only pending entries' tokens are ever checked
-                let value = encode(EntryState::Confirmed, 0, &new.entry);
-                plain.push((key, value, new.entry.meta.expires_at));
+                plain.push((key, new));
             } else {
                 tagged.push((key, new));
             }
@@ -315,11 +300,18 @@ impl RedisStore {
         let write = async {
             if !plain.is_empty() {
                 let pipeline = self.pool.next().pipeline();
-                for (key, value, expires_at) in plain {
-                    // a record outlives its variant, which is still live
-                    let ttl = expires_at - now;
+                for (key, new) in &plain {
+                    let ttl = new.entry.meta.expires_at - now;
+                    // only pending entries' tokens are ever checked
+                    let value = encode(EntryState::Confirmed, 0, &new.entry);
                     let _: () = pipeline
-                        .set(key, value, Some(Expiration::PX(ttl as i64)), None, false)
+                        .set(
+                            key.as_str(),
+                            value,
+                            Some(Expiration::PX(ttl as i64)),
+                            None,
+                            false,
+                        )
                         .await?;
                 }
                 pipeline.all::<Vec<fred::types::Value>>().await?;
@@ -632,27 +624,13 @@ fn resolve(value: &ValueOrExpression<String>, context: &str) -> Result<String, S
     resolve_value_or_expression(value, context).map_err(|e| e.to_string())
 }
 
-// The value's first byte. A router reads only the kinds it knows, the rest are misses. Before
-// `Vary` support, routers knew only `ENTRY`, and the decoder takes everything in the meta
-// block after its fixed part as cache tags, so nothing can be appended there: an entry that
-// varied, and a record, are kinds of their own. Every other entry keeps the old format, so a
-// deploy doesn't empty the cache.
-/// A response.
-const ENTRY: u8 = 1;
-/// A response that varied on request headers: its names follow the meta block's fixed part.
-const VARIED_ENTRY: u8 = 2;
-/// A [`VaryRecord`], no body.
-const VARY_RECORD: u8 = 3;
-
 /// The header, then `[meta][body]`. The state byte has a fixed offset, so the confirm
 /// script can flip it with `SETRANGE`.
 pub fn encode(state: EntryState, write_token: u64, entry: &CachedEntry) -> Bytes {
     let meta = &entry.meta;
-    let varied = !meta.vary.is_empty();
-    let names_len = if varied { names_len(&meta.vary) } else { 0 };
-    let meta_len = META_FIXED_LEN + names_len + meta.cache_tags.as_bytes().len();
+    let meta_len = META_FIXED_LEN + meta.cache_tags.as_bytes().len();
     let mut buf = BytesMut::with_capacity(HEADER_LEN + meta_len + entry.body.len());
-    buf.put_u8(if varied { VARIED_ENTRY } else { ENTRY });
+    buf.put_u8(KEY_FORMAT_VERSION);
     buf.put_u8(state as u8);
     buf.put_u64_le(write_token);
     buf.put_u32_le(meta_len as u32);
@@ -661,31 +639,13 @@ pub fn encode(state: EntryState, write_token: u64, entry: &CachedEntry) -> Bytes
     buf.freeze()
 }
 
-/// A record in the entries' header, always confirmed: `[expires_at][set count]`, then each
-/// set of names.
-pub fn encode_record(record: &VaryRecord) -> Bytes {
-    let meta_len = 8 + 4 + record.sets.iter().map(names_len).sum::<usize>();
-    let mut buf = BytesMut::with_capacity(HEADER_LEN + meta_len);
-    buf.put_u8(VARY_RECORD);
-    buf.put_u8(EntryState::Confirmed as u8);
-    buf.put_u64_le(0);
-    buf.put_u32_le(meta_len as u32);
-    buf.put_u64_le(record.expires_at);
-    buf.put_u32_le(record.sets.len() as u32);
-    for set in &record.sets {
-        put_names(set, &mut buf);
-    }
-    buf.freeze()
-}
-
-/// `None` for a pending entry, an unknown kind, or bytes that don't decode. The body is
+/// `None` for a pending entry, another version, or bytes that don't decode. The body is
 /// sliced out without a copy.
-pub fn decode(bytes: Bytes) -> Option<Stored> {
-    if bytes.len() < HEADER_LEN || bytes[STATE_AT] != EntryState::Confirmed as u8 {
-        return None;
-    }
-    let kind = bytes[0];
-    if ![ENTRY, VARIED_ENTRY, VARY_RECORD].contains(&kind) {
+pub fn decode(bytes: Bytes) -> Option<CachedEntry> {
+    if bytes.len() < HEADER_LEN
+        || bytes[0] != KEY_FORMAT_VERSION
+        || bytes[STATE_AT] != EntryState::Confirmed as u8
+    {
         return None;
     }
     let meta_len = u32::from_le_bytes(bytes[META_LEN_AT..HEADER_LEN].try_into().ok()?) as usize;
@@ -693,67 +653,13 @@ pub fn decode(bytes: Bytes) -> Option<Stored> {
     if bytes.len() < meta_end {
         return None;
     }
-    let stored = if kind == VARY_RECORD {
-        read_record(&bytes[HEADER_LEN..meta_end]).map(|record| Stored::Record(Arc::new(record)))
-    } else {
-        read_meta(&bytes, HEADER_LEN, meta_end, kind == VARIED_ENTRY).map(|meta| {
-            Stored::Entry(Arc::new(CachedEntry {
-                meta,
-                body: bytes.slice(meta_end..),
-            }))
-        })
-    };
-    if stored.is_none() {
+    let Some(meta) = read_meta(&bytes, HEADER_LEN, meta_end) else {
         warn!(target: targets::CORE, "response cache entry has unreadable metadata");
-    }
-    stored
-}
-
-/// The bytes [`put_names`] writes.
-fn names_len(names: &VaryNames) -> usize {
-    4 + names
-        .iter()
-        .map(|name| 4 + name.as_str().len())
-        .sum::<usize>()
-}
-
-/// `[count]`, then each name as `[length][bytes]`, all `u32 LE`.
-fn put_names(names: &VaryNames, buf: &mut BytesMut) {
-    buf.put_u32_le(names.len() as u32);
-    for name in names.iter() {
-        buf.put_u32_le(name.as_str().len() as u32);
-        buf.put_slice(name.as_str().as_bytes());
-    }
-}
-
-/// Names as [`put_names`] wrote them, and what follows them.
-fn read_names(bytes: &[u8]) -> Option<(VaryNames, &[u8])> {
-    let (count, mut rest) = bytes.split_first_chunk::<4>()?;
-    let count = u32::from_le_bytes(*count) as usize;
-    // a damaged count can't make a big allocation, each name takes at least 4 bytes
-    let mut names = Vec::with_capacity(count.min(rest.len() / 4));
-    for _ in 0..count {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let (name, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize)?;
-        names.push(HeaderName::from_bytes(name).ok()?);
-        rest = tail;
-    }
-    Some((VaryNames::new(names), rest))
-}
-
-fn read_record(meta: &[u8]) -> Option<VaryRecord> {
-    let (expires_at, rest) = meta.split_first_chunk::<8>()?;
-    let (count, mut rest) = rest.split_first_chunk::<4>()?;
-    let count = u32::from_le_bytes(*count) as usize;
-    let mut sets = Vec::with_capacity(count.min(MAX_VARY_SETS));
-    for _ in 0..count {
-        let (set, tail) = read_names(rest)?;
-        sets.push(set);
-        rest = tail;
-    }
-    Some(VaryRecord {
-        expires_at: u64::from_le_bytes(*expires_at),
-        sets,
+        return None;
+    };
+    Some(CachedEntry {
+        meta,
+        body: bytes.slice(meta_end..),
     })
 }
 
@@ -793,9 +699,8 @@ fn meta_flags(meta: &EntryMeta) -> u16 {
     .fold(0, |flags, (bit, set)| flags | (u16::from(set) << bit))
 }
 
-/// Fixed-size fields, the names it varied on when there are any, then each cache tag as
-/// `[length: u32 LE][bytes]`. A JSON meta block cost as much to read as the rest of a hit, so
-/// it's written by hand.
+/// Fixed-size fields, then each cache tag as `[length: u32 LE][bytes]`. A JSON meta block
+/// cost as much to read as the rest of a hit, so it's written by hand.
 fn put_meta(meta: &EntryMeta, buf: &mut BytesMut) {
     let cc = &meta.cache_control;
     buf.put_u64_le(meta.stored_at);
@@ -810,23 +715,13 @@ fn put_meta(meta: &EntryMeta, buf: &mut BytesMut) {
     ] {
         buf.put_u32_le(number.unwrap_or(0));
     }
-    if !meta.vary.is_empty() {
-        put_names(&meta.vary, buf);
-    }
     buf.put_slice(meta.cache_tags.as_bytes());
 }
 
-/// The meta block is `bytes[start..end]`, with names after the fixed part when `varied`.
-/// Cache tags stay a slice of `bytes`.
-fn read_meta(bytes: &Bytes, start: usize, end: usize, varied: bool) -> Option<EntryMeta> {
-    let fixed_end = start.checked_add(META_FIXED_LEN).filter(|at| *at <= end)?;
-    let fixed = &bytes[start..fixed_end];
-    let (vary, tags_start) = if varied {
-        let (names, rest) = read_names(&bytes[fixed_end..end])?;
-        (names, end - rest.len())
-    } else {
-        (VaryNames::default(), fixed_end)
-    };
+/// The meta block is `bytes[start..end]`. Cache tags stay a slice of `bytes`.
+fn read_meta(bytes: &Bytes, start: usize, end: usize) -> Option<EntryMeta> {
+    let tags_start = start.checked_add(META_FIXED_LEN).filter(|at| *at <= end)?;
+    let fixed = &bytes[start..tags_start];
     let u64_at = |at: usize| u64::from_le_bytes(fixed[at..at + 8].try_into().unwrap());
     let u32_at = |at: usize| u32::from_le_bytes(fixed[at..at + 4].try_into().unwrap());
     let flags = u16::from_le_bytes([fixed[FLAGS_AT], fixed[FLAGS_AT + 1]]);
@@ -857,7 +752,6 @@ fn read_meta(bytes: &Bytes, start: usize, end: usize, varied: bool) -> Option<En
         from_fallback: flag(9),
         private: flag(10),
         cache_tags,
-        vary,
     })
 }
 
@@ -881,16 +775,8 @@ mod tests {
                 from_fallback: true,
                 private: false,
                 cache_tags: CacheTags::new(["products", "", "zażółć"]),
-                vary: VaryNames::default(),
             },
             body: Bytes::from_static(br#"{"data":{"a":1}}"#),
-        }
-    }
-
-    fn decode_entry(bytes: Bytes) -> Option<Arc<CachedEntry>> {
-        match decode(bytes)? {
-            Stored::Entry(entry) => Some(entry),
-            Stored::Record(_) => panic!("a record"),
         }
     }
 
@@ -898,7 +784,7 @@ mod tests {
     /// read the token and flip the state where `encode` puts them.
     #[test]
     fn entries_round_trip_and_only_confirmed_ones_are_read() {
-        let decoded = decode_entry(encode(EntryState::Confirmed, 42, &entry())).unwrap();
+        let decoded = decode(encode(EntryState::Confirmed, 42, &entry())).unwrap();
         assert_eq!(decoded.meta, entry().meta);
         assert_eq!(decoded.body, entry().body);
 
@@ -919,62 +805,6 @@ mod tests {
         assert_eq!(pending[2..=9], 42u64.to_le_bytes());
         pending[1] = 1;
         assert!(decode(Bytes::from(pending)).is_some());
-    }
-
-    /// What a router before `Vary` support reads: the first byte must be 1, and everything
-    /// after the meta block's fixed part is cache tags.
-    fn old_decode(bytes: &[u8]) -> Option<(Vec<String>, &[u8])> {
-        if bytes[0] != 1 || bytes[STATE_AT] != 1 {
-            return None;
-        }
-        let meta_len = u32::from_le_bytes(bytes[META_LEN_AT..HEADER_LEN].try_into().unwrap());
-        let meta_end = HEADER_LEN + meta_len as usize;
-        let tags = CacheTags::from_encoded(Bytes::copy_from_slice(
-            &bytes[HEADER_LEN + META_FIXED_LEN..meta_end],
-        ));
-        Some((tags.iter().map(String::from).collect(), &bytes[meta_end..]))
-    }
-
-    /// An entry that varied and a record round trip, and a router before them misses both,
-    /// while it still reads every other entry.
-    #[test]
-    fn varied_entries_and_records_are_misses_for_older_routers() {
-        let names = |names: &[&'static str]| {
-            VaryNames::new(names.iter().map(|name| HeaderName::from_static(name)))
-        };
-        let plain = encode(EntryState::Confirmed, 0, &entry());
-        let (tags, body) = old_decode(&plain).unwrap();
-        assert_eq!(tags, ["products", "", "zażółć"]);
-        assert_eq!(body, &entry().body[..]);
-
-        let mut varied = entry();
-        varied.meta.vary = names(&["accept-language", "x-tenant"]);
-        let bytes = encode(EntryState::Confirmed, 0, &varied);
-        assert!(old_decode(&bytes).is_none());
-        let decoded = decode_entry(bytes).unwrap();
-        assert_eq!(decoded.meta, varied.meta);
-        assert_eq!(decoded.body, varied.body);
-        // a pending one is a miss too, and the scripts' offsets hold
-        let pending = encode(EntryState::Pending, 42, &varied);
-        assert_eq!(pending[2..=9], 42u64.to_le_bytes());
-        assert!(decode(pending).is_none());
-
-        let record = VaryRecord {
-            expires_at: 1234,
-            sets: vec![names(&["x-tenant"]), names(&["x-region", "x-tenant"])],
-        };
-        let bytes = encode_record(&record);
-        assert!(old_decode(&bytes).is_none());
-        match decode(bytes.clone()) {
-            Some(Stored::Record(decoded)) => assert_eq!(*decoded, record),
-            _ => panic!("not a record"),
-        }
-        // damaged names are a miss
-        assert!(decode(bytes.slice(..bytes.len() - 1)).is_none());
-        let mut bad = bytes.to_vec();
-        let at = bad.len() - 1;
-        bad[at] = b' ';
-        assert!(decode(Bytes::from(bad)).is_none());
     }
 
     #[test]
@@ -1049,7 +879,6 @@ mod tests {
                 scoped: false,
                 tags: vec![tag.clone()],
                 entry,
-                record: None,
             }
         };
         for start in (0..2500).step_by(500) {
@@ -1086,7 +915,6 @@ mod tests {
                 scoped: false,
                 tags: vec![tag.clone()],
                 entry,
-                record: None,
             }
         };
         let lookup = LookupKey {
@@ -1127,52 +955,6 @@ mod tests {
     /// Needs a Redis 7 at `REDIS_URL`.
     #[tokio::test]
     #[ignore = "needs a Redis at REDIS_URL"]
-    async fn variants_are_written_with_their_record() {
-        let prefix = format!("vary-test-{}:", rand::random::<u32>());
-        let store = RedisStore::connect(
-            &config(serde_json::json!({ "key_prefix": prefix })),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        let tag = Tag::Subgraph("products".into());
-        let tenant = VaryNames::new([HeaderName::from_static("x-tenant")]);
-        let mut entry = entry();
-        entry.meta.expires_at = now_millis() + 60_000;
-        entry.meta.vary = tenant.clone();
-        let record = VaryRecord::merged(tenant.clone(), entry.meta.expires_at, None);
-        let new = NewEntry {
-            digest: [5; 32],
-            kind: crate::response_cache::key::FetchKind::Root,
-            type_name: "Query".into(),
-            scoped: false,
-            tags: vec![tag.clone()],
-            entry,
-            record: Some(([6; 32], record.clone())),
-        };
-        store
-            .write("products", vec![new], now_millis())
-            .await
-            .unwrap();
-        let lookup = |digest| LookupKey {
-            digest,
-            kind: crate::response_cache::key::FetchKind::Root,
-            type_name: "Query",
-            scoped: false,
-        };
-        let found = store
-            .get_many("products", &[lookup(&[5; 32]), lookup(&[6; 32])])
-            .await
-            .unwrap();
-        assert!(matches!(&found[0], Some(Stored::Entry(entry)) if entry.meta.vary == tenant));
-        assert!(matches!(&found[1], Some(Stored::Record(found)) if **found == record));
-        // the record isn't indexed
-        assert_eq!(store.invalidate(&[tag]).await.unwrap(), 1);
-    }
-
-    /// Needs a Redis 7 at `REDIS_URL`.
-    #[tokio::test]
-    #[ignore = "needs a Redis at REDIS_URL"]
     async fn cleanup_keeps_members_redis_may_still_hold() {
         let prefix = format!("cleanup-test-{}:", rand::random::<u32>());
         let store = RedisStore::connect(
@@ -1191,7 +973,6 @@ mod tests {
             scoped: false,
             tags: vec![tag.clone()],
             entry,
-            record: None,
         };
         store.write("products", vec![new], 0).await.unwrap();
         // the member's expiry just passed by this router's clock, but Redis may still hold the

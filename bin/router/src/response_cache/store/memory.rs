@@ -9,14 +9,10 @@ use bytes::Bytes;
 use moka::{notification::RemovalCause, sync::Cache, Expiry};
 
 use crate::{
-    response_cache::{key::VaryNames, tags::Tag},
-    telemetry::metrics::response_cache_metrics::ResponseCacheMetrics,
+    response_cache::tags::Tag, telemetry::metrics::response_cache_metrics::ResponseCacheMetrics,
 };
 
-use super::{
-    now_millis, CachedEntry, LookupKey, NewEntry, Stored, VaryRecord, MARKER_LIFETIME_MS,
-    MARKER_SLACK_MS,
-};
+use super::{now_millis, CachedEntry, LookupKey, NewEntry, MARKER_LIFETIME_MS, MARKER_SLACK_MS};
 
 /// What an entry costs besides its body: the `Arc`, `CachedEntry` with its metadata, and
 /// moka's own bookkeeping. Measured with a counting allocator, so `max_size` tracks the heap.
@@ -30,46 +26,28 @@ const TAG_OVERHEAD: usize = 150;
 /// invalidation markers sit under one lock with the writes, so an invalidation and a write
 /// never interleave.
 pub struct MemoryStore {
-    entries: Cache<[u8; 32], Weighed, DigestHasher>,
+    entries: Cache<[u8; 32], Stored, DigestHasher>,
     index: Mutex<TagIndex>,
 }
 
-/// An entry or record with its weight, worked out on write, when its tags are known.
+/// An entry with its weight, worked out on write, when its tags are known.
 #[derive(Clone)]
-struct Weighed {
-    stored: Stored,
+struct Stored {
+    entry: Arc<CachedEntry>,
     weight: u32,
 }
 
-/// The bytes of the names in `sets`.
-fn names_len<'a>(sets: impl IntoIterator<Item = &'a VaryNames>) -> usize {
-    sets.into_iter()
-        .flat_map(VaryNames::iter)
-        .map(|name| name.as_str().len())
-        .sum()
-}
-
-impl Weighed {
-    fn entry(mut entry: CachedEntry, tags: usize) -> Self {
+impl Stored {
+    fn new(mut entry: CachedEntry, tags: usize) -> Self {
         // bodies come with spare capacity from their writers, and a cached one lives for
         // its whole ttl, so it's copied to an exact-size buffer the weight matches
         entry.body = Bytes::copy_from_slice(&entry.body);
         let weight = entry.body.len()
             + entry.meta.cache_tags.as_bytes().len()
-            + names_len([&entry.meta.vary])
             + ENTRY_OVERHEAD
             + tags * TAG_OVERHEAD;
         Self {
-            stored: Stored::Entry(Arc::new(entry)),
-            weight: u32::try_from(weight).unwrap_or(u32::MAX),
-        }
-    }
-
-    /// A record weighs like an entry whose body is its names.
-    fn record(record: VaryRecord) -> Self {
-        let weight = names_len(&record.sets) + ENTRY_OVERHEAD;
-        Self {
-            stored: Stored::Record(Arc::new(record)),
+            entry: Arc::new(entry),
             weight: u32::try_from(weight).unwrap_or(u32::MAX),
         }
     }
@@ -90,7 +68,7 @@ impl MemoryStore {
         let evictions = metrics.clone();
         let entries = Cache::builder()
             .max_capacity(max_size)
-            .weigher(|_key: &[u8; 32], weighed: &Weighed| weighed.weight)
+            .weigher(|_key: &[u8; 32], stored: &Stored| stored.weight)
             .expire_after(EntryExpiry)
             // only `Size` means the store was full. expired, invalidated and replaced
             // entries are normal
@@ -108,23 +86,22 @@ impl MemoryStore {
         }
     }
 
-    pub fn get_many(&self, keys: &[LookupKey<'_>]) -> Vec<Option<Stored>> {
+    pub fn get_many(&self, keys: &[LookupKey<'_>]) -> Vec<Option<Arc<CachedEntry>>> {
         keys.iter()
-            .map(|key| self.entries.get(key.digest).map(|weighed| weighed.stored))
+            .map(|key| self.entries.get(key.digest).map(|stored| stored.entry))
             .collect()
     }
 
-    /// Drops an entry, and its record, when one of its tags was invalidated after
-    /// `lookup_started`.
+    /// Drops an entry when one of its tags was invalidated after `lookup_started`.
     pub fn write(&self, entries: Vec<NewEntry>, lookup_started: u64) {
         if entries.iter().all(|entry| entry.tags.is_empty()) {
             for new in entries {
-                self.insert(new, 0);
+                self.entries.insert(new.digest, Stored::new(new.entry, 0));
             }
             return;
         }
         let mut index = self.index.lock().expect("tag index lock");
-        for mut new in entries {
+        for new in entries {
             let invalidated = new.tags.iter().any(|tag| {
                 index
                     .markers
@@ -134,21 +111,12 @@ impl MemoryStore {
             if invalidated {
                 continue;
             }
-            let tags = std::mem::take(&mut new.tags);
-            let count = tags.len();
-            for tag in tags {
+            let stored = Stored::new(new.entry, new.tags.len());
+            for tag in new.tags {
                 index.members.entry(tag).or_default().insert(new.digest);
             }
-            self.insert(new, count);
+            self.entries.insert(new.digest, stored);
         }
-    }
-
-    fn insert(&self, new: NewEntry, tags: usize) {
-        if let Some((digest, record)) = new.record {
-            self.entries.insert(digest, Weighed::record(record));
-        }
-        self.entries
-            .insert(new.digest, Weighed::entry(new.entry, tags));
     }
 
     /// Removes every entry indexed under `tags` and returns how many it removed.
@@ -190,26 +158,26 @@ impl MemoryStore {
 
 struct EntryExpiry;
 
-impl Expiry<[u8; 32], Weighed> for EntryExpiry {
+impl Expiry<[u8; 32], Stored> for EntryExpiry {
     fn expire_after_create(
         &self,
         _key: &[u8; 32],
-        weighed: &Weighed,
+        stored: &Stored,
         _created_at: Instant,
     ) -> Option<Duration> {
         Some(Duration::from_millis(
-            weighed.stored.expires_at().saturating_sub(now_millis()),
+            stored.entry.meta.expires_at.saturating_sub(now_millis()),
         ))
     }
 
     fn expire_after_update(
         &self,
         key: &[u8; 32],
-        weighed: &Weighed,
+        stored: &Stored,
         updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
-        self.expire_after_create(key, weighed, updated_at)
+        self.expire_after_create(key, stored, updated_at)
     }
 }
 
@@ -262,7 +230,6 @@ mod tests {
                 from_fallback: false,
                 private: false,
                 cache_tags: Default::default(),
-                vary: Default::default(),
             },
             body: Bytes::from_static(b"{}"),
         }
@@ -276,7 +243,6 @@ mod tests {
             scoped: false,
             tags,
             entry: entry(expires_in),
-            record: None,
         }
     }
 
@@ -332,50 +298,6 @@ mod tests {
         assert_eq!(found(&store, &[1]), vec![true]);
         store.sweep();
         assert_eq!(store.invalidate(&[reviews]), 1);
-    }
-
-    /// A variant comes with its record, which isn't indexed: an invalidation removes the
-    /// variant and leaves the record, and a dropped write drops both.
-    #[test]
-    fn variants_are_written_with_their_record() {
-        let store = MemoryStore::new(1024 * 1024, Default::default());
-        let products = Tag::Subgraph("products".into());
-        let tenant = VaryNames::new([http::HeaderName::from_static("x-tenant")]);
-        let variant = |digest: u8| {
-            let mut new = new(digest, 60_000, vec![products.clone()]);
-            new.entry.meta.vary = tenant.clone();
-            new.record = Some((
-                [9; 32],
-                VaryRecord::merged(tenant.clone(), new.entry.meta.expires_at, None),
-            ));
-            new
-        };
-        let started = now_millis();
-        store.write(vec![variant(1)], started);
-        let lookup = |digest: &[u8; 32]| {
-            store.get_many(&[LookupKey {
-                digest,
-                kind: FetchKind::Root,
-                type_name: "Query",
-                scoped: false,
-            }])[0]
-                .clone()
-        };
-        match lookup(&[9; 32]) {
-            Some(Stored::Record(record)) => assert_eq!(record.sets, vec![tenant.clone()]),
-            _ => panic!("no record"),
-        }
-        match lookup(&[1; 32]) {
-            Some(Stored::Entry(entry)) => assert_eq!(entry.meta.vary, tenant),
-            _ => panic!("no variant"),
-        }
-
-        assert_eq!(store.invalidate(std::slice::from_ref(&products)), 1);
-        assert!(lookup(&[1; 32]).is_none());
-        assert!(lookup(&[9; 32]).is_some());
-        store.entries.invalidate(&[9; 32]);
-        store.write(vec![variant(1)], started);
-        assert!(lookup(&[9; 32]).is_none());
     }
 
     #[test]

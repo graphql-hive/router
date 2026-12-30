@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    key::{CacheKeyPair, FetchKind, VaryNames},
+    key::{CacheKeyPair, FetchKind},
     lifetimes::{FetchHints, Hint, Reasons, Scope},
     no_lifetime,
     operation::{Fragments, Operation, Selected, Set},
@@ -64,10 +64,6 @@ struct Entry {
     private: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<Key>,
-    /// The request headers the response varied on, from the subgraph's `Vary`. Its entry is
-    /// under a variant of the key for those outside `key_headers`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    vary: Vec<String>,
     /// What decided the properties of the same names.
     #[serde(skip_serializing_if = "Why::is_empty")]
     reasons: Why,
@@ -121,9 +117,6 @@ struct Report {
     /// `no-store`.
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_control: Option<String>,
-    /// Why `cache_control` was made `private` for shared caches.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    private: Option<String>,
     fetches: Vec<Entry>,
 }
 
@@ -160,31 +153,11 @@ pub enum Uncached {
 
 /// One request's rows, in lookup order.
 #[derive(Default)]
-pub struct Explanation {
-    rows: Mutex<Vec<Row>>,
-    /// Why the response was made private for shared caches.
-    private: Mutex<Option<String>>,
-}
+pub struct Explanation(Mutex<Vec<Row>>);
 
 impl Explanation {
     fn rows(&self) -> std::sync::MutexGuard<'_, Vec<Row>> {
-        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The response varied on `headers`, which `cdn.vary` doesn't list, so it was made
-    /// private.
-    pub fn made_private(&self, headers: &[&str]) {
-        let headers: Vec<String> = headers
-            .iter()
-            .map(|header| match *header {
-                "*" => "anything (`Vary: *`)".to_string(),
-                header => format!("`{header}`"),
-            })
-            .collect();
-        *self.private.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!(
-            "it varies on {}, which `cdn.vary` doesn't list, so a shared cache would answer every value with this response",
-            headers.join(", ")
-        ));
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn uncached(
@@ -316,10 +289,6 @@ impl Explanation {
                 continue;
             };
             row.pending = false;
-            row.entry.vary = names(&decision.vary);
-            if decision.vary_any {
-                row.entry.vary.push("*".into());
-            }
             let (hint, reasons) = match fetch {
                 Some(fetch) => fetch.explained(alias, pair),
                 None => (Hint::default(), None),
@@ -408,14 +377,8 @@ impl Explanation {
                 None => fetches.push(entry),
             }
         }
-        let private = self
-            .private
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         sonic_rs::to_value(&Report {
             cache_control,
-            private,
             fetches,
         })
         .ok()
@@ -441,7 +404,6 @@ fn explain_hit(
         .max_age
         .is_some_and(|max_age| u64::from(max_age.saturating_sub(meta.age)) == lived);
     entry.cache_read = HIT;
-    entry.vary = names(&meta.vary);
     entry.ttl = Some(meta.expires_at.saturating_sub(now) / 1000);
     entry.reasons.ttl = Some(why_ttl(reasons.filter(|_| from_hint), meta.from_fallback));
     entry.private = Some(meta.private);
@@ -449,10 +411,6 @@ fn explain_hit(
         Some(reasons) if hint.scope == Scope::Private => reasons.scope.to_string(),
         _ => "it was private when it was stored, because of its `Cache-Control` or the request's credentials".into(),
     });
-}
-
-fn names(vary: &VaryNames) -> Vec<String> {
-    vary.iter().map(ToString::to_string).collect()
 }
 
 /// `hint` is set when a hint decides.
@@ -578,7 +536,7 @@ fn why_not(reason: ResponseCacheWrite) -> &'static str {
         }
         ResponseCacheWrite::Expired => "the response's `Age` used up its lifetime",
         ResponseCacheWrite::Vary => {
-            "the response's `Vary` is `*`, names over 16 headers, or names one outside `key_headers` while a plugin can change the request's headers"
+            "the response's `Vary` is `*`, or names a header that isn't in `key_headers`"
         }
         ResponseCacheWrite::PrivateWithoutScope => {
             "it's private, and the request has no `scope` id to keep it under"

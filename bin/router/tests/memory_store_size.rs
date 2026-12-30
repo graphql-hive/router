@@ -87,11 +87,9 @@ fn new_entry(i: usize, pad: usize, tagged: bool) -> NewEntry {
                 from_fallback: false,
                 private: false,
                 cache_tags: CacheTags::default(),
-                vary: Default::default(),
             },
             body: body(i, pad),
         },
-        record: None,
     }
 }
 

@@ -59,7 +59,6 @@ fn entry(body: Bytes) -> CachedEntry {
             from_fallback: false,
             private: false,
             cache_tags: CacheTags::new(["products"]),
-            vary: Default::default(),
         },
         body,
     }
@@ -165,7 +164,6 @@ fn memory(c: &mut Criterion) {
                 scoped: false,
                 tags: vec![],
                 entry: entry(entity_body(i)),
-                record: None,
             })
             .collect(),
         now_millis(),

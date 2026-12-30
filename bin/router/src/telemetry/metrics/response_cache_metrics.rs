@@ -94,10 +94,9 @@ impl ResponseCacheMetrics {
                     .u64_counter(names::RESPONSE_CACHE_CDN_PRIVATE_TOTAL)
                     .with_unit("{response}")
                     .with_description(
-                        "Responses made private for shared caches, by reason: unbuilt_tag when \
-                         a cache tag couldn't be built, header_limit when a label breaks the \
-                         CDN's rules or limits, vary when a fetch varied on a request header \
-                         cdn.vary doesn't list.",
+                        "Responses made private because the CDN cache tag header can't list \
+                         all their labels, by reason: unbuilt_tag when a tag couldn't be built, \
+                         header_limit when a label breaks the CDN's rules or limits.",
                     )
                     .build(),
             ),

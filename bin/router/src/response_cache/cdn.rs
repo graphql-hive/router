@@ -21,39 +21,13 @@ use crate::{
     },
 };
 
-use super::{key::VaryNames, ResponseCacheError};
+use super::ResponseCacheError;
 
 /// Built once from config.
 pub struct CdnHeaders {
     /// `cdn.vary`, lowercased, each once, joined with ", ".
     vary: Option<HeaderValue>,
-    /// The same names, to check what responses varied on.
-    vary_names: Vec<HeaderName>,
     cache_tags: Option<CdnTagHeader>,
-}
-
-/// The request headers a client response varies on, over its fetches: a hit's from its
-/// entry, a miss's from the subgraph's `Vary`. `accept-encoding` is left out, the router
-/// sends its own encoding.
-#[derive(Debug, Default)]
-pub struct Varied {
-    names: Vec<HeaderName>,
-    /// A `Vary` was `*`, or couldn't be read.
-    any: bool,
-}
-
-impl Varied {
-    pub fn add(&mut self, names: &VaryNames) {
-        for name in names.iter() {
-            if !self.names.contains(name) {
-                self.names.push(name.clone());
-            }
-        }
-    }
-
-    pub fn add_any(&mut self) {
-        self.any = true;
-    }
 }
 
 /// One CDN's header, delimiter and limits.
@@ -196,7 +170,7 @@ impl CdnHeaders {
                 vary.push(name);
             }
         }
-        let value = (!vary.is_empty()).then(|| {
+        let vary = (!vary.is_empty()).then(|| {
             let joined: Vec<&str> = vary.iter().map(HeaderName::as_str).collect();
             HeaderValue::try_from(joined.join(", ")).expect("header names are valid values")
         });
@@ -206,11 +180,7 @@ impl CdnHeaders {
             .then(|| CdnTagHeader::from_config(&config.cache_tags))
             .transpose()
             .map_err(ResponseCacheError::Cdn)?;
-        Ok(Self {
-            vary: value,
-            vary_names: vary,
-            cache_tags,
-        })
+        Ok(Self { vary, cache_tags })
     }
 
     /// Whether requests collect tags for the cache tag header.
@@ -218,56 +188,16 @@ impl CdnHeaders {
         self.cache_tags.is_some()
     }
 
-    /// The headers in `varied` that `cdn.vary` doesn't list, `*` for any. A shared cache
-    /// keeps one response for every value of them, whatever the subgraphs sent for each.
-    fn unlisted<'v>(&self, varied: &'v Varied) -> Vec<&'v str> {
-        let mut unlisted: Vec<&str> = varied
-            .names
-            .iter()
-            .filter(|name| !self.vary_names.contains(name))
-            .map(HeaderName::as_str)
-            .collect();
-        if varied.any {
-            unlisted.push("*");
-        }
-        unlisted
-    }
-
-    /// Runs after `cache_control::finalize`, on query responses. Adds `cdn.vary` to `Vary`.
-    /// When the merged `Cache-Control` lets a shared cache store the response, makes it
-    /// private if it varied on a header `cdn.vary` doesn't list, and returns those headers.
-    /// Otherwise adds the cache tag header.
-    // the router never forwards a subgraph's `Vary`: a hit has none to send, and the client
-    // response merges fetches that varied on different headers. Shared caches would then
-    // answer every value of a header with the response to one, with the CDN tag header on
-    // or off, so only the browser may keep it
-    pub fn apply<'v>(
+    /// Runs after `cache_control::finalize`, on query responses. Adds `cdn.vary` to `Vary`,
+    /// and the cache tag header when the merged `Cache-Control` lets a shared cache store the
+    /// response.
+    pub fn apply(
         &self,
         aggregator: &mut ResponseHeaderAggregator,
         cdn_tags: Option<&CdnTags<'_>>,
-        varied: &'v Varied,
         metrics: &ResponseCacheMetrics,
         supergraph: &str,
-    ) -> Vec<&'v str> {
-        self.add_vary(aggregator);
-        if !allows_shared_cache(aggregator) {
-            return Vec::new();
-        }
-        let unlisted = self.unlisted(varied);
-        if !unlisted.is_empty() {
-            debug!(target: targets::CORE, headers = ?unlisted, "response made private: it varies on headers cdn.vary doesn't list");
-            metrics.record_cdn_private(supergraph, ResponseCacheCdnPrivate::Vary);
-            make_private(aggregator);
-            return unlisted;
-        }
-        if let (Some(format), Some(cdn_tags)) = (&self.cache_tags, cdn_tags) {
-            add_cdn_tags(format, aggregator, cdn_tags, metrics, supergraph);
-        }
-        Vec::new()
-    }
-
-    /// Adds `cdn.vary` to `Vary`.
-    fn add_vary(&self, aggregator: &mut ResponseHeaderAggregator) {
+    ) {
         if let Some(vary) = &self.vary {
             let value = match aggregator.entries.get(&http::header::VARY) {
                 None => Some(vary.clone()),
@@ -301,51 +231,48 @@ impl CdnHeaders {
                 );
             }
         }
-    }
-}
 
-/// The cache tag header, on a response a shared cache can store.
-fn add_cdn_tags(
-    format: &CdnTagHeader,
-    aggregator: &mut ResponseHeaderAggregator,
-    cdn_tags: &CdnTags<'_>,
-    metrics: &ResponseCacheMetrics,
-    supergraph: &str,
-) {
-    // a tag left out of the header can't purge the CDN's copy, so the CDN mustn't keep
-    // it: a tag that couldn't be built (the router doesn't store that data either), or a
-    // tag the CDN rejects or that doesn't fit
-    let value = if cdn_tags.incomplete {
-        Err(ResponseCacheCdnPrivate::UnbuiltTag)
-    } else {
-        let subgraphs = cdn_tags.subgraphs.iter().map(|s| cache::subgraph_tag(s));
-        let types = cdn_tags
-            .types
-            .iter()
-            .map(|(subgraph, type_name)| cache::type_tag(subgraph, type_name));
-        let derived: Vec<String> = subgraphs.chain(types).collect();
-        let cache_tags = cdn_tags.cache_tags.iter();
-        format
-            .render(derived.iter().chain(cache_tags).map(String::as_str))
-            .ok_or(ResponseCacheCdnPrivate::HeaderLimit)
-    };
-    let value = match value {
-        Ok(value) => value,
-        Err(reason) => {
-            debug!(target: targets::CORE, reason = reason.as_str(), "response made private: the CDN header can't list all its tags");
-            metrics.record_cdn_private(supergraph, reason);
-            make_private(aggregator);
+        let (Some(format), Some(cdn_tags)) = (&self.cache_tags, cdn_tags) else {
+            return;
+        };
+        if !allows_shared_cache(aggregator) {
             return;
         }
-    };
-    if value.is_empty() {
-        return;
-    }
-    if let Ok(value) = HeaderValue::try_from(value) {
-        aggregator.entries.insert(
-            format.header.clone(),
-            (HeaderAggregationStrategy::Last, vec![value]),
-        );
+        // a tag left out of the header can't purge the CDN's copy, so the CDN mustn't keep
+        // it: a tag that couldn't be built (the router doesn't store that data either), or a
+        // tag the CDN rejects or that doesn't fit
+        let value = if cdn_tags.incomplete {
+            Err(ResponseCacheCdnPrivate::UnbuiltTag)
+        } else {
+            let subgraphs = cdn_tags.subgraphs.iter().map(|s| cache::subgraph_tag(s));
+            let types = cdn_tags
+                .types
+                .iter()
+                .map(|(subgraph, type_name)| cache::type_tag(subgraph, type_name));
+            let derived: Vec<String> = subgraphs.chain(types).collect();
+            let cache_tags = cdn_tags.cache_tags.iter();
+            format
+                .render(derived.iter().chain(cache_tags).map(String::as_str))
+                .ok_or(ResponseCacheCdnPrivate::HeaderLimit)
+        };
+        let value = match value {
+            Ok(value) => value,
+            Err(reason) => {
+                debug!(target: targets::CORE, reason = reason.as_str(), "response made private: the CDN header can't list all its tags");
+                metrics.record_cdn_private(supergraph, reason);
+                make_private(aggregator);
+                return;
+            }
+        };
+        if value.is_empty() {
+            return;
+        }
+        if let Ok(value) = HeaderValue::try_from(value) {
+            aggregator.entries.insert(
+                format.header.clone(),
+                (HeaderAggregationStrategy::Last, vec![value]),
+            );
+        }
     }
 }
 
@@ -472,7 +399,6 @@ mod tests {
         headers(CdnProvider::Cloudflare, &[]).apply(
             &mut agg,
             Some(&cdn_tags()),
-            &Varied::default(),
             &Default::default(),
             "default",
         );
@@ -485,7 +411,6 @@ mod tests {
         headers(CdnProvider::Fastly, &[]).apply(
             &mut agg,
             Some(&cdn_tags()),
-            &Varied::default(),
             &Default::default(),
             "default",
         );
@@ -507,7 +432,6 @@ mod tests {
             headers(CdnProvider::Cloudflare, &[]).apply(
                 &mut agg,
                 Some(&cdn_tags()),
-                &Varied::default(),
                 &Default::default(),
                 "default",
             );
@@ -517,7 +441,6 @@ mod tests {
         headers(CdnProvider::Cloudflare, &[]).apply(
             &mut agg,
             Some(&cdn_tags()),
-            &Varied::default(),
             &Default::default(),
             "default",
         );
@@ -533,7 +456,6 @@ mod tests {
         headers(CdnProvider::Cloudflare, &[]).apply(
             &mut agg,
             Some(&cdn_tags),
-            &Varied::default(),
             &Default::default(),
             "default",
         );
@@ -605,13 +527,7 @@ mod tests {
         ];
         for (row, cdn, name, cdn_tags, cache_control) in cases {
             let mut agg = aggregator(cache_control);
-            cdn.apply(
-                &mut agg,
-                Some(&cdn_tags),
-                &Varied::default(),
-                &Default::default(),
-                "default",
-            );
+            cdn.apply(&mut agg, Some(&cdn_tags), &Default::default(), "default");
             assert!(header(&agg, name).is_none(), "{row}");
             assert_eq!(
                 header(&agg, "cache-control").as_deref(),
@@ -628,80 +544,12 @@ mod tests {
         headers(CdnProvider::Akamai, &[]).apply(
             &mut agg,
             Some(&cdn_tags),
-            &Varied::default(),
             &Default::default(),
             "default",
         );
         let value = header(&agg, "edge-cache-tag").unwrap();
         assert_eq!(value.split(',').count(), 128);
         assert!(value.starts_with("subgraph-products,"));
-    }
-
-    /// A response that varied on a header `cdn.vary` doesn't list is private for shared
-    /// caches, with or without the tag header. A listed one is left alone.
-    #[test]
-    fn varying_on_an_unlisted_header_makes_it_private() {
-        let mut tenant = Varied::default();
-        tenant.add(&VaryNames::new([HeaderName::from_static("x-tenant")]));
-        let apply = |cdn: &CdnHeaders, cache_control, cdn_tags: Option<&CdnTags>, varied| {
-            let mut agg = aggregator(cache_control);
-            let unlisted: Vec<String> = cdn
-                .apply(&mut agg, cdn_tags, varied, &Default::default(), "default")
-                .into_iter()
-                .map(String::from)
-                .collect();
-            (
-                unlisted,
-                header(&agg, "cache-control").unwrap(),
-                header(&agg, "cache-tag"),
-            )
-        };
-
-        // without any cdn config
-        let none = CdnHeaders::from_config(&CdnConfig::default()).unwrap();
-        assert_eq!(
-            apply(&none, "public, max-age=60, s-maxage=600", None, &tenant),
-            (vec!["x-tenant".into()], "private, max-age=60".into(), None)
-        );
-        // with the tag header, it's left out
-        let tags = cdn_tags();
-        assert_eq!(
-            apply(
-                &headers(CdnProvider::Cloudflare, &[]),
-                "public, max-age=60",
-                Some(&tags),
-                &tenant
-            ),
-            (vec!["x-tenant".into()], "private, max-age=60".into(), None)
-        );
-        // listed, in any case
-        let (unlisted, cache_control, cache_tag) = apply(
-            &headers(CdnProvider::Cloudflare, &["X-Tenant"]),
-            "public, max-age=60",
-            Some(&tags),
-            &tenant,
-        );
-        assert!(unlisted.is_empty());
-        assert_eq!(cache_control, "public, max-age=60");
-        assert!(cache_tag.is_some());
-        // `*` can't be listed
-        let mut any = Varied::default();
-        any.add_any();
-        assert_eq!(
-            apply(
-                &headers(CdnProvider::Cloudflare, &["x-tenant"]),
-                "max-age=60",
-                None,
-                &any
-            )
-            .0,
-            ["*"]
-        );
-        // a response shared caches can't keep is left alone
-        assert_eq!(
-            apply(&none, "private, max-age=60", None, &tenant),
-            (vec![], "private, max-age=60".into(), None)
-        );
     }
 
     #[test]
@@ -717,7 +565,6 @@ mod tests {
         headers(CdnProvider::Cloudflare, &["accept-language", "X-Tenant"]).apply(
             &mut agg,
             None,
-            &Varied::default(),
             &Default::default(),
             "default",
         );

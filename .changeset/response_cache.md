@@ -18,8 +18,7 @@ response_cache:
 **What's cached**
 
 - Root query fetches are cached as a whole, entity fetches per entity. When some entities of a fetch are cached, only the missing ones go to the subgraph.
-- A response is stored only when its `Cache-Control` allows it, for its `s-maxage` or `max-age` minus its `Age`. `fallback_ttl` covers responses that opt in without a lifetime. Errors, non-2xx responses and `Vary: *` aren't stored. Mutations and subscriptions don't use the cache.
-- A response whose `Vary` names subgraph request headers outside `key_headers` is stored once per value of them, as the router sends them after propagation. `accept-encoding` doesn't count, and a `Vary` of over 16 headers isn't stored. With plugins, which can change a request's headers after the key is made, only `key_headers` can cover `Vary`.
+- A response is stored only when its `Cache-Control` allows it, for its `s-maxage` or `max-age` minus its `Age`. `fallback_ttl` covers responses that opt in without a lifetime. Errors, non-2xx responses and `Vary` on headers outside `key_headers` aren't stored. Mutations and subscriptions don't use the cache.
 - Keys cover the subgraph's schema and URL (after `override_subgraph_urls`), the subgraph operation, its variables, and the subgraph's `key_headers`: `[accept-language]` unless you set it. List every other header you propagate that changes what the subgraph returns, like a tenant id. A schema change only resets the keys of the subgraphs it touches.
 - `private` responses, and responses to requests with `Authorization`, `Proxy-Authorization`, `Cookie` or forwarded JWT claims, are stored per user under a `scope` expression, like `.request.jwt.claims.sub`, or not at all. A subgraph can still share a response to a request with credentials, with `public`, `s-maxage` or `must-revalidate` in its `Cache-Control`, or `scope: PUBLIC` in its hints. Responses with `Set-Cookie` are never stored.
 - Clients can send `Cache-Control: no-cache`, `no-store` or `only-if-cached`. `client_cache_control_header: false` ignores them.
@@ -65,7 +64,7 @@ Under `hive.router.response_cache`:
 - `fetches_total` counts each subgraph fetch through the cache: `hit`, `partial_hit` when only some entities hit, `miss` or `bypass`.
 - `writes_total` counts the entries of fetched responses: `stored`, or why they weren't, like `no_lifetime`, `no_store`, `private_without_scope`, `vary` or `too_large`.
 - `store.duration` times store reads and writes, with `result` `ok` or `error`.
-- `cdn.private_responses_total` counts responses made private for shared caches, by `response_cache.reason`: `unbuilt_tag`, `header_limit` or `vary`.
+- `cdn.private_responses_total` counts responses made private for the CDN, by `response_cache.reason`.
 - `invalidation.duration` and `invalidation.removed_entries_total` cover the invalidation endpoint.
 - `paused` is `1` while a failing Redis has paused the cache. For the memory store, `memory.size` and `memory.evictions_total` show whether `max_size` is big enough.
 
@@ -107,11 +106,10 @@ With `response_cache.allow_explain: true`, a request with the header `hive-expla
 - `cacheWrite` is `stored` when the entry was sent to the store, which doesn't mean Redis kept it, or why it wasn't. A hit has none.
 - `ttl` is how many seconds the entry is kept, or has left on a hit. For several entities, it's the shortest.
 - `key` names the variables and headers the entry depends on, to find out why a lookup misses. It never has their values.
-- `vary` names the headers the subgraph's `Vary` listed, when there were any. `private` at the top says why a response that varied on them was made private for shared caches.
 - `reasons` says what decided the property of the same name: a hint, a header or a setting.
 
 With `@defer`, only the fetches of the first part are there. It names types and fields that are `@inaccessible`, so it's off by default.
 
 **CDN**
 
-`cdn.vary` adds client headers to `Vary`, and `cdn.cache_tags` sends a cache tag header for the CDN `provider` picks (`cloudflare`, `fastly`, `akamai` or `custom`), to purge it by tag. Hits send the cache tags their entries were stored with, and a response whose CDN tags can't all go in the header, because a cache tag can't be built or a tag breaks the CDN's limits, goes out `private`, without it. The router doesn't pass a subgraph's `Vary` on, so a response with a fetch that varied on a header `cdn.vary` doesn't list, hit or miss, goes out `private` too, CDN or not. `cache_status_header` adds the standard `Cache-Status` header (RFC 9211): `hive-router; hit`, `hive-router; fwd=uri-miss`, or `hive-router; fwd=uri-miss; detail=partial` when only some lookups hit.
+`cdn.vary` adds client headers to `Vary`, and `cdn.cache_tags` sends a cache tag header for the CDN `provider` picks (`cloudflare`, `fastly`, `akamai` or `custom`), to purge it by tag. Hits send the cache tags their entries were stored with, and a response whose CDN tags can't all go in the header, because a cache tag can't be built or a tag breaks the CDN's limits, goes out `private`, without it. `cache_status_header` adds the standard `Cache-Status` header (RFC 9211): `hive-router; hit`, `hive-router; fwd=uri-miss`, or `hive-router; fwd=uri-miss; detail=partial` when only some lookups hit.

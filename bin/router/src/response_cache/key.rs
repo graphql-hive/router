@@ -74,58 +74,6 @@ pub(super) fn part(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Each header's name, then how many values it has, then each value, so a header that's
-/// missing never hashes like one that's empty.
-fn headers_part(hasher: &mut blake3::Hasher, names: &[HeaderName], headers: &HeaderMap) {
-    part(hasher, &(names.len() as u64).to_le_bytes());
-    for name in names {
-        part(hasher, name.as_str().as_bytes());
-        let values = headers.get_all(name);
-        part(hasher, &(values.iter().count() as u64).to_le_bytes());
-        for value in values {
-            part(hasher, value.as_bytes());
-        }
-    }
-}
-
-/// The request headers a response varies on, from its `Vary`: lowercased, sorted, each once.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VaryNames(Vec<HeaderName>);
-
-impl VaryNames {
-    pub fn new(names: impl IntoIterator<Item = HeaderName>) -> Self {
-        let mut names: Vec<HeaderName> = names.into_iter().collect();
-        names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        names.dedup();
-        Self(names)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &HeaderName> {
-        self.0.iter()
-    }
-
-    pub fn as_slice(&self) -> &[HeaderName] {
-        &self.0
-    }
-}
-
-/// Where a response that varies on `names` is stored: `digest`, the entry's shared or scoped
-/// digest, keys a hash of each name and its values in the subgraph request's headers after
-/// propagation. The key's own digest holds the record of the names.
-pub fn variant_digest(digest: &[u8; 32], names: &VaryNames, headers: &HeaderMap) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_keyed(digest);
-    headers_part(&mut hasher, names.as_slice(), headers);
-    *hasher.finalize().as_bytes()
-}
-
 /// What a fetch's cache keys are made of.
 pub struct KeyParts<'a> {
     pub subgraph_name: &'a str,
@@ -173,7 +121,15 @@ impl KeyBuilder {
                 None => part(&mut base, &[0]),
             }
         }
-        headers_part(&mut base, key_headers, request_headers);
+        part(&mut base, &(key_headers.len() as u64).to_le_bytes());
+        for name in key_headers {
+            part(&mut base, name.as_str().as_bytes());
+            let values = request_headers.get_all(name);
+            part(&mut base, &(values.iter().count() as u64).to_le_bytes());
+            for value in values {
+                part(&mut base, value.as_bytes());
+            }
+        }
         Self {
             base: *base.finalize().as_bytes(),
             scope,
@@ -298,54 +254,6 @@ mod tests {
             scope: None,
         });
         assert_ne!(base.shared, other_endpoint.root("Query").shared);
-    }
-
-    #[test]
-    fn variants_differ_per_value_and_not_per_name_order() {
-        let names = |names: &[&'static str]| {
-            VaryNames::new(names.iter().map(|name| HeaderName::from_static(name)))
-        };
-        let headers = |pairs: &[(&'static str, &'static str)]| {
-            let mut map = HeaderMap::new();
-            for (name, value) in pairs {
-                map.append(*name, HeaderValue::from_static(value));
-            }
-            map
-        };
-        let tenant = names(&["x-tenant"]);
-        let a = headers(&[("x-tenant", "a")]);
-        let digest = [3; 32];
-        let variant = variant_digest(&digest, &tenant, &a);
-        assert_ne!(variant, digest);
-        assert_ne!(
-            variant,
-            variant_digest(&digest, &tenant, &headers(&[("x-tenant", "b")]))
-        );
-        // another key's variant for the same value
-        assert_ne!(variant, variant_digest(&[4; 32], &tenant, &a));
-        // a missing header isn't an empty one
-        assert_ne!(
-            variant_digest(&digest, &tenant, &HeaderMap::new()),
-            variant_digest(&digest, &tenant, &headers(&[("x-tenant", "")]))
-        );
-        // headers outside the names don't count
-        assert_eq!(
-            variant,
-            variant_digest(
-                &digest,
-                &tenant,
-                &headers(&[("x-tenant", "a"), ("x-other", "1")])
-            )
-        );
-        // names are sorted and kept once
-        let both = names(&["x-tenant", "x-region", "x-tenant"]);
-        assert_eq!(both, names(&["x-region", "x-tenant"]));
-        let pairs = headers(&[("x-tenant", "a"), ("x-region", "eu")]);
-        assert_eq!(
-            variant_digest(&digest, &both, &pairs),
-            variant_digest(&digest, &names(&["x-region", "x-tenant"]), &pairs)
-        );
-        assert_ne!(variant_digest(&digest, &both, &pairs), variant);
     }
 
     #[test]

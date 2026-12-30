@@ -135,8 +135,7 @@ pub mod values {
         Errors,
         /// Its `Age` used up its lifetime, or can't be read.
         Expired,
-        /// `Vary` is `*`, names over 16 headers, or names one outside `key_headers` while a
-        /// plugin can change the request's headers.
+        /// `Vary` names a header outside `key_headers`, or `*`.
         Vary,
         /// Private, but the request has no scope id.
         PrivateWithoutScope,
@@ -169,7 +168,7 @@ pub mod values {
         }
     }
 
-    /// Why a response was made private for shared caches.
+    /// Why the CDN cache tag header made a response private.
     #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
     #[strum(serialize_all = "snake_case")]
     pub enum ResponseCacheCdnPrivate {
@@ -177,8 +176,6 @@ pub mod values {
         UnbuiltTag,
         /// A label the CDN rejects, or past the header's size or tag count.
         HeaderLimit,
-        /// A fetch varied on a request header `cdn.vary` doesn't list.
-        Vary,
     }
 
     impl ResponseCacheCdnPrivate {

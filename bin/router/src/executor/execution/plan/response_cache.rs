@@ -559,8 +559,6 @@ impl<'exec> Executor<'exec> {
             job.response_ref(),
             hints,
             entries.len(),
-            self.plugin_req_state
-                .is_some_and(|state| !state.plugins.is_empty()),
         );
         cache.explain_response(entries.into_iter(), &decision, fetch_hints);
         if let Some(value) = decision.client_header.clone() {
@@ -643,7 +641,6 @@ impl<'exec> Executor<'exec> {
                 errors,
                 entities,
                 tags: miss.tags,
-                headers: &miss.headers,
             },
         );
     }
@@ -689,7 +686,6 @@ impl<'exec> Executor<'exec> {
                         errors: errors.by_alias_index.get(&alias_index).map(Vec::as_slice),
                         entities,
                         tags: alias_tags,
-                        headers: &miss.headers,
                     },
                 );
             }
@@ -840,7 +836,7 @@ impl<'exec> Executor<'exec> {
 
         let hit = cache
             .request
-            .lookup(subgraph_name, &[&pair], &headers)
+            .lookup(subgraph_name, &[&pair])
             .await
             .pop()
             .flatten();
@@ -894,7 +890,6 @@ impl<'exec> Executor<'exec> {
         }
 
         let had_credentials = self.had_credentials(&headers);
-        let miss_headers = Arc::new(headers.clone());
         let mut job = self
             .prepare_execution_job(PrepareExecutionJobOpts {
                 headers: Some(headers),
@@ -906,7 +901,6 @@ impl<'exec> Executor<'exec> {
                 key: pair,
                 plans: Arc::clone(plans),
                 had_credentials,
-                headers: miss_headers,
             }));
         }
         Ok(job)
@@ -930,7 +924,6 @@ impl<'exec> Executor<'exec> {
                 Err(error) => return smallvec![Err(error)],
             };
         let had_credentials = self.had_credentials(&headers);
-        let miss_headers = Arc::new(headers.clone());
         let plans = fetch_node.response_cache.get(&fetch_node.operation);
         let slots = EntitySlots::new([groups.as_slice()]);
         let aliases = [KeyedAlias {
@@ -1013,7 +1006,6 @@ impl<'exec> Executor<'exec> {
                     plans: Arc::clone(plans),
                     had_credentials,
                     tags: Vec::new(),
-                    headers: Arc::clone(&miss_headers),
                 };
                 // the response holds the groups it sent, in group order. A group goes out in
                 // one request only, so its keys and tags move there.
@@ -1070,7 +1062,6 @@ impl<'exec> Executor<'exec> {
             Err(error) => return smallvec![Err(error)],
         };
         let had_credentials = self.had_credentials(&headers);
-        let miss_headers = Arc::new(headers.clone());
         // keys come from the unbatched fetches, hints from the batch's own operation
         let plans = batch_fetch_node
             .response_cache
@@ -1203,7 +1194,6 @@ impl<'exec> Executor<'exec> {
                     plans: Arc::clone(plans),
                     had_credentials,
                     tags: Vec::new(),
-                    headers: Arc::clone(&miss_headers),
                 };
                 for index in 0..aliases.len() {
                     misses.take(index, groups.clone(), &mut miss);
@@ -1273,7 +1263,7 @@ impl<'exec> Executor<'exec> {
             .enumerate()
             .filter_map(|(slot, key)| Some((slot, key.as_ref()?)))
             .unzip();
-        let found = cache.request.lookup(subgraph_name, &lookup, headers).await;
+        let found = cache.request.lookup(subgraph_name, &lookup).await;
         let mut hits = vec![None; keys.len()];
         for (slot, entry) in keyed.into_iter().zip(found) {
             hits[slot] = entry;

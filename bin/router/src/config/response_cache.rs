@@ -60,8 +60,7 @@ pub struct ResponseCacheConfig {
 #[non_exhaustive]
 pub struct CdnConfig {
     /// Client request headers added to `Vary` on every query response, so a CDN keeps one
-    /// variant per value. List every client header that `key_headers` depend on. A response
-    /// with a fetch whose `Vary` names a header this doesn't list is made private.
+    /// variant per value. List every client header that `key_headers` depend on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vary: Vec<String>,
 
@@ -159,8 +158,7 @@ pub struct SubgraphCacheConfig {
 
     /// Headers of the subgraph request whose values are part of the cache key. List every
     /// header you propagate that changes what the subgraph returns, like a tenant or user id.
-    /// Defaults to `[accept-language]`, and setting it replaces that. A response whose `Vary`
-    /// names other headers is stored once per value of them. `Authorization`,
+    /// Defaults to `[accept-language]`, and setting it replaces that. `Authorization`,
     /// `Proxy-Authorization` and `Cookie` aren't needed: responses to requests with them are
     /// private, unless the subgraph says they can be shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]

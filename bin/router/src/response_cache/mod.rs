@@ -23,7 +23,6 @@ use std::{
     time::Instant,
 };
 
-use ahash::HashMap as AHashMap;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use ntex::http::HeaderMap as NtexHeaderMap;
@@ -60,12 +59,12 @@ use crate::{
 };
 
 use self::{
-    key::{variant_digest, CacheKeyPair, FetchKind, ScopeId, VaryNames},
+    key::{CacheKeyPair, FetchKind, ScopeId},
     lifetimes::{CacheControlHints, FetchHints, Hint, HintSummary},
     policy::{IndexSet, PolicyScope, SubgraphPolicies, SubgraphPolicy},
     store::{
         now_millis, CacheStore, CacheTags, CachedEntry, EntryMeta, LookupKey, MemoryStore,
-        NewEntry, RedisStore, Stored, VaryRecord, MAX_WRITE_AGE_MS,
+        NewEntry, RedisStore, MAX_WRITE_AGE_MS,
     },
     tags::{RootTagPlan, Tag, UnmatchedTags},
 };
@@ -164,8 +163,6 @@ pub struct EntitiesResponse<'a> {
     pub entities: &'a [Value<'a>],
     /// Each entity's tags, from the miss.
     pub tags: Vec<Result<Vec<Tag>, UnmatchedTags>>,
-    /// The subgraph request's headers after propagation, from the miss.
-    pub headers: &'a HeaderMap,
 }
 
 /// What an `_entities` field without an alias is called in the response.
@@ -277,8 +274,6 @@ impl SupergraphCache {
             unsatisfied: AtomicBool::new(false),
             explanation: (cache.allow_explain && explain::requested(&client_request.headers))
                 .then(Default::default),
-            records: Default::default(),
-            varied: Default::default(),
         })
     }
 }
@@ -353,8 +348,6 @@ pub struct RootMiss {
     pub plans: Arc<FetchCachePlans>,
     /// Credentials in the subgraph request (`Authorization`, `Proxy-Authorization`, `Cookie`), or forwarded JWT claims.
     pub had_credentials: bool,
-    /// The subgraph request's headers after propagation, for a response that varies on them.
-    pub headers: Arc<HeaderMap>,
 }
 
 /// What an entity fetch needs to store its response. Set on a miss before it's sent.
@@ -369,8 +362,6 @@ pub struct EntityMiss {
     /// Each entity's tags, in response order, known before the fetch. `Err` when a
     /// `@cacheTag` can't be built, so the entity isn't stored.
     pub tags: Vec<Result<Vec<Tag>, UnmatchedTags>>,
-    /// The subgraph request's headers after propagation, for a response that varies on them.
-    pub headers: Arc<HeaderMap>,
 }
 
 /// The cache, for one request.
@@ -398,11 +389,6 @@ pub struct RequestCache<'r> {
     unsatisfied: AtomicBool,
     /// Set when the client asked for it, and may.
     explanation: Option<explain::Explanation>,
-    /// The records lookups found, by the digest they're under, so a write of the key keeps
-    /// their name sets.
-    records: Mutex<AHashMap<[u8; 32], Arc<VaryRecord>>>,
-    /// The request headers the fetches' responses varied on, for shared caches.
-    varied: Mutex<cdn::Varied>,
 }
 
 impl<'r> RequestCache<'r> {
@@ -410,25 +396,16 @@ impl<'r> RequestCache<'r> {
         self.cache.cdn.collects_cdn_tags()
     }
 
-    /// Adds `Vary`, the CDN cache tag header and the `Cache-Status` header, and keeps a
-    /// response that varies on headers `cdn.vary` doesn't list from shared caches. Runs after
-    /// the `Cache-Control` merge.
+    /// Adds `Vary`, the CDN cache tag header and the `Cache-Status` header. Runs after the
+    /// `Cache-Control` merge.
     pub fn apply_headers(
         &self,
         aggregator: &mut crate::executor::headers::response::ResponseHeaderAggregator,
         cdn_tags: Option<&cdn::CdnTags<'_>>,
     ) {
-        let varied = self.varied.lock().unwrap_or_else(PoisonError::into_inner);
-        let unlisted = self.cache.cdn.apply(
-            aggregator,
-            cdn_tags,
-            &varied,
-            &self.cache.metrics,
-            self.supergraph,
-        );
-        if let Some(explanation) = self.explanation.as_ref().filter(|_| !unlisted.is_empty()) {
-            explanation.made_private(&unlisted);
-        }
+        self.cache
+            .cdn
+            .apply(aggregator, cdn_tags, &self.cache.metrics, self.supergraph);
         if self.cache.cache_status_header {
             if let Some(status) = self.debug_status() {
                 aggregator.entries.insert(
@@ -534,16 +511,13 @@ impl<'r> RequestCache<'r> {
     }
 
     /// Reads every key in one round trip. For each pair, the entry that counts as a hit: the
-    /// scoped one when both exist. A key whose responses vary on request headers holds a
-    /// record of which ones, so a second round trip reads the variants of every such key for
-    /// `headers`, the subgraph request's after propagation. Everything is a miss on a store
-    /// failure, or when the client sent `no-cache`. The caller counts hits with
-    /// [`Self::record_hits`] once it knows which entries it used.
+    /// scoped one when both exist. Everything is a miss on a store failure, or when the
+    /// client sent `no-cache`. The caller counts hits with [`Self::record_hits`] once it knows
+    /// which entries it used.
     pub async fn lookup(
         &self,
         subgraph_name: &str,
         keys: &[&CacheKeyPair],
-        headers: &HeaderMap,
     ) -> Vec<Option<Arc<CachedEntry>>> {
         if keys.is_empty() {
             return Vec::new();
@@ -551,44 +525,12 @@ impl<'r> RequestCache<'r> {
         let kind = keys[0].kind;
         let span = ResponseCacheLookupSpan::new(subgraph_name, kind, keys.len());
         let entries = self
-            .lookup_inner(subgraph_name, kind, keys, headers)
+            .lookup_inner(subgraph_name, kind, keys)
             .instrument(span.span.clone())
             .await;
         let hits = entries.iter().filter(|entry| entry.is_some()).count();
         span.record_result(keys.len(), hits, self.directives.skip_read);
-        let mut varied = self.varied.lock().unwrap_or_else(PoisonError::into_inner);
-        for entry in entries.iter().flatten() {
-            varied.add(&entry.meta.vary);
-        }
         entries
-    }
-
-    /// Reads `lookup` in one round trip. `None` for each key on a store failure.
-    async fn get_many(
-        &self,
-        subgraph_name: &str,
-        lookup: &[LookupKey<'_>],
-    ) -> Option<Vec<Option<Stored>>> {
-        let started = Instant::now();
-        let found = self.cache.store.get_many(subgraph_name, lookup).await;
-        self.cache.metrics.record_store_duration(
-            ResponseCacheOperation::Read,
-            found.is_ok(),
-            started.elapsed().as_secs_f64(),
-        );
-        match found {
-            Ok(found) => Some(found),
-            Err(error) => {
-                store_failure(
-                    &self.cache.last_warning,
-                    self.cache.store.backend(),
-                    ResponseCacheOperation::Read,
-                    subgraph_name,
-                    &error,
-                );
-                None
-            }
-        }
     }
 
     async fn lookup_inner(
@@ -596,7 +538,6 @@ impl<'r> RequestCache<'r> {
         subgraph_name: &str,
         kind: FetchKind,
         keys: &[&CacheKeyPair],
-        headers: &HeaderMap,
     ) -> Vec<Option<Arc<CachedEntry>>> {
         self.lookups.fetch_add(keys.len() as u64, Ordering::Relaxed);
         if self.directives.skip_read {
@@ -626,92 +567,32 @@ impl<'r> RequestCache<'r> {
                 });
             }
         }
-        let Some(found) = self.get_many(subgraph_name, &lookup).await else {
-            return vec![None; keys.len()];
+        let started = Instant::now();
+        let found = self.cache.store.get_many(subgraph_name, &lookup).await;
+        self.cache.metrics.record_store_duration(
+            ResponseCacheOperation::Read,
+            found.is_ok(),
+            started.elapsed().as_secs_f64(),
+        );
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                store_failure(
+                    &self.cache.last_warning,
+                    self.cache.store.backend(),
+                    ResponseCacheOperation::Read,
+                    subgraph_name,
+                    &error,
+                );
+                return vec![None; keys.len()];
+            }
         };
-        // each pair's results in the order they count: scoped first. Nothing after an entry
-        // counts
         let mut found = found.into_iter();
-        let candidates: Vec<SmallVec<[(bool, Stored); 2]>> = keys
-            .iter()
+        keys.iter()
             .map(|pair| {
                 let shared = found.next().flatten();
                 let scoped = pair.scoped.and_then(|_| found.next().flatten());
-                let mut candidates = SmallVec::new();
-                for (is_scoped, stored) in [(true, scoped), (false, shared)] {
-                    let Some(stored) = stored else { continue };
-                    let entry = matches!(stored, Stored::Entry(_));
-                    candidates.push((is_scoped, stored));
-                    if entry {
-                        break;
-                    }
-                }
-                candidates
-            })
-            .collect();
-
-        // the variants of every record, in one more round trip
-        let mut variants: Vec<([u8; 32], &CacheKeyPair, bool)> = Vec::new();
-        for (pair, candidates) in keys.iter().zip(&candidates) {
-            for (scoped, stored) in candidates {
-                let Stored::Record(record) = stored else {
-                    continue;
-                };
-                let digest = if *scoped {
-                    pair.scoped.expect("a scoped result has a scoped key")
-                } else {
-                    pair.shared
-                };
-                // kept for a write of this key, which merges the record's sets
-                self.records
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(digest, Arc::clone(record));
-                for set in &record.sets {
-                    variants.push((variant_digest(&digest, set, headers), pair, *scoped));
-                }
-            }
-        }
-        let read = if variants.is_empty() {
-            Vec::new()
-        } else {
-            let lookup: Vec<LookupKey> = variants
-                .iter()
-                .map(|(digest, pair, scoped)| LookupKey {
-                    digest,
-                    kind: pair.kind,
-                    type_name: &pair.type_name,
-                    scoped: *scoped,
-                })
-                .collect();
-            // a failure leaves the records' keys missed, not the entries found
-            self.get_many(subgraph_name, &lookup)
-                .await
-                .unwrap_or_else(|| vec![None; variants.len()])
-        };
-
-        // the first that holds a response: an entry, or a record's first set that hit
-        let mut read = read.into_iter();
-        candidates
-            .into_iter()
-            .map(|candidates| {
-                let mut hit = None;
-                for (_, stored) in candidates {
-                    let found = match stored {
-                        Stored::Entry(entry) => Some(entry),
-                        Stored::Record(record) => {
-                            // all of them, so the next record's come next
-                            let variants: SmallVec<[_; 2]> =
-                                read.by_ref().take(record.sets.len()).collect();
-                            variants.into_iter().find_map(|variant| match variant {
-                                Some(Stored::Entry(entry)) => Some(entry),
-                                _ => None,
-                            })
-                        }
-                    };
-                    hit = hit.or(found);
-                }
-                hit
+                scoped.or(shared)
             })
             .collect()
     }
@@ -748,9 +629,6 @@ impl<'r> RequestCache<'r> {
     /// The store decision for a miss. Made once, before the response headers reach the
     /// client header merge. `hints` are summed from [`Self::fetch_hints`].
     /// `entries` is how many entries the response would make, counted when none are written.
-    /// `plugins_change_headers` when a plugin can change the request's headers after they're
-    /// keyed.
-    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &self,
         subgraph_name: &str,
@@ -759,7 +637,6 @@ impl<'r> RequestCache<'r> {
         response: &SubgraphResponse,
         hints: Option<HintSummary>,
         entries: usize,
-        plugins_change_headers: bool,
     ) -> StoreDecision {
         let decision = decision::decide(&StoreInput {
             status: response.status,
@@ -768,14 +645,7 @@ impl<'r> RequestCache<'r> {
             fallback_ttl: policy.fallback_ttl,
             key_headers: &policy.key_headers,
             hints,
-            plugins_change_headers,
         });
-        let mut varied = self.varied.lock().unwrap_or_else(PoisonError::into_inner);
-        varied.add(&decision.vary);
-        if decision.vary_any {
-            varied.add_any();
-        }
-        drop(varied);
         let not_stored = match decision.refused {
             _ if !self.writes() => Some(ResponseCacheWrite::Bypass),
             refused => refused,
@@ -910,47 +780,11 @@ impl<'r> RequestCache<'r> {
             return not_stored(ResponseCacheWrite::Failed);
         }
         body.put_u8(b'}');
-        let Some(entry) = new_entry(
-            &miss.key,
-            lifetime,
-            decision.private,
-            body.freeze(),
-            tags,
-            &decision.vary,
-        ) else {
+        let Some(entry) = new_entry(&miss.key, lifetime, decision.private, body.freeze(), tags)
+        else {
             return not_stored(ResponseCacheWrite::PrivateWithoutScope);
         };
-        let entry = self.with_variant(entry, decision, &miss.headers);
         self.spawn_write(subgraph_name, policy.indexes, vec![entry]);
-    }
-
-    /// An entry of a response that varies on headers outside its key goes under its variant
-    /// for `headers`, with a record of the names under its own digest. The record keeps the
-    /// sets of the one the lookup found.
-    fn with_variant(
-        &self,
-        mut new: NewEntry,
-        decision: &StoreDecision,
-        headers: &HeaderMap,
-    ) -> NewEntry {
-        if decision.variant.is_empty() {
-            return new;
-        }
-        let digest = new.digest;
-        let found = self
-            .records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&digest)
-            .cloned();
-        let record = VaryRecord::merged(
-            decision.variant.clone(),
-            new.entry.meta.expires_at,
-            found.as_deref(),
-        );
-        new.digest = variant_digest(&digest, &decision.variant, headers);
-        new.record = Some((digest, record));
-        new
     }
 
     /// Stores the entities of an `_entities` response. Called right after the entities are
@@ -971,7 +805,6 @@ impl<'r> RequestCache<'r> {
             errors,
             entities,
             tags,
-            headers,
         } = response;
         let Some(store) = decision.store.as_ref().filter(|_| self.writes()) else {
             return;
@@ -1029,9 +862,8 @@ impl<'r> RequestCache<'r> {
                 decision.private_with(hint.scope),
                 Bytes::from(body),
                 tags,
-                &decision.vary,
             ) {
-                Some(entry) => entries.push(self.with_variant(entry, decision, headers)),
+                Some(entry) => entries.push(entry),
                 None => skip(pair, ResponseCacheWrite::PrivateWithoutScope),
             }
         }
@@ -1062,7 +894,7 @@ impl<'r> RequestCache<'r> {
         entries.retain(|entry| {
             let fits = entry.entry.body.len() <= max;
             if !fits {
-                self.explain_write(entry.key_digest(), Err(ResponseCacheWrite::TooLarge));
+                self.explain_write(&entry.digest, Err(ResponseCacheWrite::TooLarge));
             }
             fits
         });
@@ -1095,12 +927,12 @@ impl<'r> RequestCache<'r> {
                 entries.len() as u64,
             );
             for entry in &entries {
-                self.explain_write(entry.key_digest(), Err(ResponseCacheWrite::TooOld));
+                self.explain_write(&entry.digest, Err(ResponseCacheWrite::TooOld));
             }
             return;
         }
         for entry in &entries {
-            self.explain_write(entry.key_digest(), Ok(()));
+            self.explain_write(&entry.digest, Ok(()));
         }
         let cache = Arc::clone(self.cache);
         let supergraph = Arc::clone(self.supergraph);
@@ -1149,15 +981,13 @@ fn no_lifetime(store: &decision::Storable, max_age: Option<u32>) -> ResponseCach
 
 /// The entry for a response, under the shared key, or the scoped one when it's private.
 /// `None` for a private response without a scope id. It keeps its cache tags with the CDN
-/// header off too, so entries stored before it was on still list them. `vary` are the
-/// request headers the response varied on.
+/// header off too, so entries stored before it was on still list them.
 fn new_entry(
     pair: &CacheKeyPair,
     lifetime: Lifetime,
     private: bool,
     body: Bytes,
     mut tags: Vec<Tag>,
-    vary: &VaryNames,
 ) -> Option<NewEntry> {
     let cache_tags = CacheTags::new(tags.iter().filter_map(|tag| match tag {
         Tag::CacheTag { tag, .. } => Some(&**tag),
@@ -1185,11 +1015,9 @@ fn new_entry(
                 from_fallback: lifetime.from_fallback,
                 private,
                 cache_tags,
-                vary: vary.clone(),
             },
             body,
         },
-        record: None,
     })
 }
 
@@ -1377,29 +1205,13 @@ mod tests {
             cache_control: Default::default(),
             age: 0,
         };
-        assert!(new_entry(
-            &pair,
-            lifetime(),
-            true,
-            Bytes::new(),
-            vec![],
-            &VaryNames::default()
-        )
-        .is_none());
+        assert!(new_entry(&pair, lifetime(), true, Bytes::new(), vec![]).is_none());
         let scoped = CacheKeyPair {
             scoped: Some([2; 32]),
             scope: key::ScopeId::new("user-1"),
             ..pair
         };
-        let entry = new_entry(
-            &scoped,
-            lifetime(),
-            true,
-            Bytes::new(),
-            vec![],
-            &VaryNames::default(),
-        )
-        .unwrap();
+        let entry = new_entry(&scoped, lifetime(), true, Bytes::new(), vec![]).unwrap();
         assert_eq!(entry.digest, [2; 32]);
         assert!(entry.scoped);
         // a private entry is indexed by its scope, so `kind: scope` finds it
@@ -1409,10 +1221,11 @@ mod tests {
         );
     }
 
-    /// A cache with the memory store, and a client request to run through it.
-    async fn cache_and_client() -> (SupergraphCache, ClientRequestDetails<'static>) {
-        use crate::executor::execution::client_request_details::{
-            JwtRequestDetails, OperationDetails,
+    #[tokio::test]
+    async fn entries_the_caller_cant_use_count_as_misses() {
+        use crate::{
+            executor::execution::client_request_details::{JwtRequestDetails, OperationDetails},
+            query_planner::state::supergraph_state::OperationKind,
         };
         let config = ResponseCacheConfig {
             enabled: true,
@@ -1424,7 +1237,7 @@ mod tests {
             .unwrap();
         let client = ClientRequestDetails {
             method: &http::Method::POST,
-            url: Box::leak(Box::new("http://example.com".parse().unwrap())),
+            url: &"http://example.com".parse().unwrap(),
             headers: NtexHeaderMap::new().into(),
             operation: OperationDetails {
                 name: None,
@@ -1439,13 +1252,6 @@ mod tests {
             hints: None,
             supergraph_name: "default".into(),
         };
-        (cache, client)
-    }
-
-    #[tokio::test]
-    async fn entries_the_caller_cant_use_count_as_misses() {
-        use crate::query_planner::state::supergraph_state::OperationKind;
-        let (cache, client) = cache_and_client().await;
         let request = cache.for_request(&client, &OperationKind::Query).unwrap();
         let pair = CacheKeyPair {
             kind: key::FetchKind::Root,
@@ -1460,14 +1266,7 @@ mod tests {
             cache_control: Default::default(),
             age: 0,
         };
-        let entry = new_entry(
-            &pair,
-            lifetime,
-            false,
-            Bytes::new(),
-            vec![],
-            &VaryNames::default(),
-        );
+        let entry = new_entry(&pair, lifetime, false, Bytes::new(), vec![]);
         cache
             .cache
             .store()
@@ -1476,158 +1275,15 @@ mod tests {
             .unwrap();
 
         // found, but the caller couldn't build a response from it and asked the subgraph
-        assert!(request
-            .lookup("products", &[&pair], &HeaderMap::new())
-            .await[0]
-            .is_some());
+        assert!(request.lookup("products", &[&pair]).await[0].is_some());
         request.record_hits("products", FetchKind::Root, 1, 0);
         assert_eq!(request.debug_status(), Some("hive-router; fwd=uri-miss"));
-        request
-            .lookup("products", &[&pair], &HeaderMap::new())
-            .await;
+        request.lookup("products", &[&pair]).await;
         request.record_hits("products", FetchKind::Root, 1, 1);
         assert_eq!(
             request.debug_status(),
             Some("hive-router; fwd=uri-miss; detail=partial")
         );
-    }
-
-    /// A record's variants are read in a second round trip, for every key at once. The first
-    /// set that hits counts, and scoped beats shared, an entry or a record's variant alike.
-    #[tokio::test]
-    async fn records_resolve_to_their_variants() {
-        use crate::query_planner::state::supergraph_state::OperationKind;
-        let (cache, client) = cache_and_client().await;
-        let request = cache.for_request(&client, &OperationKind::Query).unwrap();
-        let headers = |pairs: &[(&'static str, &'static str)]| {
-            let mut map = HeaderMap::new();
-            for (name, value) in pairs {
-                map.insert(*name, HeaderValue::from_static(value));
-            }
-            map
-        };
-        let names = |names: &[&'static str]| {
-            VaryNames::new(names.iter().map(|name| http::HeaderName::from_static(name)))
-        };
-        let (tenant, region) = (names(&["x-tenant"]), names(&["x-region"]));
-        let now = now_millis();
-        let entry = |digest: [u8; 32], scoped: bool, body: &'static str| NewEntry {
-            digest,
-            kind: FetchKind::Root,
-            type_name: "Query".into(),
-            scoped,
-            tags: vec![],
-            entry: CachedEntry {
-                meta: EntryMeta {
-                    stored_at: now,
-                    expires_at: now + 60_000,
-                    age: 0,
-                    cache_control: CacheControl::default(),
-                    from_fallback: false,
-                    private: false,
-                    cache_tags: CacheTags::default(),
-                    vary: VaryNames::default(),
-                },
-                body: Bytes::from_static(body.as_bytes()),
-            },
-            record: None,
-        };
-        // a variant of `digest` for `set` and `values`, and the record of `sets`
-        let variant = |digest: [u8; 32],
-                       scoped: bool,
-                       sets: &[&VaryNames],
-                       set: &VaryNames,
-                       values: &HeaderMap,
-                       body: &'static str| {
-            let mut new = entry(variant_digest(&digest, set, values), scoped, body);
-            new.entry.meta.vary = set.clone();
-            new.record = Some((
-                digest,
-                VaryRecord {
-                    expires_at: now + 60_000,
-                    sets: sets.iter().map(|set| (*set).clone()).collect(),
-                },
-            ));
-            new
-        };
-        let a = headers(&[("x-tenant", "a"), ("x-region", "eu")]);
-        let b = headers(&[("x-tenant", "b")]);
-        let pair = |i: u8| CacheKeyPair {
-            kind: FetchKind::Root,
-            type_name: "Query".into(),
-            shared: [10 + i; 32],
-            scoped: Some([20 + i; 32]),
-            scope: key::ScopeId::new("user"),
-        };
-        let shared = |i: u8| [10 + i; 32];
-        let scoped = |i: u8| [20 + i; 32];
-        cache
-            .cache
-            .store()
-            .write(
-                "products",
-                vec![
-                    // 0: a shared variant for this tenant
-                    variant(shared(0), false, &[&tenant], &tenant, &a, "a"),
-                    // 1: only another tenant's
-                    variant(shared(1), false, &[&tenant], &tenant, &b, "b"),
-                    // 2: a scoped variant beats a shared entry
-                    variant(scoped(2), true, &[&tenant], &tenant, &a, "scoped a"),
-                    entry(shared(2), false, "shared"),
-                    // 3: a shared entry, when the scoped variants miss
-                    variant(scoped(3), true, &[&tenant], &tenant, &b, "scoped b"),
-                    entry(shared(3), false, "shared"),
-                    // 4: a scoped entry, whatever the shared record has
-                    entry(scoped(4), true, "scoped"),
-                    variant(shared(4), false, &[&tenant], &tenant, &a, "a"),
-                    // 5: the first set that hits
-                    variant(shared(5), false, &[&region, &tenant], &tenant, &a, "tenant"),
-                ],
-                now,
-            )
-            .await
-            .unwrap();
-        let pairs: Vec<CacheKeyPair> = (0..6).map(pair).collect();
-        let found = request
-            .lookup("products", &pairs.iter().collect::<Vec<_>>(), &a)
-            .await;
-        let bodies: Vec<Option<&[u8]>> = found
-            .iter()
-            .map(|entry| entry.as_ref().map(|entry| &entry.body[..]))
-            .collect();
-        assert_eq!(
-            bodies,
-            [
-                Some(&b"a"[..]),
-                None,
-                Some(b"scoped a"),
-                Some(b"shared"),
-                Some(b"scoped"),
-                Some(b"tenant"),
-            ]
-        );
-        // a hit's names are what the response varied on
-        assert_eq!(found[0].as_ref().unwrap().meta.vary, tenant);
-        // the records are kept for writes, by the digest they're under
-        let records = request.records.lock().unwrap();
-        assert_eq!(records[&shared(1)].sets, vec![tenant.clone()]);
-        assert_eq!(records[&scoped(3)].sets, vec![tenant.clone()]);
-        assert!(
-            !records.contains_key(&shared(4)),
-            "after an entry, nothing counts"
-        );
-        drop(records);
-
-        // a write merges the found record's sets, the new one first
-        let decision = StoreDecision {
-            variant: region.clone(),
-            ..Default::default()
-        };
-        let written = request.with_variant(entry(shared(5), false, "x"), &decision, &a);
-        let (digest, record) = written.record.unwrap();
-        assert_eq!(digest, shared(5));
-        assert_eq!(record.sets, vec![region.clone(), tenant.clone()]);
-        assert_eq!(written.digest, variant_digest(&shared(5), &region, &a));
     }
 
     /// When the test entries are stored and read, so no time passes between the two.
@@ -1644,7 +1300,6 @@ mod tests {
                 from_fallback: false,
                 private,
                 cache_tags: CacheTags::default(),
-                vary: VaryNames::default(),
             },
             body: Bytes::from_static(br#"{"upc":"1"}"#),
         }

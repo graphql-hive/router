@@ -16,10 +16,7 @@ pub use redis::RedisStore;
 use crate::executor::headers::cache_control::CacheControl;
 use crate::response_cache::decision::{aged, header_value};
 
-use super::{
-    key::{FetchKind, VaryNames},
-    tags::Tag,
-};
+use super::{key::FetchKind, tags::Tag};
 
 /// How long an invalidation marker lasts. A write whose lookup started before a marker's time
 /// is dropped.
@@ -52,58 +49,6 @@ pub struct EntryMeta {
     pub private: bool,
     /// The cache tags the entry was stored with, so a hit's CDN header matches a miss's.
     pub cache_tags: CacheTags,
-    /// The request headers the response varied on, `key_headers` included, so a hit tells
-    /// shared caches what a miss does.
-    pub vary: VaryNames,
-}
-
-/// Kept under a key whose responses vary on request headers, in place of a response. Each
-/// response is under a variant of the key, see [`super::key::variant_digest`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct VaryRecord {
-    /// Unix millis, the latest of its variants'.
-    pub expires_at: u64,
-    /// The names each variant was stored for, newest first. Mostly one set.
-    pub sets: Vec<VaryNames>,
-}
-
-/// At most this many name sets in a record, the oldest go first.
-pub const MAX_VARY_SETS: usize = 8;
-
-impl VaryRecord {
-    /// The record after a write of `set`, which expires at `expires_at`, over `found`: the
-    /// one the lookup read.
-    pub fn merged(set: VaryNames, expires_at: u64, found: Option<&VaryRecord>) -> Self {
-        let mut sets = vec![set];
-        for known in found.into_iter().flat_map(|found| &found.sets) {
-            if sets.len() == MAX_VARY_SETS {
-                break;
-            }
-            if !sets.contains(known) {
-                sets.push(known.clone());
-            }
-        }
-        Self {
-            expires_at: found.map_or(expires_at, |found| found.expires_at.max(expires_at)),
-            sets,
-        }
-    }
-}
-
-/// What a key holds.
-#[derive(Debug, Clone)]
-pub enum Stored {
-    Entry(Arc<CachedEntry>),
-    Record(Arc<VaryRecord>),
-}
-
-impl Stored {
-    pub fn expires_at(&self) -> u64 {
-        match self {
-            Stored::Entry(entry) => entry.meta.expires_at,
-            Stored::Record(record) => record.expires_at,
-        }
-    }
 }
 
 /// Cache tags as `[length: u32 LE][bytes]` each, the layout Redis stores, so a hit takes them
@@ -180,8 +125,7 @@ impl CachedEntry {
 
 /// An entry to store, with its key. Owned, because writes run on a spawned task.
 pub struct NewEntry {
-    /// The shared digest, or the scoped one for a private response. A variant's digest
-    /// when `record` is set.
+    /// The shared digest, or the scoped one for a private response.
     pub digest: [u8; 32],
     pub kind: FetchKind,
     /// Only Redis reads it, for the key's plain-text part.
@@ -190,18 +134,6 @@ pub struct NewEntry {
     /// What the entry is indexed under, for invalidation.
     pub tags: Vec<Tag>,
     pub entry: CachedEntry,
-    /// For a variant: the record written next to it, under the key's own digest. Never
-    /// tagged: an invalidated variant leaves a record that leads to a miss.
-    pub record: Option<([u8; 32], VaryRecord)>,
-}
-
-impl NewEntry {
-    /// The shared or scoped digest it's for, the record's for a variant.
-    pub fn key_digest(&self) -> &[u8; 32] {
-        self.record
-            .as_ref()
-            .map_or(&self.digest, |(digest, _)| digest)
-    }
 }
 
 /// A key to read. `kind`, `type_name` and `scoped` only matter to Redis.
@@ -234,7 +166,7 @@ impl CacheStore {
         &self,
         subgraph_name: &str,
         keys: &[LookupKey<'_>],
-    ) -> Result<Vec<Option<Stored>>, StoreError> {
+    ) -> Result<Vec<Option<Arc<CachedEntry>>>, StoreError> {
         let entries = match self {
             CacheStore::Memory(store) => store.get_many(keys),
             CacheStore::Redis(store) => store.get_many(subgraph_name, keys).await?,
@@ -242,7 +174,7 @@ impl CacheStore {
         let now = now_millis();
         Ok(entries
             .into_iter()
-            .map(|entry| entry.filter(|entry| entry.expires_at() > now))
+            .map(|entry| entry.filter(|entry| entry.meta.expires_at > now))
             .collect())
     }
 
@@ -318,7 +250,6 @@ mod tests {
                 from_fallback: false,
                 private: false,
                 cache_tags: CacheTags::default(),
-                vary: VaryNames::default(),
             },
             body: Bytes::new(),
         };
@@ -330,47 +261,5 @@ mod tests {
         fallback.meta.private = true;
         fallback.meta.cache_control.max_age = None;
         assert_eq!(fallback.client_cache_control(30_000), "private, max-age=40");
-    }
-
-    /// The new set first, then the ones found, each once, at most `MAX_VARY_SETS`.
-    #[test]
-    fn records_keep_the_newest_sets() {
-        let set = |names: &[&str]| {
-            VaryNames::new(
-                names
-                    .iter()
-                    .map(|name| http::HeaderName::from_bytes(name.as_bytes()).unwrap()),
-            )
-        };
-        let first = VaryRecord::merged(set(&["x-tenant"]), 100, None);
-        assert_eq!(first.sets, vec![set(&["x-tenant"])]);
-        assert_eq!(first.expires_at, 100);
-
-        // the found record lives longer, so the merged one does too
-        let found = VaryRecord {
-            expires_at: 500,
-            sets: vec![set(&["x-region"]), set(&["x-tenant"])],
-        };
-        let merged = VaryRecord::merged(set(&["x-tenant"]), 200, Some(&found));
-        assert_eq!(merged.sets, vec![set(&["x-tenant"]), set(&["x-region"])]);
-        assert_eq!(merged.expires_at, 500);
-        assert_eq!(
-            VaryRecord::merged(set(&["x-tenant"]), 900, Some(&found)).expires_at,
-            900
-        );
-
-        let many = VaryRecord {
-            expires_at: 0,
-            sets: (0..MAX_VARY_SETS)
-                .map(|i| set(&[&format!("x-{i}")]))
-                .collect(),
-        };
-        let merged = VaryRecord::merged(set(&["x-new"]), 1, Some(&many));
-        assert_eq!(merged.sets.len(), MAX_VARY_SETS);
-        assert_eq!(merged.sets[0], set(&["x-new"]));
-        assert_eq!(merged.sets[1], set(&["x-0"]));
-        assert!(!merged
-            .sets
-            .contains(&set(&[&format!("x-{}", MAX_VARY_SETS - 1)])));
     }
 }
