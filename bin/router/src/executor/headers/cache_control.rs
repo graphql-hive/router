@@ -370,17 +370,16 @@ pub fn forbid(aggregator: &mut ResponseHeaderAggregator) {
 ///    gives a subgraph a value when it sends none.
 /// 5. Restrictions (`must-revalidate`, `proxy-revalidate`, `must-understand`,
 ///    `no-transform`) - set if any subgraph sets them (logical OR). Cleared on poison.
-/// 6. A value with an invalid duration, or with no directive the router knows, is treated
-///    like poison (rule 1). Unknown directives next to known ones are skipped (RFC 9111
-///    5.2.3).
+/// 6. A value with an invalid duration, with no directive the router knows, or with bytes
+///    outside visible ASCII, is treated like poison (rule 1). Unknown directives next to
+///    known ones are skipped (RFC 9111 5.2.3).
 ///
 /// The merged result is serialised back to a `HeaderValue` and re-inserted into the
 /// aggregator under `Last` strategy so that any subsequent header-flush loop sees
 /// exactly one value.
 ///
-/// If every collected value was unparseable (e.g. non-UTF-8 bytes) or empty the fold
-/// produces no `acc` and the `Cache-Control` header is removed from the aggregator.
-/// This avoids forwarding potentially unsafe or malformed caching directives.
+/// If every collected value was empty the fold produces no `acc` and the `Cache-Control`
+/// header is removed from the aggregator.
 pub fn finalize(
     aggregator: &mut ResponseHeaderAggregator,
     force_no_store: bool,
@@ -406,10 +405,9 @@ pub fn finalize(
 
     let mut acc: Option<CacheControl> = None;
     for v in values {
-        if let Ok(s) = v.to_str() {
-            if let Some(parsed) = parse(s) {
-                merge_into(&mut acc, parsed);
-            }
+        // a value that isn't visible ASCII is poison, as `parse_values` reads it
+        if let Some(parsed) = v.to_str().map_or(Some(poison()), parse) {
+            merge_into(&mut acc, parsed);
         }
     }
 
@@ -422,7 +420,7 @@ pub fn finalize(
             (HeaderAggregationStrategy::Last, vec![value]),
         );
     } else {
-        // no valid values found, but there were cache-control headers
+        // only empty values, but there were cache-control headers
         // do the safe thing and graceful thing - completely omit the header
         for v in values {
             debug!(target: targets::CACHE_CONTROL, value = ?v, "invalid cache-control value");
@@ -752,8 +750,7 @@ mod tests {
             },
             // parse() returns None, nothing merges, the header is removed
             case("empty_string_removes_header", &[b""], 1, None),
-            // to_str() fails, nothing merges, the header is removed
-            case("invalid_utf8_removes_header", &[&[0xFF, 0xFE]], 1, None),
+            case("invalid_utf8_poisons", &[&[0xFF, 0xFE]], 1, POISONED),
             case("unrecognized_value_poisons", &[b"bogus-directive"], 1, POISONED),
             case(
                 "skips_an_unrecognized_directive",

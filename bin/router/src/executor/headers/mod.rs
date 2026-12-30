@@ -762,4 +762,61 @@ mod tests {
             assert!(value.starts_with(expected), "{first:?} {second:?}: {value}");
         }
     }
+
+    // the storage parser poisons on such a value, so the client merge can't skip it
+    #[test]
+    fn a_non_ascii_cache_control_poisons_the_client_merge() {
+        let yaml = r#"
+          headers:
+            all:
+              response:
+                - propagate:
+                    named: cache-control
+                    algorithm: append
+        "#;
+        let client_details = ClientRequestDetails {
+            method: &http::Method::POST,
+            url: &"http://example.com".parse().unwrap(),
+            headers: NtexHeaderMap::new().into(),
+            operation: OperationDetails {
+                name: None,
+                query: "{ __typename }",
+                kind: "query",
+            },
+            jwt: JwtRequestDetails::Unauthenticated.into(),
+            path_params: Default::default(),
+        };
+        let config = parse_yaml_config(String::from(yaml)).unwrap();
+        let plan = compile_headers_plan(&config.headers).unwrap();
+        let odd: &[u8] = b"private, vendor=\"\xff\"";
+        let public: &[u8] = b"public, max-age=60";
+        for responses in [&[odd, public][..], &[public, odd], &[odd]] {
+            let mut accumulator = ResponseHeaderAggregator::default();
+            for line in responses {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::CACHE_CONTROL,
+                    HeaderValue::from_bytes(line).unwrap(),
+                );
+                apply_subgraph_response_headers(
+                    &plan,
+                    "any",
+                    &headers,
+                    &client_details,
+                    &mut accumulator,
+                )
+                .unwrap();
+            }
+            finalize(&mut accumulator, false, responses.len());
+            let value = accumulator
+                .entries
+                .get(&http::header::CACHE_CONTROL)
+                .map(|(_, values)| values[0].clone());
+            assert_eq!(
+                value,
+                Some(header_value_owned("no-store, no-cache")),
+                "{responses:?}"
+            );
+        }
+    }
 }
