@@ -3,6 +3,7 @@ use crate::executor::headers::{
 };
 use crate::telemetry::logging::targets;
 use http::{HeaderMap, HeaderValue};
+use smallvec::SmallVec;
 use std::fmt::Write as _;
 use tracing::{debug, warn};
 
@@ -76,6 +77,46 @@ fn parse_u32(token: &str, value: Option<&str>) -> Result<u32, ()> {
     }
 }
 
+/// Splits on the commas outside quoted strings (RFC 9110 5.6.4), so what's inside one is never
+/// read as a directive. `None` when the quoting is broken: a quoted string that isn't the whole
+/// value after `=`, or that never closes.
+fn split_directives(header: &str) -> Option<SmallVec<[&str; 8]>> {
+    let mut parts = SmallVec::new();
+    let mut start = 0;
+    let (mut quoted, mut escaped, mut closed) = (false, false, false);
+    // the last byte that isn't whitespace
+    let mut last = b',';
+    for (index, byte) in header.bytes().enumerate() {
+        if quoted {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => (quoted, closed) = (false, true),
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b' ' | b'\t' => continue,
+            b',' => {
+                parts.push(&header[start..index]);
+                start = index + 1;
+                closed = false;
+            }
+            _ if closed => return None,
+            b'"' if last == b'=' => quoted = true,
+            b'"' => return None,
+            _ => {}
+        }
+        last = byte;
+    }
+    if quoted {
+        return None;
+    }
+    parts.push(&header[start..]);
+    Some(parts)
+}
+
 pub(crate) fn parse(header: &str) -> Option<CacheControl> {
     let trimmed = header.trim();
     if trimmed.is_empty() {
@@ -85,7 +126,11 @@ pub(crate) fn parse(header: &str) -> Option<CacheControl> {
     let mut p = CacheControl::default();
     let mut known = false;
 
-    for part in trimmed.split(',') {
+    let Some(parts) = split_directives(trimmed) else {
+        warn!(target: targets::CACHE_CONTROL, "cache-control has a broken quoted string");
+        return Some(poison());
+    };
+    for part in parts {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -104,8 +149,6 @@ pub(crate) fn parse(header: &str) -> Option<CacheControl> {
             "no-store" => p.no_store = true,
             // note: no-cache may carry a field list (no-cache="set-cookie"); we treat the
             // qualified form as the unqualified, more restrictive one. same for private below.
-            // a quoted list containing a comma splits into garbage parts, which are skipped
-            // like any unknown directive.
             "no-cache" => p.no_cache = true,
             "private" => p.is_private = true,
             "public" => p.is_public = true,
@@ -261,6 +304,10 @@ pub(crate) fn parse_values<'a>(
         let Ok(value) = value.to_str() else {
             return Some(poison());
         };
+        // a quote left open on one line would take in the next one's directives
+        if split_directives(value).is_none() {
+            return Some(poison());
+        }
         if !joined.is_empty() {
             joined.push(',');
         }
@@ -611,6 +658,43 @@ mod tests {
         }
     }
 
+    // commas and directive names inside a quoted string belong to that value
+    #[test]
+    fn quoted_values_are_one_token() {
+        for (header, expected) in [
+            (r#"max-age=60, vendor="foo, public, bar""#, "max-age=60"),
+            (
+                r#"max-age=60, vendor="s-maxage=9, must-revalidate""#,
+                "max-age=60",
+            ),
+            (r#"vendor="a \" , public", max-age=60"#, "max-age=60"),
+            (
+                r#"max-age=60, private="set-cookie, x-a""#,
+                "private, max-age=60",
+            ),
+            (
+                r#"no-cache="set-cookie, x-a", max-age=60"#,
+                "no-store, no-cache",
+            ),
+            // broken quoting can't be trusted
+            (r#"max-age=60, vendor="foo, private"#, "no-store, no-cache"),
+            (r#"max-age=60, vendor=a"b, public"#, "no-store, no-cache"),
+            (r#"max-age=60, vendor="a"b, public"#, "no-store, no-cache"),
+        ] {
+            assert_eq!(
+                to_header_value(&parse(header).unwrap()),
+                expected,
+                "{header}"
+            );
+        }
+        // a quote left open on one line can't take in the next line's directives
+        let lines = [
+            HeaderValue::from_static(r#"max-age=60, vendor="x"#),
+            HeaderValue::from_static(r#"private, y""#),
+        ];
+        assert_eq!(parse_values(&lines), Some(poison()));
+    }
+
     const FORBIDDEN: Option<&str> = Some("no-store, no-cache, must-revalidate");
     const POISONED: Option<&str> = Some("no-store, no-cache");
 
@@ -674,9 +758,8 @@ mod tests {
                 1,
                 Some("public, max-age=300"),
             ),
-            // a quoted list splits into parts, the leftovers are skipped
             case(
-                "skips_the_leftovers_of_a_quoted_list",
+                "qualified_no_cache_with_a_list_poisons",
                 &[br#"no-cache="set-cookie, x-a", max-age=60"#],
                 1,
                 POISONED,
